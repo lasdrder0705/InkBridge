@@ -1,0 +1,1153 @@
+import Foundation
+
+// MARK: - 全服务商通用流式极速语音兜底通道（DeepSeek / 通义千问 / Claude / Kimi / 智谱 / Ollama / 任意中转）
+
+/// 面向不支持原生 WebSocket 音频流的通用服务商：
+/// - 端侧流式识别出句后，随最新激光笔/屏幕融合 JPEG 关键帧并发发起 SSE 流式请求；
+/// - 使用 `RealtimeNDJSONActionParser` 逐 token 解析，每闭合一个 JSON 绘图指令立刻推送给画布落笔（首笔零等待整段回复）；
+/// - 支持 Barge-In 立即取消在途请求（`Task.cancel()`），保留最近 6 轮轻量对话记忆。
+public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @unchecked Sendable {
+    public let preferredInputSampleRate: Int = 16_000
+    public let consumesRawAudioStream: Bool = false
+    public let events: AsyncStream<RealtimeEvent>
+
+    private let config: RealtimeSessionConfig
+    private let session: URLSession
+    private let ttsClient: NeuralTTSClient
+    private let continuation: AsyncStream<RealtimeEvent>.Continuation
+
+    private let stateLock = NSLock()
+    private var latestVisualFrame: RealtimeVisualFrame?
+    private var activeTask: Task<Void, Never>?
+    private var activeTTSCancellers: [@Sendable () -> Void] = []
+    private var lastOrderedTTSPlaybackTask: Task<Void, Never>?
+    private var ttsGeneration: Int = 0
+    private var history: [(role: String, text: String)] = []
+    private var isConnected = false
+    private var sessionDisablesVision = false
+    private var sessionDisablesThinkingHint = false
+    private var sessionDisablesTemperature = false
+
+    public init(
+        config: RealtimeSessionConfig,
+        session: URLSession = .shared,
+        ttsClient: NeuralTTSClient? = nil
+    ) {
+        self.config = config
+        self.session = session
+        self.ttsClient = ttsClient ?? NeuralTTSClient(session: session)
+        var captured: AsyncStream<RealtimeEvent>.Continuation!
+        self.events = AsyncStream<RealtimeEvent>(bufferingPolicy: .bufferingNewest(256)) { cont in
+            captured = cont
+        }
+        self.continuation = captured
+    }
+
+    deinit {
+        activeTask?.cancel()
+        for cancel in activeTTSCancellers { cancel() }
+        lastOrderedTTSPlaybackTask?.cancel()
+        continuation.finish()
+    }
+
+    // MARK: - 纯函数请求构造与 SSE 增量解包（支持单测覆盖）
+
+    public static func buildStreamingRequest(
+        config: RealtimeSessionConfig,
+        utterance: String,
+        visualFrame: RealtimeVisualFrame?,
+        history: [(role: String, text: String)],
+        allowImage: Bool = true,
+        allowThinkingDisable: Bool = true,
+        allowTemperature: Bool = true
+    ) throws -> URLRequest {
+        let directive = RealtimeToolSchemaRegistry.ndjsonFallbackDirective(
+            enableVoicePlayback: config.enableVoicePlayback
+        )
+        let systemText = config.systemInstruction + "\n\n" + directive
+        var userText = utterance
+        if let meta = visualFrame?.laserMetadata {
+            userText = "[画面与锚点] \(meta.toCompactPromptJSON())\n指令：\(utterance)"
+        }
+        let imageBase64 = (allowImage && visualFrame?.jpegData.isEmpty == false)
+            ? visualFrame?.jpegData.base64EncodedString()
+            : nil
+        let effort = config.thinkingEffort
+
+        switch config.protocolKind {
+        case .anthropic:
+            let endpoint = try resolveEndpoint(
+                baseURL: config.baseURL,
+                defaultBase: AIProtocolKind.anthropic.defaultBaseURL,
+                suffix: "/messages",
+                overridePath: config.generationPath
+            )
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 45
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            applyAuth(config: config, to: &request)
+
+            var messages: [[String: Any]] = history.suffix(6).map { item in
+                ["role": item.role, "content": item.text]
+            }
+            var contentBlocks: [[String: Any]] = []
+            if let imageBase64 {
+                contentBlocks.append([
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": imageBase64
+                    ]
+                ])
+            }
+            contentBlocks.append(["type": "text", "text": userText])
+            messages.append(["role": "user", "content": contentBlocks])
+
+            var body: [String: Any] = [
+                "model": config.model,
+                "max_tokens": 1200,
+                "stream": true,
+                "system": systemText,
+                "messages": messages
+            ]
+            if allowTemperature {
+                body["temperature"] = 0.2
+            }
+            if allowThinkingDisable && effort != .off {
+                let budget = AIModelThinkingCapabilities.anthropicThinkingBudget(for: effort.asThinkingLevel, realtimeMode: true)
+                if budget > 0 {
+                    body["thinking"] = ["type": "enabled", "budget_tokens": budget]
+                    body["max_tokens"] = max(2400, budget + 1200)
+                    body.removeValue(forKey: "temperature")
+                }
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+            return request
+
+        case .google:
+            let endpoint = try resolveGoogleStreamEndpoint(baseURL: config.baseURL, model: config.model)
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 45
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            applyAuth(config: config, to: &request)
+
+            var parts: [[String: Any]] = [["text": userText]]
+            if let imageBase64 {
+                parts.append([
+                    "inlineData": [
+                        "mimeType": "image/jpeg",
+                        "data": imageBase64
+                    ]
+                ])
+            }
+            var contents: [[String: Any]] = history.suffix(6).map { item in
+                [
+                    "role": item.role == "assistant" ? "model" : "user",
+                    "parts": [["text": item.text]]
+                ]
+            }
+            contents.append(["role": "user", "parts": parts])
+
+            var genConfig: [String: Any] = allowTemperature ? ["temperature": 0.2] : [:]
+            // 全面覆盖 Gemini 3/4（如 gemini-4-helium → thinkingLevel）与 Gemini 2.5（thinkingBudget），遇 400 自动剥离重试
+            if allowThinkingDisable {
+                if Self.isGemini3OrNewer(config.model) {
+                    let level = AIModelThinkingCapabilities.geminiThinkingLevelWireValue(for: effort.asThinkingLevel)
+                    genConfig["thinkingConfig"] = ["thinkingLevel": level]
+                } else if config.model.lowercased().contains("2.5") {
+                    let budget = AIModelThinkingCapabilities.geminiThinkingBudget(for: effort.asThinkingLevel, realtimeMode: true)
+                    genConfig["thinkingConfig"] = ["thinkingBudget": budget]
+                }
+            }
+
+            let body: [String: Any] = [
+                "systemInstruction": ["parts": [["text": systemText]]],
+                "contents": contents,
+                "generationConfig": genConfig
+            ]
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+            return request
+
+        default:
+            // OpenAI 兼容全家族：OpenAI / DeepSeek / 通义千问 / Kimi（含 k3.2-flash） / 智谱 / Mistral / Ollama
+            let suffix = config.protocolKind == .ollama ? "/v1/chat/completions" : "/chat/completions"
+            let endpoint = try resolveEndpoint(
+                baseURL: config.baseURL,
+                defaultBase: config.protocolKind.defaultBaseURL,
+                suffix: suffix,
+                overridePath: config.generationPath
+            )
+            var request = URLRequest(url: endpoint)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 45
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            applyAuth(config: config, to: &request)
+
+            var messages: [[String: Any]] = [
+                ["role": "system", "content": systemText]
+            ]
+            for item in history.suffix(6) {
+                messages.append(["role": item.role, "content": item.text])
+            }
+            if let imageBase64, config.protocolKind != .deepseek {
+                messages.append([
+                    "role": "user",
+                    "content": [
+                        ["type": "text", "text": userText],
+                        [
+                            "type": "image_url",
+                            "image_url": ["url": "data:image/jpeg;base64,\(imageBase64)"]
+                        ]
+                    ]
+                ])
+            } else {
+                messages.append(["role": "user", "content": userText])
+            }
+
+            var body: [String: Any] = [
+                "model": config.model,
+                "stream": true,
+                "messages": messages
+            ]
+            // Kimi（k3.2-flash / kimi-k2.5 / kimi-for-coding）与 OpenAI 推理系列（o1/o3/o4/gpt-5）仅允许默认 temperature=1，禁止下发 0.2
+            if allowTemperature && !Self.requiresOmittedTemperature(baseURL: config.baseURL, model: config.model) {
+                body["temperature"] = 0.2
+            }
+            // 按协议与网关精准下发思考强度（遇 400 自动剥离重试，绝不阻塞可用性）
+            if allowThinkingDisable {
+                if config.protocolKind == .deepseek {
+                    let isReasoner = config.model.lowercased().contains("reasoner") || config.model.lowercased().contains("-r")
+                    if effort == .medium || effort == .high || effort == .xhigh || effort == .max || (isReasoner && effort != .off) {
+                        body["thinking"] = ["type": "enabled"]
+                        body["reasoning_effort"] = (effort == .high || effort == .xhigh || effort == .max) ? "high" : (effort == .medium ? "medium" : "low")
+                    } else {
+                        body["thinking"] = ["type": "disabled"]
+                    }
+                } else if config.protocolKind == .alibaba {
+                    if effort == .off {
+                        body["enable_thinking"] = false
+                    } else {
+                        body["enable_thinking"] = true
+                        body["thinking_budget"] = AIModelThinkingCapabilities.geminiThinkingBudget(for: effort.asThinkingLevel, realtimeMode: true)
+                    }
+                } else if Self.isKimiCodeFlash(baseURL: config.baseURL, model: config.model) {
+                    // Kimi Code k3.2-flash 官方支持 low / high / max（不接受 none/minimal），自动就近映射零 400 往返
+                    body["reasoning_effort"] = AIModelThinkingCapabilities.kimiCodeReasoningWireValue(for: effort.asThinkingLevel)
+                } else if Self.isOpenAIReasoningModel(config.model) {
+                    body["reasoning_effort"] = AIModelThinkingCapabilities.openAIReasoningWireValue(for: effort.asThinkingLevel)
+                }
+            }
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+            return request
+        }
+    }
+
+    private static func isGemini3OrNewer(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "models/", with: "")
+        guard lower.hasPrefix("gemini-") else { return false }
+        let suffix = lower.dropFirst("gemini-".count)
+        guard let firstChar = suffix.first, firstChar.isNumber else { return false }
+        if firstChar >= "3" && firstChar <= "9" { return true }
+        // 兼容 gemini-10+ 等两位数大版本
+        if firstChar == "1", let second = suffix.dropFirst().first, second.isNumber { return true }
+        return false
+    }
+
+    private static func isKimiCodeFlash(baseURL: String, model: String) -> Bool {
+        let lowerModel = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowerModel.contains("k3.2") || lowerModel.contains("kimi")
+            || lowerBase.contains("api.kimi.com/coding")
+            || lowerBase.contains("api.kimi.ai/coding")
+    }
+
+    private static func isOpenAIReasoningModel(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4")
+            || lower.contains("gpt-5")
+            || lower.contains("deepseek-r")
+            || lower.contains("qwq")
+    }
+
+    /// 判断模型是否要求省略自定义 temperature（如 Kimi k3.2-flash / kimi-k2.5 仅接受 temperature=1，OpenAI o1/o3/o4/gpt-5 禁止自定义温度）。
+    public static func requiresOmittedTemperature(baseURL: String, model: String) -> Bool {
+        if isKimiCodeFlash(baseURL: baseURL, model: model) { return true }
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4")
+            || lower.contains("gpt-5")
+            || lower.contains("moonshot-v1-thinking")
+    }
+
+    /// 解析 HTTP 非 2xx 错误体为清晰可读的中文提示（透出服务端真实 error.message）。
+    public static func formatHTTPError(statusCode: Int, model: String, rawBody: String) -> String {
+        let detail = extractErrorDetail(from: rawBody)
+        let prefix: String
+        switch statusCode {
+        case 401, 403:
+            prefix = "API 鉴权失败（HTTP \(statusCode)）"
+        case 404:
+            prefix = "模型「\(model)」不存在或接口路径错误（HTTP 404）"
+        case 429:
+            prefix = "请求过于频繁或额度不足（HTTP 429）"
+        default:
+            prefix = "模型服务返回 HTTP \(statusCode)"
+        }
+        return detail.isEmpty ? prefix : "\(prefix)：\(detail)"
+    }
+
+    /// 兼容某些第三方中转无视 `stream: true` 直接回整包 JSON 响应的文本抽取。
+    public static func extractNonStreamingText(from rawBody: String, protocolKind: AIProtocolKind) -> String? {
+        guard let data = rawBody.data(using: .utf8) else { return nil }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return extractTextFromSingleJSONObject(json, protocolKind: protocolKind)
+        }
+        if let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            let pieces = arr.compactMap { extractTextFromSingleJSONObject($0, protocolKind: protocolKind) }
+            let joined = pieces.joined()
+            return joined.isEmpty ? nil : joined
+        }
+        return nil
+    }
+
+    /// 从任意协议的单条 SSE `data: ...` 行提取增量文本片段。
+    public static func extractTextDelta(fromSSEData payload: String, protocolKind: AIProtocolKind) -> String? {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "[DONE]",
+              let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        switch protocolKind {
+        case .anthropic:
+            if (json["type"] as? String) == "content_block_delta",
+               let delta = json["delta"] as? [String: Any],
+               let text = delta["text"] as? String {
+                return text
+            }
+            return nil
+
+        case .google:
+            if let candidates = json["candidates"] as? [[String: Any]],
+               let content = candidates.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]] {
+                // 严格过滤 Gemini 思考块（part["thought"] == true），防止内部思考文本污染 NDJSON 解析或字幕
+                let joined = parts.compactMap { part -> String? in
+                    if (part["thought"] as? Bool) == true { return nil }
+                    return part["text"] as? String
+                }.joined()
+                return joined.isEmpty ? nil : joined
+            }
+            return nil
+
+        default:
+            if let choices = json["choices"] as? [[String: Any]],
+               let delta = choices.first?["delta"] as? [String: Any],
+               let content = delta["content"] as? String {
+                return content
+            }
+            return nil
+        }
+    }
+
+    // MARK: - 生命周期方法
+
+    public func connect() async throws {
+        stateLock.withLock { isConnected = true }
+        continuation.yield(.stateChanged(.listening))
+    }
+
+    public func sendAudioPCM(_ pcm16Data: Data, sampleRate: Int) async {
+        // 兜底通道由端侧语音识别产出文本后走 `sendTextUtterance`。
+    }
+
+    public func sendVisualFrame(_ frame: RealtimeVisualFrame) async {
+        stateLock.withLock {
+            self.latestVisualFrame = frame
+        }
+    }
+
+    public func sendTextUtterance(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let (frame, currentHistory) = stateLock.withLock { () -> (RealtimeVisualFrame?, [(String, String)]) in
+            self.activeTask?.cancel()
+            self.cancelAllTTSTasksLocked()
+            return (self.latestVisualFrame, self.history)
+        }
+        continuation.yield(.userTranscript(text: trimmed, isFinal: true))
+        continuation.yield(.stateChanged(.thinking))
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runStreamingTurn(utterance: trimmed, frame: frame, history: currentHistory)
+        }
+        stateLock.withLock { self.activeTask = task }
+    }
+
+    public func sendToolResult(callID: String, outputJSON: String) async {
+        // 兜底通道为单轮流式直出，无需二次工具回传握手。
+    }
+
+    public func interrupt() async {
+        stateLock.withLock {
+            self.activeTask?.cancel()
+            self.activeTask = nil
+            self.cancelAllTTSTasksLocked()
+        }
+        continuation.yield(.interrupted)
+        continuation.yield(.stateChanged(.listening))
+    }
+
+    public func disconnect() async {
+        stateLock.withLock {
+            self.isConnected = false
+            self.activeTask?.cancel()
+            self.activeTask = nil
+            self.cancelAllTTSTasksLocked()
+        }
+        continuation.yield(.stateChanged(.disconnected))
+    }
+
+    // MARK: - 内部流式执行（首字提速 + HTTP 错误透出 + 400 兼容自动重试 + 8 字首片抢跑 + DeepSeek 流式 TTS）
+
+    private enum AttemptOutcome {
+        case completed
+        case retryWithoutTemperature
+        case retryWithoutThinkingHint
+        case retryWithoutImage
+    }
+
+    private func runStreamingTurn(
+        utterance: String,
+        frame: RealtimeVisualFrame?,
+        history: [(role: String, text: String)]
+    ) async {
+        var allowImage = stateLock.withLock { !self.sessionDisablesVision }
+            && frame?.jpegData.isEmpty == false
+            && config.protocolKind != .deepseek
+        var allowThinkingDisable = stateLock.withLock { !self.sessionDisablesThinkingHint }
+        var allowTemperature = stateLock.withLock { !self.sessionDisablesTemperature }
+
+        for _ in 0..<4 {
+            if Task.isCancelled { return }
+            let outcome = await executeSingleStreamingAttempt(
+                utterance: utterance,
+                frame: frame,
+                history: history,
+                allowImage: allowImage,
+                allowThinkingDisable: allowThinkingDisable,
+                allowTemperature: allowTemperature
+            )
+            switch outcome {
+            case .completed:
+                return
+            case .retryWithoutTemperature:
+                allowTemperature = false
+            case .retryWithoutThinkingHint:
+                allowThinkingDisable = false
+            case .retryWithoutImage:
+                allowImage = false
+            }
+        }
+    }
+
+    private func executeSingleStreamingAttempt(
+        utterance: String,
+        frame: RealtimeVisualFrame?,
+        history: [(role: String, text: String)],
+        allowImage: Bool,
+        allowThinkingDisable: Bool,
+        allowTemperature: Bool
+    ) async -> AttemptOutcome {
+        do {
+            let request = try Self.buildStreamingRequest(
+                config: config,
+                utterance: utterance,
+                visualFrame: frame,
+                history: history,
+                allowImage: allowImage,
+                allowThinkingDisable: allowThinkingDisable,
+                allowTemperature: allowTemperature
+            )
+            let (bytes, response) = try await session.bytes(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let rawErrorBody = await readBoundedBodyText(from: bytes, maxBytes: 4096)
+                if [400, 415, 422].contains(http.statusCode) {
+                    let lowerErr = rawErrorBody.lowercased()
+                    // 若模型拒绝自定义 temperature（如 Kimi 仅允许 temperature=1），自动剥离 temperature 立即重试
+                    if allowTemperature && lowerErr.contains("temperature") {
+                        stateLock.withLock { self.sessionDisablesTemperature = true }
+                        return .retryWithoutTemperature
+                    }
+                    // 若端点不支持 thinking / thinkingConfig / reasoning_effort 参数，自动剥离重试一次
+                    let isThinkingUnsupported = allowThinkingDisable && (
+                        lowerErr.contains("thinking")
+                        || lowerErr.contains("reasoning")
+                        || lowerErr.contains("unknown field")
+                        || lowerErr.contains("extra_forbidden")
+                        || (!allowImage)
+                    )
+                    if isThinkingUnsupported {
+                        stateLock.withLock { self.sessionDisablesThinkingHint = true }
+                        return .retryWithoutThinkingHint
+                    }
+                    // 若纯文本/Coding 模型不接受 image_url，自动剥离图片重试一次
+                    if allowImage {
+                        stateLock.withLock { self.sessionDisablesVision = true }
+                        return .retryWithoutImage
+                    }
+                }
+                let formatted = Self.formatHTTPError(
+                    statusCode: http.statusCode,
+                    model: config.model,
+                    rawBody: rawErrorBody
+                )
+                continuation.yield(.error(formatted, isFatal: false))
+                continuation.yield(.stateChanged(.listening))
+                return .completed
+            }
+
+            var parser = RealtimeNDJSONActionParser()
+            var speechChunker = StreamingSpeechChunker(firstMinChars: 8, firstMaxChars: 18)
+            var fullAssistantRaw = ""
+            var nonSSELines: [String] = []
+            var sawSSEDataLine = false
+            var emittedSpoken = false
+            var emittedActionCount = 0
+            var sawBraceInStream = false
+            var sawFenceInStream = false
+            var collectedSpokenPieces: [String] = []
+
+            func enqueueSpeechPiece(_ piece: String, isFinalTranscript: Bool) {
+                let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                emittedSpoken = true
+                continuation.yield(.assistantTranscript(text: trimmed, isFinal: isFinalTranscript))
+                if config.enableVoicePlayback {
+                    dispatchVoicePlayback(trimmed)
+                }
+            }
+
+            func emitParsedItems(_ items: [RealtimeParsedStreamItem]) {
+                for item in items {
+                    if let action = item.action {
+                        emittedActionCount += 1
+                        continuation.yield(.actionCommitted(callID: action.commandID, action: action))
+                    }
+                    if let speak = item.spokenText, !speak.isEmpty {
+                        collectedSpokenPieces.append(speak)
+                        // 对长播报句也做 8 字首片抢跑切分，首片即刻出声
+                        var localChunker = StreamingSpeechChunker(firstMinChars: 8, firstMaxChars: 18)
+                        let pieces = localChunker.feed(speak)
+                        for p in pieces {
+                            enqueueSpeechPiece(p, isFinalTranscript: false)
+                        }
+                        if let tail = localChunker.flush() {
+                            enqueueSpeechPiece(tail, isFinalTranscript: true)
+                        }
+                    }
+                }
+            }
+
+            for try await rawLine in bytes.lines {
+                if Task.isCancelled { return .completed }
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                if line.hasPrefix("data:") {
+                    sawSSEDataLine = true
+                    let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    guard let delta = Self.extractTextDelta(fromSSEData: payload, protocolKind: config.protocolKind) else {
+                        continue
+                    }
+                    fullAssistantRaw.append(delta)
+                    if delta.contains("{") { sawBraceInStream = true }
+                    if delta.contains("```") { sawFenceInStream = true }
+                    emitParsedItems(parser.feed(delta))
+
+                    // 若模型直接输出纯口语且尚未出现 JSON 对象或代码围栏，按 8 字首片抢跑实时送播！
+                    if !sawBraceInStream && !sawFenceInStream {
+                        let readyPieces = speechChunker.feed(delta)
+                        for piece in readyPieces {
+                            enqueueSpeechPiece(piece, isFinalTranscript: false)
+                        }
+                    }
+                } else {
+                    nonSSELines.append(line)
+                }
+            }
+
+            if Task.isCancelled { return .completed }
+
+            // 兼容某些中转忽略 stream:true 直接返回单包 JSON（无 data: 前缀）
+            if !sawSSEDataLine && !nonSSELines.isEmpty {
+                let rawBody = nonSSELines.joined(separator: "\n")
+                if let extracted = Self.extractNonStreamingText(from: rawBody, protocolKind: config.protocolKind) {
+                    fullAssistantRaw = extracted
+                    emitParsedItems(parser.feed(extracted))
+                } else {
+                    fullAssistantRaw = rawBody
+                    emitParsedItems(parser.feed(rawBody))
+                }
+            }
+
+            // 流结束时尽力冲刷尾部截断 JSON 与剩余口语尾巴
+            emitParsedItems(parser.finish())
+            if !sawBraceInStream && !sawFenceInStream, let tail = speechChunker.flush() {
+                enqueueSpeechPiece(tail, isFinalTranscript: true)
+            }
+
+            let cleaned = fullAssistantRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let humanReplyText: String = {
+                if !collectedSpokenPieces.isEmpty {
+                    return collectedSpokenPieces.joined(separator: " ")
+                }
+                return RealtimeFallbackActionSynthesizer.extractHumanText(from: cleaned)
+            }()
+
+            // 场景 A / 场景 B 零死角智能兜底：若模型忘了包 JSON 工具，绝不让用户“说了没反应”，同时绝不把原始 JSON 写上画布
+            if emittedActionCount == 0 {
+                let fallback = RealtimeFallbackActionSynthesizer.synthesize(
+                    utterance: utterance,
+                    assistantText: humanReplyText,
+                    includeCoursewareTools: config.includeCoursewareTools,
+                    alreadySpoken: emittedSpoken
+                )
+                if let fallbackAction = fallback.action {
+                    emittedActionCount += 1
+                    continuation.yield(.actionCommitted(callID: fallbackAction.commandID, action: fallbackAction))
+                }
+                if config.enableVoicePlayback, !emittedSpoken, let speak = fallback.spokenText, !speak.isEmpty {
+                    enqueueSpeechPiece(speak, isFinalTranscript: true)
+                } else if !emittedSpoken, let speak = fallback.spokenText, !speak.isEmpty {
+                    emittedSpoken = true
+                    continuation.yield(.assistantTranscript(text: speak, isFinal: true))
+                }
+            }
+
+            if emittedActionCount == 0 && !emittedSpoken {
+                if !humanReplyText.isEmpty {
+                    if config.enableVoicePlayback {
+                        enqueueSpeechPiece(String(humanReplyText.prefix(120)), isFinalTranscript: true)
+                    } else {
+                        continuation.yield(.assistantTranscript(text: String(humanReplyText.prefix(120)), isFinal: true))
+                    }
+                } else {
+                    continuation.yield(.assistantTranscript(text: "模型未返回可执行动作，请再试一次。", isFinal: true))
+                }
+            }
+
+            stateLock.withLock {
+                self.history.append((role: "user", text: utterance))
+                self.history.append((role: "assistant", text: String(cleaned.prefix(600))))
+                if self.history.count > 12 {
+                    self.history.removeFirst(self.history.count - 12)
+                }
+            }
+            continuation.yield(.stateChanged(.listening))
+            return .completed
+        } catch is CancellationError {
+            return .completed
+        } catch {
+            if !Task.isCancelled {
+                continuation.yield(.error("流式协同请求失败：\(error.localizedDescription)", isFatal: false))
+                continuation.yield(.stateChanged(.listening))
+            }
+            return .completed
+        }
+    }
+
+    /// 取消全部在途语音合成与排播任务，保证 Barge-In 毫秒级打断且无过期音频泄漏。
+    private func cancelAllTTSTasksLocked() {
+        ttsGeneration += 1
+        for cancel in activeTTSCancellers {
+            cancel()
+        }
+        activeTTSCancellers.removeAll(keepingCapacity: false)
+        lastOrderedTTSPlaybackTask?.cancel()
+        lastOrderedTTSPlaybackTask = nil
+    }
+
+    /// 构造本次会话可用于云端神经 TTS 的凭据列表（严格在 `config.allowPaidCloudTTS == true` 时生效）。
+    private func effectiveCloudTTSCredentials() -> [NeuralTTSCredential] {
+        guard config.allowPaidCloudTTS else { return [] }
+        var creds = config.cloudTTSCredentials
+        let activeProvider: NeuralTTSProviderKind?
+        switch config.protocolKind {
+        case .google:
+            activeProvider = .gemini
+        case .openai, .responses:
+            activeProvider = NeuralTTSCredential.isTTSCapableOpenAIEndpoint(baseURL: config.baseURL) ? .openAI : nil
+        case .deepseek:
+            activeProvider = .deepSeek
+        default:
+            activeProvider = nil
+        }
+        if let activeProvider {
+            let alreadyPresent = creds.contains {
+                $0.provider == activeProvider
+                    && UnifiedAIServiceStore.canonicalBaseURL($0.baseURL, provider: config.protocolKind)
+                    == UnifiedAIServiceStore.canonicalBaseURL(config.baseURL, provider: config.protocolKind)
+            }
+            if !alreadyPresent {
+                let candidate = NeuralTTSCredential(
+                    profileID: config.profileID,
+                    profileName: activeProvider.displayName,
+                    provider: activeProvider,
+                    baseURL: config.baseURL.isEmpty ? config.protocolKind.defaultBaseURL : config.baseURL,
+                    apiKey: config.apiKey,
+                    authMode: config.authMode
+                )
+                if candidate.isUsable {
+                    creds.insert(candidate, at: 0)
+                }
+            }
+        }
+        return creds
+    }
+
+    /// 分层语音播报调度：
+    /// - 默认 `allowPaidCloudTTS == false` 时，100% 免费零 API 费用，直接走升级后的端侧系统神经/增强中文人声；
+    /// - 当用户主动开启 `allowPaidCloudTTS == true` 且存在可用云端凭据时，按短句并发预合成、严格 FIFO 顺序吐出 24kHz PCM，
+    ///   超时或异常自动无缝回退端侧增强人声，绝不静音卡死。
+    private func dispatchVoicePlayback(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let voiceSelection = config.ttsVoiceSelection ?? config.voiceName
+        let credentials = effectiveCloudTTSCredentials()
+        let planned = NeuralTTSClient.planRoute(
+            rawVoiceName: voiceSelection,
+            allowPaidCloudTTS: config.allowPaidCloudTTS,
+            credentials: credentials,
+            healthTracker: ttsClient.healthTracker
+        )
+        let hasCloudCandidate = config.allowPaidCloudTTS && planned.contains(where: { $0.provider.isPaidCloudAPI })
+
+        guard hasCloudCandidate else {
+            // 零扣费快速路径：若当前存在排队中的前序云端句段，则保持播报顺序；否则立刻出声
+            let (previousPlayback, generation) = stateLock.withLock { (self.lastOrderedTTSPlaybackTask, self.ttsGeneration) }
+            if previousPlayback == nil {
+                continuation.yield(.speakFallbackText(trimmed))
+                return
+            }
+            let localOrderTask = Task { [weak self] in
+                if let previousPlayback {
+                    _ = await previousPlayback.value
+                }
+                guard !Task.isCancelled, let self else { return }
+                let stillCurrent = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+                guard stillCurrent else { return }
+                self.continuation.yield(.speakFallbackText(trimmed))
+            }
+            stateLock.withLock {
+                self.lastOrderedTTSPlaybackTask = localOrderTask
+                self.activeTTSCancellers.append { localOrderTask.cancel() }
+            }
+            return
+        }
+
+        // 云端低延迟流式 + 后续短句并发预合成管线：
+        // - 首句（无前序排队任务）直接边收边播最小化首音延迟（TTFA）；
+        // - 后续短句在后台并发预合成，前句结束瞬间无缝顺序吐出 PCM，彻底消除句间冷场。
+        let (previousPlayback, generation) = stateLock.withLock { (self.lastOrderedTTSPlaybackTask, self.ttsGeneration) }
+        let capturedClient = ttsClient
+        let allowPaid = config.allowPaidCloudTTS
+
+        if previousPlayback == nil {
+            let directStreamTask = Task { [weak self] in
+                guard !Task.isCancelled, let self else { return }
+                let result = await capturedClient.synthesizeCloudPCMIfAllowed(
+                    text: trimmed,
+                    rawVoiceName: voiceSelection,
+                    allowPaidCloudTTS: allowPaid,
+                    credentials: credentials
+                ) { [weak self] chunk, sampleRate in
+                    guard !Task.isCancelled, let self else { return }
+                    let valid = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+                    guard valid else { return }
+                    self.continuation.yield(.audioOutputPCM(chunk, sampleRate: sampleRate))
+                }
+                guard !Task.isCancelled else { return }
+                let stillCurrent = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+                guard stillCurrent else { return }
+                if result == nil {
+                    self.continuation.yield(.speakFallbackText(trimmed))
+                }
+            }
+            stateLock.withLock {
+                self.lastOrderedTTSPlaybackTask = directStreamTask
+                self.activeTTSCancellers.append { directStreamTask.cancel() }
+                if self.activeTTSCancellers.count > 48 {
+                    self.activeTTSCancellers.removeFirst(self.activeTTSCancellers.count - 48)
+                }
+            }
+            return
+        }
+
+        let prefetchTask = Task<(Data, Int)?, Never> {
+            guard !Task.isCancelled else { return nil }
+            if let synthesized = await capturedClient.synthesizeCloudPCMBufferIfAllowed(
+                text: trimmed,
+                rawVoiceName: voiceSelection,
+                allowPaidCloudTTS: allowPaid,
+                credentials: credentials
+            ) {
+                return (synthesized.pcm16, synthesized.result.sampleRate)
+            }
+            return nil
+        }
+
+        let orderedEmitTask = Task { [weak self] in
+            if let previousPlayback {
+                _ = await previousPlayback.value
+            }
+            guard !Task.isCancelled, let self else {
+                prefetchTask.cancel()
+                return
+            }
+            let synthesized = await prefetchTask.value
+            guard !Task.isCancelled else { return }
+            let stillCurrent = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+            guard stillCurrent else { return }
+
+            if let (pcmData, sampleRate) = synthesized, !pcmData.isEmpty {
+                // 每块 4800 字节（100ms @ 24kHz mono Int16）平滑喂入播放器，保持 Barge-In 瞬时响应
+                let chunkSize = 4800
+                var offset = 0
+                while offset < pcmData.count {
+                    if Task.isCancelled { return }
+                    let valid = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+                    if !valid { return }
+                    let end = min(pcmData.count, offset + chunkSize)
+                    var slice = Data(pcmData[offset..<end])
+                    if slice.count % 2 == 1 { slice.removeLast() }
+                    if !slice.isEmpty {
+                        self.continuation.yield(.audioOutputPCM(slice, sampleRate: sampleRate))
+                    }
+                    offset = end
+                }
+            } else {
+                // 云端全部超时/熔断：自动无缝回退升级后的端侧免费人声，绝不静音卡死
+                self.continuation.yield(.speakFallbackText(trimmed))
+            }
+        }
+
+        stateLock.withLock {
+            self.lastOrderedTTSPlaybackTask = orderedEmitTask
+            self.activeTTSCancellers.append {
+                prefetchTask.cancel()
+                orderedEmitTask.cancel()
+            }
+            if self.activeTTSCancellers.count > 48 {
+                self.activeTTSCancellers.removeFirst(self.activeTTSCancellers.count - 48)
+            }
+        }
+    }
+
+    private func readBoundedBodyText(from bytes: URLSession.AsyncBytes, maxBytes: Int) async -> String {
+        var collected = Data()
+        collected.reserveCapacity(min(maxBytes, 1024))
+        do {
+            for try await byte in bytes {
+                collected.append(byte)
+                if collected.count >= maxBytes { break }
+            }
+        } catch {
+            // 读取错误体失败时返回已收集到的片段即可
+        }
+        return String(data: collected, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func extractErrorDetail(from rawBody: String) -> String {
+        let trimmed = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let data = trimmed.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let err = root["error"] as? [String: Any] {
+                if let msg = err["message"] as? String, !msg.isEmpty {
+                    return String(msg.prefix(160))
+                }
+                if let status = err["status"] as? String, !status.isEmpty {
+                    return String(status.prefix(120))
+                }
+            }
+            if let errStr = root["error"] as? String, !errStr.isEmpty {
+                return String(errStr.prefix(160))
+            }
+            if let msg = root["message"] as? String, !msg.isEmpty {
+                return String(msg.prefix(160))
+            }
+            if let detail = root["detail"] as? String, !detail.isEmpty {
+                return String(detail.prefix(160))
+            }
+        }
+        return String(trimmed.prefix(140))
+    }
+
+    private static func extractTextFromSingleJSONObject(_ json: [String: Any], protocolKind: AIProtocolKind) -> String? {
+        switch protocolKind {
+        case .google:
+            if let candidates = json["candidates"] as? [[String: Any]],
+               let content = candidates.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]] {
+                let text = parts.compactMap { part -> String? in
+                    if (part["thought"] as? Bool) == true { return nil }
+                    return part["text"] as? String
+                }.joined()
+                return text.isEmpty ? nil : text
+            }
+            return nil
+        case .anthropic:
+            if let content = json["content"] as? [[String: Any]] {
+                let text = content.compactMap { $0["text"] as? String }.joined()
+                return text.isEmpty ? nil : text
+            }
+            return nil
+        default:
+            if let choices = json["choices"] as? [[String: Any]],
+               let message = choices.first?["message"] as? [String: Any],
+               let content = message["content"] as? String,
+               !content.isEmpty {
+                return content
+            }
+            return nil
+        }
+    }
+
+    private static func resolveGoogleStreamEndpoint(baseURL: String, model: String) throws -> URL {
+        let base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBase = base.isEmpty ? AIProtocolKind.google.defaultBaseURL : base
+        var trimmed = resolvedBase
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if let comps = URLComponents(string: trimmed), comps.path.isEmpty || comps.path == "/" {
+            trimmed += "/v1beta"
+        }
+        let modelSegment = model.hasPrefix("models/") ? model : "models/\(model)"
+        guard let endpoint = URL(string: "\(trimmed)/\(modelSegment):streamGenerateContent?alt=sse") else {
+            throw AIVisionClientError.invalidBaseURL(resolvedBase)
+        }
+        return endpoint
+    }
+
+    private static func resolveEndpoint(
+        baseURL: String,
+        defaultBase: String,
+        suffix: String,
+        overridePath: String?
+    ) throws -> URL {
+        var trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { trimmed = defaultBase }
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if let override = overridePath?.trimmingCharacters(in: .whitespacesAndNewlines), !override.isEmpty {
+            let normalized = override.hasPrefix("/") ? override : "/\(override)"
+            guard let url = URL(string: trimmed + normalized) else {
+                throw AIVisionClientError.invalidBaseURL(trimmed)
+            }
+            return url
+        }
+        if trimmed.lowercased().hasSuffix(suffix.lowercased()) {
+            guard let url = URL(string: trimmed) else {
+                throw AIVisionClientError.invalidBaseURL(trimmed)
+            }
+            return url
+        }
+        guard let url = URL(string: trimmed + suffix) else {
+            throw AIVisionClientError.invalidBaseURL(trimmed)
+        }
+        return url
+    }
+
+    private static func applyAuth(config: RealtimeSessionConfig, to request: inout URLRequest) {
+        let key = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        switch config.authMode {
+        case .none:
+            break
+        case .azure:
+            request.setValue(key, forHTTPHeaderField: "api-key")
+        case .raw:
+            request.setValue(key, forHTTPHeaderField: "Authorization")
+        case .bearer:
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        case .auto:
+            switch config.protocolKind {
+            case .anthropic:
+                request.setValue(key, forHTTPHeaderField: "x-api-key")
+            case .google:
+                request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+            default:
+                request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            }
+        }
+    }
+}
+
+// MARK: - DeepSeek 官方语音工具客户端（ASR 16kHz WAV + 流式 24kHz PCM16 TTS，失败自动回退端侧引擎）
+
+public enum DeepSeekSpeechClient {
+    public enum SpeechError: Error, LocalizedError, Sendable {
+        case invalidEndpoint(String)
+        case httpStatus(Int)
+        case emptyTranscript
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidEndpoint(let url): return "无效的语音服务地址：\(url)"
+            case .httpStatus(let code): return "语音接口返回 HTTP \(code)"
+            case .emptyTranscript: return "未识别到有效语音内容"
+            }
+        }
+    }
+
+    /// 规范化 DeepSeek 语音工具端点（例如 `https://api.deepseek.com` → `https://api.deepseek.com/v1/tools/asr`）。
+    public static func resolveToolsEndpoint(baseURL: String, toolPath: String) throws -> URL {
+        var trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { trimmed = AIProtocolKind.deepseek.defaultBaseURL }
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if trimmed.lowercased().hasSuffix("/v1") {
+            trimmed = String(trimmed.dropLast(3))
+        }
+        let normalizedPath = toolPath.hasPrefix("/") ? toolPath : "/\(toolPath)"
+        guard let url = URL(string: trimmed + normalizedPath) else {
+            throw SpeechError.invalidEndpoint(trimmed + normalizedPath)
+        }
+        return url
+    }
+
+    /// 构造 DeepSeek 官方 16kHz mono WAV 语音转写请求（`POST /v1/tools/asr`）。
+    public static func buildASRRequest(
+        baseURL: String,
+        apiKey: String,
+        authMode: AIAuthMode = .auto,
+        wavData: Data
+    ) throws -> URLRequest {
+        let url = try resolveToolsEndpoint(baseURL: baseURL, toolPath: "/v1/tools/asr")
+        let boundary = "InkBridgeBoundary-\(UUID().uuidString)"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(apiKey: apiKey, authMode: authMode, to: &request)
+
+        var body = Data()
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\n".utf8))
+        body.append(Data("Content-Type: audio/wav\r\n\r\n".utf8))
+        body.append(wavData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        request.httpBody = body
+        return request
+    }
+
+    /// 构造 DeepSeek 官方 24kHz PCM16 流式 TTS 请求（`POST /v1/tools/tts`）。
+    public static func buildTTSRequest(
+        baseURL: String,
+        apiKey: String,
+        authMode: AIAuthMode = .auto,
+        text: String,
+        voiceID: String = "stella"
+    ) throws -> URLRequest {
+        let url = try resolveToolsEndpoint(baseURL: baseURL, toolPath: "/v1/tools/tts")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(apiKey: apiKey, authMode: authMode, to: &request)
+
+        let effectiveVoice = (voiceID == "tide" || voiceID == "stella") ? voiceID : "stella"
+        let payload: [String: Any] = [
+            "text": text,
+            "voice_id": effectiveVoice,
+            "format": "pcm",
+            "filter_markdown": true
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
+        return request
+    }
+
+    /// 上传 16kHz mono WAV 句段至 DeepSeek ASR 并返回转写文本。
+    public static func transcribeWAV(
+        baseURL: String,
+        apiKey: String,
+        authMode: AIAuthMode = .auto,
+        wavData: Data,
+        session: URLSession = .shared
+    ) async throws -> String {
+        let request = try buildASRRequest(baseURL: baseURL, apiKey: apiKey, authMode: authMode, wavData: wavData)
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw SpeechError.httpStatus(http.statusCode)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let text = (obj["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            throw SpeechError.emptyTranscript
+        }
+        return text
+    }
+
+    /// 流式拉取 DeepSeek 24kHz PCM16 语音，自动保证 2 字节偶对齐并分块回调直灌播放器。
+    public static func streamTTSPCM24k(
+        baseURL: String,
+        apiKey: String,
+        authMode: AIAuthMode = .auto,
+        text: String,
+        voiceID: String = "stella",
+        session: URLSession = .shared,
+        onPCMChunk: @Sendable (Data) -> Void
+    ) async throws {
+        let request = try buildTTSRequest(
+            baseURL: baseURL,
+            apiKey: apiKey,
+            authMode: authMode,
+            text: text,
+            voiceID: voiceID
+        )
+        let (bytes, response) = try await session.bytes(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw SpeechError.httpStatus(http.statusCode)
+        }
+
+        var aligner = PCM16EvenByteAligner()
+        var pending = Data()
+        pending.reserveCapacity(4096)
+        // 每块 ~2400 字节（50ms @ 24kHz mono Int16）立刻调度，兼顾首音极快与零卡顿
+        let emitThreshold = 2400
+
+        for try await byte in bytes {
+            if Task.isCancelled { return }
+            pending.append(byte)
+            if pending.count >= emitThreshold {
+                let aligned = aligner.append(pending)
+                pending.removeAll(keepingCapacity: true)
+                if !aligned.isEmpty {
+                    onPCMChunk(aligned)
+                }
+            }
+        }
+        if !Task.isCancelled && !pending.isEmpty {
+            let aligned = aligner.append(pending)
+            if !aligned.isEmpty {
+                onPCMChunk(aligned)
+            }
+        }
+    }
+
+    private static func applyAuthHeader(apiKey: String, authMode: AIAuthMode, to request: inout URLRequest) {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        switch authMode {
+        case .none: break
+        case .azure: request.setValue(key, forHTTPHeaderField: "api-key")
+        case .raw: request.setValue(key, forHTTPHeaderField: "Authorization")
+        case .auto, .bearer: request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+    }
+}

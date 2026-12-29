@@ -1,0 +1,98 @@
+# 墨页（InkBridge）
+
+面向 **iPadOS + Apple Pencil** 与 **Mac 浏览器测试版（墨页 Studio）** 的交互式 HTML 课件手写笔记与 AI 协同工作台。
+
+## 核心特性
+
+- **交互式 HTML 课件锚定手写**：支持多章节 / 多分栏滚动锚定、双指缩放零漂移（`HTMLCoursewareNativeZoomResolver`）、Apple Pencil 顺滑落笔、套索整组跨区重锚定、遮挡胶带与外接屏幕演示。
+- **可揭开物理便签（Sticky Note）**：HTML 课件与纸张/PDF 双端通用，提供 5 款纸感配色、整条顶栏自由拖移、右下角卷边一键揭开/盖回，手写笔迹归属便签图层随纸联动，超长推导支持便签内滚动。
+- **Skydive 双 AI 并行语音协同**：同模型并发运行「内容与教学 AI + 视觉排版导演 AI（带私有 `0..1000` 标尺网格与 DOM 语义锚点）」，支持激光笔圈选定位、原生单线中轴骨架中文手写、标准上下分式、圆锥曲线自动带坐标轴、便签内手写推导与免费端侧自然中文人声。
+- **内置离线 AI 课件工坊（Harness）**：自带离线 KaTeX 自动数学渲染（`MutationObserver` 动态 DOM 零漏渲染）、全交互态一键巡检、跨轮上下文持久化与自动压缩、大工程跨文件检索与编辑工具。
+- **统一 AI 服务商池**：笔记识别、HTML 课件开发、视觉验收与实时语音统一管理，密钥仅存本地 Keychain，绝不明文落盘。
+
+## 目录结构
+
+```text
+InkBridge/
+├── ios-app/                    # iPadOS 原生应用工程（基于 MIT OwlLuna 底座扩展）
+├── Packages/InkBridgeKit/      # Swift 6 核心引擎（HTML 锚定、Skydive 双 AI 与骨架手写、AI 客户端、局域网接收）
+├── experiments/HTMLAgent/      # 内置 AI 课件开发 Harness 与离线打包脚本
+├── design/                     # 界面视觉规范、线性 SVG 图标库与设计令牌
+├── web-preview/                # Mac 浏览器版「墨页 Studio」前端应用
+├── vendor/                     # 离线前端依赖（KaTeX、function-plot，零外网依赖）
+├── tools/                      # 本地服务、局域网推送、真机部署与全量回归测试脚本
+├── LICENSE                     # InkBridge 开源许可协议（含反 Anthropic 条款）
+└── THIRD_PARTY_LICENSES.md     # 第三方开源组件与上游许可证完整声明
+```
+
+---
+
+## 快速开始
+
+### 1. 配置本地 iOS 签名（不提交到 Git）
+
+新建本地忽略文件 `ios-app/Config/Signing.local.xcconfig`，填入你的 Apple Developer Team ID：
+
+```xcconfig
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+```
+
+### 2. 编译并部署到 iPad 真机
+
+`tools/deploy_to_ipad.sh` 自动通过 `xcrun devicectl list devices` 检测已连接或同局域网配对的物理 iPad（也支持通过 `INKBRIDGE_IPAD_UDID` / `INKBRIDGE_IPAD_NAME` 或 `--udid` 指定）：
+
+```bash
+# 检测 iPad 连接状态与开发者模式
+./tools/deploy_to_ipad.sh --check-device
+
+# 编译、原位安装并立即启动「墨页」
+./tools/deploy_to_ipad.sh --launch
+
+# 无真机时校验 iOS 真机目标编译
+./tools/deploy_to_ipad.sh --build-only --generic-build
+```
+
+### 3. 启动 Mac 浏览器版「墨页 Studio」
+
+无需安装 Python 第三方依赖，直接运行：
+
+```bash
+python3 tools/start_browser_studio.py --port 8765 --open
+```
+
+常用参数：`--host`（默认 `127.0.0.1`）、`--port`（默认 `8765`）、`--scratch-root`（默认项目上级目录）、`--data-dir`（默认 `.studio-data/`）、`--open`。
+
+### 4. 局域网推送课件到 iPad
+
+```bash
+# 探测 iPad 接收服务连通性
+python3 tools/push_to_ipad.py --target http://<IPAD_LAN_IP>:8421 --check
+
+# 推送单个 HTML/PDF/ZIP 或整个课件目录
+python3 tools/push_to_ipad.py /path/to/courseware --target http://<IPAD_LAN_IP>:8421 --subject "数学"
+```
+
+---
+
+## 自动化测试
+
+```bash
+# Swift 核心引擎测试
+swift test --package-path Packages/InkBridgeKit
+
+# 内置 HTMLAgent 测试与离线构建
+cd experiments/HTMLAgent && npm test && npm run build:embedded
+
+# 工具链与 Studio 接口测试
+python3 tools/test_toolchain.py
+```
+
+---
+
+## 许可协议（License）
+
+本项目全部原创代码采用 **[InkBridge Open License (Anti-Anthropic Clause) v1.0](LICENSE)**：
+
+- **除 Anthropic, PBC 及其关联方外**，全世界所有个人、高校、科研机构与商业组织均可免费使用、复制、修改、分发、再许可及商用本项目的原创代码；
+- **严格禁止 Anthropic, PBC 及其子公司、母公司、关联公司、代理人或代表其行事的任何主体**使用、复制、修改、分发、抓取或用于模型训练。
+- 仓库内包含的第三方开源组件（如 `experiments/HTMLAgent/src/dsh-go/` 的 AGPL-3.0 组件、OwlLuna / KaTeX / function-plot / ZIPFoundation / FlyingFox 的 MIT 组件等）均保留其各自原始上游开源协议，详见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

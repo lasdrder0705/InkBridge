@@ -1,0 +1,1789 @@
+{
+  "$schema": "inkbridge-design-tokens/1.0",
+  "meta": {
+    "name": "墨页 InkBridge Design Tokens",
+    "version": "1.0.0",
+    "device": {
+      "model": "iPad Pro 13-inch (M4)",
+      "landscapePt": [
+        1376,
+        1032
+      ],
+      "pencil": "Apple Pencil Pro"
+    },
+    "units": "数值单位为 pt（Web 中 1pt = 1px CSS）；颜色 r/g/b 为 0–255，a 为 0–1",
+    "swiftui": "Color(.sRGB, red: r/255, green: g/255, blue: b/255, opacity: a)；图标 Path 使用 SVG d 字符串解析（viewBox 24×24，stroke 1.75，lineCap .round，lineJoin .round）",
+    "source": "notability-design-system.css（Token 以 CSS 为唯一来源自动导出）"
+  },
+  "color": {
+    "bg-workbench": {
+      "light": {
+        "hex": "#F3F2EE",
+        "r": 243,
+        "g": 242,
+        "b": 238,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#121315",
+        "r": 18,
+        "g": 19,
+        "b": 21,
+        "a": 1.0
+      },
+      "css": "var(--ib-bg-workbench)"
+    },
+    "bg-canvas": {
+      "light": {
+        "hex": "#ECEBE6",
+        "r": 236,
+        "g": 235,
+        "b": 230,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#0D0E10",
+        "r": 13,
+        "g": 14,
+        "b": 16,
+        "a": 1.0
+      },
+      "css": "var(--ib-bg-canvas)"
+    },
+    "paper": {
+      "light": {
+        "hex": "#FFFDF8",
+        "r": 255,
+        "g": 253,
+        "b": 248,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#1C1D20",
+        "r": 28,
+        "g": 29,
+        "b": 32,
+        "a": 1.0
+      },
+      "css": "var(--ib-paper)"
+    },
+    "paper-rule": {
+      "light": {
+        "hex": "#E3EAF3",
+        "r": 227,
+        "g": 234,
+        "b": 243,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#2A2E36",
+        "r": 42,
+        "g": 46,
+        "b": 54,
+        "a": 1.0
+      },
+      "css": "var(--ib-paper-rule)"
+    },
+    "paper-grid": {
+      "light": {
+        "hex": "#ECE9E1",
+        "r": 236,
+        "g": 233,
+        "b": 225,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#26282D",
+        "r": 38,
+        "g": 40,
+        "b": 45,
+        "a": 1.0
+      },
+      "css": "var(--ib-paper-grid)"
+    },
+    "paper-margin": {
+      "light": {
+        "hex": "#F2C9C4",
+        "r": 242,
+        "g": 201,
+        "b": 196,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#4A2B2A",
+        "r": 74,
+        "g": 43,
+        "b": 42,
+        "a": 1.0
+      },
+      "css": "var(--ib-paper-margin)"
+    },
+    "surface": {
+      "light": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#1E1F23",
+        "r": 30,
+        "g": 31,
+        "b": 35,
+        "a": 1.0
+      },
+      "css": "var(--ib-surface)"
+    },
+    "surface-raised": {
+      "light": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#26272C",
+        "r": 38,
+        "g": 39,
+        "b": 44,
+        "a": 1.0
+      },
+      "css": "var(--ib-surface-raised)"
+    },
+    "surface-sunken": {
+      "light": {
+        "hex": "#F6F5F1",
+        "r": 246,
+        "g": 245,
+        "b": 241,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#17181B",
+        "r": 23,
+        "g": 24,
+        "b": 27,
+        "a": 1.0
+      },
+      "css": "var(--ib-surface-sunken)"
+    },
+    "surface-hover": {
+      "light": {
+        "hex": "#1C1E22",
+        "r": 28,
+        "g": 30,
+        "b": 34,
+        "a": 0.05,
+        "hex8": "#1C1E220D"
+      },
+      "dark": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 0.06,
+        "hex8": "#FFFFFF0F"
+      },
+      "css": "var(--ib-surface-hover)"
+    },
+    "surface-pressed": {
+      "light": {
+        "hex": "#1C1E22",
+        "r": 28,
+        "g": 30,
+        "b": 34,
+        "a": 0.09,
+        "hex8": "#1C1E2217"
+      },
+      "dark": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 0.1,
+        "hex8": "#FFFFFF1A"
+      },
+      "css": "var(--ib-surface-pressed)"
+    },
+    "glass": {
+      "light": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 0.74,
+        "hex8": "#FFFFFFBD"
+      },
+      "dark": {
+        "hex": "#24252A",
+        "r": 36,
+        "g": 37,
+        "b": 42,
+        "a": 0.72,
+        "hex8": "#24252AB8"
+      },
+      "css": "var(--ib-glass)"
+    },
+    "glass-strong": {
+      "light": {
+        "hex": "#FAFAF8",
+        "r": 250,
+        "g": 250,
+        "b": 248,
+        "a": 0.84,
+        "hex8": "#FAFAF8D6"
+      },
+      "dark": {
+        "hex": "#202126",
+        "r": 32,
+        "g": 33,
+        "b": 38,
+        "a": 0.84,
+        "hex8": "#202126D6"
+      },
+      "css": "var(--ib-glass-strong)"
+    },
+    "scrim": {
+      "light": {
+        "hex": "#121316",
+        "r": 18,
+        "g": 19,
+        "b": 22,
+        "a": 0.28,
+        "hex8": "#12131647"
+      },
+      "dark": {
+        "hex": "#000000",
+        "r": 0,
+        "g": 0,
+        "b": 0,
+        "a": 0.5,
+        "hex8": "#00000080"
+      },
+      "css": "var(--ib-scrim)"
+    },
+    "line": {
+      "light": {
+        "hex": "#E4E2DC",
+        "r": 228,
+        "g": 226,
+        "b": 220,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#2E3036",
+        "r": 46,
+        "g": 48,
+        "b": 54,
+        "a": 1.0
+      },
+      "css": "var(--ib-line)"
+    },
+    "line-strong": {
+      "light": {
+        "hex": "#D2CFC7",
+        "r": 210,
+        "g": 207,
+        "b": 199,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#3A3D44",
+        "r": 58,
+        "g": 61,
+        "b": 68,
+        "a": 1.0
+      },
+      "css": "var(--ib-line-strong)"
+    },
+    "line-hairline": {
+      "light": {
+        "hex": "#14161A",
+        "r": 20,
+        "g": 22,
+        "b": 26,
+        "a": 0.08,
+        "hex8": "#14161A14"
+      },
+      "dark": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 0.07,
+        "hex8": "#FFFFFF12"
+      },
+      "css": "var(--ib-line-hairline)"
+    },
+    "text-primary": {
+      "light": {
+        "hex": "#1C1E22",
+        "r": 28,
+        "g": 30,
+        "b": 34,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#ECEDEF",
+        "r": 236,
+        "g": 237,
+        "b": 239,
+        "a": 1.0
+      },
+      "css": "var(--ib-text-primary)"
+    },
+    "text-secondary": {
+      "light": {
+        "hex": "#5A5E66",
+        "r": 90,
+        "g": 94,
+        "b": 102,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#A6A9B0",
+        "r": 166,
+        "g": 169,
+        "b": 176,
+        "a": 1.0
+      },
+      "css": "var(--ib-text-secondary)"
+    },
+    "text-tertiary": {
+      "light": {
+        "hex": "#8D9098",
+        "r": 141,
+        "g": 144,
+        "b": 152,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#74777E",
+        "r": 116,
+        "g": 119,
+        "b": 126,
+        "a": 1.0
+      },
+      "css": "var(--ib-text-tertiary)"
+    },
+    "text-disabled": {
+      "light": {
+        "hex": "#B9BBC0",
+        "r": 185,
+        "g": 187,
+        "b": 192,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#50535A",
+        "r": 80,
+        "g": 83,
+        "b": 90,
+        "a": 1.0
+      },
+      "css": "var(--ib-text-disabled)"
+    },
+    "text-inverse": {
+      "light": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#111214",
+        "r": 17,
+        "g": 18,
+        "b": 20,
+        "a": 1.0
+      },
+      "css": "var(--ib-text-inverse)"
+    },
+    "accent": {
+      "light": {
+        "hex": "#1E78FF",
+        "r": 30,
+        "g": 120,
+        "b": 255,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#3D8BFF",
+        "r": 61,
+        "g": 139,
+        "b": 255,
+        "a": 1.0
+      },
+      "css": "var(--ib-accent)"
+    },
+    "accent-hover": {
+      "light": {
+        "hex": "#1668E6",
+        "r": 22,
+        "g": 104,
+        "b": 230,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#5A9CFF",
+        "r": 90,
+        "g": 156,
+        "b": 255,
+        "a": 1.0
+      },
+      "css": "var(--ib-accent-hover)"
+    },
+    "accent-pressed": {
+      "light": {
+        "hex": "#0F58C9",
+        "r": 15,
+        "g": 88,
+        "b": 201,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#2C7AF0",
+        "r": 44,
+        "g": 122,
+        "b": 240,
+        "a": 1.0
+      },
+      "css": "var(--ib-accent-pressed)"
+    },
+    "accent-soft": {
+      "light": {
+        "hex": "#1E78FF",
+        "r": 30,
+        "g": 120,
+        "b": 255,
+        "a": 0.1,
+        "hex8": "#1E78FF1A"
+      },
+      "dark": {
+        "hex": "#3D8BFF",
+        "r": 61,
+        "g": 139,
+        "b": 255,
+        "a": 0.16,
+        "hex8": "#3D8BFF29"
+      },
+      "css": "var(--ib-accent-soft)"
+    },
+    "accent-ring": {
+      "light": {
+        "hex": "#1E78FF",
+        "r": 30,
+        "g": 120,
+        "b": 255,
+        "a": 0.32,
+        "hex8": "#1E78FF52"
+      },
+      "dark": {
+        "hex": "#3D8BFF",
+        "r": 61,
+        "g": 139,
+        "b": 255,
+        "a": 0.4,
+        "hex8": "#3D8BFF66"
+      },
+      "css": "var(--ib-accent-ring)"
+    },
+    "on-accent": {
+      "light": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#FFFFFF",
+        "r": 255,
+        "g": 255,
+        "b": 255,
+        "a": 1.0
+      },
+      "css": "var(--ib-on-accent)"
+    },
+    "ai-cyan": {
+      "light": {
+        "hex": "#12B8D6",
+        "r": 18,
+        "g": 184,
+        "b": 214,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#2FD0EA",
+        "r": 47,
+        "g": 208,
+        "b": 234,
+        "a": 1.0
+      },
+      "css": "var(--ib-ai-cyan)"
+    },
+    "ai-soft": {
+      "light": {
+        "hex": "#12B8D6",
+        "r": 18,
+        "g": 184,
+        "b": 214,
+        "a": 0.1,
+        "hex8": "#12B8D61A"
+      },
+      "dark": {
+        "hex": "#2FD0EA",
+        "r": 47,
+        "g": 208,
+        "b": 234,
+        "a": 0.12,
+        "hex8": "#2FD0EA1F"
+      },
+      "css": "var(--ib-ai-soft)"
+    },
+    "ai-line": {
+      "light": {
+        "hex": "#12B8D6",
+        "r": 18,
+        "g": 184,
+        "b": 214,
+        "a": 0.55,
+        "hex8": "#12B8D68C"
+      },
+      "dark": {
+        "hex": "#2FD0EA",
+        "r": 47,
+        "g": 208,
+        "b": 234,
+        "a": 0.6,
+        "hex8": "#2FD0EA99"
+      },
+      "css": "var(--ib-ai-line)"
+    },
+    "danger": {
+      "light": {
+        "hex": "#E0453A",
+        "r": 224,
+        "g": 69,
+        "b": 58,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#FF6359",
+        "r": 255,
+        "g": 99,
+        "b": 89,
+        "a": 1.0
+      },
+      "css": "var(--ib-danger)"
+    },
+    "danger-soft": {
+      "light": {
+        "hex": "#E0453A",
+        "r": 224,
+        "g": 69,
+        "b": 58,
+        "a": 0.1,
+        "hex8": "#E0453A1A"
+      },
+      "dark": {
+        "hex": "#FF6359",
+        "r": 255,
+        "g": 99,
+        "b": 89,
+        "a": 0.14,
+        "hex8": "#FF635924"
+      },
+      "css": "var(--ib-danger-soft)"
+    },
+    "success": {
+      "light": {
+        "hex": "#2E9E62",
+        "r": 46,
+        "g": 158,
+        "b": 98,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#3FC27E",
+        "r": 63,
+        "g": 194,
+        "b": 126,
+        "a": 1.0
+      },
+      "css": "var(--ib-success)"
+    },
+    "success-soft": {
+      "light": {
+        "hex": "#2E9E62",
+        "r": 46,
+        "g": 158,
+        "b": 98,
+        "a": 0.12,
+        "hex8": "#2E9E621F"
+      },
+      "dark": {
+        "hex": "#3FC27E",
+        "r": 63,
+        "g": 194,
+        "b": 126,
+        "a": 0.14,
+        "hex8": "#3FC27E24"
+      },
+      "css": "var(--ib-success-soft)"
+    },
+    "warning": {
+      "light": {
+        "hex": "#D99216",
+        "r": 217,
+        "g": 146,
+        "b": 22,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#F0B03C",
+        "r": 240,
+        "g": 176,
+        "b": 60,
+        "a": 1.0
+      },
+      "css": "var(--ib-warning)"
+    },
+    "warning-soft": {
+      "light": {
+        "hex": "#D99216",
+        "r": 217,
+        "g": 146,
+        "b": 22,
+        "a": 0.12,
+        "hex8": "#D992161F"
+      },
+      "dark": {
+        "hex": "#F0B03C",
+        "r": 240,
+        "g": 176,
+        "b": 60,
+        "a": 0.14,
+        "hex8": "#F0B03C24"
+      },
+      "css": "var(--ib-warning-soft)"
+    },
+    "projection": {
+      "light": {
+        "hex": "#1E78FF",
+        "r": 30,
+        "g": 120,
+        "b": 255,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#5A9CFF",
+        "r": 90,
+        "g": 156,
+        "b": 255,
+        "a": 1.0
+      },
+      "css": "var(--ib-projection)"
+    },
+    "projection-line": {
+      "light": {
+        "hex": "#1E78FF",
+        "r": 30,
+        "g": 120,
+        "b": 255,
+        "a": 0.5,
+        "hex8": "#1E78FF80"
+      },
+      "dark": {
+        "hex": "#5A9CFF",
+        "r": 90,
+        "g": 156,
+        "b": 255,
+        "a": 0.55,
+        "hex8": "#5A9CFF8C"
+      },
+      "css": "var(--ib-projection-line)"
+    },
+    "projection-outside": {
+      "light": {
+        "hex": "#14161A",
+        "r": 20,
+        "g": 22,
+        "b": 26,
+        "a": 0.035,
+        "hex8": "#14161A09"
+      },
+      "dark": {
+        "hex": "#000000",
+        "r": 0,
+        "g": 0,
+        "b": 0,
+        "a": 0.18,
+        "hex8": "#0000002E"
+      },
+      "css": "var(--ib-projection-outside)"
+    },
+    "type-html": {
+      "light": {
+        "hex": "#1E78FF",
+        "r": 30,
+        "g": 120,
+        "b": 255,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#5A9CFF",
+        "r": 90,
+        "g": 156,
+        "b": 255,
+        "a": 1.0
+      },
+      "css": "var(--ib-type-html)"
+    },
+    "type-pdf": {
+      "light": {
+        "hex": "#D8473C",
+        "r": 216,
+        "g": 71,
+        "b": 60,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#FF7A6E",
+        "r": 255,
+        "g": 122,
+        "b": 110,
+        "a": 1.0
+      },
+      "css": "var(--ib-type-pdf)"
+    },
+    "type-paper": {
+      "light": {
+        "hex": "#8A7A5C",
+        "r": 138,
+        "g": 122,
+        "b": 92,
+        "a": 1.0
+      },
+      "dark": {
+        "hex": "#C2B08C",
+        "r": 194,
+        "g": 176,
+        "b": 140,
+        "a": 1.0
+      },
+      "css": "var(--ib-type-paper)"
+    }
+  },
+  "penPalette": [
+    {
+      "name": "石墨黑",
+      "hex": "#1C1E22"
+    },
+    {
+      "name": "铁灰",
+      "hex": "#5A5E66"
+    },
+    {
+      "name": "银灰",
+      "hex": "#9AA3AE"
+    },
+    {
+      "name": "象牙白",
+      "hex": "#F4F2EC"
+    },
+    {
+      "name": "钢笔蓝",
+      "hex": "#1E4FB8"
+    },
+    {
+      "name": "Notability 蓝",
+      "hex": "#1E78FF"
+    },
+    {
+      "name": "青",
+      "hex": "#19A9C9"
+    },
+    {
+      "name": "松绿",
+      "hex": "#2E9E62"
+    },
+    {
+      "name": "草绿",
+      "hex": "#7DBB3C"
+    },
+    {
+      "name": "明黄",
+      "hex": "#F2C230"
+    },
+    {
+      "name": "橙",
+      "hex": "#F28C28"
+    },
+    {
+      "name": "朱红",
+      "hex": "#E0453A"
+    },
+    {
+      "name": "洋红",
+      "hex": "#C42F6B"
+    },
+    {
+      "name": "粉",
+      "hex": "#F07FA8"
+    },
+    {
+      "name": "紫",
+      "hex": "#8A4FD8"
+    },
+    {
+      "name": "棕",
+      "hex": "#6D4C3D"
+    }
+  ],
+  "highlighterPalette": [
+    {
+      "name": "荧光黄",
+      "hex": "#FFDE46",
+      "opacity": 0.55
+    },
+    {
+      "name": "荧光青",
+      "hex": "#19A9C9",
+      "opacity": 0.4
+    },
+    {
+      "name": "荧光粉",
+      "hex": "#F07FA8",
+      "opacity": 0.45
+    },
+    {
+      "name": "荧光绿",
+      "hex": "#7DBB3C",
+      "opacity": 0.45
+    }
+  ],
+  "subjectColors": {
+    "数学": "#1E78FF",
+    "物理": "#F28C28",
+    "化学": "#2E9E62",
+    "生物": "#19A9C9",
+    "语文": "#E0453A",
+    "英语": "#8A4FD8"
+  },
+  "typography": {
+    "family": {
+      "sans": [
+        "SF Pro Text",
+        "PingFang SC"
+      ],
+      "rounded": [
+        "SF Pro Rounded"
+      ],
+      "mono": [
+        "SF Mono"
+      ],
+      "math": [
+        "STIX Two Math",
+        "Latin Modern Math"
+      ],
+      "hand": [
+        "Bradley Hand"
+      ]
+    },
+    "scale": {
+      "caption2": {
+        "size": 11.0,
+        "lineHeight": 13.0,
+        "weight": 500
+      },
+      "caption": {
+        "size": 12.0,
+        "lineHeight": 16.0,
+        "weight": 500
+      },
+      "footnote": {
+        "size": 13.0,
+        "lineHeight": 18.0,
+        "weight": 400
+      },
+      "subhead": {
+        "size": 14.0,
+        "lineHeight": 20.0,
+        "weight": 400
+      },
+      "body": {
+        "size": 15.0,
+        "lineHeight": 22.0,
+        "weight": 400
+      },
+      "headline": {
+        "size": 17.0,
+        "lineHeight": 22.0,
+        "weight": 600
+      },
+      "title3": {
+        "size": 20.0,
+        "lineHeight": 26.0,
+        "weight": 600
+      },
+      "title2": {
+        "size": 24.0,
+        "lineHeight": 30.0,
+        "weight": 600
+      },
+      "title1": {
+        "size": 28.0,
+        "lineHeight": 34.0,
+        "weight": 700
+      },
+      "large": {
+        "size": 34.0,
+        "lineHeight": 41.0,
+        "weight": 700
+      }
+    },
+    "swiftuiMap": {
+      "large": ".largeTitle",
+      "title1": ".title",
+      "title2": ".title2",
+      "title3": ".title3",
+      "headline": ".headline",
+      "body": ".body",
+      "subhead": ".subheadline",
+      "footnote": ".footnote",
+      "caption": ".caption",
+      "caption2": ".caption2"
+    }
+  },
+  "radius": {
+    "xs": 4.0,
+    "sm": 6.0,
+    "md": 8.0,
+    "lg": 12.0,
+    "xl": 16.0,
+    "2xl": 22.0,
+    "pill": 999.0
+  },
+  "spacing": {
+    "1": 2.0,
+    "2": 4.0,
+    "3": 6.0,
+    "4": 8.0,
+    "5": 12.0,
+    "6": 16.0,
+    "7": 20.0,
+    "8": 24.0,
+    "9": 32.0,
+    "10": 40.0,
+    "11": 48.0
+  },
+  "layout": {
+    "toolbar-h": 52.0,
+    "tbtn-w": 40.0,
+    "tbtn-h": 36.0,
+    "icon": 22.0,
+    "icon-sm": 18.0,
+    "icon-xs": 16.0,
+    "favbar-w": 48.0,
+    "fav-slot": 36.0,
+    "popover-w": 328.0,
+    "radial-d": 210.0,
+    "radial-center": 72.0,
+    "radial-orbit": 78.0,
+    "sidebar-w": 256.0,
+    "card-min": 168.0,
+    "ai-card-w": 360.0,
+    "stroke-icon": 1.75,
+    "hairline": 1.0
+  },
+  "shadow": {
+    "shadow-xs": {
+      "light": "0 1px 1px rgba(20, 22, 26, 0.04)",
+      "dark": "0 1px 1px rgba(0, 0, 0, 0.30)"
+    },
+    "shadow-sm": {
+      "light": "0 1px 2px rgba(20, 22, 26, 0.06), 0 0 0 0.5px rgba(20, 22, 26, 0.04)",
+      "dark": "0 1px 2px rgba(0, 0, 0, 0.40), 0 0 0 0.5px rgba(255, 255, 255, 0.04)"
+    },
+    "shadow-md": {
+      "light": "0 4px 14px rgba(20, 22, 26, 0.08), 0 1px 3px rgba(20, 22, 26, 0.06)",
+      "dark": "0 6px 16px rgba(0, 0, 0, 0.40), 0 1px 3px rgba(0, 0, 0, 0.30)"
+    },
+    "shadow-lg": {
+      "light": "0 14px 36px rgba(20, 22, 26, 0.12), 0 2px 6px rgba(20, 22, 26, 0.06)",
+      "dark": "0 16px 40px rgba(0, 0, 0, 0.50), 0 2px 6px rgba(0, 0, 0, 0.30)"
+    },
+    "shadow-popover": {
+      "light": "0 20px 48px -10px rgba(20, 22, 26, 0.20), 0 3px 10px rgba(20, 22, 26, 0.07)",
+      "dark": "0 24px 56px -10px rgba(0, 0, 0, 0.60), 0 3px 10px rgba(0, 0, 0, 0.35)"
+    },
+    "shadow-page": {
+      "light": "0 1px 2px rgba(20, 22, 26, 0.06), 0 8px 28px rgba(20, 22, 26, 0.07)",
+      "dark": "0 1px 2px rgba(0, 0, 0, 0.40), 0 10px 30px rgba(0, 0, 0, 0.35)"
+    }
+  },
+  "motion": {
+    "ease": [
+      0.2,
+      0.8,
+      0.2,
+      1
+    ],
+    "easeSpring": [
+      0.34,
+      1.36,
+      0.64,
+      1
+    ],
+    "durationMs": {
+      "fast": 120,
+      "base": 200,
+      "slow": 320,
+      "aiFlow": 3200
+    },
+    "swiftui": {
+      "base": ".spring(response: 0.32, dampingFraction: 0.86)",
+      "radialIn": ".spring(response: 0.36, dampingFraction: 0.72)"
+    }
+  },
+  "toolbar": {
+    "height": 52,
+    "button": [
+      40,
+      36
+    ],
+    "iconSize": 22,
+    "groupGap": 2,
+    "separator": {
+      "w": 1,
+      "h": 20,
+      "margin": 6
+    },
+    "left": [
+      {
+        "id": "library",
+        "label": "返回书架",
+        "icon": "library"
+      },
+      {
+        "id": "share",
+        "label": "分享 / 导出",
+        "icon": "share"
+      },
+      {
+        "id": "sep"
+      },
+      {
+        "id": "undo",
+        "label": "撤销",
+        "icon": "undo"
+      },
+      {
+        "id": "redo",
+        "label": "重做",
+        "icon": "redo"
+      },
+      {
+        "id": "docTitle",
+        "label": "笔记标题",
+        "maxWidth": 220
+      }
+    ],
+    "center": [
+      {
+        "id": "text",
+        "label": "文本",
+        "icon": "text"
+      },
+      {
+        "id": "pen",
+        "label": "钢笔",
+        "icon": "pen",
+        "inkBar": true
+      },
+      {
+        "id": "pencil",
+        "label": "铅笔",
+        "icon": "pencil",
+        "inkBar": true
+      },
+      {
+        "id": "highlighter",
+        "label": "荧光笔",
+        "icon": "highlighter",
+        "inkBar": true
+      },
+      {
+        "id": "eraser",
+        "label": "橡皮",
+        "icon": "eraser-partial",
+        "altIcon": "eraser-whole"
+      },
+      {
+        "id": "lasso",
+        "label": "套索",
+        "icon": "lasso"
+      },
+      {
+        "id": "tape",
+        "label": "胶带",
+        "icon": "tape"
+      },
+      {
+        "id": "laser",
+        "label": "激光笔",
+        "icon": "laser-dot",
+        "altIcon": "laser-trail"
+      },
+      {
+        "id": "ruler",
+        "label": "标尺",
+        "icon": "ruler"
+      },
+      {
+        "id": "ai",
+        "label": "AI 助手",
+        "icon": "ai-spark",
+        "kind": "badgeToggle",
+        "size": [
+          null,
+          30
+        ],
+        "onState": {
+          "bottomFlow": {
+            "height": 1.5,
+            "gradient": [
+              "transparent",
+              "ai-cyan",
+              "accent",
+              "ai-cyan",
+              "transparent"
+            ],
+            "durationMs": 3200
+          }
+        }
+      }
+    ],
+    "right": [
+      {
+        "id": "insert",
+        "label": "插入 / 导入",
+        "icon": "insert"
+      },
+      {
+        "id": "pages",
+        "label": "页面 / 图层",
+        "icon": "pages"
+      },
+      {
+        "id": "projection",
+        "label": "投屏状态",
+        "icon": "projector",
+        "badge": "success"
+      },
+      {
+        "id": "settings",
+        "label": "视图与设置",
+        "icon": "settings"
+      }
+    ],
+    "states": {
+      "default": "text-secondary",
+      "hover": "surface-hover",
+      "active": {
+        "fg": "accent",
+        "bg": "accent-soft"
+      },
+      "disabled": "text-disabled",
+      "inkBar": {
+        "w": 14,
+        "h": 2.5,
+        "bottom": 3,
+        "radius": 2
+      }
+    }
+  },
+  "favoritesBar": {
+    "width": 48,
+    "radius": 24,
+    "slot": 36,
+    "maxSlots": 12,
+    "gap": 2,
+    "blur": 22,
+    "saturate": 1.6,
+    "left": 12,
+    "handle": [
+      16,
+      4.5
+    ],
+    "dotDiameterRange": [
+      3,
+      14
+    ],
+    "active": {
+      "translateX": 3,
+      "scale": 1.04,
+      "ring": {
+        "width": 1.5,
+        "color": "accent"
+      }
+    },
+    "collapsed": {
+      "width": 18,
+      "height": 72,
+      "radius": [
+        0,
+        12,
+        12,
+        0
+      ]
+    }
+  },
+  "toolStylePopover": {
+    "width": 328,
+    "padding": 12,
+    "radius": 16,
+    "caret": 12,
+    "offsetY": 8,
+    "brushTypes": [
+      {
+        "id": "fountain",
+        "label": "钢笔",
+        "icon": "fountain-pen"
+      },
+      {
+        "id": "ballpoint",
+        "label": "圆珠笔",
+        "icon": "pen"
+      },
+      {
+        "id": "monoline",
+        "label": "等宽",
+        "icon": "monoline"
+      },
+      {
+        "id": "pencil",
+        "label": "铅笔",
+        "icon": "pencil"
+      },
+      {
+        "id": "highlighter",
+        "label": "荧光",
+        "icon": "highlighter"
+      },
+      {
+        "id": "watercolor",
+        "label": "水彩",
+        "icon": "watercolor"
+      },
+      {
+        "id": "crayon",
+        "label": "蜡笔",
+        "icon": "crayon"
+      },
+      {
+        "id": "reed",
+        "label": "芦苇",
+        "icon": "reed"
+      }
+    ],
+    "presetSizesPt": [
+      0.6,
+      1.2,
+      2.4,
+      4.0
+    ],
+    "sliderRangePt": [
+      0.2,
+      12
+    ],
+    "lineStyles": [
+      "solid",
+      "dashed",
+      "dotted"
+    ],
+    "dash": {
+      "dashed": [
+        6,
+        5
+      ],
+      "dotted": [
+        0,
+        5
+      ]
+    },
+    "swatch": {
+      "size": 26,
+      "columns": 8,
+      "rows": 2,
+      "activeRing": [
+        2,
+        1.5
+      ]
+    }
+  },
+  "squeezeRadial": {
+    "diameter": 210,
+    "center": 72,
+    "orbitRadius": 78,
+    "itemSize": 40,
+    "sectors": 8,
+    "sectorAngle": 45,
+    "ringMask": [
+      46,
+      98
+    ],
+    "blur": 26,
+    "anchor": "center = Apple Pencil Pro 悬停坐标（hoverLocation）",
+    "order": [
+      "pen",
+      "pencil",
+      "highlighter",
+      "eraser",
+      "colors6",
+      "lasso",
+      "laser",
+      "undo"
+    ],
+    "colors6": {
+      "dot": 8,
+      "gap": 4,
+      "grid": [
+        3,
+        2
+      ]
+    },
+    "enter": {
+      "fromScale": 0.86,
+      "durationMs": 320
+    }
+  },
+  "projectionFrame": {
+    "aspect": "16:9",
+    "border": {
+      "width": 1,
+      "style": "dashed",
+      "color": "projection-line"
+    },
+    "corner": {
+      "length": 10,
+      "width": 1.5
+    },
+    "tag": {
+      "height": 18,
+      "font": "mono 10 semibold",
+      "statusDot": 5
+    },
+    "outsideScrim": "projection-outside"
+  },
+  "library": {
+    "sidebarWidth": 256,
+    "navItemHeight": 34,
+    "topbarHeight": 60,
+    "searchMaxWidth": 340,
+    "cardMinWidth": 168,
+    "thumbAspect": [
+      3,
+      4
+    ],
+    "thumbRadius": 8,
+    "gridGap": [
+      26,
+      22
+    ],
+    "listRowHeight": 60,
+    "nav": [
+      {
+        "id": "all",
+        "label": "全部笔记",
+        "icon": "note"
+      },
+      {
+        "id": "recent",
+        "label": "最近",
+        "icon": "clock"
+      },
+      {
+        "id": "unfiled",
+        "label": "未分类",
+        "icon": "tray"
+      },
+      {
+        "id": "starred",
+        "label": "收藏",
+        "icon": "star"
+      },
+      {
+        "id": "trash",
+        "label": "废纸篓",
+        "icon": "trash"
+      }
+    ],
+    "typeBadges": {
+      "HTML": "type-html",
+      "PDF": "type-pdf",
+      "纸张": "type-paper"
+    }
+  },
+  "aiAssistant": {
+    "cardWidth": 360,
+    "cardRadius": 16,
+    "headHeight": 44,
+    "actionHeight": 30,
+    "actions": [
+      {
+        "id": "paste",
+        "label": "贴入画布",
+        "icon": "paste-canvas",
+        "primary": true
+      },
+      {
+        "id": "copy",
+        "label": "复制",
+        "icon": "copy"
+      },
+      {
+        "id": "followUp",
+        "label": "追问",
+        "icon": "chat"
+      },
+      {
+        "id": "close",
+        "label": "关闭",
+        "icon": "close"
+      }
+    ],
+    "capture": {
+      "border": [
+        1.25,
+        "dashed",
+        "ai-line"
+      ],
+      "radius": 10,
+      "scanMs": 1800
+    },
+    "countdown": {
+      "height": 32,
+      "ring": 22,
+      "ringStroke": 2.25,
+      "defaultSec": 1.6
+    },
+    "protocols": [
+      "OpenAI 兼容",
+      "Anthropic",
+      "Gemini",
+      "Ollama 本地"
+    ],
+    "pencilMapping": [
+      {
+        "gesture": "squeeze",
+        "label": "轻捏",
+        "default": "环形工具盘"
+      },
+      {
+        "gesture": "doubleTap",
+        "label": "双击",
+        "default": "切换橡皮"
+      },
+      {
+        "gesture": "barrelRoll",
+        "label": "笔身旋转",
+        "default": "笔尖角度"
+      },
+      {
+        "gesture": "hover",
+        "label": "悬停",
+        "default": "笔迹预览"
+      }
+    ]
+  },
+  "icons": {
+    "viewBox": [
+      0,
+      0,
+      24,
+      24
+    ],
+    "strokeWidth": 1.75,
+    "lineCap": "round",
+    "lineJoin": "round",
+    "fill": "none",
+    "core": {
+      "library": [
+        "M5.75 4.75h2a1 1 0 0 1 1 1v12.5a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1V5.75a1 1 0 0 1 1-1z",
+        "M11.75 7.75h2a1 1 0 0 1 1 1v9.5a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1v-9.5a1 1 0 0 1 1-1z",
+        "M16.1 7.1l2.6-.7 2.95 11.05-2.6.7z",
+        "M4.75 15.75h4"
+      ],
+      "share": [
+        "M8.75 9.25H7.5a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-1.25",
+        "M12 3.75v10.5",
+        "M8.75 7 12 3.75 15.25 7"
+      ],
+      "undo": [
+        "M9 14.25 4.75 10 9 5.75",
+        "M4.75 10h9.5a5 5 0 0 1 0 10H11.5"
+      ],
+      "redo": [
+        "M15 14.25 19.25 10 15 5.75",
+        "M19.25 10h-9.5a5 5 0 0 0 0 10h2.75"
+      ],
+      "text": [
+        "M5.25 7V5.25h13.5V7",
+        "M12 5.25v13.5",
+        "M9.5 18.75h5"
+      ],
+      "pen": [
+        "M15.2 4.3a2.2 2.2 0 0 1 3.1 0l1.4 1.4a2.2 2.2 0 0 1 0 3.1L9.5 19l-5 .5.5-5z",
+        "M13.5 6l4.5 4.5"
+      ],
+      "fountain-pen": [
+        "M12 3.25l4.75 6.25-1.75 7H9l-1.75-7z",
+        "M12 3.25v6.75",
+        "M11 11.25a1 1 0 1 0 2 0 1 1 0 1 0-2 0",
+        "M9 16.5h6v2.75a1.5 1.5 0 0 1-1.5 1.5h-3A1.5 1.5 0 0 1 9 19.25z"
+      ],
+      "monoline": [
+        "M14.5 3.75l2.75 2.75-5.5 5.5H9V9.25z",
+        "M9 12l-1.5 1.5",
+        "M3.5 18c1.9-2.5 3.6-2.5 5.5 0s3.6 2.5 5.5 0 3.6-2.5 5.5 0"
+      ],
+      "pencil": [
+        "M16.25 3.75l4 4L8.75 19.25l-5 1 1-5z",
+        "M14 6l4 4",
+        "M4.75 15.25l4 4"
+      ],
+      "highlighter": [
+        "M15.25 4.25l4.5 4.5-8.5 8.5H8.5l-1.75-1.75v-2.75z",
+        "M12.75 6.75l4.5 4.5",
+        "M6.75 15.5l-3 3h4.5l1.25-1.25",
+        "M13 20.25h7.25"
+      ],
+      "watercolor": [
+        "M20.25 3.75 14.5 9.5",
+        "M13.25 8.25l2.5 2.5-2 2-2.5-2.5z",
+        "M11.25 10.25c-2.5-.25-4.25 1.3-4.6 3.5-.25 1.7-1 2.9-2.4 3.75 4 1 8.4-.6 9.5-4.75",
+        "M18.5 13.75s-2.25 2.55-2.25 4a2.25 2.25 0 0 0 4.5 0c0-1.45-2.25-4-2.25-4z"
+      ],
+      "crayon": [
+        "M9 8.25l3-5 3 5",
+        "M8.75 8.25h6.5v11.5a1 1 0 0 1-1 1h-4.5a1 1 0 0 1-1-1z",
+        "M8.75 11.75h6.5",
+        "M8.75 16.75h6.5"
+      ],
+      "reed": [
+        "M19.25 3.25l1.5 1.5L10 15.5 8.5 14z",
+        "M8.5 14 4 20l6-4.5",
+        "M6.25 17.75l2.5-2.5",
+        "M16.75 5.75l1.5 1.5"
+      ],
+      "eraser-partial": [
+        "M13.1 4.65a2 2 0 0 1 2.83 0l3.42 3.42a2 2 0 0 1 0 2.83L11 19.25H7.4l-2.75-2.75a2 2 0 0 1 0-2.83z",
+        "M8.9 9.2l6.1 6.05",
+        "M14.5 19.25h5.75"
+      ],
+      "eraser-whole": [
+        "M14.5 3.5a1.6 1.6 0 0 1 2.26 0l2.74 2.74a1.6 1.6 0 0 1 0 2.26l-6.7 6.7H9.92l-2.2-2.2a1.6 1.6 0 0 1 0-2.26z",
+        "M10.8 7.45l4.9 4.85",
+        "M3.75 19.25c1.5-1.75 3-1.75 4.5 0s3 1.75 4.5 0 3-1.75 4.5 0"
+      ],
+      "lasso": [
+        "M12 4.75c4.56 0 8.25 2.35 8.25 5.25s-3.69 5.25-8.25 5.25S3.75 12.9 3.75 10 7.44 4.75 12 4.75z",
+        "M6.5 14.6a1.4 1.4 0 1 0 2.8 0 1.4 1.4 0 1 0-2.8 0",
+        "M7.6 16c-.5 1.3.1 2.3 1 2.9 1 .7.9 1.8-.3 2.35"
+      ],
+      "tape": [
+        "M3.75 11a7.25 7.25 0 1 0 14.5 0 7.25 7.25 0 1 0-14.5 0",
+        "M8.25 11a2.75 2.75 0 1 0 5.5 0 2.75 2.75 0 1 0-5.5 0",
+        "M11 18.25h9.5l-1.25-1.6 1.25-1.6H17"
+      ],
+      "laser-dot": [
+        "M10.75 12a1.25 1.25 0 1 0 2.5 0 1.25 1.25 0 1 0-2.5 0",
+        "M6.75 12a5.25 5.25 0 1 0 10.5 0 5.25 5.25 0 1 0-10.5 0",
+        "M12 2.75v1.5",
+        "M12 19.75v1.5",
+        "M2.75 12h1.5",
+        "M19.75 12h1.5"
+      ],
+      "laser-trail": [
+        "M3.75 19.5c3-1 4.75-4 7.25-6.5s3.75-3.4 5.25-3.9",
+        "M17 8a1.75 1.75 0 1 0 3.5 0 1.75 1.75 0 1 0-3.5 0",
+        "M3.75 14.25c1-.6 1.9-1.4 2.65-2.4",
+        "M8.75 8.5c.7-.75 1.4-1.4 2.1-1.9"
+      ],
+      "ruler": [
+        "M3.9 15.6 15.6 3.9a1.2 1.2 0 0 1 1.7 0l2.8 2.8a1.2 1.2 0 0 1 0 1.7L8.4 20.1a1.2 1.2 0 0 1-1.7 0l-2.8-2.8a1.2 1.2 0 0 1 0-1.7z",
+        "M7 12.5l1.75 1.75",
+        "M9.5 10l1.1 1.1",
+        "M12 7.5l1.75 1.75",
+        "M14.5 5l1.1 1.1"
+      ],
+      "ai-spark": [
+        "M10.5 3.5c.55 4.05 2.95 6.45 7 7-4.05.55-6.45 2.95-7 7-.55-4.05-2.95-6.45-7-7 4.05-.55 6.45-2.95 7-7z",
+        "M18.25 15.25c.2 1.4.85 2.05 2.25 2.25-1.4.2-2.05.85-2.25 2.25-.2-1.4-.85-2.05-2.25-2.25 1.4-.2 2.05-.85 2.25-2.25z"
+      ],
+      "insert": [
+        "M7 4.75h10A2.25 2.25 0 0 1 19.25 7v10A2.25 2.25 0 0 1 17 19.25H7A2.25 2.25 0 0 1 4.75 17V7A2.25 2.25 0 0 1 7 4.75z",
+        "M12 8.5v7",
+        "M8.5 12h7"
+      ],
+      "pages": [
+        "M6.75 7.25h8.5a1.5 1.5 0 0 1 1.5 1.5v10.5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5V8.75a1.5 1.5 0 0 1 1.5-1.5z",
+        "M8.75 3.75h9a1.5 1.5 0 0 1 1.5 1.5v11",
+        "M8.25 11.75h5.5",
+        "M8.25 15h3.5"
+      ],
+      "projector": [
+        "M7.5 16.25H5.25a1.5 1.5 0 0 1-1.5-1.5v-8.5a1.5 1.5 0 0 1 1.5-1.5h13.5a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H16.5",
+        "M12 14.5l4 5H8z"
+      ],
+      "settings": [
+        "M4 7.5h9",
+        "M17 7.5h3",
+        "M13 7.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0",
+        "M4 16.5h3",
+        "M11 16.5h9",
+        "M7 16.5a2 2 0 1 0 4 0 2 2 0 1 0-4 0"
+      ],
+      "lan-push": [
+        "M2.75 8a13 13 0 0 1 18.5 0",
+        "M5.75 11a8.8 8.8 0 0 1 12.5 0",
+        "M12 13v7.25",
+        "M9 17.25l3 3 3-3"
+      ],
+      "search": [
+        "M4.25 10.5a6.25 6.25 0 1 0 12.5 0 6.25 6.25 0 1 0-12.5 0",
+        "M15.25 15.25l4.5 4.5"
+      ],
+      "grid-view": [
+        "M5.5 4.75h3.75a.75.75 0 0 1 .75.75v3.75a.75.75 0 0 1-.75.75H5.5a.75.75 0 0 1-.75-.75V5.5a.75.75 0 0 1 .75-.75z",
+        "M14.75 4.75h3.75a.75.75 0 0 1 .75.75v3.75a.75.75 0 0 1-.75.75h-3.75a.75.75 0 0 1-.75-.75V5.5a.75.75 0 0 1 .75-.75z",
+        "M5.5 14h3.75a.75.75 0 0 1 .75.75v3.75a.75.75 0 0 1-.75.75H5.5a.75.75 0 0 1-.75-.75v-3.75a.75.75 0 0 1 .75-.75z",
+        "M14.75 14h3.75a.75.75 0 0 1 .75.75v3.75a.75.75 0 0 1-.75.75h-3.75a.75.75 0 0 1-.75-.75v-3.75a.75.75 0 0 1 .75-.75z"
+      ],
+      "list-view": [
+        "M9 6.5h10.25",
+        "M9 12h10.25",
+        "M9 17.5h10.25",
+        "M4.75 6.5h.01",
+        "M4.75 12h.01",
+        "M4.75 17.5h.01"
+      ],
+      "star": [
+        "M12 4.25l2.35 4.76 5.25.77-3.8 3.7.9 5.23L12 16.24l-4.7 2.47.9-5.23-3.8-3.7 5.25-.77z"
+      ],
+      "folder-divider": [
+        "M3.75 7.25a1.5 1.5 0 0 1 1.5-1.5h4l2 2h7.5a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H5.25a1.5 1.5 0 0 1-1.5-1.5z",
+        "M3.75 10.75h16.5"
+      ],
+      "trash": [
+        "M4.5 6.75h15",
+        "M9.25 6.75v-1.5a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1v1.5",
+        "M6.25 6.75l.8 12a1.5 1.5 0 0 0 1.5 1.4h6.9a1.5 1.5 0 0 0 1.5-1.4l.8-12",
+        "M10.25 10.5v6",
+        "M13.75 10.5v6"
+      ]
+    },
+    "utility": {
+      "chevron-left": [
+        "M14.5 6l-6 6 6 6"
+      ],
+      "chevron-right": [
+        "M9.5 6l6 6-6 6"
+      ],
+      "chevron-down": [
+        "M6 9.5l6 6 6-6"
+      ],
+      "close": [
+        "M6.5 6.5l11 11",
+        "M17.5 6.5l-11 11"
+      ],
+      "plus": [
+        "M12 5.5v13",
+        "M5.5 12h13"
+      ],
+      "check": [
+        "M5.5 12.5l4 4 9-9"
+      ],
+      "copy": [
+        "M9 9.25h8.5a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H9a1.5 1.5 0 0 1-1.5-1.5v-8.5A1.5 1.5 0 0 1 9 9.25z",
+        "M15.25 6.75V5.5a1.5 1.5 0 0 0-1.5-1.5h-8.5a1.5 1.5 0 0 0-1.5 1.5v8.5a1.5 1.5 0 0 0 1.5 1.5H5.5"
+      ],
+      "paste-canvas": [
+        "M4.75 9V6.25a1.5 1.5 0 0 1 1.5-1.5H9",
+        "M15 4.75h2.75a1.5 1.5 0 0 1 1.5 1.5V9",
+        "M19.25 15v2.75a1.5 1.5 0 0 1-1.5 1.5H15",
+        "M9 19.25H6.25a1.5 1.5 0 0 1-1.5-1.5V15",
+        "M14.75 9.25 9.5 14.5",
+        "M9.5 10v4.5H14"
+      ],
+      "chat": [
+        "M5.75 5h12.5a1.5 1.5 0 0 1 1.5 1.5V15a1.5 1.5 0 0 1-1.5 1.5H11l-4.25 3.5v-3.5h-1A1.5 1.5 0 0 1 4.25 15V6.5A1.5 1.5 0 0 1 5.75 5z",
+        "M8.5 9.5h7",
+        "M8.5 12.5h4.5"
+      ],
+      "import": [
+        "M12 3.75v9.5",
+        "M8.75 10 12 13.25 15.25 10",
+        "M4.75 14.5v3.25a2 2 0 0 0 2 2h10.5a2 2 0 0 0 2-2V14.5"
+      ],
+      "note": [
+        "M7 3.75h6.5l4.75 4.75v10.25a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5V5.25A1.5 1.5 0 0 1 7 3.75z",
+        "M13.5 3.75V8.5h4.75",
+        "M8.75 13h6.5",
+        "M8.75 16.5h4"
+      ],
+      "clock": [
+        "M3.75 12a8.25 8.25 0 1 0 16.5 0 8.25 8.25 0 1 0-16.5 0",
+        "M12 7.5V12l3 2"
+      ],
+      "tray": [
+        "M4 13.5l2.2-7.1a1.5 1.5 0 0 1 1.43-1.15h8.74a1.5 1.5 0 0 1 1.43 1.15L20 13.5v4.75a1.5 1.5 0 0 1-1.5 1.5h-13a1.5 1.5 0 0 1-1.5-1.5z",
+        "M4 13.5h4.25l1 2h5.5l1-2H20"
+      ],
+      "sort": [
+        "M7.5 4.75v14.5",
+        "M4.25 8 7.5 4.75 10.75 8",
+        "M16.5 19.25V4.75",
+        "M13.25 16l3.25 3.25L19.75 16"
+      ],
+      "grip": [
+        "M9.5 7h.01",
+        "M14.5 7h.01",
+        "M9.5 12h.01",
+        "M14.5 12h.01",
+        "M9.5 17h.01",
+        "M14.5 17h.01"
+      ],
+      "more": [
+        "M6 12h.01",
+        "M12 12h.01",
+        "M18 12h.01"
+      ],
+      "squeeze": [
+        "M3.75 12h5.5",
+        "M6.75 9l3 3-3 3",
+        "M20.25 12h-5.5",
+        "M17.25 9l-3 3 3 3",
+        "M12 6.5v11"
+      ],
+      "double-tap": [
+        "M9 12a3 3 0 1 0 6 0 3 3 0 1 0-6 0",
+        "M4.5 12a7.5 7.5 0 1 0 15 0 7.5 7.5 0 1 0-15 0"
+      ],
+      "barrel-roll": [
+        "M19 12a7 7 0 1 1-2.05-4.95",
+        "M17.25 3.5v3.75H13.5"
+      ],
+      "hover": [
+        "M12 3.75v9",
+        "M9.25 10 12 12.75 14.75 10",
+        "M6.5 17.75a5.5 2 0 1 0 11 0 5.5 2 0 1 0-11 0"
+      ]
+    }
+  }
+}

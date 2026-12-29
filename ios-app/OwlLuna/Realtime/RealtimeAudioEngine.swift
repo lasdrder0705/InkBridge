@@ -1,0 +1,1256 @@
+import AVFoundation
+import Foundation
+import InkBridgeKit
+import Speech
+import UIKit
+
+// MARK: - 实时全双工 / 流式语音音频引擎（Swift 6 严格并发安全 + 多声道自适应 + 端侧离线优先识别）
+
+/// 洁净室原生 Swift 实时语音音频引擎：
+/// - 所有 Objective-C / CoreAudio / Speech / TCC 非 `@Sendable` 回调均通过 `nonisolated static` 隔离封装，
+///   彻底杜绝 Swift 6 `@MainActor` 隐式注入 `_swift_task_checkIsolatedSwift` 引发后台线程 `SIGTRAP` 闪退；
+/// - 非原生音频流模式（Gemini 常规模型 / DeepSeek / Kimi / Claude 等）走高灵敏度全带宽 `.playAndRecord + .default` 录音通路，
+///   不强开 VPIO 硬件语音处理，避免 iPad Pro M4 阵列降增益或无回调，且在端侧 `AVSpeechSynthesizer` 播报期间自动静默喂入防自听回环；
+/// - 原生实时音频通道（Gemini Live / OpenAI Realtime）走 `.voiceChat` + VPIO 硬件回声消除全双工通路，
+///   严格在 `engine.start()` 前完成全图挂接，杜绝 `_player_did_not_see_an_IO_cycle`；
+/// - `installTap` 传 `format: nil` 并通过 `RealtimeAudioFormatConverter` 自动完成 1/2/4/9 声道 Discrete 下混与 16kHz 重采样，绝不输出全零静音。
+@MainActor
+final class RealtimeAudioEngine: NSObject, AudioSessionUser {
+
+    enum AudioEngineError: Error, LocalizedError {
+        case microphoneDenied
+        case speechRecognitionDenied
+        case speechRecognizerUnavailable
+        case audioSessionBusy
+        case formatUnavailable
+        case noAudioInputDetected
+        case engineStartFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .microphoneDenied:
+                return "未开启麦克风权限，请在「系统设置 → 墨页」允许访问麦克风，或点键盘图标输入口令。"
+            case .speechRecognitionDenied:
+                return "未开启语音识别权限，请在「系统设置 → 墨页」允许语音识别，或点键盘图标直接输入口令。"
+            case .speechRecognizerUnavailable:
+                return "当前系统语音识别暂不可用（请检查网络或系统听写设置），也可点键盘图标直接输入口令。"
+            case .audioSessionBusy:
+                return "当前有其他笔记正在录音，请先停止录音再开启实时语音协同。"
+            case .formatUnavailable:
+                return "音频硬件格式初始化失败，请检查耳机或麦克风连接。"
+            case .noAudioInputDetected:
+                return "麦克风未收到音频输入，请检查系统麦克风占用或重新开启语音，也可点键盘图标输入口令。"
+            case .engineStartFailed(let detail):
+                return "音频引擎启动失败：\(detail)"
+            }
+        }
+    }
+
+    // MARK: 公开回调与电平状态
+
+    var onPCMChunk: ((_ pcm16: Data, _ sampleRate: Int) -> Void)?
+    var onUserSpeechStarted: ((_ overPlayback: Bool) -> Void)?
+    var onUserSpeechEnded: (() -> Void)?
+    var onBargeInDetected: (() -> Void)?
+    var onMicLevelChanged: ((Double) -> Void)?
+    var onFallbackTranscript: ((_ text: String, _ isFinal: Bool) -> Void)?
+    var onUtteranceWAVCaptured: ((_ wavData: Data) -> Void)?
+    var onRecognitionError: ((String) -> Void)?
+    var onAudioInterrupted: ((String) -> Void)?
+    var onPlaybackStateChanged: ((_ isPlaying: Bool) -> Void)?
+
+    /// 开启后在端侧同步维护 300ms Pre-Roll + 整句 16kHz mono PCM16 句段，句末输出 WAV 供 DeepSeek 云端 ASR 快轨使用。
+    var captureUtteranceWAVForCloudASR: Bool = false
+
+    private(set) var isRunning = false
+    private(set) var isMuted = false
+    private(set) var isSpeakerMuted = false
+    private(set) var isPlayingRemoteAudio = false
+    private(set) var micLevel: Double = 0
+
+    // MARK: 内部图与状态
+
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var playbackFormat: AVAudioFormat?
+    private var inputSampleRate: Int = 16_000
+    private var enableBargeIn = true
+    private var usesFallbackSpeechRecognition = false
+    private var usesHardwareVPIO = false
+
+    // dBFS 对数声学 VAD（自适应底噪 + 播音初段 350ms AEC 防误打断护盾 + 760ms 自然句末停顿，杜绝句中思考被半截切走）
+    private var vad = AcousticVoiceActivityDetector(
+        playbackGuardMs: 350,
+        normalStartHoldMs: 90,
+        bargeInStartHoldMs: 200,
+        endSilenceMs: 760
+    )
+    private var pendingPlaybackBuffers = 0
+    private var playbackGeneration = 0
+    private var playbackStartedAt: CFTimeInterval?
+    private var playbackPCMAligner = PCM16EvenByteAligner()
+    private var receivedTapBuffersCount = 0
+    private var audioFlowWatchdogTask: Task<Void, Never>?
+    private var lastReportedPlaybackActive = false
+
+    // 16kHz PCM16 Pre-Roll (300ms) + 整句录音缓冲（上限 12 秒，专供云端 ASR 快轨）
+    private var preRollPCM = Data()
+    private var utterancePCM = Data()
+    private let maxPreRollBytes = 16_000 * 2 * 300 / 1_000   // 9600 bytes ≈ 300ms @ 16kHz Int16
+    private let maxUtteranceBytes = 16_000 * 2 * 12          // 384KB ≈ 12s 上限
+    private let minUtteranceBytes = 16_000 * 2 * 240 / 1_000 // 7680 bytes ≈ 240ms 最短有效句
+
+    // 端侧流式识别兜底（仅当 usesFallbackSpeechRecognition == true 时启用）
+    private var speechRecognizer: SFSpeechRecognizer?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var speechCoordinator = FallbackSpeechRecognitionCoordinator()
+    private var endpointTimer: Task<Void, Never>?
+    private var recognitionRetryTask: Task<Void, Never>?
+    /// 智能高精度识别策略：默认优先采用完整云端/混合中文听写（大幅提升「调成/倾斜角/曲率/α」识别率），断网或 #203 报错时自动翻转一次到端侧离线引擎。
+    private var preferOnDeviceRecognition = false
+    private var didFlipOnDeviceMode = false
+    private let tapGate = AudioTapRuntimeGate()
+
+    // 短句兜底播报
+    private var fallbackSynthesizer: AVSpeechSynthesizer?
+    private var synthesizerDelegateProxy: SpeechSynthesizerDelegateProxy?
+    private var isFallbackSynthesizerSpeaking = false
+    private var pendingFallbackUtteranceIDs: Set<ObjectIdentifier> = []
+    private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var routeObserver: NSObjectProtocol?
+
+    /// 跨并发域线程安全音频门控与缓冲转发盒（由实时音频线程与主线程共享，零 MainActor 依赖）。
+    private final class AudioTapRuntimeGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var request: SFSpeechAudioBufferRecognitionRequest?
+        private var converter: RealtimeAudioFormatConverter?
+        private var targetPCM16SampleRate: Int = 16_000
+        private var sendToSpeechRecognizer: Bool = false
+        private var suspendSpeechFeedForTTS: Bool = false
+        private var muted: Bool = false
+
+        func configure(
+            targetPCM16SampleRate: Int,
+            sendToSpeechRecognizer: Bool,
+            initialFormat: AVAudioFormat?
+        ) {
+            lock.lock()
+            self.targetPCM16SampleRate = targetPCM16SampleRate
+            self.sendToSpeechRecognizer = sendToSpeechRecognizer
+            self.suspendSpeechFeedForTTS = false
+            self.muted = false
+            if let initialFormat {
+                self.converter = RealtimeAudioFormatConverter(
+                    sourceFormat: initialFormat,
+                    pcm16SampleRate: targetPCM16SampleRate
+                )
+            } else {
+                self.converter = nil
+            }
+            lock.unlock()
+        }
+
+        func setRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest?) {
+            lock.lock()
+            self.request = request
+            lock.unlock()
+        }
+
+        func setMuted(_ muted: Bool) {
+            lock.lock()
+            self.muted = muted
+            lock.unlock()
+        }
+
+        func setSuspendSpeechFeedForTTS(_ suspended: Bool) {
+            lock.lock()
+            self.suspendSpeechFeedForTTS = suspended
+            lock.unlock()
+        }
+
+        func reset() {
+            lock.lock()
+            self.request = nil
+            self.converter = nil
+            self.sendToSpeechRecognizer = false
+            self.suspendSpeechFeedForTTS = false
+            self.muted = false
+            lock.unlock()
+        }
+
+        /// 在实时音频线程安全执行：自适应创建/更新转换器，下混多声道，喂给 `SFSpeechRecognizer`，并返回 PCM16 + 最大声道 RMS。
+        func processTapBuffer(_ buffer: AVAudioPCMBuffer) -> (pcm16: Data?, linearRMS: Double, sampleRate: Int) {
+            let linearRMS = RealtimeAudioFormatConverter.computeMaxChannelLinearRMS(buffer)
+            lock.lock()
+            let isMuted = self.muted
+            let shouldFeedSpeech = self.sendToSpeechRecognizer && !isMuted && !self.suspendSpeechFeedForTTS
+            let activeRequest = shouldFeedSpeech ? self.request : nil
+            let rate = self.targetPCM16SampleRate
+            var activeConverter = self.converter
+            if activeConverter == nil, buffer.format.sampleRate > 0, buffer.format.channelCount > 0 {
+                activeConverter = RealtimeAudioFormatConverter(
+                    sourceFormat: buffer.format,
+                    pcm16SampleRate: rate
+                )
+                self.converter = activeConverter
+            }
+            lock.unlock()
+
+            guard !isMuted else {
+                return (nil, 0, rate)
+            }
+
+            if let activeRequest {
+                if let speechBuffer = activeConverter?.convertToSpeechFloat32(buffer) {
+                    activeRequest.append(speechBuffer)
+                } else {
+                    // 极端兜底：仅当转换器不可用时才直传原始缓冲
+                    activeRequest.append(buffer)
+                }
+            }
+            let pcmData = activeConverter?.convertToPCM16Data(buffer)
+            return (pcmData, linearRMS, rate)
+        }
+    }
+
+    private final class SpeechSynthesizerDelegateProxy: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+        let onUtteranceEvent: @Sendable (_ utteranceID: ObjectIdentifier, _ isFinished: Bool) -> Void
+
+        init(onUtteranceEvent: @escaping @Sendable (_ utteranceID: ObjectIdentifier, _ isFinished: Bool) -> Void) {
+            self.onUtteranceEvent = onUtteranceEvent
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+            onUtteranceEvent(ObjectIdentifier(utterance), false)
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+            onUtteranceEvent(ObjectIdentifier(utterance), true)
+        }
+
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+            onUtteranceEvent(ObjectIdentifier(utterance), true)
+        }
+    }
+
+    override init() {
+        super.init()
+    }
+
+    deinit {
+        if let token = interruptionObserver { NotificationCenter.default.removeObserver(token) }
+        if let token = routeObserver { NotificationCenter.default.removeObserver(token) }
+    }
+
+    // MARK: - 权限申请（严格 nonisolated，防止 Swift 6 在 TCC 后台队列触发 MainActor 断言闪退）
+
+    nonisolated static func requestMicrophonePermission() async -> Bool {
+        await AVAudioApplication.requestRecordPermission()
+    }
+
+    nonisolated static func requestSpeechRecognitionPermission() async -> Bool {
+        let current = SFSpeechRecognizer.authorizationStatus()
+        if current == .authorized { return true }
+        if current == .denied || current == .restricted { return false }
+        return await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { status in
+                continuation.resume(returning: status == .authorized)
+            }
+        }
+    }
+
+    // MARK: - 启动 / 停止
+
+    func start(
+        inputSampleRate: Int = 16_000,
+        outputSampleRate: Int = 24_000,
+        enableBargeIn: Bool = true,
+        useFallbackSpeechRecognition: Bool = false
+    ) async throws {
+        stop()
+
+        let micGranted = await Self.requestMicrophonePermission()
+        guard micGranted else { throw AudioEngineError.microphoneDenied }
+
+        // 端侧流式识别模式下，先明确校验语音识别权限与可用性，绝不静默假装「聆听中」
+        // 若开启了云端 ASR 快轨（如 DeepSeek ASR），即使离线识别不可用仍允许云端快轨继续工作，但优先启用端侧做实时字幕
+        var canUseLocalSpeech = false
+        if useFallbackSpeechRecognition {
+            let speechOK = await Self.requestSpeechRecognitionPermission()
+            if speechOK, Self.resolveAvailableSpeechRecognizer() != nil {
+                canUseLocalSpeech = true
+            } else if !captureUtteranceWAVForCloudASR {
+                throw speechOK ? AudioEngineError.speechRecognizerUnavailable : AudioEngineError.speechRecognitionDenied
+            }
+        }
+
+        // 仅原生实时全双工（Gemini Live / OpenAI Realtime）启用 .voiceChat + VPIO；
+        // 端侧识别 + 流式模型走全带宽 .default 录音，彻底消除 iPad Pro M4 上 VPIO 压低人声与无回调故障。
+        let useDuplexVPIO = !useFallbackSpeechRecognition
+        let claimed = try await AudioSessionOwner.shared.claimLiveVoice(for: self, duplex: useDuplexVPIO)
+        guard claimed else { throw AudioEngineError.audioSessionBusy }
+
+        self.inputSampleRate = inputSampleRate
+        self.enableBargeIn = enableBargeIn
+        self.usesFallbackSpeechRecognition = useFallbackSpeechRecognition
+        self.usesHardwareVPIO = useDuplexVPIO
+        self.isMuted = false
+        self.isFallbackSynthesizerSpeaking = false
+        self.pendingFallbackUtteranceIDs.removeAll(keepingCapacity: true)
+        self.lastReportedPlaybackActive = false
+        self.preferOnDeviceRecognition = false
+        self.didFlipOnDeviceMode = false
+        self.receivedTapBuffersCount = 0
+        self.vad.reset()
+        self.preRollPCM.removeAll(keepingCapacity: true)
+        self.utterancePCM.removeAll(keepingCapacity: true)
+        self.playbackPCMAligner.reset()
+        self.playbackStartedAt = nil
+        self.pendingPlaybackBuffers = 0
+        self.playbackGeneration += 1
+        self.speechCoordinator.reset()
+
+        do {
+            // 始终挂载 PCM 播音节点，确保 Gemini / OpenAI / DeepSeek 云端神经 TTS 在非 VPIO 流式模式下同样可零卡顿直出 24kHz PCM
+            try buildAndStartGraph(
+                inputSampleRate: inputSampleRate,
+                outputSampleRate: outputSampleRate,
+                enableVPIO: useDuplexVPIO,
+                attachPlaybackPlayer: true
+            )
+            installSessionObservers()
+            isRunning = true
+
+            if useFallbackSpeechRecognition && canUseLocalSpeech {
+                try startFallbackRecognitionTask()
+            }
+            armAudioFlowWatchdog()
+        } catch {
+            stop()
+            throw error
+        }
+    }
+
+    func stop() {
+        isRunning = false
+        playbackGeneration += 1
+        audioFlowWatchdogTask?.cancel()
+        audioFlowWatchdogTask = nil
+        endpointTimer?.cancel()
+        endpointTimer = nil
+        recognitionRetryTask?.cancel()
+        recognitionRetryTask = nil
+        speechCoordinator.reset()
+        stopFallbackRecognitionTask()
+        tapGate.reset()
+        pendingFallbackUtteranceIDs.removeAll(keepingCapacity: false)
+        fallbackSynthesizer?.stopSpeaking(at: .immediate)
+        fallbackSynthesizer?.delegate = nil
+        fallbackSynthesizer = nil
+        synthesizerDelegateProxy = nil
+        isFallbackSynthesizerSpeaking = false
+
+        if let token = interruptionObserver {
+            NotificationCenter.default.removeObserver(token)
+            interruptionObserver = nil
+        }
+        if let token = routeObserver {
+            NotificationCenter.default.removeObserver(token)
+            routeObserver = nil
+        }
+
+        if let playerNode {
+            playerNode.stop()
+        }
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+        }
+        playerNode = nil
+        engine = nil
+        playbackFormat = nil
+        usesHardwareVPIO = false
+        isPlayingRemoteAudio = false
+        playbackStartedAt = nil
+        playbackPCMAligner.reset()
+        pendingPlaybackBuffers = 0
+        receivedTapBuffersCount = 0
+        micLevel = 0
+        vad.reset()
+        preRollPCM.removeAll(keepingCapacity: false)
+        utterancePCM.removeAll(keepingCapacity: false)
+        if lastReportedPlaybackActive {
+            lastReportedPlaybackActive = false
+            onPlaybackStateChanged?(false)
+        }
+        AudioSessionOwner.shared.releaseLiveVoice(by: self)
+    }
+
+    func setMuted(_ muted: Bool) {
+        isMuted = muted
+        tapGate.setMuted(muted)
+        if muted {
+            micLevel = 0
+            onMicLevelChanged?(0)
+        }
+    }
+
+    func setSpeakerMuted(_ muted: Bool) {
+        isSpeakerMuted = muted
+        playerNode?.volume = muted ? 0.0 : 1.0
+        if muted {
+            playbackGeneration += 1
+            pendingFallbackUtteranceIDs.removeAll(keepingCapacity: true)
+            fallbackSynthesizer?.stopSpeaking(at: .immediate)
+            isFallbackSynthesizerSpeaking = false
+            playbackPCMAligner.reset()
+            pendingPlaybackBuffers = 0
+            isPlayingRemoteAudio = false
+            if let playerNode {
+                playerNode.stop()
+                if isRunning, engine?.isRunning == true {
+                    playerNode.play()
+                }
+            }
+            syncPlaybackActivityAndNotify()
+        }
+    }
+
+    /// 统一同步非 VPIO 麦门控与播音活跃态回调，确保 UI 胶囊状态与语音播报真实起止严丝合缝。
+    private func syncPlaybackActivityAndNotify() {
+        let active = isRunning && !isSpeakerMuted && (isPlayingRemoteAudio || isFallbackSynthesizerSpeaking)
+        if !usesHardwareVPIO {
+            tapGate.setSuspendSpeechFeedForTTS(active)
+        }
+        if !active {
+            playbackStartedAt = nil
+        }
+        if active != lastReportedPlaybackActive {
+            lastReportedPlaybackActive = active
+            onPlaybackStateChanged?(active)
+        }
+    }
+
+    // MARK: - 下行 PCM 流式播放与瞬时打断清空（含 2 字节偶对齐护盾）
+
+    func enqueueOutputPCM16(_ pcmData: Data, sampleRate: Int) {
+        guard isRunning, !isSpeakerMuted, !pcmData.isEmpty, let player = playerNode else { return }
+        guard let targetFormat = playbackFormat else { return }
+
+        let alignedPCM = playbackPCMAligner.append(pcmData)
+        guard !alignedPCM.isEmpty else { return }
+
+        let sourceSampleRate = Double(max(sampleRate, 8_000))
+        guard let sourceFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: sourceSampleRate,
+            channels: 1,
+            interleaved: true
+        ) else { return }
+
+        let frameCount = AVAudioFrameCount(alignedPCM.count / MemoryLayout<Int16>.size)
+        guard frameCount > 0,
+              let srcBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: frameCount),
+              let dstInt16 = srcBuffer.int16ChannelData?[0] else { return }
+        srcBuffer.frameLength = frameCount
+        alignedPCM.copyBytes(to: UnsafeMutableRawBufferPointer(start: dstInt16, count: Int(frameCount) * 2))
+
+        // 转换至 playerNode 预设的 Float32 格式进行零卡顿调度
+        guard let bufferToSchedule = Self.convertToFloatPlaybackBuffer(
+            source: srcBuffer,
+            targetFormat: targetFormat
+        ) else { return }
+
+        let scheduledGeneration = playbackGeneration
+        player.volume = isSpeakerMuted ? 0.0 : 1.0
+        if !isPlayingRemoteAudio && !isFallbackSynthesizerSpeaking {
+            playbackStartedAt = CACurrentMediaTime()
+        }
+        pendingPlaybackBuffers += 1
+        isPlayingRemoteAudio = true
+        syncPlaybackActivityAndNotify()
+        if !player.isPlaying, engine?.isRunning == true {
+            player.play()
+        }
+        Self.schedulePlaybackBufferOffMainActor(player: player, buffer: bufferToSchedule) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackGeneration == scheduledGeneration else { return }
+                self.pendingPlaybackBuffers = max(0, self.pendingPlaybackBuffers - 1)
+                if self.pendingPlaybackBuffers == 0 {
+                    self.isPlayingRemoteAudio = false
+                    self.syncPlaybackActivityAndNotify()
+                }
+            }
+        }
+    }
+
+    /// 通用流式兜底模式短句朗读：
+    /// - 自动按品质优选端侧 Apple 神经 / 优质 / 增强中文人声（彻底淘汰盲选默认压缩版 Tingting）；
+    /// - 朗读前自动执行口语化数学清洗与分层自然韵律校准；
+    /// - 以 `pendingFallbackUtteranceIDs` 精准追踪连续队列句段，杜绝句间解禁麦门控或过期取消回调破坏新播音状态；
+    /// - 与音频会话共享扬声器，非 VPIO 模式下朗读期间自动暂停给识别器喂麦防自听回环（同时保持声学 VAD 插话打断生效）。
+    func speakFallback(_ text: String) {
+        guard isRunning, !isSpeakerMuted else { return }
+        let normalized = SpokenMathTextNormalizer.normalizeForSpeech(text)
+        guard !normalized.isEmpty else { return }
+        let synth = fallbackSynthesizer ?? {
+            let s = AVSpeechSynthesizer()
+            s.usesApplicationAudioSession = true
+            let proxy = SpeechSynthesizerDelegateProxy { [weak self] utteranceID, isFinished in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if isFinished {
+                        self.pendingFallbackUtteranceIDs.remove(utteranceID)
+                        if self.pendingFallbackUtteranceIDs.isEmpty {
+                            self.isFallbackSynthesizerSpeaking = false
+                            self.syncPlaybackActivityAndNotify()
+                        }
+                    } else {
+                        guard self.pendingFallbackUtteranceIDs.contains(utteranceID) else { return }
+                        self.isFallbackSynthesizerSpeaking = true
+                        self.syncPlaybackActivityAndNotify()
+                    }
+                }
+            }
+            s.delegate = proxy
+            self.synthesizerDelegateProxy = proxy
+            self.fallbackSynthesizer = s
+            return s
+        }()
+
+        let voiceSelection = UnifiedAIServiceStore.shared.bindings.realtimeVoice.voiceName
+        let resolved = LocalChineseVoiceSelector.resolveSystemVoice(for: voiceSelection)
+        let prosody = LocalSpeechProsody.recommended(for: resolved.descriptor?.qualityTier ?? .standard)
+        let utterance = AVSpeechUtterance(string: normalized)
+        utterance.voice = resolved.voice
+        utterance.rate = prosody.rate
+        utterance.pitchMultiplier = prosody.pitchMultiplier
+        utterance.preUtteranceDelay = prosody.preUtteranceDelay
+        utterance.postUtteranceDelay = prosody.postUtteranceDelay
+        utterance.volume = prosody.volume
+
+        let utteranceID = ObjectIdentifier(utterance)
+        pendingFallbackUtteranceIDs.insert(utteranceID)
+        if !isFallbackSynthesizerSpeaking && !isPlayingRemoteAudio {
+            playbackStartedAt = CACurrentMediaTime()
+        }
+        isFallbackSynthesizerSpeaking = true
+        syncPlaybackActivityAndNotify()
+        synth.speak(utterance)
+    }
+
+    /// Barge-In 瞬时清空全部待播音队列，不停止麦克风采集。
+    func flushPlaybackImmediately() {
+        playbackGeneration += 1
+        pendingFallbackUtteranceIDs.removeAll(keepingCapacity: true)
+        fallbackSynthesizer?.stopSpeaking(at: .immediate)
+        isFallbackSynthesizerSpeaking = false
+        playbackPCMAligner.reset()
+        pendingPlaybackBuffers = 0
+        isPlayingRemoteAudio = false
+        playbackStartedAt = nil
+        syncPlaybackActivityAndNotify()
+        guard let player = playerNode else { return }
+        player.stop()
+        if isRunning, engine?.isRunning == true {
+            player.play()
+        }
+    }
+
+    // MARK: - AudioSessionUser
+
+    func giveWayToRecording() {
+        stop()
+        onAudioInterrupted?("另一窗口开始录音，已自动结束实时语音协同。")
+    }
+
+    // MARK: - 音频图搭建（全双工 VPIO 与纯净端侧听写分离 + format: nil 自适应 + nonisolated 零断言回调）
+
+    private func buildAndStartGraph(
+        inputSampleRate: Int,
+        outputSampleRate: Int,
+        enableVPIO: Bool,
+        attachPlaybackPlayer: Bool
+    ) throws {
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+
+        var attachedPlayer: AVAudioPlayerNode?
+        var resolvedPlayFormat: AVAudioFormat?
+
+        // 1. 若需要原生 PCM 播音，先挂载并连通 playerNode -> mainMixerNode，让 AVAudioEngine 先稳定 IO 图拓扑
+        if attachPlaybackPlayer {
+            guard let playFormat = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: Double(outputSampleRate),
+                channels: 1,
+                interleaved: false
+            ) else {
+                throw AudioEngineError.formatUnavailable
+            }
+            let player = AVAudioPlayerNode()
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+            attachedPlayer = player
+            resolvedPlayFormat = playFormat
+        }
+
+        // 2. 仅原生全双工模式开启 VPIO 硬件回声消除（端侧 SFSpeechRecognizer 模式严禁强开 VPIO 防止增益被压死）
+        if enableVPIO {
+            try? inputNode.setVoiceProcessingEnabled(true)
+        }
+
+        // 3. 在图拓扑稳定后读取初始硬件格式，并给 installTap 传 format: nil 让 CoreAudio 永远使用真实运行态格式
+        let initialHWFormat = inputNode.outputFormat(forBus: 0)
+        guard initialHWFormat.sampleRate > 0, initialHWFormat.channelCount > 0 else {
+            throw AudioEngineError.formatUnavailable
+        }
+
+        tapGate.configure(
+            targetPCM16SampleRate: inputSampleRate,
+            sendToSpeechRecognizer: usesFallbackSpeechRecognition,
+            initialFormat: initialHWFormat
+        )
+
+        let gate = tapGate
+        Self.installTapOffMainActor(on: inputNode, bufferSize: 2048) { [weak self] buffer in
+            let processed = gate.processTapBuffer(buffer)
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning else { return }
+                self.receivedTapBuffersCount += 1
+                self.handleCapturedAudio(
+                    pcmData: processed.pcm16,
+                    linearRMS: processed.linearRMS,
+                    sampleRate: processed.sampleRate
+                )
+            }
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            throw AudioEngineError.engineStartFailed(error.localizedDescription)
+        }
+        attachedPlayer?.play()
+
+        self.engine = engine
+        self.playerNode = attachedPlayer
+        self.playbackFormat = resolvedPlayFormat
+    }
+
+    private func armAudioFlowWatchdog() {
+        audioFlowWatchdogTask?.cancel()
+        audioFlowWatchdogTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled, let self, self.isRunning else { return }
+            if self.receivedTapBuffersCount == 0 {
+                self.onRecognitionError?(AudioEngineError.noAudioInputDetected.localizedDescription)
+            }
+        }
+    }
+
+    private func handleCapturedAudio(pcmData: Data?, linearRMS: Double, sampleRate: Int) {
+        guard !isMuted else { return }
+
+        let speakingPlayback = isPlayingRemoteAudio || isFallbackSynthesizerSpeaking
+        let playbackElapsedMs: Int
+        if speakingPlayback, let startedAt = playbackStartedAt {
+            playbackElapsedMs = max(0, Int((CACurrentMediaTime() - startedAt) * 1_000))
+        } else {
+            playbackElapsedMs = 0
+            if !speakingPlayback { playbackStartedAt = nil }
+        }
+        let chunkMs = max(16, (pcmData?.count ?? 0) * 1_000 / max(sampleRate * 2, 1))
+
+        let vadOut = vad.process(
+            linearRMS: linearRMS,
+            frameMs: chunkMs,
+            isPlayingAudio: speakingPlayback,
+            playbackElapsedMs: playbackElapsedMs
+        )
+        micLevel = vadOut.meterLevel
+        onMicLevelChanged?(vadOut.meterLevel)
+
+        // 维护 300ms Pre-Roll 与整句 16kHz PCM16 句段（供 DeepSeek 官方云端 ASR 快轨直传）
+        if captureUtteranceWAVForCloudASR, sampleRate == 16_000, let pcmData, !pcmData.isEmpty {
+            if vadOut.isSpeaking {
+                if case .speechStarted = vadOut.event {
+                    utterancePCM = preRollPCM
+                    preRollPCM.removeAll(keepingCapacity: true)
+                }
+                if utterancePCM.count < maxUtteranceBytes {
+                    utterancePCM.append(pcmData)
+                }
+            } else {
+                preRollPCM.append(pcmData)
+                if preRollPCM.count > maxPreRollBytes {
+                    preRollPCM.removeFirst(preRollPCM.count - maxPreRollBytes)
+                }
+            }
+        }
+
+        switch vadOut.event {
+        case .none:
+            break
+        case .speechStarted(let overPlayback):
+            // 用户短暂思考后继续开口说话：立即取消尚未到期的句末计时器，防止把后半句强行切分
+            endpointTimer?.cancel()
+            endpointTimer = nil
+            onUserSpeechStarted?(overPlayback)
+            if overPlayback && enableBargeIn {
+                flushPlaybackImmediately()
+                onBargeInDetected?()
+            }
+        case .speechEnded:
+            onUserSpeechEnded?()
+            if captureUtteranceWAVForCloudASR, utterancePCM.count >= minUtteranceBytes {
+                let wav = RealtimeWAVEncoder.encodePCM16ToWAV(pcm16Data: utterancePCM, sampleRate: 16_000, channels: 1)
+                utterancePCM.removeAll(keepingCapacity: true)
+                onUtteranceWAVCaptured?(wav)
+            } else {
+                utterancePCM.removeAll(keepingCapacity: true)
+            }
+            if usesFallbackSpeechRecognition, !speechCoordinator.latestPartial.isEmpty {
+                // 不再在 VAD 刚静音瞬间硬切半句：给尾音识别留 320ms 缓冲，若为未说完前缀（如「帮我」「在空白的地方」）自动留足 820ms 续说窗口
+                armFallbackEndpointTimer(for: speechCoordinator.currentGeneration, afterVADEnd: true)
+            }
+        }
+
+        if let pcmData, !pcmData.isEmpty {
+            onPCMChunk?(pcmData, sampleRate)
+        }
+    }
+
+    // MARK: - 端侧流式语音识别兜底（智能离线优先 + 云端自动切换 + nonisolated 零断言回调 + 退避熔断）
+
+    private static func resolveAvailableSpeechRecognizer() -> SFSpeechRecognizer? {
+        var identifiers: [String] = ["zh-CN"]
+        identifiers.append(contentsOf: Locale.preferredLanguages)
+        identifiers.append(Locale.current.identifier)
+        identifiers.append("en-US")
+
+        var seen = Set<String>()
+        for id in identifiers {
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            if let recognizer = SFSpeechRecognizer(locale: Locale(identifier: trimmed)), recognizer.isAvailable {
+                return recognizer
+            }
+        }
+        if let fallback = SFSpeechRecognizer(), fallback.isAvailable {
+            return fallback
+        }
+        return nil
+    }
+
+    private func startFallbackRecognitionTask() throws {
+        recognitionRetryTask?.cancel()
+        recognitionRetryTask = nil
+        endpointTimer?.cancel()
+        endpointTimer = nil
+        stopFallbackRecognitionTask()
+
+        guard let recognizer = Self.resolveAvailableSpeechRecognizer() else {
+            throw AudioEngineError.speechRecognizerUnavailable
+        }
+
+        let generation = speechCoordinator.beginNextGeneration()
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.contextualStrings = RealtimeSpeechEndpointPolicy.classroomContextualStrings
+        // 默认优先高精度完整中文听写；若当前无网或触发 #203 报错则自动翻转一次使用设备端离线识别
+        let useOnDevice = preferOnDeviceRecognition && recognizer.supportsOnDeviceRecognition
+        request.requiresOnDeviceRecognition = useOnDevice
+        request.taskHint = .dictation
+        self.speechRecognizer = recognizer
+        self.recognitionRequest = request
+        self.tapGate.setRecognitionRequest(request)
+
+        self.recognitionTask = Self.startRecognitionTaskOffMainActor(
+            recognizer: recognizer,
+            request: request
+        ) { [weak self] transcriptText, isFinal, errDomain, errCode, errDesc, hasResult, hasError in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.usesFallbackSpeechRecognition else { return }
+
+                if hasResult {
+                    let decision = self.speechCoordinator.handleResult(
+                        generation: generation,
+                        text: transcriptText,
+                        isFinal: isFinal
+                    )
+                    switch decision {
+                    case .ignore:
+                        break
+                    case .emitPartial(let partial):
+                        self.onFallbackTranscript?(partial, false)
+                        self.armFallbackEndpointTimer(for: generation)
+                    case .commitFinal(let finalText, let restartTask):
+                        self.endpointTimer?.cancel()
+                        self.endpointTimer = nil
+                        self.onFallbackTranscript?(finalText, true)
+                        if restartTask, self.isRunning, self.usesFallbackSpeechRecognition {
+                            self.restartFallbackTaskSafely()
+                        }
+                        return
+                    }
+                }
+
+                if hasError {
+                    let decision = self.speechCoordinator.handleError(
+                        generation: generation,
+                        domain: errDomain,
+                        code: errCode,
+                        localizedDescription: errDesc
+                    )
+                    switch decision {
+                    case .ignore:
+                        break
+                    case .retry(let delay, let flushed):
+                        self.endpointTimer?.cancel()
+                        self.endpointTimer = nil
+                        if let flushed, !flushed.isEmpty {
+                            self.onFallbackTranscript?(flushed, true)
+                        }
+                        // 非良性静音错误（如 #203 云端不可达或 #1101 离线包异常）首次发生时自动在离线/云端之间翻转一次
+                        if errCode != 1110 && errCode != 216 && errCode != 301 && !self.didFlipOnDeviceMode {
+                            self.didFlipOnDeviceMode = true
+                            self.preferOnDeviceRecognition.toggle()
+                        }
+                        self.scheduleFallbackRestart(after: delay)
+                    case .tripCircuitBreaker(let reason, let flushed):
+                        self.endpointTimer?.cancel()
+                        self.endpointTimer = nil
+                        self.stopFallbackRecognitionTask()
+                        if let flushed, !flushed.isEmpty {
+                            self.onFallbackTranscript?(flushed, true)
+                        }
+                        self.onRecognitionError?(reason)
+                    }
+                }
+            }
+        }
+    }
+
+    private func armFallbackEndpointTimer(for generation: Int, afterVADEnd: Bool = false, extensionsUsed: Int = 0) {
+        endpointTimer?.cancel()
+        let delayMs = RealtimeSpeechEndpointPolicy.silenceDelayMilliseconds(
+            for: speechCoordinator.latestPartial,
+            afterVADEnd: afterVADEnd
+        )
+        endpointTimer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, self.isRunning else { return }
+            // 若用户仍在持续发声且延期次数未达上限，延后 450ms 再检，绝不半途截断
+            if self.vad.isSpeaking && extensionsUsed < 6 {
+                self.armFallbackEndpointTimer(for: generation, afterVADEnd: false, extensionsUsed: extensionsUsed + 1)
+                return
+            }
+            self.commitFallbackTranscriptIfReady(generation: generation)
+        }
+    }
+
+    private func commitFallbackTranscriptIfReady(generation: Int?) {
+        endpointTimer?.cancel()
+        endpointTimer = nil
+        let decision = speechCoordinator.commitPendingOnSilence(generation: generation)
+        if case .commitFinal(let committed, let restartTask) = decision {
+            onFallbackTranscript?(committed, true)
+            if restartTask, isRunning, usesFallbackSpeechRecognition {
+                restartFallbackTaskSafely()
+            }
+        }
+    }
+
+    private func restartFallbackTaskSafely() {
+        do {
+            try startFallbackRecognitionTask()
+        } catch {
+            onRecognitionError?(error.localizedDescription)
+        }
+    }
+
+    private func scheduleFallbackRestart(after delay: TimeInterval) {
+        recognitionRetryTask?.cancel()
+        stopFallbackRecognitionTask()
+        recognitionRetryTask = Task { @MainActor [weak self] in
+            let ns = UInt64(max(0.15, delay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled, let self, self.isRunning, self.usesFallbackSpeechRecognition else { return }
+            self.restartFallbackTaskSafely()
+        }
+    }
+
+    private func stopFallbackRecognitionTask() {
+        tapGate.setRecognitionRequest(nil)
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        recognitionRequest = nil
+    }
+
+    // MARK: - 会话中断监听
+
+    private func installSessionObservers() {
+        let center = NotificationCenter.default
+        interruptionObserver = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning else { return }
+                if rawType.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) == .began {
+                    self.stop()
+                    self.onAudioInterrupted?("系统音频中断，已暂停实时语音协同。")
+                }
+            }
+        }
+        routeObserver = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning else { return }
+                if rawReason.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:)) == .oldDeviceUnavailable {
+                    // 拔出耳机后保持会话，重新确保引擎与播放节点活跃
+                    if self.engine?.isRunning == false {
+                        try? self.engine?.start()
+                    }
+                    self.playerNode?.play()
+                }
+            }
+        }
+    }
+
+    // MARK: - 严格 nonisolated 回调安装器（彻底隔离 Swift 6 @MainActor 隐式队列断言）
+
+    private nonisolated static func installTapOffMainActor(
+        on inputNode: AVAudioInputNode,
+        bufferSize: AVAudioFrameCount,
+        handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+    ) {
+        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: nil) { buffer, _ in
+            handler(buffer)
+        }
+    }
+
+    private nonisolated static func startRecognitionTaskOffMainActor(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        handler: @escaping @Sendable (
+            _ transcriptText: String?,
+            _ isFinal: Bool,
+            _ errDomain: String,
+            _ errCode: Int,
+            _ errDesc: String,
+            _ hasResult: Bool,
+            _ hasError: Bool
+        ) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            let transcriptText = result?.bestTranscription.formattedString
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let isFinal = result?.isFinal ?? false
+            let nsError = error as NSError?
+            handler(
+                transcriptText,
+                isFinal,
+                nsError?.domain ?? "",
+                nsError?.code ?? 0,
+                nsError?.localizedDescription ?? "",
+                result != nil,
+                nsError != nil
+            )
+        }
+    }
+
+    private nonisolated static func schedulePlaybackBufferOffMainActor(
+        player: AVAudioPlayerNode,
+        buffer: AVAudioPCMBuffer,
+        onComplete: @escaping @Sendable () -> Void
+    ) {
+        player.scheduleBuffer(buffer) {
+            onComplete()
+        }
+    }
+
+    // MARK: - 纯音频缓冲变换（nonisolated，可在任意线程安全执行）
+
+    private nonisolated static func convertToFloatPlaybackBuffer(
+        source: AVAudioPCMBuffer,
+        targetFormat: AVAudioFormat
+    ) -> AVAudioPCMBuffer? {
+        guard let converter = AVAudioConverter(from: source.format, to: targetFormat) else { return nil }
+        let ratio = targetFormat.sampleRate / max(source.format.sampleRate, 1)
+        let capacity = AVAudioFrameCount(max(64, ceil(Double(source.frameLength) * ratio) + 32))
+        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return nil }
+
+        final class Box: @unchecked Sendable {
+            var used = false
+            let buf: AVAudioPCMBuffer
+            init(_ buf: AVAudioPCMBuffer) { self.buf = buf }
+        }
+        let box = Box(source)
+        var error: NSError?
+        converter.convert(to: out, error: &error) { _, outStatus in
+            if box.used {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            box.used = true
+            outStatus.pointee = .haveData
+            return box.buf
+        }
+        guard error == nil, out.frameLength > 0 else { return nil }
+        return out
+    }
+}
+
+// MARK: - 设置页「音色试听」独立播放器（统一接入 AudioSessionOwner，支持零扣费本地高品人声与已授权云端神经人声）
+
+@MainActor
+final class RealtimeVoiceAuditionPlayer: NSObject, AudioSessionUser {
+    struct AuditionStatus: Equatable, Sendable {
+        let engineLabel: String
+        let detail: String
+        let isError: Bool
+    }
+
+    static let sampleText = "双曲线画好了，坐标轴也已经补上了，右焦点在根号五逗号零。"
+
+    var onStateChanged: ((_ isLoading: Bool, _ isPlaying: Bool, _ status: AuditionStatus?) -> Void)?
+
+    private let ttsClient = NeuralTTSClient()
+    private var activeTask: Task<Void, Never>?
+    private var audioPlayer: AVAudioPlayer?
+    private var audioPlayerDelegateProxy: AudioPlayerDelegateProxy?
+    private var synthesizer: AVSpeechSynthesizer?
+    private var synthesizerDelegateProxy: AuditionSpeechDelegateProxy?
+    private var hasClaimedSession = false
+
+    private final class AudioPlayerDelegateProxy: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+        let onFinish: @Sendable () -> Void
+        init(onFinish: @escaping @Sendable () -> Void) { self.onFinish = onFinish }
+        func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+            onFinish()
+        }
+        func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+            onFinish()
+        }
+    }
+
+    private final class AuditionSpeechDelegateProxy: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+        let onFinish: @Sendable () -> Void
+        init(onFinish: @escaping @Sendable () -> Void) { self.onFinish = onFinish }
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+            onFinish()
+        }
+        func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+            onFinish()
+        }
+    }
+
+    func preview(
+        rawVoiceName: String?,
+        allowPaidCloudTTS: Bool,
+        store: UnifiedAIServiceStore,
+        sampleText: String = RealtimeVoiceAuditionPlayer.sampleText
+    ) {
+        stop(notify: false)
+
+        let credentials = allowPaidCloudTTS
+            ? RealtimeTransportFactory.resolveCloudTTSCredentials(
+                from: store,
+                preferredProfileID: store.resolvedRealtimeVoiceProfile()?.id
+            )
+            : []
+        let planned = NeuralTTSClient.planRoute(
+            rawVoiceName: rawVoiceName,
+            allowPaidCloudTTS: allowPaidCloudTTS,
+            credentials: credentials,
+            healthTracker: ttsClient.healthTracker
+        )
+        let willTryCloud = allowPaidCloudTTS && planned.contains(where: { $0.provider.isPaidCloudAPI })
+
+        onStateChanged?(willTryCloud, !willTryCloud, AuditionStatus(
+            engineLabel: willTryCloud ? "正在合成云端神经人声…" : "准备播放本地人声…",
+            detail: "",
+            isError: false
+        ))
+
+        activeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let claimed = try await AudioSessionOwner.shared.claimPlayback(for: self)
+                guard !Task.isCancelled else {
+                    if claimed { AudioSessionOwner.shared.releasePlayback(by: self) }
+                    return
+                }
+                guard claimed else {
+                    self.onStateChanged?(false, false, AuditionStatus(
+                        engineLabel: "无法试听",
+                        detail: "当前正在录音或实时语音通话中，请先结束后试听。",
+                        isError: true
+                    ))
+                    return
+                }
+                self.hasClaimedSession = true
+            } catch {
+                self.onStateChanged?(false, false, AuditionStatus(
+                    engineLabel: "音频会话不可用",
+                    detail: error.localizedDescription,
+                    isError: true
+                ))
+                return
+            }
+
+            if willTryCloud {
+                let client = self.ttsClient
+                let synthesized = await client.synthesizeCloudPCMBufferIfAllowed(
+                    text: sampleText,
+                    rawVoiceName: rawVoiceName,
+                    allowPaidCloudTTS: allowPaidCloudTTS,
+                    credentials: credentials
+                )
+                guard !Task.isCancelled else { return }
+                if let (pcm, result) = synthesized, !pcm.isEmpty {
+                    let wav = RealtimeWAVEncoder.encodePCM16ToWAV(
+                        pcm16Data: pcm,
+                        sampleRate: result.sampleRate,
+                        channels: 1
+                    )
+                    do {
+                        try self.playWAVData(
+                            wav,
+                            status: AuditionStatus(
+                                engineLabel: result.voiceLabel,
+                                detail: "云端神经直出 · \(result.latencyMs) ms",
+                                isError: false
+                            )
+                        )
+                        return
+                    } catch {
+                        // 解码失败继续无缝回退到升级后的端侧人声
+                    }
+                }
+                // 云端不可用或超时，自动降级为免费端侧增强人声
+                self.speakLocalSystemVoice(
+                    text: sampleText,
+                    rawVoiceName: rawVoiceName,
+                    fallbackNote: "云端暂不可用，已自动切换免费系统人声"
+                )
+                return
+            }
+
+            self.speakLocalSystemVoice(text: sampleText, rawVoiceName: rawVoiceName, fallbackNote: nil)
+        }
+    }
+
+    func stop(notify: Bool = true) {
+        activeTask?.cancel()
+        activeTask = nil
+        audioPlayer?.stop()
+        audioPlayer?.delegate = nil
+        audioPlayer = nil
+        audioPlayerDelegateProxy = nil
+        synthesizer?.stopSpeaking(at: .immediate)
+        synthesizer?.delegate = nil
+        synthesizer = nil
+        synthesizerDelegateProxy = nil
+        if hasClaimedSession {
+            hasClaimedSession = false
+            AudioSessionOwner.shared.releasePlayback(by: self)
+        }
+        if notify {
+            onStateChanged?(false, false, nil)
+        }
+    }
+
+    func giveWayToRecording() {
+        stop(notify: true)
+    }
+
+    private func playWAVData(_ wavData: Data, status: AuditionStatus) throws {
+        let player = try AVAudioPlayer(data: wavData)
+        let proxy = AudioPlayerDelegateProxy { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.finishPlaybackCleanup(finalStatus: status)
+            }
+        }
+        player.delegate = proxy
+        player.prepareToPlay()
+        self.audioPlayer = player
+        self.audioPlayerDelegateProxy = proxy
+        onStateChanged?(false, true, status)
+        if !player.play() {
+            throw NSError(domain: "RealtimeVoiceAuditionPlayer", code: -1, userInfo: [NSLocalizedDescriptionKey: "播放器启动失败"])
+        }
+    }
+
+    private func speakLocalSystemVoice(text: String, rawVoiceName: String?, fallbackNote: String?) {
+        let normalized = SpokenMathTextNormalizer.normalizeForSpeech(text)
+        let resolved = LocalChineseVoiceSelector.resolveSystemVoice(for: rawVoiceName)
+        let tier = resolved.descriptor?.qualityTier ?? .standard
+        let prosody = LocalSpeechProsody.recommended(for: tier)
+
+        let voiceName = resolved.descriptor?.displayTitle ?? "系统中文人声"
+        let tierPrefix: String
+        switch tier {
+        case .neural: tierPrefix = "系统神经人声"
+        case .premium: tierPrefix = "系统优质人声"
+        case .enhanced: tierPrefix = "系统增强人声"
+        case .standard: tierPrefix = "系统基础人声"
+        }
+        let status = AuditionStatus(
+            engineLabel: "\(tierPrefix) · \(voiceName)",
+            detail: fallbackNote ?? "本地免费零 API 费用",
+            isError: false
+        )
+
+        let synth = AVSpeechSynthesizer()
+        synth.usesApplicationAudioSession = true
+        let proxy = AuditionSpeechDelegateProxy { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.finishPlaybackCleanup(finalStatus: status)
+            }
+        }
+        synth.delegate = proxy
+        self.synthesizer = synth
+        self.synthesizerDelegateProxy = proxy
+
+        let utterance = AVSpeechUtterance(string: normalized)
+        utterance.voice = resolved.voice
+        utterance.rate = prosody.rate
+        utterance.pitchMultiplier = prosody.pitchMultiplier
+        utterance.preUtteranceDelay = prosody.preUtteranceDelay
+        utterance.postUtteranceDelay = prosody.postUtteranceDelay
+        utterance.volume = prosody.volume
+
+        onStateChanged?(false, true, status)
+        synth.speak(utterance)
+    }
+
+    private func finishPlaybackCleanup(finalStatus: AuditionStatus) {
+        audioPlayer?.delegate = nil
+        audioPlayer = nil
+        audioPlayerDelegateProxy = nil
+        synthesizer?.delegate = nil
+        synthesizer = nil
+        synthesizerDelegateProxy = nil
+        if hasClaimedSession {
+            hasClaimedSession = false
+            AudioSessionOwner.shared.releasePlayback(by: self)
+        }
+        onStateChanged?(false, false, finalStatus)
+    }
+}

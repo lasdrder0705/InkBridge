@@ -1,0 +1,9 @@
+// Signing for InkBridge (墨页), compatible with both personal (free) and paid Apple Developer accounts.
+// Put your personal Apple Developer Team ID in `Signing.local.xcconfig` (gitignored):
+//   DEVELOPMENT_TEAM = YOUR_TEAM_ID
+DEVELOPMENT_TEAM =
+BUNDLE_ID_PREFIX = com.inkbridge
+APP_ENTITLEMENTS = Config/OwlLuna.entitlements
+MAC_APP_ENTITLEMENTS = Config/OwlLuna-Mac.entitlements
+
+#include? "Signing.local.xcconfig"

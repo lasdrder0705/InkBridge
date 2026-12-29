@@ -1,0 +1,30 @@
+{
+  "name": "dsh-go-example-quick",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "DSH-TUI (ccch1mneyyy)",
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "快捷",
+      "en": "Quick"
+    },
+    "icon": "bolt",
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "summarize",
+          "label": {
+            "zh": "总结",
+            "en": "Summarize"
+          },
+          "icon": "summary",
+          "effect": {
+            "type": "insert",
+            "text": "总结上面的对话，列三条要点。"
+          }
+        }
+      ]
+    }
+  }
+}

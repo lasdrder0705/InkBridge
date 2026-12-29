@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>墨页 · 外接投屏纯净预览窗口</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231E78FF'/%3E%3Cpath d='M16 7l5.5 7.2-2 8.1h-7l-2-8.1zM16 7v7.8' fill='none' stroke='%23FFF' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/design/notability-design-system.css" />
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css" />
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #0A0B0D;
+      font-family: var(--ib-font-sans);
+      color: var(--ib-text-primary);
+    }
+    .proj-viewport {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+      background: #0A0B0D;
+    }
+    .proj-stage {
+      position: relative;
+      overflow: hidden;
+      background: var(--ib-paper);
+      box-shadow: 0 24px 72px rgba(0, 0, 0, 0.55);
+      transform-origin: center center;
+    }
+    .proj-content-layer {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+    }
+    .proj-iframe {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: #FFFFFF;
+      pointer-events: none;
+    }
+    .proj-paper-canvas,
+    .proj-ink-canvas,
+    .proj-laser-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .proj-overlays {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    .proj-textbox {
+      position: absolute;
+      padding: 6px 10px;
+      border-radius: 6px;
+      line-height: 1.9;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .proj-pinned-card {
+      position: absolute;
+      border-radius: 14px;
+      background: var(--ib-surface-raised);
+      border: 1px solid var(--ib-line);
+      box-shadow: var(--ib-shadow-md);
+      overflow: hidden;
+      padding: 12px 14px;
+    }
+    .proj-pinned-card[data-ai-theme="light"] {
+      --ib-surface: #FFFFFF;
+      --ib-surface-raised: #FFFFFF;
+      --ib-surface-sunken: #F6F5F1;
+      --ib-line: #E4E2DC;
+      --ib-line-strong: #D2CFC7;
+      --ib-line-hairline: rgba(20, 22, 26, 0.08);
+      --ib-text-primary: #181A1F;
+      --ib-text-secondary: #5A5E66;
+      --ib-text-tertiary: #8D9098;
+      --ib-accent: #1E78FF;
+      --ib-accent-soft: #EEF5FF;
+      color: var(--ib-text-primary);
+      color-scheme: light;
+    }
+    .proj-pinned-card[data-ai-theme="dark"] {
+      --ib-surface: #1B1E25;
+      --ib-surface-raised: #22262F;
+      --ib-surface-sunken: #15171D;
+      --ib-line: #313540;
+      --ib-line-strong: #3E4351;
+      --ib-line-hairline: rgba(255, 255, 255, 0.09);
+      --ib-text-primary: #F3F4F6;
+      --ib-text-secondary: #B2B7C2;
+      --ib-text-tertiary: #7E8492;
+      --ib-accent: #4C94FF;
+      --ib-accent-soft: rgba(76, 148, 255, 0.22);
+      color: var(--ib-text-primary);
+      color-scheme: dark;
+    }
+    .proj-hud {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 999px;
+      background: rgba(18, 20, 24, 0.72);
+      color: #ECEDEF;
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 12px;
+      opacity: 0;
+      transition: opacity 220ms ease;
+    }
+    body:hover .proj-hud,
+    .proj-hud.is-visible {
+      opacity: 1;
+    }
+    .proj-hud__dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #3FC27E;
+    }
+    .proj-hud__btn {
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.08);
+      color: #FFFFFF;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .proj-hud__btn:hover {
+      background: rgba(255, 255, 255, 0.18);
+    }
+    .proj-empty {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      color: #A6A9B0;
+      font-size: 14px;
+      text-align: center;
+      padding: 32px;
+    }
+    .proj-empty b {
+      color: #ECEDEF;
+      font-size: 18px;
+    }
+  </style>
+</head>
+<body class="ib-root">
+  <div class="proj-viewport" id="proj-viewport">
+    <div class="proj-empty" id="proj-empty">
+      <b>墨页 · 外接投屏纯净预览</b>
+      <span>正在等待主编辑器同步画布、HTML 课件与实时激光笔画面…</span>
+    </div>
+    <div class="proj-stage" id="proj-stage" style="display:none;">
+      <div class="proj-content-layer" id="proj-content-layer">
+        <canvas class="proj-paper-canvas" id="proj-paper-canvas"></canvas>
+        <iframe class="proj-iframe" id="proj-iframe" style="display:none;"></iframe>
+        <div class="proj-overlays" id="proj-overlays"></div>
+        <canvas class="proj-ink-canvas" id="proj-ink-canvas"></canvas>
+        <canvas class="proj-laser-canvas" id="proj-laser-canvas"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <div class="proj-hud is-visible" id="proj-hud">
+    <span class="proj-hud__dot"></span>
+    <span id="proj-hud-label" class="ib-mono">16:9 · 等待同步</span>
+    <button type="button" class="proj-hud__btn" id="proj-fullscreen-btn">全屏投屏</button>
+  </div>
+
+  <script src="/vendor/katex/katex.min.js"></script>
+  <script src="/vendor/function-plot/function-plot.js"></script>
+  <script type="module" src="./js/projector-window.js"></script>
+</body>
+</html>

@@ -1,0 +1,482 @@
+import { z } from 'zod';
+import { sourceFiles, validFileName, updateProjectFiles } from './project.js';
+import { normalizeVirtualPath, fileExt } from './compiler.js';
+import {
+  applyEdits,
+  applyLineEdits,
+  appendOrReplaceChunk,
+  differences,
+  limit,
+  replaceInFiles,
+  searchFiles,
+  searchSource
+} from './edits.js';
+
+function sliceLines(text, startLine, endLine) {
+  const lines = text.split('\n');
+  const totalLines = lines.length;
+  const from = Math.max(1, Math.min(startLine || 1, totalLines));
+  const to = Math.max(from, Math.min(endLine || Math.min(from + 260, totalLines), totalLines));
+  const body = lines.slice(from - 1, to)
+    .map((line, i) => `${from + i}: ${line}`)
+    .join('\n');
+  return { startLine: from, endLine: to, totalLines, text: limit(body, 24000) };
+}
+
+function isMultiFilePath(path) {
+  if (path.includes('/')) return true;
+  const ext = fileExt(path);
+  return ['ts', 'tsx', 'jsx', 'vue', 'json', 'svg', 'mjs', 'cjs'].includes(ext);
+}
+
+// 同时支持单文件内联段与虚拟多文件工程（HTML/CSS/JS/TS/TSX/JSX/Vue/JSON/SVG）。
+// 解决同轮多文件 edit_file/write_file 的 revision 顺序基线冲突，支持跨文件搜索/批量替换、按行编辑与大文件分段写入。
+export function codeTools({
+  draft,
+  revision,
+  stepBaseRevision = revision,
+  editedPathsInStep = new Set(),
+  base,
+  define,
+  change,
+  changeFiles,
+  readOnly,
+  extended = false,
+  extendedReadOnly = false
+}) {
+  const pathSchema = z.string().min(1).max(160);
+  const offset = z.number().int().min(0);
+  let indexed, cache;
+
+  const hasVirtualFiles = () => !!(draft().files && Object.keys(draft().files).length);
+
+  function index() {
+    if (indexed !== draft()) {
+      indexed = draft();
+      cache = sourceFiles(indexed.source);
+    }
+    return cache;
+  }
+
+  function currentFileMap() {
+    if (hasVirtualFiles()) return draft().files;
+    const map = {};
+    for (const f of index().files) {
+      map[f.path] = draft().source.slice(f.start, f.end);
+    }
+    return map;
+  }
+
+  function listAllFiles(prefix = '') {
+    const cleanPrefix = String(prefix || '').trim().replace(/^\/+/, '');
+    if (hasVirtualFiles()) {
+      const files = draft().files;
+      return Object.keys(files)
+        .filter(p => !cleanPrefix || p.startsWith(cleanPrefix) || p.includes(cleanPrefix))
+        .sort()
+        .map(p => ({
+          path: p,
+          virtual: true,
+          length: files[p].length,
+          lines: files[p].split('\n').length,
+          preview: limit(files[p].trimStart(), 80)
+        }));
+    }
+    return index().files
+      .filter(f => !cleanPrefix || f.path.startsWith(cleanPrefix) || f.path.includes(cleanPrefix))
+      .map(f => {
+        const body = draft().source.slice(f.start, f.end);
+        return {
+          path: f.path,
+          virtual: false,
+          start: f.start,
+          length: f.end - f.start,
+          lines: body.split('\n').length,
+          preview: limit(body.trimStart(), 80)
+        };
+      });
+  }
+
+  function lookupSingle(filePath, required = true) {
+    const slots = index().files.filter(f => f.path === filePath);
+    if (slots.length > 1) throw new Error('文件名重复，请在 index.html 中查找并修正。');
+    if (!slots.length && required) throw new Error('没有这个文件，请先调用 list_files 查看。');
+    return slots[0];
+  }
+
+  function readContents(filePath) {
+    if (hasVirtualFiles()) {
+      const files = draft().files;
+      const clean = normalizeVirtualPath(filePath);
+      if (!clean || !Object.hasOwn(files, clean)) {
+        throw new Error('没有这个文件，请先调用 list_files 查看。');
+      }
+      return { path: clean, content: files[clean], virtual: true };
+    }
+    const file = lookupSingle(filePath, true);
+    return { path: file.path, content: draft().source.slice(file.start, file.end), virtual: false, file };
+  }
+
+  // 允许同轮内对不同文件沿用本轮起始 revision，避免并发/多工具调用因前一次写入递增 revision 而全部报错。
+  function verifyRevision(provided, targetPath) {
+    const current = revision();
+    if (provided === current) return;
+    const baseRev = stepBaseRevision();
+    if (provided === baseRev && (!targetPath || !editedPathsInStep.has(targetPath))) return;
+    throw new Error(`版本已变化（当前 revision 为 ${current}），请重新读取目标文件。`);
+  }
+
+  function commitVirtualFiles(nextFiles, touchedPaths) {
+    const markTouched = () => {
+      if (Array.isArray(touchedPaths)) {
+        for (const p of touchedPaths) if (p) editedPathsInStep.add(p);
+      } else if (touchedPaths) {
+        editedPathsInStep.add(touchedPaths);
+      }
+    };
+    if (typeof changeFiles === 'function') {
+      const res = changeFiles(nextFiles);
+      markTouched();
+      return res;
+    }
+    const nextProject = updateProjectFiles(draft(), nextFiles);
+    const res = change(nextProject.source, nextProject);
+    markTouched();
+    return res;
+  }
+
+  function writeSingle(file, body) {
+    const source = draft().source;
+    if (file.tag && new RegExp('</' + file.tag + '(?=[\\s/>])', 'i').test(body)) {
+      throw new Error('内联代码不能包含结束标签，请在字符串中转义斜杠。');
+    }
+    if (body === source.slice(file.start, file.end)) throw new Error('未产生修改。');
+    const res = change(source.slice(0, file.start) + body + source.slice(file.end));
+    editedPathsInStep.add(file.path);
+    return res;
+  }
+
+  const tools = {
+    list_files: define(
+      'list_files',
+      '列文件与 revision（可选 prefix）。',
+      {
+        start: offset.optional(),
+        prefix: z.string().max(120).optional()
+      },
+      ({ start = 0, prefix = '' }) => {
+        const all = listAllFiles(prefix);
+        const totalChars = all.reduce((sum, f) => sum + f.length, 0);
+        return {
+          revision: revision(),
+          multiFile: hasVirtualFiles(),
+          stack: draft().stack || (hasVirtualFiles() ? 'multi-file' : 'single-html'),
+          total: all.length,
+          totalChars,
+          files: all.slice(start, start + 160)
+        };
+      }
+    ),
+    read_file: define(
+      'read_file',
+      '读文件（行号/偏移/query）。',
+      {
+        path: pathSchema,
+        startLine: z.number().int().min(1).optional(),
+        endLine: z.number().int().min(1).optional(),
+        start: offset.optional(),
+        length: z.number().int().min(1).max(24000).optional(),
+        query: z.string().min(1).max(460).optional(),
+        regex: z.boolean().optional(),
+        ignoreCase: z.boolean().optional()
+      },
+      ({ path, startLine, endLine, start = 0, length = 12000, query, regex = false, ignoreCase = false }) => {
+        const { path: cleanPath, content } = readContents(path);
+        const totalLines = content.split('\n').length;
+        if (query) {
+          return {
+            revision: revision(),
+            path: cleanPath,
+            total: content.length,
+            totalLines,
+            ...searchSource(content, query, start, 16, { regex, ignoreCase })
+          };
+        }
+        if (startLine != null || endLine != null) {
+          return {
+            revision: revision(),
+            path: cleanPath,
+            total: content.length,
+            ...sliceLines(content, startLine, endLine)
+          };
+        }
+        return {
+          revision: revision(),
+          path: cleanPath,
+          total: content.length,
+          totalLines,
+          start,
+          text: content.slice(start, start + length)
+        };
+      }
+    ),
+    view_diff: define(
+      'view_diff',
+      '查代码差异。',
+      { start: offset.optional(), path: pathSchema.optional() },
+      ({ start = 0, path }) => {
+        const oldText = path
+          ? (base.files?.[path] ?? '')
+          : base.source;
+        const newText = path
+          ? (draft().files?.[path] ?? '')
+          : draft().source;
+        const { added, removed, segments, clipped } = differences(oldText, newText);
+        const rows = [];
+        let room = 5400;
+        for (const s of segments.slice(start, start + 12)) {
+          const text = s.lines.join('\n');
+          rows.push({ kind: s.kind, line: s.start, text: limit(text, Math.min(room, 1400)) });
+          room -= text.length;
+          if (room < 1) break;
+        }
+        return { revision: revision(), path: path || 'index.html', added, removed, clipped, total: segments.length, rows };
+      }
+    )
+  };
+
+  if (extendedReadOnly || (extended && !readOnly)) {
+    tools.search_files = define(
+      'search_files',
+      '跨文件搜索（regex/pathPattern）。',
+      {
+        query: z.string().min(1).max(460),
+        regex: z.boolean().optional(),
+        ignoreCase: z.boolean().optional(),
+        pathPattern: z.string().max(160).optional(),
+        maxResults: z.number().int().min(1).max(120).optional()
+      },
+      ({ query, regex = false, ignoreCase = false, pathPattern = '', maxResults = 40 }) => ({
+        revision: revision(),
+        ...searchFiles(currentFileMap(), query, { regex, ignoreCase, pathPattern, maxResults })
+      })
+    );
+  }
+
+  if (readOnly) return tools;
+
+  tools.edit_file = define(
+    'edit_file',
+    '批量改文件（before/after 或 startLine/endLine）。',
+    {
+      path: pathSchema,
+      revision: offset,
+      changes: z.array(z.object({
+        before: z.string().min(1).max(48000).optional(),
+        after: z.string().max(160000),
+        index: offset.optional(),
+        startLine: z.number().int().min(1).optional(),
+        endLine: z.number().int().min(1).optional()
+      })).min(1).max(40)
+    },
+    args => {
+      const target = readContents(args.path);
+      verifyRevision(args.revision, target.path);
+      const hasLineOps = args.changes.some(c => c.startLine != null);
+      const hasTextOps = args.changes.some(c => c.before != null);
+      if (hasLineOps && hasTextOps) {
+        throw new Error('同一次 edit_file 调用不能混用 before 原文替换与按行号替换，请分两次调用或改用 replace_lines。');
+      }
+      let updated;
+      if (hasLineOps) {
+        const lineOps = args.changes.map(c => ({
+          op: 'replace', startLine: c.startLine, endLine: c.endLine ?? c.startLine, content: c.after
+        }));
+        updated = applyLineEdits(target.content, lineOps);
+      } else {
+        updated = applyEdits(target.content, args.changes);
+      }
+      if (target.virtual) {
+        return commitVirtualFiles({ ...draft().files, [target.path]: updated }, target.path);
+      }
+      return writeSingle(target.file, updated);
+    }
+  );
+
+  tools.write_file = define(
+    'write_file',
+    '写文件（覆盖需 overwrite:true，分段传 mode）。',
+    {
+      path: pathSchema,
+      revision: offset,
+      content: z.string().min(1).max(400000),
+      overwrite: z.boolean().optional(),
+      mode: z.enum(['write', 'append', 'prepend']).optional()
+    },
+    args => {
+      const rawPath = String(args.path || '').trim();
+      const mode = args.mode || 'write';
+      const useVirtual = hasVirtualFiles() || isMultiFilePath(rawPath);
+
+      if (useVirtual) {
+        const clean = normalizeVirtualPath(rawPath);
+        if (!clean) throw new Error('文件路径非法或后缀不受支持（支持 html/css/js/mjs/ts/tsx/jsx/vue/json/svg）。');
+        verifyRevision(args.revision, clean);
+        const currentFiles = hasVirtualFiles()
+          ? { ...draft().files }
+          : { 'index.html': draft().source };
+        const exists = Object.hasOwn(currentFiles, clean);
+        if (mode === 'append' || mode === 'prepend') {
+          const nextContent = appendOrReplaceChunk(exists ? currentFiles[clean] : '', { mode, content: args.content });
+          if (exists && currentFiles[clean] === nextContent) throw new Error('未产生修改。');
+          currentFiles[clean] = nextContent;
+          return { ...commitVirtualFiles(currentFiles, clean), path: clean, mode, length: nextContent.length, multiFile: true };
+        }
+        if (exists && !args.overwrite) {
+          throw new Error(`文件 ${clean} 已存在，整体覆盖请显式传入 overwrite: true，或传 mode: "append" 分段追加。`);
+        }
+        if (currentFiles[clean] === args.content) throw new Error('未产生修改。');
+        currentFiles[clean] = args.content;
+        return { ...commitVirtualFiles(currentFiles, clean), path: clean, multiFile: true };
+      }
+
+      // 向下兼容：单文件模式下写平级 theme.css / app.js 仍内联写入 HTML
+      verifyRevision(args.revision, rawPath);
+      const file = lookupSingle(rawPath, false);
+      if (file) {
+        if (mode === 'append' || mode === 'prepend') {
+          if (!file.tag) throw new Error('单文件 index.html 分段修改请用 edit_file 或转为多文件工程。');
+          const nextBody = appendOrReplaceChunk(draft().source.slice(file.start, file.end), { mode, content: args.content });
+          return writeSingle(file, nextBody);
+        }
+        if (!file.tag || !args.overwrite) throw new Error('不能覆盖 HTML 或未指定覆盖的文件。');
+        return writeSingle(file, args.content);
+      }
+      if (!validFileName(rawPath)) {
+        throw new Error('仅支持合法的英文文件名与受支持前端后缀（.html/.css/.js/.ts/.tsx/.jsx/.vue/.json/.svg）。');
+      }
+      const tag = rawPath.endsWith('.css') ? 'style' : 'script';
+      const source = draft().source, at = index().insertion;
+      if (new RegExp('</' + tag + '(?=[\\s/>])', 'i').test(args.content)) throw new Error('请转义结束标签。');
+      const next = source.slice(0, at) + '\n<' + tag + ' data-ink-file="' + rawPath + '">' + args.content + '</' + tag + '>\n' + source.slice(at);
+      if (!sourceFiles(next).files.some(f => f.path === rawPath)) throw new Error('课件有未闭合标签，请先修复。');
+      const res = change(next);
+      editedPathsInStep.add(rawPath);
+      return res;
+    }
+  );
+
+  tools.delete_file = define(
+    'delete_file',
+    '删虚拟文件。',
+    { path: pathSchema, revision: offset },
+    args => {
+      if (!hasVirtualFiles()) throw new Error('当前为单文件 HTML 模式，没有可删除的独立虚拟文件。');
+      const clean = normalizeVirtualPath(args.path);
+      if (!clean || clean === 'index.html') throw new Error('不能删除入口文件 index.html。');
+      if (!Object.hasOwn(draft().files, clean)) throw new Error('找不到要删除的文件：' + clean);
+      verifyRevision(args.revision, clean);
+      const nextFiles = { ...draft().files };
+      delete nextFiles[clean];
+      return { ...commitVirtualFiles(nextFiles, clean), deleted: clean };
+    }
+  );
+
+  tools.rename_file = define(
+    'rename_file',
+    '重命名虚拟文件。',
+    { from: pathSchema, to: pathSchema, revision: offset },
+    args => {
+      if (!hasVirtualFiles()) throw new Error('当前为单文件 HTML 模式，请先创建多文件工程。');
+      const src = normalizeVirtualPath(args.from);
+      const dst = normalizeVirtualPath(args.to);
+      if (!src || !dst) throw new Error('源路径或目标路径无效。');
+      if (src === 'index.html' || dst === 'index.html') throw new Error('不能重命名或覆盖入口 index.html。');
+      if (!Object.hasOwn(draft().files, src)) throw new Error('找不到源文件：' + src);
+      if (Object.hasOwn(draft().files, dst)) throw new Error('目标路径已存在：' + dst);
+      verifyRevision(args.revision, src);
+      const nextFiles = { ...draft().files };
+      nextFiles[dst] = nextFiles[src];
+      delete nextFiles[src];
+      return { ...commitVirtualFiles(nextFiles, dst), from: src, to: dst };
+    }
+  );
+
+  if (extended) {
+    tools.replace_in_files = define(
+      'replace_in_files',
+      '跨多文件批量替换（支持 pathPattern/dryRun）。',
+      {
+        revision: offset,
+        query: z.string().min(1).max(460),
+        replacement: z.string().max(48000),
+        regex: z.boolean().optional(),
+        ignoreCase: z.boolean().optional(),
+        pathPattern: z.string().max(160).optional(),
+        dryRun: z.boolean().optional()
+      },
+      args => {
+        if (!hasVirtualFiles()) {
+          throw new Error('replace_in_files 用于多文件工程；单文件模式请用 replace_text 或 edit_file。');
+        }
+        verifyRevision(args.revision, '');
+        const outcome = replaceInFiles(draft().files, {
+          query: args.query,
+          replacement: args.replacement,
+          regex: args.regex,
+          ignoreCase: args.ignoreCase,
+          pathPattern: args.pathPattern,
+          dryRun: args.dryRun
+        });
+        if (args.dryRun) {
+          return {
+            dryRun: true,
+            revision: revision(),
+            filesScanned: outcome.filesScanned,
+            changedCount: outcome.changedCount,
+            totalReplacements: outcome.totalReplacements,
+            changedFiles: outcome.changedFiles.slice(0, 40)
+          };
+        }
+        if (outcome.changedCount === 0) throw new Error('未在匹配文件中找到可替换的内容。');
+        const touched = outcome.changedFiles.map(f => f.path);
+        const committed = commitVirtualFiles(outcome.nextFiles, touched);
+        return {
+          ...committed,
+          filesScanned: outcome.filesScanned,
+          changedCount: outcome.changedCount,
+          totalReplacements: outcome.totalReplacements,
+          changedFiles: outcome.changedFiles.slice(0, 40)
+        };
+      }
+    );
+
+    tools.replace_lines = define(
+      'replace_lines',
+      '按行号替换/删除或 insert 插入。',
+      {
+        path: pathSchema,
+        revision: offset,
+        startLine: z.number().int().min(0),
+        endLine: z.number().int().min(1).optional(),
+        content: z.string().max(160000),
+        insert: z.enum(['before', 'after']).optional(),
+        expectedStartText: z.string().max(400).optional()
+      },
+      args => {
+        const target = readContents(args.path);
+        verifyRevision(args.revision, target.path);
+        const op = args.insert
+          ? { op: 'insert', line: args.startLine, position: args.insert, content: args.content, expectedLineText: args.expectedStartText }
+          : { op: 'replace', startLine: args.startLine, endLine: args.endLine ?? args.startLine, content: args.content, expectedStartText: args.expectedStartText };
+        const updated = applyLineEdits(target.content, [op]);
+        if (target.virtual) {
+          return { ...commitVirtualFiles({ ...draft().files, [target.path]: updated }, target.path), path: target.path, totalLines: updated.split('\n').length };
+        }
+        return { ...writeSingle(target.file, updated), path: target.path, totalLines: updated.split('\n').length };
+      }
+    );
+  }
+
+  return tools;
+}

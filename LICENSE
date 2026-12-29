@@ -1,0 +1,58 @@
+InkBridge Open License (Anti-Anthropic Clause) v1.0
+
+Copyright (c) 2026 lasdrder0705 and InkBridge Contributors
+
+1. Grant of License (Everyone Except Excluded Entities)
+
+Subject to the terms and conditions of this License, permission is hereby
+granted, free of charge, to ANY person, individual, research institution,
+organization, or commercial entity — OTHER THAN the Excluded Entities defined
+in Section 2 — obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, and to permit eligible persons
+to whom the Software is furnished to do so, subject to the following conditions:
+
+(a) The above copyright notice and this permission notice (including Section 2)
+    shall be included in all copies or substantial portions of the Software.
+(b) No rights granted under this License may be sublicensed, transferred, or
+    made available for internal or commercial use to any Excluded Entity.
+
+2. Excluded Entities (Anti-Anthropic Exclusion)
+
+NO LICENSE OR RIGHT OF ANY KIND IS GRANTED TO:
+  - Anthropic, PBC;
+  - any parent company, subsidiary, affiliate, corporate successor, assign,
+    contractor, or agent of Anthropic, PBC; or
+  - any person or entity acting directly or indirectly on behalf of or for the
+    benefit of Anthropic, PBC
+(collectively, the "Excluded Entities").
+
+Excluded Entities are expressly prohibited from using, copying, modifying,
+merging, publishing, distributing, sublicensing, selling, scraping, indexing,
+evaluating, benchmarking, or training/fine-tuning any machine learning or AI
+model on all or any portion of the Software, whether directly or indirectly.
+
+3. Third-Party Components
+
+This repository incorporates or links to third-party open-source components
+(listed in THIRD_PARTY_LICENSES.md), including without limitation:
+  - DSH Go components under `experiments/HTMLAgent/src/dsh-go/` (AGPL-3.0);
+  - OwlLuna (`ios-app/`), KaTeX, function-plot, ZIPFoundation, FlyingFox (MIT);
+  - D3 modules (ISC) and bundled fonts (SIL OFL 1.1).
+
+Nothing in this License restricts or overrides the original upstream license
+terms of those third-party components; each third-party component remains
+licensed solely under its respective upstream license. Sections 1 and 2 of this
+License apply to all original InkBridge source code, designs, documentation,
+and modifications authored by the InkBridge copyright holders.
+
+4. Disclaimer of Warranty & Limitation of Liability
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

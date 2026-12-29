@@ -1,0 +1,52 @@
+{
+  "name": "dsh-go-example-toolbox",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "DSH-TUI (ccch1mneyyy)",
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "工具箱",
+      "en": "Toolbox"
+    },
+    "icon": "wrench",
+    "wants": [
+      "draft"
+    ],
+    "contributes": {
+      "composer.tools": [
+        {
+          "id": "pick",
+          "label": {
+            "zh": "选模板",
+            "en": "Template"
+          },
+          "icon": "list",
+          "panel": "picker"
+        },
+        {
+          "id": "count",
+          "label": {
+            "zh": "统计字数",
+            "en": "Count"
+          },
+          "icon": "text"
+        }
+      ],
+      "panels": [
+        {
+          "id": "picker",
+          "title": {
+            "zh": "选模板",
+            "en": "Templates"
+          },
+          "icon": "list",
+          "placement": [
+            "chat.panel"
+          ],
+          "presentation": "sheet"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__LAB_NONCE__'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'">
+<title>墨页课件工坊</title>
+<style>/*__STYLE__*/</style>
+</head>
+<body>
+<div id="app" class="app booting chat-only">
+  <div class="body">
+    <button id="drawer-shade" data-do="sidebar" aria-label="收起对话列表"></button>
+    <nav id="rail" aria-label="对话导航">
+      <button class="round" data-do="sidebar" aria-label="展开对话列表"><i data-icon="menu"></i></button>
+      <button class="round" data-do="searchChat" aria-label="搜索对话"><i data-icon="search"></i></button>
+      <div class="spacer"></div>
+      <button class="round" data-do="projects" aria-label="课件"><i data-icon="tablet"></i></button>
+      <button class="round" data-do="tools" aria-label="工具"><i data-icon="nine"></i></button>
+      <button class="round" data-do="harness" aria-label="设置"><i data-icon="gear"></i></button>
+    </nav>
+    <aside id="sidebar" class="sidebar" aria-label="课件与对话列表">
+      <div class="drawer-head">
+        <button data-do="about" class="brand" title="关于墨页"><i data-icon="bookOpen"></i><span>墨页</span><small></small></button>
+        <div class="spacer"></div>
+        <button data-do="projects" class="round" title="切换课件" aria-label="切换课件"><i data-icon="context"></i></button>
+        <button data-do="newChat" class="drawer-new"><i data-icon="compose"></i>新对话</button>
+      </div>
+      <div class="search-strip">
+        <label><i data-icon="search"></i><input id="chat-filter" type="search" autocomplete="off" placeholder="搜索对话或课件" aria-label="搜索课件、对话或消息"></label>
+        <button data-do="chats" aria-label="管理对话" title="管理对话"><i data-icon="dots"></i></button>
+      </div>
+      <button data-do="projects" class="drawer-project"><span id="project-name">正在打开…</span><i data-icon="down"></i></button>
+      <div class="chat-filters" role="group" aria-label="过滤对话">
+        <button data-scope="all" aria-pressed="true">全部</button><button data-scope="running">运行中</button>
+        <button data-scope="pending">待确认</button><button data-scope="unread">未读</button>
+        <button data-scope="archived">已归档</button>
+      </div>
+      <div class="side-scroll">
+        <div id="recent-chats" class="side-list"></div>
+        <div id="recent-projects" class="side-list"></div>
+      </div>
+      <div class="side-foot">
+        <button data-do="projects" class="host-info" title="切换课件"><span class="host-icon"><i data-icon="tablet"></i></span>
+          <span><strong>本机</strong><small id="host-state">已就绪</small></span><i data-icon="swap"></i></button>
+        <div class="spacer"></div>
+        <button data-do="tools" class="round" title="工具" aria-label="工具"><i data-icon="nine"></i></button>
+        <button data-do="harness" class="round" id="harness" title="设置" aria-label="设置"><i data-icon="gear"></i></button>
+      </div>
+      <div class="caption" id="privacy"><i data-icon="lock"></i><span></span></div>
+    </aside>
+    <aside class="chat" id="chat" aria-label="编程助手">
+      <div class="chat-head">
+        <button id="note-back" data-do="noteBack" class="round" hidden><i data-icon="back"></i><span>返回笔记</span></button>
+        <button data-do="sidebar" id="chat-list" class="round" aria-label="对话列表" title="对话列表"><i data-icon="menu"></i></button>
+        <button id="chat-title" data-do="searchChat" title="查找和切换对话"><strong></strong><small></small></button>
+        <div class="spacer"></div>
+        <div class="model-pill">
+          <button id="model" data-do="settings" title="选择模型"><span id="model-dot"></span><span id="model-name">连接模型</span></button>
+          <button data-do="thinking" aria-label="思考强度"><span id="thinking-name">自动</span><i data-icon="down"></i></button>
+        </div>
+        <button data-do="toggleChat" id="work-key" class="round view-switch" aria-label="课件预览与源代码" title="课件预览与源代码"><i data-icon="code"></i></button>
+        <button data-do="newChat" id="chat-new" class="round" title="新对话" aria-label="新对话"><i data-icon="compose"></i></button>
+        <button data-do="detail" class="round" id="detail-key" title="对话详情" aria-label="对话详情"><i data-icon="rightPanel"></i></button>
+        <button data-do="splitExpand" id="split-expand" class="round split-only" title="全屏展开" aria-label="全屏展开" hidden><i data-icon="expand"></i></button>
+        <button data-do="splitClose" id="split-close" class="round split-only" title="收起分屏" aria-label="收起分屏" hidden><i data-icon="close"></i></button>
+      </div>
+      <div id="thread"></div>
+      <div class="compose-area">
+        <button id="scroll-bottom-btn" class="scroll-bottom-btn" data-do="scrollBottom" aria-label="回到底部" title="回到底部" hidden><i data-icon="down"></i></button>
+        <div id="chat-suggestions" role="group" aria-label="下一步建议" hidden></div>
+        <div class="dsh-dock">
+          <button id="goal-strip" data-do="goal" title="查看目标与进度" hidden></button>
+          <div class="dock-strips">
+            <div id="run-strip" role="status" hidden>
+              <i data-icon="play"></i><strong id="run-caption" class="truncate"></strong>
+              <span class="spacer"></span><time id="run-elapsed"></time><span id="run-progress" hidden></span>
+            </div>
+            <button data-do="permissions" id="access" aria-label="开发权限" title="开发权限">
+              <i data-icon="warning"></i><i data-icon="lock"></i><span id="access-name">工作区</span><i data-icon="down"></i>
+            </button>
+          </div>
+          <div class="composer">
+            <div class="cited">
+              <button id="reference" class="reference" data-do="unpin" title="移除引用" hidden><span id="reference-text"></span><i data-icon="close"></i></button>
+              <div id="attachments" role="group" aria-label="附件与引用" hidden></div>
+            </div>
+            <div class="composer-rows">
+              <button data-do="addContext" class="icon-button" title="添加附件与工具" aria-label="添加附件与工具"><i data-icon="plus"></i></button>
+              <textarea id="prompt" rows="1" maxlength="6000" placeholder="给助手发消息…" aria-label="给编程助手的任务"></textarea>
+              <div class="dock-tools">
+                <button data-do="plan" aria-pressed="false" title="计划模式"><i data-icon="plan"></i>计划</button>
+                <button data-do="webToggle" aria-pressed="false" title="联网"><i data-icon="globe"></i>联网</button>
+                <button data-do="context" title="上下文用量"><i data-icon="context"></i><span id="context-meter">上下文</span></button>
+              </div>
+              <div class="composer-end">
+                <button id="stop-run" class="icon-button stop-compact" data-do="stopRun" title="停止当前任务" aria-label="停止当前任务" hidden><i data-icon="stop"></i></button>
+                <button id="send" class="icon-button primary" data-do="send" title="发送任务" aria-label="发送任务"><i data-icon="arrowUp"></i></button>
+              </div>
+            </div>
+          </div>
+          <div id="usage-strip" aria-label="当前对话用量">
+            <span id="usage-window"><i></i><span></span></span>
+            <span id="usage-io"></span>
+            <span id="usage-rate"></span>
+          </div>
+        </div>
+      </div>
+    </aside>
+    <aside id="chat-detail" aria-label="对话详情">
+      <div class="detail-head"><strong>对话详情</strong><div class="spacer"></div>
+        <button data-do="toggleChat" class="round" aria-label="课件预览与源代码"><i data-icon="code"></i></button>
+        <button data-do="detail" class="round" aria-label="关闭详情"><i data-icon="rightPanel"></i></button>
+      </div>
+      <div id="detail-body"></div>
+    </aside>
+    <main class="work">
+      <header class="topbar">
+        <button id="work-note-back" data-do="noteBack" class="icon-button work-note-back" title="返回笔记" aria-label="返回笔记" hidden><i data-icon="back"></i></button>
+        <button data-do="sidebar" class="icon-button" title="课件与对话列表" aria-label="课件与对话列表"><i data-icon="menu"></i></button>
+        <button data-do="projects" class="project-title" title="我的课件"><span id="work-name"></span><i data-icon="down"></i></button>
+        <button data-do="branches" class="branch" title="Git 分支"><i data-icon="branch"></i><span id="branch-name">main</span></button>
+        <span id="saved" class="tiny save-indicator"></span><div class="spacer"></div>
+        <button id="side-key" data-do="dockSide" title="切换对话位置" hidden><i data-icon="swap"></i><span>移到左侧</span></button>
+        <button data-do="new" class="quiet" title="新建课件" aria-label="新建课件"><i data-icon="filePlus"></i></button>
+        <button data-do="open" class="quiet" title="打开 HTML 或 ZIP" aria-label="打开 HTML 或 ZIP"><i data-icon="folder"></i></button>
+        <button data-do="history" class="quiet" title="版本记录" aria-label="版本记录"><i data-icon="history"></i></button>
+        <button data-do="export" class="quiet" title="导出 HTML" aria-label="导出 HTML"><i data-icon="export"></i></button>
+        <button data-do="tools" aria-label="更多工具" class="quiet"><i data-icon="dots"></i></button>
+        <button id="note-publish" data-do="notePublish" class="primary" hidden>更新原 HTML</button>
+        <button data-do="splitExpand" id="work-split-expand" class="icon-button split-only" title="全屏展开" aria-label="全屏展开" hidden><i data-icon="expand"></i></button>
+        <button data-do="splitClose" id="work-split-close" class="icon-button split-only" title="收起分屏" aria-label="收起分屏" hidden><i data-icon="close"></i></button>
+      </header>
+      <div class="toolbar">
+        <button id="show-chat" class="quiet" data-do="returnChat" title="展开编程助手" aria-label="展开编程助手"><i data-icon="chat"></i><span>对话</span></button>
+        <div class="tabs" id="tabs" role="group" aria-label="工作区视图">
+          <button data-tab="preview"><i data-icon="eye"></i>预览</button>
+          <button data-tab="source"><i data-icon="code"></i>代码</button>
+          <button data-tab="assets"><i data-icon="image"></i>素材<span class="counter" id="asset-count"></span></button>
+          <button data-tab="changes"><i data-icon="diff"></i>改动<span id="changes-dot"></span></button>
+          <button data-tab="checks"><i data-icon="check"></i>检查<span id="issue-dot"></span></button>
+          <button data-tab="browser"><i data-icon="globe"></i>浏览器</button>
+        </div>
+        <div class="spacer"></div>
+        <button class="secondary mini" data-do="test" id="test-btn" title="运行检查"><i data-icon="play"></i><span>运行检查</span></button>
+        <button class="icon-button" data-do="expand" id="expand" title="展开工作区" aria-label="展开工作区"><i data-icon="expand"></i></button>
+      </div>
+      <div id="review" hidden>
+        <span class="review-mark"><i data-icon="diff"></i><span id="review-text">待确认的改动</span></span>
+        <span id="review-summary" class="tiny"></span><div class="spacer"></div>
+        <button data-do="reject" class="quiet">放弃</button>
+        <button data-do="accept" class="primary"><i data-icon="tick"></i>接受改动</button>
+      </div>
+      <section class="panel preview-pane" data-panel="preview">
+        <div class="paper-holder"><div id="paper"><span id="loading">正在载入课件…</span></div></div>
+        <div class="preview-footer">
+          <div class="cite" role="group" aria-label="引用预览内容">
+            <button data-do="pickElement" aria-pressed="false" title="点选预览中的一个元素并引用" aria-label="点选引用"><i data-icon="pick"></i><span>点选</span></button>
+            <button data-do="circleElement" aria-pressed="false" title="圈出预览中的一块区域并引用" aria-label="圈选引用"><i data-icon="circle"></i><span>圈选</span></button>
+            <button data-do="pin" id="pin" title="将当前页码、标题和选中文字附在任务上" aria-label="引用本页"><i data-icon="quote"></i><span>引用本页</span></button>
+          </div>
+          <span id="preview-notice" class="tiny"></span>
+          <div class="spacer"></div>
+          <span id="dimensions" class="tiny"></span>
+          <div class="seg" role="group" aria-label="预览宽度">
+            <button data-size="0" class="chosen" title="自适应宽度" aria-label="自适应宽度"><i data-icon="desktop"></i><span>自适应</span></button>
+            <button data-size="768" title="限制宽度至 768" aria-label="平板宽度 768"><i data-icon="tablet"></i><span>平板</span></button>
+            <button data-size="390" title="限制宽度至 390" aria-label="手机宽度 390"><i data-icon="phone"></i><span>手机</span></button>
+          </div>
+          <button data-do="refresh" class="icon-button" title="重新载入预览" aria-label="重新载入预览"><i data-icon="refresh"></i></button>
+        </div>
+      </section>
+      <section class="panel source-pane" data-panel="source" hidden>
+        <div class="source-tools">
+          <button class="icon-button" data-do="codeIndex" title="课件文件" aria-label="课件文件"><i data-icon="folder"></i></button>
+          <div class="search"><i data-icon="search"></i><input type="search" id="find" placeholder="在源码中查找" aria-label="查找源码"><span id="matches" class="tiny"></span></div>
+          <button class="icon-button" data-do="prevMatch" title="上一处" aria-label="上一处"><i data-icon="up"></i></button>
+          <button class="icon-button" data-do="nextMatch" title="下一处" aria-label="下一处"><i data-icon="down"></i></button>
+          <div class="spacer"></div>
+          <label class="check-label"><input id="wrap" type="checkbox" checked>换行</label>
+          <button data-do="quoteCode" class="quiet" title="把选中的代码引用到对话" aria-label="引用所选代码"><i data-icon="quote"></i><span>引用所选</span></button>
+          <button data-do="previewCode" class="primary">预览修改</button>
+        </div>
+        <textarea id="code" spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" aria-label="HTML 源码"></textarea>
+        <div class="status-strip"><span id="cursor"></span><div class="spacer"></div><span>图片显示为短标记，导出时自动还原</span></div>
+      </section>
+      <section class="panel scroll" data-panel="assets" id="assets" hidden></section>
+      <section class="panel scroll" data-panel="changes" id="changes" hidden></section>
+      <section class="panel scroll" data-panel="checks" id="checks" hidden></section>
+      <section class="panel browser-pane" data-panel="browser" hidden>
+        <div class="web-tools">
+          <button data-do="webBack" class="icon-button" title="后退" aria-label="后退"><i data-icon="back"></i></button>
+          <button data-do="webForward" class="icon-button" title="前进" aria-label="前进"><i data-icon="arrow"></i></button>
+          <button data-do="webReload" class="icon-button" title="重新载入网页" aria-label="重新载入网页"><i data-icon="refresh"></i></button>
+          <div class="address"><i data-icon="globe"></i><input type="text" id="web-address" inputmode="search" enterkeyhint="go" spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" placeholder="搜索或输入网址" aria-label="搜索或输入网址"><button data-do="webGo" class="icon-button" title="搜索或打开" aria-label="搜索或打开"><i data-icon="arrow"></i></button></div>
+          <button data-do="attachPage" class="quiet" title="把当前网页引用到对话" aria-label="引用网页"><i data-icon="quote"></i><span>引用网页</span></button>
+        </div>
+        <div id="web-paper"><div class="web-hint"><i data-icon="globe"></i><p>输入网址或关键词查资料</p><p>点“引用网页”可带入对话</p></div></div>
+        <div class="status-strip"><span id="web-status"></span></div>
+      </section>
+    </main>
+  </div>
+</div>
+<dialog id="modal" aria-labelledby="modal-title"><header><h2 id="modal-title"></h2><div class="spacer"></div><button class="icon-button" id="close-modal" title="关闭" aria-label="关闭"><i data-icon="close"></i></button></header><div id="modal-body"></div><footer id="modal-actions"></footer></dialog>
+<div id="toast" role="status" hidden></div>
+<div id="boot-error" hidden></div>
+<script nonce="__LAB_NONCE__">/*__SCRIPT__*/</script>
+</body></html>

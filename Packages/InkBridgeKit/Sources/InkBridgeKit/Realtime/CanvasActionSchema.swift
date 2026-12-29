@@ -1,0 +1,3137 @@
+import CoreGraphics
+import Foundation
+
+// MARK: - 归一化坐标与绘图指令模型（Skydive 风格低延迟实时画布协同协议）
+
+/// 归一化点坐标：兼容 `[0, 1]` 浮点与 `[0, 1000]` 整数网格，统一归一化到 `[0, 1]` 视口比例。
+public struct RealtimeNormPoint: Codable, Hashable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = Self.normalize(x)
+        self.y = Self.normalize(y)
+    }
+
+    public static func normalize(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        let unit = abs(value) > 1.0001 ? value / 1000.0 : value
+        return min(max(unit, 0.0), 1.0)
+    }
+
+    public func toPoint(in viewport: CGRect) -> CGPoint {
+        CGPoint(
+            x: viewport.minX + CGFloat(x) * viewport.width,
+            y: viewport.minY + CGFloat(y) * viewport.height
+        )
+    }
+
+    public static func parse(_ raw: Any?) -> RealtimeNormPoint? {
+        if let arr = raw as? [Any], arr.count >= 2,
+           let x = asDouble(arr[0]), let y = asDouble(arr[1]) {
+            return RealtimeNormPoint(x: x, y: y)
+        }
+        if let dict = raw as? [String: Any],
+           let x = asDouble(dict["x"]), let y = asDouble(dict["y"]) {
+            return RealtimeNormPoint(x: x, y: y)
+        }
+        return nil
+    }
+}
+
+/// 归一化视口矩形（同样兼容 `[0, 1]` 与 `[0, 1000]` 坐标系）。
+public struct RealtimeNormRect: Codable, Hashable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        let usesThousandGrid = max(abs(x), abs(y), abs(width), abs(height)) > 1.0001
+        let scale = usesThousandGrid ? 1000.0 : 1.0
+        self.x = min(max(x / scale, 0.0), 1.0)
+        self.y = min(max(y / scale, 0.0), 1.0)
+        self.width = min(max(width / scale, 0.0), 1.0 - self.x)
+        self.height = min(max(height / scale, 0.0), 1.0 - self.y)
+    }
+
+    public var center: RealtimeNormPoint {
+        RealtimeNormPoint(x: x + width * 0.5, y: y + height * 0.5)
+    }
+
+    public func toRect(in viewport: CGRect) -> CGRect {
+        CGRect(
+            x: viewport.minX + CGFloat(x) * viewport.width,
+            y: viewport.minY + CGFloat(y) * viewport.height,
+            width: CGFloat(width) * viewport.width,
+            height: CGFloat(height) * viewport.height
+        )
+    }
+
+    public static func from(rect: CGRect, in viewport: CGRect) -> RealtimeNormRect {
+        let w = max(viewport.width, 1)
+        let h = max(viewport.height, 1)
+        return RealtimeNormRect(
+            x: Double((rect.minX - viewport.minX) / w),
+            y: Double((rect.minY - viewport.minY) / h),
+            width: Double(rect.width / w),
+            height: Double(rect.height / h)
+        )
+    }
+
+    public static func parse(_ raw: Any?) -> RealtimeNormRect? {
+        if let arr = raw as? [Any], arr.count >= 4,
+           let x = asDouble(arr[0]), let y = asDouble(arr[1]),
+           let w = asDouble(arr[2]), let h = asDouble(arr[3]) {
+            return RealtimeNormRect(x: x, y: y, width: w, height: h)
+        }
+        if let dict = raw as? [String: Any],
+           let x = asDouble(dict["x"]), let y = asDouble(dict["y"]),
+           let w = asDouble(dict["width"] ?? dict["w"]),
+           let h = asDouble(dict["height"] ?? dict["h"]) {
+            return RealtimeNormRect(x: x, y: y, width: w, height: h)
+        }
+        return nil
+    }
+}
+
+/// 页面可见语义标注锚点（HTML 真实 DOM `getBoundingClientRect()` 或纸张/PDF 文本块，统一归一化至视口坐标系）。
+/// 供 AI 模型与原生 `StrokeSynthesizer` 在圈出/框出/下划线/高亮页面已有公式、标题、提示框或图形时实现 0 像素误差对齐。
+public struct RealtimePageLandmark: Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Hashable, Sendable {
+        case formula
+        case heading
+        case diagram
+        case callout
+        case text
+        case control
+
+        public static func parse(_ raw: String?) -> Kind {
+            guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+                return .text
+            }
+            switch key {
+            case "formula", "math", "equation", "eq", "katex": return .formula
+            case "heading", "title", "header", "h1", "h2", "h3", "h4": return .heading
+            case "diagram", "figure", "svg", "canvas", "image", "chart", "plot": return .diagram
+            case "callout", "warning", "tip", "note", "alert", "box": return .callout
+            case "control", "button", "slider", "input": return .control
+            default: return .text
+            }
+        }
+    }
+
+    /// 短锚点标识（如 `"L1"`、`"L2"`）。
+    public var id: String
+    public var kind: Kind
+    /// 精简可读文本或标准数学摘要（如 `"x^2/25.00 + y^2/16.00 = 1"`）。
+    public var label: String
+    /// 视口归一化精确外框（`0~1`）。
+    public var bounds: RealtimeNormRect
+
+    public init(id: String, kind: Kind, label: String, bounds: RealtimeNormRect) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.kind = kind
+        self.label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.bounds = bounds
+    }
+
+    /// 以 `[x0, y0, x1, y1]`（`0~1000` 整数网格）导出精确包围盒，方便多模态模型直接读取左上与右下边界。
+    public var bbox1000: [Int] {
+        let x0 = Int((bounds.x * 1000.0).rounded())
+        let y0 = Int((bounds.y * 1000.0).rounded())
+        let x1 = Int(((bounds.x + bounds.width) * 1000.0).rounded())
+        let y1 = Int(((bounds.y + bounds.height) * 1000.0).rounded())
+        return [
+            min(max(x0, 0), 1000),
+            min(max(y0, 0), 1000),
+            min(max(x1, 0), 1000),
+            min(max(y1, 0), 1000)
+        ]
+    }
+
+    public func rect(in viewport: CGRect) -> CGRect {
+        bounds.toRect(in: viewport)
+    }
+
+    public static func fromBBox1000(
+        id: String,
+        kind: Kind,
+        label: String,
+        x0: Double,
+        y0: Double,
+        x1: Double,
+        y1: Double
+    ) -> RealtimePageLandmark {
+        let left = min(max(min(x0, x1), 0), 1000)
+        let top = min(max(min(y0, y1), 0), 1000)
+        let right = min(max(max(x0, x1), left), 1000)
+        let bottom = min(max(max(y0, y1), top), 1000)
+        return RealtimePageLandmark(
+            id: id,
+            kind: kind,
+            label: label,
+            bounds: RealtimeNormRect(
+                x: left / 1000.0,
+                y: top / 1000.0,
+                width: max(0.002, (right - left) / 1000.0),
+                height: max(0.002, (bottom - top) / 1000.0)
+            )
+        )
+    }
+
+    public static func parse(_ raw: Any?) -> RealtimePageLandmark? {
+        guard let dict = raw as? [String: Any] else { return nil }
+        let id = (dict["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = (dict["text"] as? String ?? dict["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !label.isEmpty else { return nil }
+        let kind = Kind.parse(dict["kind"] as? String ?? dict["type"] as? String)
+        if let bbox = (dict["bbox_1000"] as? [Any]) ?? (dict["bbox"] as? [Any]),
+           bbox.count >= 4,
+           let x0 = asDouble(bbox[0]), let y0 = asDouble(bbox[1]),
+           let x1 = asDouble(bbox[2]), let y1 = asDouble(bbox[3]) {
+            return fromBBox1000(id: id, kind: kind, label: label, x0: x0, y0: y0, x1: x1, y1: y1)
+        }
+        if let rect = RealtimeNormRect.parse(dict["bounds"] ?? dict["rect"]) {
+            return RealtimePageLandmark(id: id, kind: kind, label: label, bounds: rect)
+        }
+        return nil
+    }
+
+    public var promptJSONObject: [String: Any] {
+        [
+            "id": id,
+            "kind": kind.rawValue,
+            "text": label,
+            "bbox_1000": bbox1000
+        ]
+    }
+}
+
+/// HTML `WKWebView` 布局视口 DOM `getBoundingClientRect()` ↔ 原生 `workspaceContainerView` 视口截图与笔迹层同源坐标映射器：
+/// 同时精确覆盖 1x 文档滚动、`100dvh` 内部容器滚动、Stage Manager 窗口等比 `fitScale`、双指放大平移（`> 1x`）与 `< 1x` 居中橡皮筋缩放，
+/// 确保给 AI 看的截图 `0..1000`、`page_landmarks` `bbox_1000` 与 `StrokeSynthesizer` / `convertHTMLViewportPointToContent` 100% 像素级零偏移重合。
+public enum HTMLViewportDOMCoordinateMapper {
+    public static func mapDOMRectToViewport(
+        domRectInLayoutViewport: CGRect,
+        layoutViewportSize: CGSize,
+        windowScrollOffset: CGPoint,
+        webViewBoundsSize: CGSize,
+        workspaceViewportBounds: CGRect,
+        nativeZoomScale: CGFloat,
+        nativeContentOffset: CGPoint
+    ) -> CGRect {
+        // iOS WKWebView 中 WKContentView 本身即为 1:1 CSS 像素，nativeZoomScale（visualZoom * fitScale）
+        // 已完整包含 CSS -> webView -> workspace 各向同性缩放（与 InkAnchorEngine.computeNativeWebViewTransform 严格同构互逆），
+        // 严禁再乘 webViewBoundsSize / layoutViewportSize，避免非 device-width 视口（如 width=1280, webW=1024, zoom=0.8）发生双重缩放。
+        _ = layoutViewportSize
+        _ = webViewBoundsSize
+        let scale = max(nativeZoomScale, 0.05)
+        let docCSSX = domRectInLayoutViewport.minX + windowScrollOffset.x
+        let docCSSY = domRectInLayoutViewport.minY + windowScrollOffset.y
+
+        let screenX = workspaceViewportBounds.minX + docCSSX * scale - nativeContentOffset.x
+        let screenY = workspaceViewportBounds.minY + docCSSY * scale - nativeContentOffset.y
+        return CGRect(
+            x: screenX,
+            y: screenY,
+            width: max(0, domRectInLayoutViewport.width * scale),
+            height: max(0, domRectInLayoutViewport.height * scale)
+        )
+    }
+
+    public static func mapDOMRectToVisibleViewport(
+        domRectInLayoutViewport: CGRect,
+        layoutViewportSize: CGSize,
+        windowScrollOffset: CGPoint,
+        webViewBoundsSize: CGSize,
+        workspaceViewportBounds: CGRect,
+        nativeZoomScale: CGFloat,
+        nativeContentOffset: CGPoint,
+        minVisibleDimension: CGFloat = 6.0
+    ) -> CGRect? {
+        guard workspaceViewportBounds.width > 10, workspaceViewportBounds.height > 10 else {
+            return nil
+        }
+        let mapped = mapDOMRectToViewport(
+            domRectInLayoutViewport: domRectInLayoutViewport,
+            layoutViewportSize: layoutViewportSize,
+            windowScrollOffset: windowScrollOffset,
+            webViewBoundsSize: webViewBoundsSize,
+            workspaceViewportBounds: workspaceViewportBounds,
+            nativeZoomScale: nativeZoomScale,
+            nativeContentOffset: nativeContentOffset
+        )
+        let clipped = mapped.intersection(workspaceViewportBounds)
+        guard !clipped.isNull,
+              clipped.width >= minVisibleDimension,
+              clipped.height >= minVisibleDimension else {
+            return nil
+        }
+        return clipped
+    }
+
+    public static func mapDOMRectToVisibleNormRect(
+        domRectInLayoutViewport: CGRect,
+        layoutViewportSize: CGSize,
+        windowScrollOffset: CGPoint,
+        webViewBoundsSize: CGSize,
+        workspaceViewportBounds: CGRect,
+        nativeZoomScale: CGFloat,
+        nativeContentOffset: CGPoint,
+        minVisibleDimension: CGFloat = 6.0
+    ) -> RealtimeNormRect? {
+        guard let visible = mapDOMRectToVisibleViewport(
+            domRectInLayoutViewport: domRectInLayoutViewport,
+            layoutViewportSize: layoutViewportSize,
+            windowScrollOffset: windowScrollOffset,
+            webViewBoundsSize: webViewBoundsSize,
+            workspaceViewportBounds: workspaceViewportBounds,
+            nativeZoomScale: nativeZoomScale,
+            nativeContentOffset: nativeContentOffset,
+            minVisibleDimension: minVisibleDimension
+        ) else {
+            return nil
+        }
+        return RealtimeNormRect.from(rect: visible, in: workspaceViewportBounds)
+    }
+}
+
+/// 激光笔或视口定位锚点模式。
+public enum RealtimeAnchorMode: String, Codable, Hashable, Sendable {
+    /// 直接按 `anchor` 给定的视口归一化坐标落笔。
+    case viewport
+    /// 当用户用激光笔圈住一片空白区时，在激光圈内部左上留边距起笔并按圈宽自动换行约束在圈内。
+    case laserInside = "laser_inside"
+    /// 落在当前激光笔圈选/指向中心。
+    case laserCenter = "laser_center"
+    /// 自动落在激光笔圈选区右侧空白处（当激光圈内为密集文字/公式/图形时默认避让位）。
+    case laserRight = "laser_right"
+    /// 自动落在激光笔圈选区下方空白处。
+    case laserBelow = "laser_below"
+    /// 自动落在激光笔圈选区上方空白处。
+    case laserAbove = "laser_above"
+}
+
+/// AI 书写/绘图选用的笔触工具（与 InkBridge 原生 PencilKit 笔刷一一对应）。
+public enum RealtimeInkTool: String, Codable, Hashable, Sendable {
+    case pen
+    case fountainPen = "fountain_pen"
+    case monoline
+    case pencil
+    case marker
+    case highlighter
+    case dashed
+
+    public static func parse(_ raw: String?) -> RealtimeInkTool {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return .pen
+        }
+        switch key {
+        case "fountain_pen", "fountain", "fountainpen": return .fountainPen
+        case "monoline", "ballpoint": return .monoline
+        case "pencil": return .pencil
+        case "marker", "felt", "felt_tip": return .marker
+        case "highlighter", "highlight": return .highlighter
+        case "dashed", "dash": return .dashed
+        default: return .pen
+        }
+    }
+}
+
+/// AI 几何图形类别。
+public enum RealtimeShapeKind: String, Codable, Hashable, Sendable {
+    case line
+    case arrow
+    case rect
+    case circle
+    case ellipse
+    case polygon
+    case arc
+    case angle
+
+    public static func parse(_ raw: String?) -> RealtimeShapeKind? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+        switch key {
+        case "line", "segment": return .line
+        case "arrow", "vector": return .arrow
+        case "rect", "rectangle", "box": return .rect
+        case "circle": return .circle
+        case "ellipse", "oval": return .ellipse
+        case "polygon", "triangle", "quad": return .polygon
+        case "arc": return .arc
+        case "angle": return .angle
+        default: return nil
+        }
+    }
+}
+
+/// 在屏幕上直接以原生 PencilKit 笔迹写出文字、算式或数学公式。
+public struct WriteInkCommand: Codable, Hashable, Sendable {
+    public var id: String
+    public var text: String
+    public var anchor: RealtimeNormPoint?
+    public var anchorMode: RealtimeAnchorMode
+    public var colorHex: String?
+    public var fontSizePt: Double
+    public var tool: RealtimeInkTool
+    public var lineWidth: Double?
+    public var targetLandmarkID: String?
+    public var targetText: String?
+    public var annotateExisting: Bool
+    /// 可选：关联页面主体锚点 ID（如 `"L3"`），用于让新建批注/推导优先落在关联算式/题目紧邻的干净空白处（绝不压盖该算式）。
+    public var nearLandmarkID: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        text: String,
+        anchor: RealtimeNormPoint? = nil,
+        anchorMode: RealtimeAnchorMode = .viewport,
+        colorHex: String? = nil,
+        fontSizePt: Double = 26,
+        tool: RealtimeInkTool = .pen,
+        lineWidth: Double? = nil,
+        targetLandmarkID: String? = nil,
+        targetText: String? = nil,
+        annotateExisting: Bool = false,
+        nearLandmarkID: String? = nil
+    ) {
+        self.id = id
+        self.text = text
+        self.anchor = anchor
+        self.anchorMode = anchorMode
+        self.colorHex = colorHex
+        self.fontSizePt = min(max(fontSizePt, 12), 96)
+        self.tool = tool
+        self.lineWidth = lineWidth
+        let trimmedID = targetLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetLandmarkID = (trimmedID?.isEmpty == false) ? trimmedID : nil
+        let trimmedTarget = targetText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetText = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
+        self.annotateExisting = annotateExisting
+        let trimmedNear = nearLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.nearLandmarkID = (trimmedNear?.isEmpty == false) ? trimmedNear : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, anchor, anchorMode, colorHex, fontSizePt, tool, lineWidth
+        case targetLandmarkID, targetText, annotateExisting, nearLandmarkID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString,
+            text: try c.decode(String.self, forKey: .text),
+            anchor: try c.decodeIfPresent(RealtimeNormPoint.self, forKey: .anchor),
+            anchorMode: try c.decodeIfPresent(RealtimeAnchorMode.self, forKey: .anchorMode) ?? .viewport,
+            colorHex: try c.decodeIfPresent(String.self, forKey: .colorHex),
+            fontSizePt: try c.decodeIfPresent(Double.self, forKey: .fontSizePt) ?? 26,
+            tool: try c.decodeIfPresent(RealtimeInkTool.self, forKey: .tool) ?? .pen,
+            lineWidth: try c.decodeIfPresent(Double.self, forKey: .lineWidth),
+            targetLandmarkID: try c.decodeIfPresent(String.self, forKey: .targetLandmarkID),
+            targetText: try c.decodeIfPresent(String.self, forKey: .targetText),
+            annotateExisting: try c.decodeIfPresent(Bool.self, forKey: .annotateExisting) ?? false,
+            nearLandmarkID: try c.decodeIfPresent(String.self, forKey: .nearLandmarkID)
+        )
+    }
+}
+
+/// 在屏幕上以原生可编辑 `PKStroke` 绘制几何图形（严格对齐 `SnappedShape` 控制点规范）。
+public struct DrawShapeCommand: Codable, Hashable, Sendable {
+    public var id: String
+    public var kind: RealtimeShapeKind
+    public var points: [RealtimeNormPoint]
+    public var center: RealtimeNormPoint?
+    public var radius: Double?
+    public var rx: Double?
+    public var ry: Double?
+    public var rotationDeg: Double
+    public var startDeg: Double?
+    public var endDeg: Double?
+    public var colorHex: String?
+    public var lineWidth: Double
+    public var dashed: Bool
+    public var label: String?
+    public var targetLandmarkID: String?
+    public var targetText: String?
+    public var annotateExisting: Bool
+    /// 可选：关联页面主体锚点 ID（如 `"L3"`），新建几何图形优先落在关联算式/题目紧邻空白处且零重叠。
+    public var nearLandmarkID: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        kind: RealtimeShapeKind,
+        points: [RealtimeNormPoint] = [],
+        center: RealtimeNormPoint? = nil,
+        radius: Double? = nil,
+        rx: Double? = nil,
+        ry: Double? = nil,
+        rotationDeg: Double = 0,
+        startDeg: Double? = nil,
+        endDeg: Double? = nil,
+        colorHex: String? = nil,
+        lineWidth: Double = 2.6,
+        dashed: Bool = false,
+        label: String? = nil,
+        targetLandmarkID: String? = nil,
+        targetText: String? = nil,
+        annotateExisting: Bool = false,
+        nearLandmarkID: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.points = points
+        self.center = center
+        self.radius = radius.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+        self.rx = rx.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+        self.ry = ry.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+        self.rotationDeg = rotationDeg
+        self.startDeg = startDeg
+        self.endDeg = endDeg
+        self.colorHex = colorHex
+        self.lineWidth = min(max(lineWidth, 0.8), 24)
+        self.dashed = dashed
+        self.label = label
+        let trimmedID = targetLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetLandmarkID = (trimmedID?.isEmpty == false) ? trimmedID : nil
+        let trimmedTarget = targetText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetText = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
+        self.annotateExisting = annotateExisting || self.targetLandmarkID != nil || self.targetText != nil
+        let trimmedNear = nearLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.nearLandmarkID = (trimmedNear?.isEmpty == false) ? trimmedNear : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, points, center, radius, rx, ry, rotationDeg, startDeg, endDeg
+        case colorHex, lineWidth, dashed, label
+        case targetLandmarkID, targetText, annotateExisting, nearLandmarkID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString,
+            kind: try c.decode(RealtimeShapeKind.self, forKey: .kind),
+            points: try c.decodeIfPresent([RealtimeNormPoint].self, forKey: .points) ?? [],
+            center: try c.decodeIfPresent(RealtimeNormPoint.self, forKey: .center),
+            radius: try c.decodeIfPresent(Double.self, forKey: .radius),
+            rx: try c.decodeIfPresent(Double.self, forKey: .rx),
+            ry: try c.decodeIfPresent(Double.self, forKey: .ry),
+            rotationDeg: try c.decodeIfPresent(Double.self, forKey: .rotationDeg) ?? 0,
+            startDeg: try c.decodeIfPresent(Double.self, forKey: .startDeg),
+            endDeg: try c.decodeIfPresent(Double.self, forKey: .endDeg),
+            colorHex: try c.decodeIfPresent(String.self, forKey: .colorHex),
+            lineWidth: try c.decodeIfPresent(Double.self, forKey: .lineWidth) ?? 2.6,
+            dashed: try c.decodeIfPresent(Bool.self, forKey: .dashed) ?? false,
+            label: try c.decodeIfPresent(String.self, forKey: .label),
+            targetLandmarkID: try c.decodeIfPresent(String.self, forKey: .targetLandmarkID),
+            targetText: try c.decodeIfPresent(String.self, forKey: .targetText),
+            annotateExisting: try c.decodeIfPresent(Bool.self, forKey: .annotateExisting) ?? false,
+            nearLandmarkID: try c.decodeIfPresent(String.self, forKey: .nearLandmarkID)
+        )
+    }
+}
+
+/// 在屏幕上绘制自由手绘折线、荧光标注或箭头轨迹。
+public struct DrawPolylineCommand: Codable, Hashable, Sendable {
+    public var id: String
+    public var points: [RealtimeNormPoint]
+    public var tool: RealtimeInkTool
+    public var colorHex: String?
+    public var lineWidth: Double
+    public var arrowEnd: Bool
+    public var targetLandmarkID: String?
+    public var targetText: String?
+    public var annotateExisting: Bool
+    /// 可选：关联页面主体锚点 ID（如 `"L3"`），新建自由路径优先落在关联主体紧邻空白处。
+    public var nearLandmarkID: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        points: [RealtimeNormPoint],
+        tool: RealtimeInkTool = .pen,
+        colorHex: String? = nil,
+        lineWidth: Double = 2.6,
+        arrowEnd: Bool = false,
+        targetLandmarkID: String? = nil,
+        targetText: String? = nil,
+        annotateExisting: Bool = false,
+        nearLandmarkID: String? = nil
+    ) {
+        self.id = id
+        self.points = points
+        self.tool = tool
+        self.colorHex = colorHex
+        self.lineWidth = min(max(lineWidth, 0.8), 32)
+        self.arrowEnd = arrowEnd
+        let trimmedID = targetLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetLandmarkID = (trimmedID?.isEmpty == false) ? trimmedID : nil
+        let trimmedTarget = targetText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetText = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
+        self.annotateExisting = annotateExisting || self.targetLandmarkID != nil || self.targetText != nil
+        let trimmedNear = nearLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.nearLandmarkID = (trimmedNear?.isEmpty == false) ? trimmedNear : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, points, tool, colorHex, lineWidth, arrowEnd
+        case targetLandmarkID, targetText, annotateExisting, nearLandmarkID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString,
+            points: try c.decode([RealtimeNormPoint].self, forKey: .points),
+            tool: try c.decodeIfPresent(RealtimeInkTool.self, forKey: .tool) ?? .pen,
+            colorHex: try c.decodeIfPresent(String.self, forKey: .colorHex),
+            lineWidth: try c.decodeIfPresent(Double.self, forKey: .lineWidth) ?? 2.6,
+            arrowEnd: try c.decodeIfPresent(Bool.self, forKey: .arrowEnd) ?? false,
+            targetLandmarkID: try c.decodeIfPresent(String.self, forKey: .targetLandmarkID),
+            targetText: try c.decodeIfPresent(String.self, forKey: .targetText),
+            annotateExisting: try c.decodeIfPresent(Bool.self, forKey: .annotateExisting) ?? false,
+            nearLandmarkID: try c.decodeIfPresent(String.self, forKey: .nearLandmarkID)
+        )
+    }
+}
+
+/// 函数曲线条目（用于 `DrawAxesPlotCommand`）。
+public struct PlotCurveSpec: Codable, Hashable, Sendable {
+    public var expr: String
+    public var colorHex: String?
+    public var dashed: Bool
+    public var label: String?
+
+    public init(expr: String, colorHex: String? = nil, dashed: Bool = false, label: String? = nil) {
+        self.expr = expr
+        self.colorHex = colorHex
+        self.dashed = dashed
+        self.label = label
+    }
+}
+
+/// 坐标轴关键点标注。
+public struct PlotKeyPointSpec: Codable, Hashable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var label: String?
+
+    public init(x: Double, y: Double, label: String? = nil) {
+        self.x = x
+        self.y = y
+        self.label = label
+    }
+}
+
+/// 圆锥曲线规格（用于 `DrawAxesPlotCommand`，原生一步画出双曲线/椭圆/抛物线/圆 + 完整坐标系与渐近线/焦点）。
+public struct PlotConicSpec: Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Hashable, Sendable {
+        case hyperbola = "hyperbola"
+        case hyperbolaVertical = "hyperbola_vertical"
+        case ellipse = "ellipse"
+        case circle = "circle"
+        case parabola = "parabola"
+
+        public static func parse(_ raw: String?) -> Kind? {
+            guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+            switch key {
+            case "hyperbola", "hyperbola_x", "hyperbola_horizontal", "双曲线":
+                return .hyperbola
+            case "hyperbola_vertical", "hyperbola_y", "vertical_hyperbola", "上下双曲线":
+                return .hyperbolaVertical
+            case "ellipse", "oval", "椭圆":
+                return .ellipse
+            case "circle", "圆":
+                return .circle
+            case "parabola", "parabola_x", "parabola_y", "抛物线":
+                return .parabola
+            default:
+                return nil
+            }
+        }
+    }
+
+    public var kind: Kind
+    /// 中心/顶点横坐标（坐标系数值），默认 0。
+    public var cx: Double
+    /// 中心/顶点纵坐标（坐标系数值），默认 0。
+    public var cy: Double
+    /// 半实轴 / 半长轴 / 圆半径 / 抛物线焦参数（正数），默认 2.0。
+    public var a: Double
+    /// 半虚轴 / 半短轴（正数，圆与抛物线可省略），默认 1.5。
+    public var b: Double
+    /// 抛物线开口或双曲线朝向：`horizontal` / `vertical` / `right` / `left` / `up` / `down`。
+    public var orientation: String?
+    /// 抛物线标准方程 `y² = 2px` / `x² = 2py` 中的参数 `p`（可选，未传时由 `a` 推导）。
+    public var p: Double?
+    /// 双曲线是否绘制虚线渐近线（`hyperbola` / `hyperbola_vertical` 默认 true）。
+    public var showAsymptotes: Bool
+    /// 是否标注焦点 `F₁` / `F₂`（或 `F`）。
+    public var showFoci: Bool
+    public var colorHex: String?
+    public var dashed: Bool
+    public var label: String?
+
+    public init(
+        kind: Kind,
+        cx: Double = 0,
+        cy: Double = 0,
+        a: Double = 2.0,
+        b: Double = 1.5,
+        orientation: String? = nil,
+        p: Double? = nil,
+        showAsymptotes: Bool? = nil,
+        showFoci: Bool = false,
+        colorHex: String? = nil,
+        dashed: Bool = false,
+        label: String? = nil
+    ) {
+        self.kind = kind
+        self.cx = cx.isFinite ? cx : 0
+        self.cy = cy.isFinite ? cy : 0
+        self.a = (a.isFinite && a > 0.05) ? a : 2.0
+        self.b = (b.isFinite && b > 0.05) ? b : (kind == .circle ? self.a : 1.5)
+        self.orientation = orientation?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.p = p.flatMap { ($0.isFinite && abs($0) > 0.05) ? $0 : nil }
+        self.showAsymptotes = showAsymptotes ?? (kind == .hyperbola || kind == .hyperbolaVertical)
+        self.showFoci = showFoci
+        self.colorHex = colorHex
+        self.dashed = dashed
+        self.label = label?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// 在屏幕上直接以原生 PencilKit 笔迹绘制平面直角坐标系、刻度箭头、函数曲线与标准圆锥曲线。
+public struct DrawAxesPlotCommand: Codable, Hashable, Sendable {
+    public var id: String
+    public var bounds: RealtimeNormRect
+    public var xMin: Double
+    public var xMax: Double
+    public var yMin: Double
+    public var yMax: Double
+    public var curves: [PlotCurveSpec]
+    public var conics: [PlotConicSpec]
+    public var keyPoints: [PlotKeyPointSpec]
+    public var axisColorHex: String?
+    public var lineWidth: Double
+    /// 可选锚点模式（例如红圈空白区内绘图传 `.laserInside`，程序自动居中适配红圈安全内框）。
+    public var anchorMode: RealtimeAnchorMode?
+    /// 模型是否显式传入了 `bounds`/`rect`；未传时程序可自动适配红圈或上一图形位置。
+    public var hasExplicitBounds: Bool
+    /// 可选：关联页面主体锚点 ID（如 `"L3"` 椭圆解析式），使坐标系图像优先画在关联解析式紧邻的干净空白处。
+    public var nearLandmarkID: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        bounds: RealtimeNormRect,
+        xMin: Double = -5,
+        xMax: Double = 5,
+        yMin: Double = -5,
+        yMax: Double = 5,
+        curves: [PlotCurveSpec] = [],
+        conics: [PlotConicSpec] = [],
+        keyPoints: [PlotKeyPointSpec] = [],
+        axisColorHex: String? = nil,
+        lineWidth: Double = 2.2,
+        anchorMode: RealtimeAnchorMode? = nil,
+        hasExplicitBounds: Bool = true,
+        nearLandmarkID: String? = nil
+    ) {
+        self.id = id
+        self.bounds = bounds
+        self.xMin = xMin
+        self.xMax = xMax > xMin ? xMax : xMin + 10
+        self.yMin = yMin
+        self.yMax = yMax > yMin ? yMax : yMin + 10
+        self.curves = curves
+        self.conics = conics
+        self.keyPoints = keyPoints
+        self.axisColorHex = axisColorHex
+        self.lineWidth = min(max(lineWidth, 1.0), 10.0)
+        self.anchorMode = anchorMode
+        self.hasExplicitBounds = hasExplicitBounds
+        let trimmedNear = nearLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.nearLandmarkID = (trimmedNear?.isEmpty == false) ? trimmedNear : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, bounds, xMin, xMax, yMin, yMax, curves, conics, keyPoints, axisColorHex, lineWidth, anchorMode, hasExplicitBounds, nearLandmarkID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        let bounds = try c.decode(RealtimeNormRect.self, forKey: .bounds)
+        let xMin = try c.decodeIfPresent(Double.self, forKey: .xMin) ?? -5
+        let xMax = try c.decodeIfPresent(Double.self, forKey: .xMax) ?? 5
+        let yMin = try c.decodeIfPresent(Double.self, forKey: .yMin) ?? -5
+        let yMax = try c.decodeIfPresent(Double.self, forKey: .yMax) ?? 5
+        let curves = try c.decodeIfPresent([PlotCurveSpec].self, forKey: .curves) ?? []
+        let conics = try c.decodeIfPresent([PlotConicSpec].self, forKey: .conics) ?? []
+        let keyPoints = try c.decodeIfPresent([PlotKeyPointSpec].self, forKey: .keyPoints) ?? []
+        let axisColorHex = try c.decodeIfPresent(String.self, forKey: .axisColorHex)
+        let lineWidth = try c.decodeIfPresent(Double.self, forKey: .lineWidth) ?? 2.2
+        let anchorMode = try c.decodeIfPresent(RealtimeAnchorMode.self, forKey: .anchorMode)
+        let hasExplicitBounds = try c.decodeIfPresent(Bool.self, forKey: .hasExplicitBounds) ?? true
+        let nearLandmarkID = try c.decodeIfPresent(String.self, forKey: .nearLandmarkID)
+        self.init(
+            id: id,
+            bounds: bounds,
+            xMin: xMin,
+            xMax: xMax,
+            yMin: yMin,
+            yMax: yMax,
+            curves: curves,
+            conics: conics,
+            keyPoints: keyPoints,
+            axisColorHex: axisColorHex,
+            lineWidth: lineWidth,
+            anchorMode: anchorMode,
+            hasExplicitBounds: hasExplicitBounds,
+            nearLandmarkID: nearLandmarkID
+        )
+    }
+}
+
+/// 场景 A（Harness 课件工坊）实时语音联动指令。
+public struct CoursewareLiveActionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case createSlide = "create_slide"
+        case editCurrentSlide = "edit_current_slide"
+        case steerRunning = "steer_running"
+        case nextSlide = "next_slide"
+        case prevSlide = "prev_slide"
+        case previewCheck = "preview_check"
+    }
+
+    public var id: String
+    public var op: Operation
+    public var page: Int?
+    public var instruction: String
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        page: Int? = nil,
+        instruction: String = ""
+    ) {
+        self.id = id
+        self.op = op
+        self.page = page
+        self.instruction = instruction
+    }
+}
+
+/// 屏幕/画布交互操控动作（点击、双击、调节滑块/输入值、拖拽、滚动、滑动、翻页、缩放、切换工具、撤销/重做、清除本页批注）。
+public struct UIInteractionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case tap = "tap"
+        case doubleTap = "double_tap"
+        case setValue = "set_value"
+        case drag = "drag"
+        case scroll = "scroll"
+        case swipe = "swipe"
+        case turnPage = "turn_page"
+        case zoom = "zoom"
+        case switchTool = "switch_tool"
+        case undo = "undo"
+        case redo = "redo"
+        case clearAnnotations = "clear_annotations"
+    }
+
+    public var id: String
+    public var op: Operation
+    /// 归一化视口坐标起点（0~1000 自动归一为 0~1）。
+    public var point: RealtimeNormPoint?
+    /// 滑动/拖拽终点坐标（可选，未传时按 `direction` + `amount` 计算）。
+    public var endPoint: RealtimeNormPoint?
+    /// 方向：`up` / `down` / `left` / `right` / `next` / `prev` / `in` / `out` / `reset`。
+    public var direction: String?
+    /// 滚动/滑动幅度（占视口比例，默认 0.45，范围 0.08~1.5）。
+    public var amount: Double?
+    /// 目标按钮、滑块、标签或控件文字（供 HTML 课件 / 工坊精准匹配点击或设值，纯文本模型如 Kimi/DeepSeek 也可精准操控）。
+    public var target: String?
+    /// 翻页目标页码（从 1 开始）。
+    public var page: Int?
+    /// 目标缩放倍率（如 1.5、2.0、1.0）。
+    public var scale: Double?
+    /// 工具名称（`pen` / `pencil` / `highlighter` / `eraser` / `lasso` / `laser` / `hand`）。
+    public var tool: String?
+    /// 滑块或输入框的绝对目标值（如 `"70"`、`"120"`、`"0.5"`）。
+    public var value: String?
+    /// 滑块或数值控件的相对增减量（如 `-10`、`+15`）。
+    public var delta: Double?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        point: RealtimeNormPoint? = nil,
+        endPoint: RealtimeNormPoint? = nil,
+        direction: String? = nil,
+        amount: Double? = nil,
+        target: String? = nil,
+        page: Int? = nil,
+        scale: Double? = nil,
+        tool: String? = nil,
+        value: String? = nil,
+        delta: Double? = nil
+    ) {
+        self.id = id
+        self.op = op
+        self.point = point
+        self.endPoint = endPoint
+        self.direction = direction?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.amount = amount.map { min(max($0, 0.08), 1.5) }
+        let trimmedTarget = target?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.target = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
+        self.page = page
+        self.scale = scale.map { min(max($0, 0.4), 5.0) }
+        let trimmedTool = tool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.tool = (trimmedTool?.isEmpty == false) ? trimmedTool : nil
+        let trimmedValue = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.value = (trimmedValue?.isEmpty == false) ? trimmedValue : nil
+        self.delta = delta
+    }
+}
+
+/// 原生橡皮擦真实擦除笔迹（区域擦除 / 路径擦除 / 擦除最近一批 / 清空本页），严禁用白色画笔遮盖冒充擦除。
+public struct EraseInkCommand: Codable, Hashable, Sendable {
+    public enum Scope: String, Codable, Hashable, Sendable {
+        case region
+        case last
+        case all
+    }
+
+    public var id: String
+    public var scope: Scope
+    public var bounds: RealtimeNormRect?
+    public var points: [RealtimeNormPoint]
+    /// 路径擦除半径（视口像素，默认 26pt）。
+    public var radius: Double
+    /// 是否同时清理命中区域内的胶带/文本框（默认 true）。
+    public var includeItems: Bool
+
+    public init(
+        id: String = UUID().uuidString,
+        scope: Scope = .region,
+        bounds: RealtimeNormRect? = nil,
+        points: [RealtimeNormPoint] = [],
+        radius: Double = 26,
+        includeItems: Bool = true
+    ) {
+        self.id = id
+        self.scope = scope
+        self.bounds = bounds
+        self.points = points
+        self.radius = min(max(radius, 8), 120)
+        self.includeItems = includeItems
+    }
+}
+
+/// 墨页工具箱原生实体操控指令（复习胶带、可编辑文本框、荧光笔、套索删除/变色/移动、直尺、激光笔指示、切换画笔样式）。
+public struct ToolboxActionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case addTape = "add_tape"
+        case toggleTape = "toggle_tape"
+        case revealAllTapes = "reveal_all_tapes"
+        case coverAllTapes = "cover_all_tapes"
+        case removeTape = "remove_tape"
+        case addTextBox = "add_text_box"
+        case highlight = "highlight"
+        case lassoDelete = "lasso_delete"
+        case lassoRecolor = "lasso_recolor"
+        case lassoMove = "lasso_move"
+        case toggleRuler = "toggle_ruler"
+        case laserPoint = "laser_point"
+        case setBrush = "set_brush"
+    }
+
+    public var id: String
+    public var op: Operation
+    public var bounds: RealtimeNormRect?
+    public var point: RealtimeNormPoint?
+    public var endPoint: RealtimeNormPoint?
+    public var points: [RealtimeNormPoint]
+    public var text: String?
+    public var colorHex: String?
+    public var fontSizePt: Double?
+    public var lineWidth: Double?
+    public var tool: String?
+    public var dashed: Bool?
+    public var visible: Bool?
+    public var angleDeg: Double?
+    public var tapeStyle: String?
+    public var targetLandmarkID: String?
+    public var targetText: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        bounds: RealtimeNormRect? = nil,
+        point: RealtimeNormPoint? = nil,
+        endPoint: RealtimeNormPoint? = nil,
+        points: [RealtimeNormPoint] = [],
+        text: String? = nil,
+        colorHex: String? = nil,
+        fontSizePt: Double? = nil,
+        lineWidth: Double? = nil,
+        tool: String? = nil,
+        dashed: Bool? = nil,
+        visible: Bool? = nil,
+        angleDeg: Double? = nil,
+        tapeStyle: String? = nil,
+        targetLandmarkID: String? = nil,
+        targetText: String? = nil
+    ) {
+        self.id = id
+        self.op = op
+        self.bounds = bounds
+        self.point = point
+        self.endPoint = endPoint
+        self.points = points
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.text = (trimmedText?.isEmpty == false) ? trimmedText : nil
+        let trimmedColor = colorHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.colorHex = (trimmedColor?.isEmpty == false) ? trimmedColor : nil
+        self.fontSizePt = fontSizePt.map { min(max($0, 10), 72) }
+        self.lineWidth = lineWidth.map { min(max($0, 0.8), 36) }
+        let trimmedTool = tool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.tool = (trimmedTool?.isEmpty == false) ? trimmedTool : nil
+        self.dashed = dashed
+        self.visible = visible
+        self.angleDeg = angleDeg
+        let trimmedTape = tapeStyle?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.tapeStyle = (trimmedTape?.isEmpty == false) ? trimmedTape : nil
+        let trimmedID = targetLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetLandmarkID = (trimmedID?.isEmpty == false) ? trimmedID : nil
+        let trimmedTarget = targetText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetText = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
+    }
+}
+
+/// 可揭开便签纸面质感样式（与画布侧 `StickyNoteStyle` 一一对应）。
+public enum RealtimeStickyNoteStyle: String, Codable, Hashable, Sendable, CaseIterable {
+    case warmButter
+    case sageMint
+    case skyMist
+    case blushPeach
+    case ivoryGrid
+
+    public static func parse(_ raw: String?) -> RealtimeStickyNoteStyle {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased(),
+              !key.isEmpty else {
+            return .warmButter
+        }
+        switch key {
+        case "warmbutter", "butter", "yellow", "amber", "cream", "暖黄", "黄":
+            return .warmButter
+        case "sagemint", "mint", "sage", "green", "豆绿", "薄荷绿", "绿":
+            return .sageMint
+        case "skymist", "sky", "blue", "mist", "雾蓝", "浅蓝", "蓝":
+            return .skyMist
+        case "blushpeach", "peach", "blush", "pink", "coral", "柔粉", "粉":
+            return .blushPeach
+        case "ivorygrid", "grid", "ivory", "paper", "方格", "米白方格", "网格":
+            return .ivoryGrid
+        default:
+            return .warmButter
+        }
+    }
+}
+
+/// 可揭开便签（Sticky Note）实时协同指令：支持新建便签手写推导、续写下一步、揭开看底下书页与重新盖回。
+public struct StickyNoteActionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case create
+        case append
+        case peel
+        case unpeel
+    }
+
+    public var id: String
+    public var op: Operation
+    /// 目标便签 ID（省略时由画布自动选择最新/当前活跃便签）。
+    public var stickyNoteID: String?
+    /// 短标题（如「解题过程」「椭圆推导」）。
+    public var title: String?
+    /// 可选归一化位置（`0~1` 或 `0~1000` 自动归一；未传时程序自动挑靠近关联主体且最少遮挡的位置）。
+    public var anchor: RealtimeNormPoint?
+    /// 可选归一化宽度（`0~1` 或 `0~1000` 自动归一；省略时按文字自适应）。
+    public var width: Double?
+    /// 可选归一化高度（`0~1` 或 `0~1000` 自动归一；省略时按行数自适应并在需要时自动撑高）。
+    public var height: Double?
+    /// 便签纸面质感样式（`warmButter` / `sageMint` / `skyMist` / `blushPeach` / `ivoryGrid`）。
+    public var style: RealtimeStickyNoteStyle
+    /// 要以高清原生手写笔迹写在便签内的多行文字与数学公式过程。
+    public var text: String?
+    /// 便签内手写笔迹颜色（可选，默认墨蓝/深墨色）。
+    public var colorHex: String?
+    /// 便签内手写字号（可选，默认约 21pt）。
+    public var fontSizePt: Double?
+    /// 可选：关联页面主体锚点 ID（如 `"L3"`），便于便签紧贴该算式正下方或侧边，保持原算式可见。
+    public var nearLandmarkID: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        stickyNoteID: String? = nil,
+        title: String? = nil,
+        anchor: RealtimeNormPoint? = nil,
+        width: Double? = nil,
+        height: Double? = nil,
+        style: RealtimeStickyNoteStyle = .warmButter,
+        text: String? = nil,
+        colorHex: String? = nil,
+        fontSizePt: Double? = nil,
+        nearLandmarkID: String? = nil
+    ) {
+        self.id = id
+        self.op = op
+        let trimmedNoteID = stickyNoteID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.stickyNoteID = (trimmedNoteID?.isEmpty == false) ? trimmedNoteID : nil
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = (trimmedTitle?.isEmpty == false) ? trimmedTitle : nil
+        self.anchor = anchor
+        self.width = width.flatMap { raw -> Double? in
+            guard raw.isFinite, raw > 0 else { return nil }
+            let norm = abs(raw) > 1.0001 ? raw / 1000.0 : raw
+            return min(max(norm, 0.14), 0.88)
+        }
+        self.height = height.flatMap { raw -> Double? in
+            guard raw.isFinite, raw > 0 else { return nil }
+            let norm = abs(raw) > 1.0001 ? raw / 1000.0 : raw
+            return min(max(norm, 0.12), 0.88)
+        }
+        self.style = style
+        let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.text = (trimmedText?.isEmpty == false) ? trimmedText : nil
+        let trimmedColor = colorHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.colorHex = (trimmedColor?.isEmpty == false) ? trimmedColor : nil
+        self.fontSizePt = fontSizePt.map { min(max($0, 14), 40) }
+        let trimmedNear = nearLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.nearLandmarkID = (trimmedNear?.isEmpty == false) ? trimmedNear : nil
+    }
+}
+
+/// 当前页面已有便签的轻量只读摘要（注入给实时 AI 上下文 `active_sticky_notes`，支持跨轮续写、揭开与盖回）。
+public struct RealtimeActiveStickyNoteSummary: Codable, Hashable, Sendable {
+    public var id: String
+    public var title: String
+    public var bounds: RealtimeNormRect
+    public var isPeeled: Bool
+    public var style: String
+    /// 便签写作纸面剩余可用高度（内容坐标系 pt，供视觉排版导演 AI 判断是否适合继续续写）。
+    public var remainingWriteHeightPt: Double?
+    /// 便签内是否已有手写笔迹。
+    public var hasInk: Bool?
+
+    public init(
+        id: String,
+        title: String,
+        bounds: RealtimeNormRect,
+        isPeeled: Bool,
+        style: String = RealtimeStickyNoteStyle.warmButter.rawValue,
+        remainingWriteHeightPt: Double? = nil,
+        hasInk: Bool? = nil
+    ) {
+        self.id = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.bounds = bounds
+        self.isPeeled = isPeeled
+        self.style = style
+        self.remainingWriteHeightPt = remainingWriteHeightPt.flatMap { $0.isFinite ? max(0, $0) : nil }
+        self.hasInk = hasInk
+    }
+
+    public var bbox1000: [Int] {
+        let x0 = Int((bounds.x * 1000.0).rounded())
+        let y0 = Int((bounds.y * 1000.0).rounded())
+        let x1 = Int(((bounds.x + bounds.width) * 1000.0).rounded())
+        let y1 = Int(((bounds.y + bounds.height) * 1000.0).rounded())
+        return [
+            min(max(x0, 0), 1000),
+            min(max(y0, 0), 1000),
+            min(max(x1, 0), 1000),
+            min(max(y1, 0), 1000)
+        ]
+    }
+
+    public var promptJSONObject: [String: Any] {
+        var dict: [String: Any] = [
+            "id": id,
+            "title": title,
+            "bbox_1000": bbox1000,
+            "is_peeled": isPeeled,
+            "style": style
+        ]
+        if let remainingWriteHeightPt {
+            dict["remaining_write_height_pt"] = Int(remainingWriteHeightPt.rounded())
+        }
+        if let hasInk {
+            dict["has_ink"] = hasInk
+        }
+        return dict
+    }
+}
+
+/// 统一的实时画布 / 工坊动作指令枚举。
+public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
+    case writeInk(WriteInkCommand)
+    case drawShape(DrawShapeCommand)
+    case drawPolyline(DrawPolylineCommand)
+    case drawAxesPlot(DrawAxesPlotCommand)
+    case eraseInk(EraseInkCommand)
+    case toolboxAction(ToolboxActionCommand)
+    case stickyNote(StickyNoteActionCommand)
+    case uiAction(UIInteractionCommand)
+    case coursewareLiveAction(CoursewareLiveActionCommand)
+
+    public var commandID: String {
+        switch self {
+        case .writeInk(let cmd): return cmd.id
+        case .drawShape(let cmd): return cmd.id
+        case .drawPolyline(let cmd): return cmd.id
+        case .drawAxesPlot(let cmd): return cmd.id
+        case .eraseInk(let cmd): return cmd.id
+        case .toolboxAction(let cmd): return cmd.id
+        case .stickyNote(let cmd): return cmd.id
+        case .uiAction(let cmd): return cmd.id
+        case .coursewareLiveAction(let cmd): return cmd.id
+        }
+    }
+
+    public var toolName: String {
+        switch self {
+        case .writeInk: return "write_ink"
+        case .drawShape: return "draw_shape"
+        case .drawPolyline: return "draw_polyline"
+        case .drawAxesPlot: return "draw_axes_plot"
+        case .eraseInk: return "erase_ink"
+        case .toolboxAction: return "toolbox_action"
+        case .stickyNote: return "sticky_note"
+        case .uiAction: return "ui_action"
+        case .coursewareLiveAction: return "courseware_live_action"
+        }
+    }
+
+    /// 供日志与字幕使用的简短可读摘要。
+    public var summary: String {
+        switch self {
+        case .writeInk(let cmd):
+            return "书写：\(cmd.text.prefix(24))"
+        case .drawShape(let cmd):
+            return "绘制\(cmd.kind.rawValue)"
+        case .drawPolyline(let cmd):
+            return "绘制路径（\(cmd.points.count) 点）"
+        case .drawAxesPlot(let cmd):
+            if let firstConic = cmd.conics.first {
+                switch firstConic.kind {
+                case .hyperbola, .hyperbolaVertical: return "绘制双曲线与坐标系"
+                case .ellipse: return "绘制椭圆与坐标系"
+                case .circle: return "绘制圆与坐标系"
+                case .parabola: return "绘制抛物线与坐标系"
+                }
+            }
+            if cmd.curves.isEmpty {
+                return "绘制直角坐标轴"
+            }
+            return "绘制函数坐标系（\(cmd.curves.count) 条曲线）"
+        case .eraseInk(let cmd):
+            switch cmd.scope {
+            case .all: return "清空本页笔迹"
+            case .last: return "擦除上一组笔迹"
+            case .region: return "橡皮擦除选定区域"
+            }
+        case .toolboxAction(let cmd):
+            switch cmd.op {
+            case .addTape: return "贴上复习胶带"
+            case .toggleTape: return "切换胶带揭开/遮盖"
+            case .revealAllTapes: return "揭开全部胶带"
+            case .coverAllTapes: return "盖上全部胶带"
+            case .removeTape: return "移除胶带"
+            case .addTextBox: return "插入可编辑文本框"
+            case .highlight: return "荧光笔高亮标出"
+            case .lassoDelete: return "套索删除选区笔迹"
+            case .lassoRecolor: return "套索改色"
+            case .lassoMove: return "套索移动选区笔迹"
+            case .toggleRuler: return (cmd.visible == false) ? "收起直尺" : "切换直尺"
+            case .laserPoint: return "激光笔指向标注"
+            case .setBrush: return "调整工具箱笔刷样式"
+            }
+        case .stickyNote(let cmd):
+            switch cmd.op {
+            case .create:
+                return cmd.title.map { "贴上便签「\($0)」" } ?? "贴上可揭开便签"
+            case .append:
+                return "在便签续写推导过程"
+            case .peel:
+                return "揭开便签查看原文"
+            case .unpeel:
+                return "盖回便签"
+            }
+        case .uiAction(let cmd):
+            switch cmd.op {
+            case .tap:
+                return cmd.target.map { "点击「\($0)」" } ?? "点击屏幕"
+            case .doubleTap:
+                return cmd.target.map { "双击「\($0)」" } ?? "双击屏幕"
+            case .setValue:
+                if let target = cmd.target, let value = cmd.value {
+                    return "将「\(target)」调至 \(value)"
+                }
+                if let value = cmd.value {
+                    return "调至 \(value)"
+                }
+                if let target = cmd.target {
+                    return "调整「\(target)」"
+                }
+                return "调节数值"
+            case .drag:
+                return "拖拽操作"
+            case .scroll, .swipe:
+                let dirLabel: String = switch cmd.direction {
+                case "up": "向上"
+                case "down": "向下"
+                case "left": "向左"
+                case "right": "向右"
+                default: ""
+                }
+                return "\(dirLabel)滑动页面"
+            case .turnPage:
+                if let p = cmd.page { return "翻到第 \(p) 页" }
+                return cmd.direction == "prev" ? "上一页" : "下一页"
+            case .zoom:
+                if cmd.direction == "reset" { return "重置缩放" }
+                return cmd.direction == "out" ? "缩小视图" : "放大视图"
+            case .switchTool:
+                return "切换工具"
+            case .undo:
+                return "撤销"
+            case .redo:
+                return "重做"
+            case .clearAnnotations:
+                return "清空批注"
+            }
+        case .coursewareLiveAction(let cmd):
+            return "课件联动：\(cmd.op.rawValue)"
+        }
+    }
+}
+
+// MARK: - 工具声明与宽松 JSON 解析器（兼容 Gemini / OpenAI / 通用 NDJSON）
+
+public enum RealtimeToolSchemaRegistry {
+    /// 面向笔记/课件实时语音看屏协同的系统指令（超低延迟、动作优先、支持书写绘图与点击/滑动/翻页/缩放）。
+    public static func systemInstruction(
+        includeCoursewareTools: Bool,
+        enableVoicePlayback: Bool = false
+    ) -> String {
+        var lines = [
+            "你是墨页（InkBridge）超低延迟实时教学与执行助手（Skydive 双 AI 协同模式 · 内容与教学线程）。",
+            "客户端已为你并发启动伴生「视觉排版导演 AI」协同负责屏幕精准落位、字号笔粗、笔刷风格与是否贴便签决策，你只需专注做好教学内容、数学公式推导、图形表达与准确工具调用！同时你依然拥有完整的屏幕上下文（page_landmarks 含 id 如 L1/L2 与精确 bbox_1000、controls、blank_zones、active_sticky_notes、laser_box、last_ai_figure_box_1000）与全部原生工具接口。",
+            "核心执行原则：",
+            enableVoicePlayback
+                ? "1. 动作绝对优先：第一行立刻调用工具执行，最后再附一句不超过 12 字的简短口语确认。"
+                : "1. 静默直办模式：禁止输出任何寒暄、解释或 speak 语音字段，直接输出最短动作指令立即执行。",
+            "2. 严格区分「圈出/标注页面已有内容」与「新建示意图/函数图」：① 圈出、框出、划出、下划线、波浪线、高亮、箭头指出页面已有公式或文字时，从 page_landmarks 选出目标并传 target_landmark_id=\"L...\" 与 annotate_existing=true（红圈用 kind=\"ellipse\"、红框用 kind=\"rect\"、下划线用 kind=\"line\"、箭头用 kind=\"arrow\"，color=\"#E0453A\"）；② 绘制全新函数图像或圆锥曲线（双曲线/椭圆/抛物线/圆）时，不得传 annotate_existing=true，必须用 draw_axes_plot 连同完整直角坐标系一次画出（圆锥曲线用 conics 数组，函数用 curves 数组），并可附 near_landmark_id=\"L...\" 表明关联算式；追问补画坐标轴/渐近线/焦点时对齐 last_ai_figure_box_1000 原位补全；要求「换一个」时先调 erase_ink(scope=\"last\") 再画新图。",
+            "3. 写字与可揭开便签（sticky_note）：① 数学公式请始终使用标准 LaTeX（如 \\frac{1}{2}、x^{2}、\\sqrt{x}、\\kappa、\\alpha、\\parallel、\\Rightarrow，JSON 中反斜杠双写 \\\\）；写板书、公式或解题步骤直接调用 write_ink（可附 near_landmark_id=\"L...\"）或 sticky_note，伴生视觉排版导演 AI 会自动协调精准落位与是否写入便签；② 当你主动调用 sticky_note(action=\"create\", title=\"...\", text=\"...\", style=...) 时请尽量一次性带入 text/lines（即使先建便签再跟 write_ink，客户端也会同轮绑定同一便签绝不写散）；续写用 sticky_note(action=\"append\")，揭开/盖回用 peel / unpeel。",
+            "4. 擦除笔迹必须调用 erase_ink（scope=\"region\"/\"last\"/\"all\"），严禁用画白线冒充擦除。",
+            "5. 你可以自由调用全部工具箱原生能力 toolbox_action（复习胶带 add_tape/toggle_tape/reveal_all_tapes/cover_all_tapes/remove_tape、文本框 add_text_box、荧光笔 highlight、套索 lasso_delete/lasso_recolor/lasso_move、直尺 toggle_ruler、激光笔 laser_point、笔刷 set_brush）。",
+            "6. 操控 HTML 课件与界面控件统一调用 ui_action（点击 tap、调节滑块/数值必须用 set_value 传 target 与 value/delta、拖拽 drag、滚动 scroll、翻页 turn_page、缩放 zoom、切工具 switch_tool、撤销/重做 undo/redo）。",
+            "7. 诚实底线：用户输入明显未说完的碎片时严禁擅自乱写无关内容；凡用户要求操作画布、滑块、工具箱或便签，必须真正发出对应工具指令，绝不口头假装已完成。"
+        ]
+        if includeCoursewareTools {
+            lines.append("8. 在 Harness 课件工坊中新增/修改/纠偏课件页时，立刻调用 courseware_live_action（运行中用 steer_running，单页改用 edit_current_slide，新建用 create_slide）。")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 供流式极速模式（Gemini / Kimi k3.2-flash / DeepSeek / 千问 / Claude / Ollama）使用的 NDJSON 协议提示词后缀。
+    public static func ndjsonFallbackDirective(enableVoicePlayback: Bool) -> String {
+        var text = """
+        严格按 NDJSON 输出（每行一个独立 JSON 对象，不要输出 Markdown 围栏或多余文字，第一行必须是执行动作，每闭合一行客户端立刻执行）：
+        - 写字/公式（有空白区时写短批注/简短公式，空白红圈内用 anchor_mode="laser_inside"，严禁压住 HTML 文字；关联某算式旁写可传 near_landmark_id="L..."）：{"tool":"write_ink","text":"1 + 2 = 3","anchor":{"x":520,"y":360},"anchor_mode":"laser_inside","near_landmark_id":"L3","color":"#1E4FB8","font_size":28}
+        - 可揭开便签（用户要求用便签写过程，或页面文字密集空间不够写较长推导步骤时主动调用；支持 create / append / peel / unpeel，style 支持 warmButter/sageMint/skyMist/blushPeach/ivoryGrid）：
+          贴新便签并手写推导：{"tool":"sticky_note","action":"create","title":"椭圆推导","text":"解：由 a = 5, b = 4\\n得 c = \\\\sqrt{a^2 - b^2} = 3\\n离心率 e = \\\\frac{c}{a} = \\\\frac{3}{5}","style":"warmButter","near_landmark_id":"L3"}
+          续写下一步：{"tool":"sticky_note","action":"append","text":"焦距 2c = 6","sticky_note_id":"..."}
+          揭开/盖回便签：{"tool":"sticky_note","action":"peel"} 或 {"tool":"sticky_note","action":"unpeel"}
+        - 圈出/框出/下划线/指向页面已有公式或文字（优先从上下文 page_landmarks 取对应 id 填入 target_landmark_id 并设 annotate_existing:true，客户端自动按真实 DOM 像素外框零误差套住）：
+          红圈套住公式：{"tool":"draw_shape","kind":"ellipse","target_landmark_id":"L2","target_text":"x^2/25.00 + y^2/16.00 = 1","annotate_existing":true,"color":"#E0453A","width":2.8}
+          红框/下划线/箭头指向已有元素：{"tool":"draw_shape","kind":"rect","target_landmark_id":"L4","annotate_existing":true,"color":"#E0453A"} 或 {"tool":"draw_shape","kind":"line","target_landmark_id":"L2","annotate_existing":true,"color":"#E0453A"}
+        - 画全新几何图（新建示意图不得设 annotate_existing:true，若与某算式相关请传 near_landmark_id="L..." 以就近画在紧邻空白区，严禁叠画在课件原有图形上）：{"tool":"draw_shape","kind":"arrow","points":[{"x":300,"y":400},{"x":500,"y":320}],"near_landmark_id":"L3","color":"#E0453A","width":2.6,"dashed":false}
+        - 画自由路径（避开已有课件配图与正文）：{"tool":"draw_polyline","points":[{"x":200,"y":200},{"x":260,"y":240}],"tool_kind":"pen","color":"#1C1E22","width":2.4}
+        - 画坐标系与函数/圆锥曲线（画双曲线/椭圆/抛物线/圆/函数图必须一步带完整坐标轴，严禁只用 draw_polyline 漏画坐标轴；若与屏幕某解析式相关务必传 near_landmark_id="L..." 就近落位；空白红圈内加 anchor_mode="laser_inside"；补画坐标轴时 bounds 对齐 last_ai_figure_box_1000 且 curves 可为空）：
+          函数示例：{"tool":"draw_axes_plot","bounds":{"x":580,"y":360,"w":340,"h":210},"anchor_mode":"laser_inside","near_landmark_id":"L3","x_range":[-4,4],"y_range":[-4,6],"curves":[{"expr":"x^2","color":"#1E78FF","label":"y = x^2"}]}
+          双曲线/圆锥曲线示例：{"tool":"draw_axes_plot","bounds":{"x":580,"y":360,"w":340,"h":210},"anchor_mode":"laser_inside","x_range":[-5,5],"y_range":[-4,4],"conics":[{"kind":"hyperbola","a":1.6,"b":1.2,"show_asymptotes":true,"color":"#1E78FF"}]}
+          支持 conic kind：hyperbola（左右支双曲线）、hyperbola_vertical（上下支双曲线）、ellipse（椭圆）、parabola（抛物线，可设 orientation="right"/"left"/"up"/"down" 与 p）、circle（圆）。
+        - 橡皮擦除笔迹（严禁用画白线代替擦除）：
+          {"tool":"erase_ink","scope":"region","bounds":{"x":650,"y":720,"w":260,"h":150}} 或 {"tool":"erase_ink","scope":"last"} 或 {"tool":"erase_ink","scope":"all"}
+        - 工具箱原生操作（胶带/文本框/荧光笔/套索/直尺/激光笔/改笔刷）：
+          {"tool":"toolbox_action","op":"add_tape","bounds":{"x":600,"y":520,"w":180,"h":36},"tape_style":"classicCream"}
+          {"tool":"toolbox_action","op":"reveal_all_tapes"} / {"tool":"toolbox_action","op":"cover_all_tapes"} / {"tool":"toolbox_action","op":"remove_tape","point":{"x":680,"y":540}}
+          {"tool":"toolbox_action","op":"add_text_box","text":"重点：同位角相等","point":{"x":640,"y":760},"font_size":18,"color":"#1C1E22"}
+          {"tool":"toolbox_action","op":"highlight","bounds":{"x":600,"y":500,"w":240,"h":26},"color":"#F2C230"}
+          {"tool":"toolbox_action","op":"lasso_recolor","bounds":{"x":600,"y":700,"w":260,"h":160},"color":"#E0453A"} / {"tool":"toolbox_action","op":"lasso_move","bounds":{"x":600,"y":700,"w":260,"h":160},"end_point":{"x":220,"y":760}} / {"tool":"toolbox_action","op":"lasso_delete","bounds":{"x":600,"y":700,"w":260,"h":160}}
+          {"tool":"toolbox_action","op":"toggle_ruler","visible":true} / {"tool":"toolbox_action","op":"laser_point","point":{"x":350,"y":420}} / {"tool":"toolbox_action","op":"set_brush","tool_kind":"highlighter","color":"#F2C230","width":18}
+        - 点击/调滑块/拖拽/滑动/翻页/缩放/切工具/撤销：
+          {"tool":"ui_action","op":"tap","target":"开始演示","point":{"x":500,"y":620}}
+          {"tool":"ui_action","op":"set_value","target":"截线 c 倾角 α","value":"70"} 或 {"tool":"ui_action","op":"set_value","target":"倾角 α","direction":"left","delta":-10}
+          {"tool":"ui_action","op":"drag","point":{"x":420,"y":500},"end_point":{"x":620,"y":500}}
+          {"tool":"ui_action","op":"scroll","direction":"down","amount":0.5,"point":{"x":500,"y":500}}
+          {"tool":"ui_action","op":"turn_page","direction":"next"} 或 {"tool":"ui_action","op":"turn_page","page":3}
+          {"tool":"ui_action","op":"zoom","direction":"in"} / {"tool":"ui_action","op":"switch_tool","tool_kind":"eraser"} / {"tool":"ui_action","op":"undo"}
+        - 课件工坊改稿：{"tool":"courseware_live_action","op":"edit_current_slide","page":1,"instruction":"..."}
+        """
+        if enableVoicePlayback {
+            text += "\n- 简短口语确认（必须放最后一行，≤12字）：{\"speak\":\"写好了。\"}"
+        } else {
+            text += "\n- 静默执行：不要输出 speak 字段，直接输出上述动作 JSON 即可。"
+        }
+        return text
+    }
+
+    /// 兼容无参读取（默认静默模式）。
+    public static let ndjsonFallbackDirective: String = ndjsonFallbackDirective(enableVoicePlayback: false)
+
+    /// OpenAI Realtime API `tools` JSON 声明。
+    public static func openAIToolDeclarations(includeCoursewareTools: Bool) -> [[String: Any]] {
+        var tools: [[String: Any]] = [
+            openAITool(
+                name: "write_ink",
+                description: "在屏幕上用原生手写笔迹写出数字、算式、公式（自动渲染上下分式/上下标/根号）或中文短批注。",
+                properties: [
+                    "text": ["type": "string", "description": "要书写的算式或文字，支持 \\frac{a}{b}、x^2、\\sqrt{x}、汉字等"],
+                    "anchor": pointSchema("落笔左上起点（0~1000 归一化视口坐标）"),
+                    "anchor_mode": ["type": "string", "enum": ["viewport", "laser_inside", "laser_center", "laser_right", "laser_below", "laser_above"]],
+                    "color": ["type": "string", "description": "十六进制颜色如 #1E4FB8、#E0453A、#1C1E22"],
+                    "font_size": ["type": "number", "description": "字号（14~64pt，默认 28）"],
+                    "tool": ["type": "string", "enum": ["pen", "fountain_pen", "monoline", "pencil", "marker", "highlighter"]],
+                    "target_landmark_id": ["type": "string", "description": "可选：关联 page_landmarks 中的元素 ID（如 L2），在该公式/文字旁精准批注"],
+                    "target_text": ["type": "string", "description": "可选：目标页面元素文本摘要"],
+                    "annotate_existing": ["type": "boolean", "description": "是否为对页面已有内容的原位标记（默认 false）"],
+                    "near_landmark_id": ["type": "string", "description": "可选：关联主体 page_landmarks ID（如 L3），优先落在紧邻该算式/题目的干净空白处且零重叠"]
+                ],
+                required: ["text"]
+            ),
+            openAITool(
+                name: "sticky_note",
+                description: "在屏幕上贴一张可揭开便签（Sticky Note）并用原生高清中文/数学笔迹书写较长解题推导，或往已有便签续写下一步、揭开便签露出底下书页、重新盖回便签。当用户明确说贴便签/用便签写过程，或页面文字密集空间不足时主动调用。",
+                properties: [
+                    "action": ["type": "string", "enum": ["create", "append", "peel", "unpeel"], "description": "create 贴新便签并手写内容；append 往最新或指定便签续写；peel 揭开便签看底下原文；unpeel 盖回便签"],
+                    "title": ["type": "string", "description": "便签短标题，如「解题过程」「椭圆推导」（create 时可选）"],
+                    "text": ["type": "string", "description": "要工整手写在便签内的多行文字与数学公式过程（支持 \\frac{a}{b}、x^2、\\sqrt{x} 等）"],
+                    "lines": ["type": "array", "items": ["type": "string"], "description": "可选：按行拆分的推导步骤数组（与 text 二选一）"],
+                    "anchor": pointSchema("可选：便签左上角归一化位置（0~1000）；省略则由程序自动选择靠近关联主体且最少遮挡的位置"),
+                    "width": ["type": "number", "description": "可选：便签宽度（0~1000 视口比例，省略时按文字自适应）"],
+                    "height": ["type": "number", "description": "可选：便签高度（0~1000 视口比例，省略时按行数自适应并自动撑高防裁切）"],
+                    "style": ["type": "string", "enum": ["warmButter", "sageMint", "skyMist", "blushPeach", "ivoryGrid"], "description": "便签纸面风格，默认 warmButter"],
+                    "sticky_note_id": ["type": "string", "description": "可选：目标便签 ID（来自 active_sticky_notes，省略时默认操作最新便签）"],
+                    "color": ["type": "string", "description": "可选：便签内手写笔迹十六进制颜色"],
+                    "font_size": ["type": "number", "description": "可选：便签内手写字号（14~40pt，默认 21）"],
+                    "near_landmark_id": ["type": "string", "description": "可选：关联算式/题目的 page_landmarks ID（如 L3），便签将优先贴在紧邻正下方或侧边，尽量保持原算式可见"]
+                ],
+                required: ["action"]
+            ),
+            openAITool(
+                name: "draw_shape",
+                description: "在屏幕上用原生可编辑几何笔迹绘制直线、箭头、矩形、多边形、圆、椭圆、圆弧或角度标记；圈出/框出/下划线/指向页面已有公式或文字时请传入 target_landmark_id 与 annotate_existing=true。",
+                properties: [
+                    "kind": ["type": "string", "enum": ["line", "arrow", "rect", "circle", "ellipse", "polygon", "arc", "angle"]],
+                    "points": ["type": "array", "items": pointSchema("顶点 0~1000 坐标")],
+                    "center": pointSchema("圆心/椭圆心/弧心 0~1000 坐标"),
+                    "radius": ["type": "number", "description": "半径（0~500 归一化值）"],
+                    "rx": ["type": "number"],
+                    "ry": ["type": "number"],
+                    "rotation_deg": ["type": "number"],
+                    "start_deg": ["type": "number"],
+                    "end_deg": ["type": "number"],
+                    "color": ["type": "string"],
+                    "width": ["type": "number"],
+                    "dashed": ["type": "boolean"],
+                    "label": ["type": "string", "description": "可选几何标签如 90° 或 h"],
+                    "target_landmark_id": ["type": "string", "description": "当圈出/框出/下划线/箭头指向页面已有元素时，填入上下文 page_landmarks 中的 id（如 L2），客户端按真实 DOM 像素外框 0 误差贴合"],
+                    "target_text": ["type": "string", "description": "可选：待标注的页面已有公式或文字摘要（如 x^2/25.00 + y^2/16.00 = 1）"],
+                    "annotate_existing": ["type": "boolean", "description": "是否在页面已有公式/文字/原图上直接圈画标注（标注已有内容时设为 true，画全新示意图时设为 false）"],
+                    "near_landmark_id": ["type": "string", "description": "可选：画全新示意图时传入关联算式/题目的 page_landmarks ID（如 L3），优先画在紧邻该算式的空白区"]
+                ],
+                required: ["kind"]
+            ),
+            openAITool(
+                name: "draw_polyline",
+                description: "用钢笔/荧光笔/虚线笔绘制自由曲线、波浪下划线或勾画批注。",
+                properties: [
+                    "points": ["type": "array", "items": pointSchema("路径点 0~1000 坐标")],
+                    "tool": ["type": "string", "enum": ["pen", "fountain_pen", "monoline", "pencil", "marker", "highlighter", "dashed"]],
+                    "color": ["type": "string"],
+                    "width": ["type": "number"],
+                    "arrow_end": ["type": "boolean"],
+                    "target_landmark_id": ["type": "string", "description": "可选：绑定 page_landmarks 中的目标元素 ID（如 L2）"],
+                    "target_text": ["type": "string", "description": "可选：待勾画/下划线/高亮的页面已有公式或文字摘要"],
+                    "annotate_existing": ["type": "boolean", "description": "是否为对页面已有内容的勾画/下划线批注"],
+                    "near_landmark_id": ["type": "string", "description": "可选：关联主体 page_landmarks ID（新建线条时就近落位）"]
+                ],
+                required: ["points"]
+            ),
+            openAITool(
+                name: "draw_axes_plot",
+                description: "直接在画布上用原生笔迹一次性画出完整平面直角坐标系（x/y 轴箭头、刻度与原点 O）与函数曲线或标准圆锥曲线（双曲线、椭圆、抛物线、圆）。画双曲线/椭圆/抛物线/函数图像时必须优先调用此工具；仅补画坐标轴时 curves 与 conics 可为空。",
+                properties: [
+                    "bounds": rectSchema("坐标系占据的归一化区域（0~1000）；空白红圈内对齐 suggested_write_zone，补画坐标轴时居中对齐 last_ai_figure_box_1000"),
+                    "anchor_mode": ["type": "string", "enum": ["viewport", "laser_inside"]],
+                    "near_landmark_id": ["type": "string", "description": "可选：关联解析式/题目的 page_landmarks ID（如 L3 椭圆解析式），图像将优先画在紧邻该算式的干净空白处"],
+                    "x_range": ["type": "array", "items": ["type": "number"]],
+                    "y_range": ["type": "array", "items": ["type": "number"]],
+                    "curves": [
+                        "type": "array",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "expr": ["type": "string", "description": "函数或隐式圆锥曲线方程，如 x^2 - 2*x + 1、sin(x)、x^2/4 - y^2/4 = 1、y^2 = 4*x"],
+                                "color": ["type": "string"],
+                                "dashed": ["type": "boolean"],
+                                "label": ["type": "string"]
+                            ],
+                            "required": ["expr"]
+                        ]
+                    ],
+                    "conics": [
+                        "type": "array",
+                        "description": "标准圆锥曲线列表（双曲线左右/上下支、椭圆、抛物线、圆）",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "kind": ["type": "string", "enum": ["hyperbola", "hyperbola_vertical", "ellipse", "parabola", "circle"]],
+                                "cx": ["type": "number", "description": "中心/顶点 x，默认 0"],
+                                "cy": ["type": "number", "description": "中心/顶点 y，默认 0"],
+                                "a": ["type": "number", "description": "半实轴/半长轴/圆半径，默认 2"],
+                                "b": ["type": "number", "description": "半虚轴/半短轴，默认 1.5"],
+                                "p": ["type": "number", "description": "抛物线 y^2=2px 参数 p（可选）"],
+                                "orientation": ["type": "string", "enum": ["horizontal", "vertical", "right", "left", "up", "down"]],
+                                "show_asymptotes": ["type": "boolean", "description": "双曲线是否画虚线渐近线（默认 true）"],
+                                "show_foci": ["type": "boolean", "description": "是否标注焦点 F1/F2"],
+                                "color": ["type": "string"],
+                                "dashed": ["type": "boolean"],
+                                "label": ["type": "string"]
+                            ],
+                            "required": ["kind"]
+                        ]
+                    ],
+                    "key_points": [
+                        "type": "array",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "x": ["type": "number"],
+                                "y": ["type": "number"],
+                                "label": ["type": "string"]
+                            ],
+                            "required": ["x", "y"]
+                        ]
+                    ],
+                    "axis_color": ["type": "string"]
+                ],
+                required: ["bounds"]
+            ),
+            openAITool(
+                name: "erase_ink",
+                description: "使用原生橡皮擦真实擦除指定区域、路径经过的笔迹，或擦除上一组笔迹/清空本页（绝不要画白色线条假装擦除）。",
+                properties: [
+                    "scope": ["type": "string", "enum": ["region", "last", "all"], "description": "region 擦除指定矩形或路径处笔迹；last 擦除最近一组笔迹；all 清空本页"],
+                    "bounds": rectSchema("待擦除区域（0~1000 归一化坐标，scope=region 时使用）"),
+                    "points": ["type": "array", "items": pointSchema("橡皮划过轨迹（0~1000 坐标，可选）")],
+                    "radius": ["type": "number", "description": "橡皮半径（pt，默认 26）"],
+                    "include_items": ["type": "boolean", "description": "是否同时移除命中区域的胶带或文本框（默认 true）"]
+                ],
+                required: ["scope"]
+            ),
+            openAITool(
+                name: "toolbox_action",
+                description: "直接调用墨页工具箱原生工具：添加/切换/揭开/盖上/删除复习胶带、插入可编辑文本框、荧光笔高亮、套索删除/改色/移动、开关直尺、激光笔指向、调整画笔颜色粗细。",
+                properties: [
+                    "op": ["type": "string", "enum": ["add_tape", "toggle_tape", "reveal_all_tapes", "cover_all_tapes", "remove_tape", "add_text_box", "highlight", "lasso_delete", "lasso_recolor", "lasso_move", "toggle_ruler", "laser_point", "set_brush"]],
+                    "bounds": rectSchema("目标区域（0~1000 归一化坐标，用于胶带/文本框/高亮/套索）"),
+                    "point": pointSchema("目标点（0~1000 坐标，用于文本框/胶带/激光笔）"),
+                    "end_point": pointSchema("套索移动终点中心（0~1000 坐标，用于 lasso_move）"),
+                    "points": ["type": "array", "items": pointSchema("荧光笔自由轨迹点（可选）")],
+                    "text": ["type": "string", "description": "文本框内容（add_text_box）"],
+                    "color": ["type": "string", "description": "十六进制颜色（如 #F2C230、#E0453A、#1E4FB8）"],
+                    "font_size": ["type": "number", "description": "文本框字号（12~48）"],
+                    "width": ["type": "number", "description": "笔宽或荧光笔宽度"],
+                    "tool_kind": ["type": "string", "enum": ["pen", "fountain_pen", "monoline", "pencil", "highlighter", "dashed"]],
+                    "dashed": ["type": "boolean"],
+                    "visible": ["type": "boolean", "description": "直尺显隐状态（toggle_ruler）"],
+                    "tape_style": ["type": "string", "enum": ["classicCream", "blueprintGrid", "stripedAmber", "slateMinimal", "sageDot"]],
+                    "target_landmark_id": ["type": "string", "description": "可选：关联 page_landmarks 中的元素 ID（用于 highlight / add_tape / laser_point 零误差对齐目标公式或文字）"],
+                    "target_text": ["type": "string", "description": "可选：目标页面公式或文字摘要"]
+                ],
+                required: ["op"]
+            ),
+            openAITool(
+                name: "ui_action",
+                description: "在笔记或互动 HTML 课件上直接执行点击、双击、调节滑块/输入框数值（set_value）、拖拽（drag）、滚动、滑动、翻页、缩放、切换笔刷工具、撤销/重做或清空批注。",
+                properties: [
+                    "op": ["type": "string", "enum": ["tap", "double_tap", "set_value", "drag", "scroll", "swipe", "turn_page", "zoom", "switch_tool", "undo", "redo", "clear_annotations"]],
+                    "point": pointSchema("操作起点或点击位置（0~1000 归一化视口坐标）"),
+                    "end_point": pointSchema("滑动或拖拽终点（0~1000 归一化视口坐标，可选）"),
+                    "direction": ["type": "string", "enum": ["up", "down", "left", "right", "next", "prev", "in", "out", "reset"]],
+                    "amount": ["type": "number", "description": "滚动或滑动占视口比例（默认 0.45）"],
+                    "target": ["type": "string", "description": "要点击或调值的按钮/滑块/标签文字（可选）"],
+                    "value": ["type": "string", "description": "set_value 的绝对目标数值或选项值（如 70、120）"],
+                    "delta": ["type": "number", "description": "set_value 的相对增减量（如 -10、+15）"],
+                    "page": ["type": "integer", "description": "翻页目标页码（从 1 开始）"],
+                    "scale": ["type": "number", "description": "目标缩放倍率（可选）"],
+                    "tool_kind": ["type": "string", "enum": ["pen", "pencil", "highlighter", "eraser", "lasso", "laser", "hand"]]
+                ],
+                required: ["op"]
+            )
+        ]
+
+        if includeCoursewareTools {
+            tools.append(
+                openAITool(
+                    name: "courseware_live_action",
+                    description: "在 Harness 课件工坊中实时创建、单页修改或运行中纠偏交互 HTML 课件 / PPT。",
+                    properties: [
+                        "op": ["type": "string", "enum": ["create_slide", "edit_current_slide", "steer_running", "next_slide", "prev_slide", "preview_check"]],
+                        "page": ["type": "integer", "description": "目标页码（从 1 开始）"],
+                        "instruction": ["type": "string", "description": "给课件开发引擎的具体编写或修改需求"]
+                    ],
+                    required: ["op"]
+                )
+            )
+        }
+        return tools
+    }
+
+    /// Google Gemini Live API `functionDeclarations` JSON 声明。
+    public static func geminiFunctionDeclarations(includeCoursewareTools: Bool) -> [[String: Any]] {
+        openAIToolDeclarations(includeCoursewareTools: includeCoursewareTools).compactMap { entry in
+            guard let name = entry["name"] as? String,
+                  let description = entry["description"] as? String,
+                  let params = entry["parameters"] as? [String: Any] else { return nil }
+            return [
+                "name": name,
+                "description": description,
+                "parameters": uppercaseGeminiSchemaTypes(params)
+            ]
+        }
+    }
+
+    private static func openAITool(
+        name: String,
+        description: String,
+        properties: [String: Any],
+        required: [String]
+    ) -> [String: Any] {
+        [
+            "type": "function",
+            "name": name,
+            "description": description,
+            "parameters": [
+                "type": "object",
+                "properties": properties,
+                "required": required
+            ]
+        ]
+    }
+
+    private static func pointSchema(_ desc: String) -> [String: Any] {
+        [
+            "type": "object",
+            "description": desc,
+            "properties": [
+                "x": ["type": "number"],
+                "y": ["type": "number"]
+            ],
+            "required": ["x", "y"]
+        ]
+    }
+
+    private static func rectSchema(_ desc: String) -> [String: Any] {
+        [
+            "type": "object",
+            "description": desc,
+            "properties": [
+                "x": ["type": "number"],
+                "y": ["type": "number"],
+                "w": ["type": "number"],
+                "h": ["type": "number"]
+            ],
+            "required": ["x", "y", "w", "h"]
+        ]
+    }
+
+    private static func uppercaseGeminiSchemaTypes(_ value: Any) -> Any {
+        if let dict = value as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in dict {
+                if k == "type", let str = v as? String {
+                    out[k] = str.uppercased()
+                } else {
+                    out[k] = uppercaseGeminiSchemaTypes(v)
+                }
+            }
+            return out
+        }
+        if let array = value as? [Any] {
+            return array.map(uppercaseGeminiSchemaTypes)
+        }
+        return value
+    }
+
+    /// 将工具名 + 参数字典解析为强类型 `RealtimeCanvasAction`。
+    public static func parseAction(
+        toolName: String,
+        arguments: [String: Any],
+        commandID: String = UUID().uuidString
+    ) -> RealtimeCanvasAction? {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "write_ink", "write", "write_text", "write_math":
+            let rawText = (
+                arguments["text"] as? String
+                ?? arguments["latex"] as? String
+                ?? arguments["content"] as? String
+                ?? arguments["formula"] as? String
+                ?? arguments["expression"] as? String
+                ?? ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = RealtimeFallbackActionSynthesizer.sanitizeCanvasInkText(rawText)
+            guard !text.isEmpty else { return nil }
+            let anchor = RealtimeNormPoint.parse(arguments["anchor"] ?? arguments["at"] ?? arguments["origin"])
+                ?? pointFromXY(arguments["x"], arguments["y"])
+            let rawMode = (arguments["anchor_mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let parsedMode: RealtimeAnchorMode? = rawMode.flatMap { key in
+                if let exact = RealtimeAnchorMode(rawValue: key) { return exact }
+                switch key {
+                case "inside", "in_laser", "laser_in": return .laserInside
+                default: return nil
+                }
+            }
+            let mode = parsedMode ?? (anchor == nil ? .laserRight : .viewport)
+            let fontSize = asDouble(arguments["font_size"] ?? arguments["fontSize"] ?? arguments["size"]) ?? 28.0
+            let tool = RealtimeInkTool.parse(arguments["tool"] as? String ?? arguments["tool_kind"] as? String)
+            let landmarkID = parseLandmarkID(from: arguments)
+            let targetText = parseOverlayTargetText(from: arguments)
+            let annotateExisting = parseAnnotateExistingFlag(from: arguments)
+            let nearLandmarkID = parseNearLandmarkID(from: arguments)
+            let cmd = WriteInkCommand(
+                id: commandID,
+                text: text,
+                anchor: anchor,
+                anchorMode: mode,
+                colorHex: arguments["color"] as? String,
+                fontSizePt: fontSize,
+                tool: tool,
+                lineWidth: asDouble(arguments["width"] ?? arguments["line_width"]),
+                targetLandmarkID: landmarkID,
+                targetText: targetText,
+                annotateExisting: annotateExisting,
+                nearLandmarkID: nearLandmarkID
+            )
+            return .writeInk(cmd)
+
+        case "sticky_note", "stickynote", "sticky", "add_sticky_note", "create_sticky_note", "append_sticky_note", "peel_sticky_note", "unpeel_sticky_note", "note_pad", "post_it":
+            return parseStickyNoteAction(normalizedToolName: normalized, arguments: arguments, commandID: commandID)
+
+        case "draw_shape", "shape":
+            let rawKindStr = arguments["kind"] as? String ?? arguments["shape"] as? String
+            // 若模型对双曲线/抛物线误调 draw_shape(kind="hyperbola"/"parabola")，自动升级为完整带坐标轴的 draw_axes_plot
+            if let conicKind = PlotConicSpec.Kind.parse(rawKindStr),
+               (conicKind == .hyperbola || conicKind == .hyperbolaVertical || conicKind == .parabola) {
+                let explicitBounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"])
+                let derivedBounds: RealtimeNormRect = {
+                    if let explicitBounds { return explicitBounds }
+                    if let center = RealtimeNormPoint.parse(arguments["center"] ?? arguments["at"]) {
+                        let rw = (asDouble(arguments["rx"]) ?? asDouble(arguments["radius"])).map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 } ?? 0.16
+                        let rh = (asDouble(arguments["ry"]) ?? asDouble(arguments["radius"])).map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 } ?? 0.13
+                        return RealtimeNormRect(
+                            x: max(0.04, center.x - rw),
+                            y: max(0.06, center.y - rh),
+                            width: min(0.90, rw * 2),
+                            height: min(0.76, rh * 2)
+                        )
+                    }
+                    return RealtimeNormRect(x: 0.48, y: 0.24, width: 0.42, height: 0.36)
+                }()
+                let conic = PlotConicSpec(
+                    kind: conicKind,
+                    cx: 0,
+                    cy: 0,
+                    a: asDouble(arguments["a"]) ?? 1.6,
+                    b: asDouble(arguments["b"]) ?? 1.2,
+                    orientation: arguments["orientation"] as? String,
+                    p: asDouble(arguments["p"]),
+                    showAsymptotes: (arguments["show_asymptotes"] as? Bool) ?? (conicKind == .hyperbola || conicKind == .hyperbolaVertical),
+                    showFoci: (arguments["show_foci"] as? Bool) ?? false,
+                    colorHex: arguments["color"] as? String,
+                    dashed: (arguments["dashed"] as? Bool) ?? false,
+                    label: arguments["label"] as? String
+                )
+                return .drawAxesPlot(DrawAxesPlotCommand(
+                    id: commandID,
+                    bounds: derivedBounds,
+                    xMin: -5,
+                    xMax: 5,
+                    yMin: -4,
+                    yMax: 4,
+                    curves: [],
+                    conics: [conic],
+                    keyPoints: [],
+                    axisColorHex: arguments["axis_color"] as? String,
+                    lineWidth: asDouble(arguments["width"] ?? arguments["line_width"]) ?? 2.2,
+                    anchorMode: (arguments["anchor_mode"] as? String).flatMap(parseAnchorMode),
+                    hasExplicitBounds: explicitBounds != nil,
+                    nearLandmarkID: parseNearLandmarkID(from: arguments)
+                ))
+            }
+            guard let kind = RealtimeShapeKind.parse(rawKindStr) else {
+                return nil
+            }
+            let rawPoints = (arguments["points"] as? [Any] ?? []).compactMap(RealtimeNormPoint.parse)
+            var pts = rawPoints
+            if pts.isEmpty,
+               let from = RealtimeNormPoint.parse(arguments["from"]),
+               let to = RealtimeNormPoint.parse(arguments["to"]) {
+                pts = [from, to]
+            }
+            if pts.isEmpty, let rect = RealtimeNormRect.parse(arguments["rect"] ?? arguments["bounds"]) {
+                pts = [
+                    RealtimeNormPoint(x: rect.x, y: rect.y),
+                    RealtimeNormPoint(x: rect.x + rect.width, y: rect.y + rect.height)
+                ]
+            }
+            let center = RealtimeNormPoint.parse(arguments["center"] ?? arguments["at"])
+            let rawRadius = asDouble(arguments["radius"] ?? arguments["r"])
+            let radius = rawRadius.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+            let rawRx = asDouble(arguments["rx"])
+            let rawRy = asDouble(arguments["ry"])
+            let rx = rawRx.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+            let ry = rawRy.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+            let landmarkID = parseLandmarkID(from: arguments)
+            let targetText = parseOverlayTargetText(from: arguments)
+            let annotateExisting = parseAnnotateExistingFlag(from: arguments) || landmarkID != nil || targetText != nil
+            let nearLandmarkID = parseNearLandmarkID(from: arguments)
+            let cmd = DrawShapeCommand(
+                id: commandID,
+                kind: kind,
+                points: pts,
+                center: center,
+                radius: radius,
+                rx: rx,
+                ry: ry,
+                rotationDeg: asDouble(arguments["rotation_deg"] ?? arguments["rotation"]) ?? 0,
+                startDeg: asDouble(arguments["start_deg"] ?? arguments["start_degrees"]),
+                endDeg: asDouble(arguments["end_deg"] ?? arguments["end_degrees"]),
+                colorHex: arguments["color"] as? String,
+                lineWidth: asDouble(arguments["width"] ?? arguments["line_width"]) ?? 2.6,
+                dashed: (arguments["dashed"] as? Bool) ?? false,
+                label: (arguments["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                targetLandmarkID: landmarkID,
+                targetText: targetText,
+                annotateExisting: annotateExisting,
+                nearLandmarkID: nearLandmarkID
+            )
+            return .drawShape(cmd)
+
+        case "draw_polyline", "polyline", "draw_ink":
+            let landmarkID = parseLandmarkID(from: arguments)
+            let targetText = parseOverlayTargetText(from: arguments)
+            var pts = (arguments["points"] as? [Any] ?? []).compactMap(RealtimeNormPoint.parse)
+            if pts.count < 2, (landmarkID != nil || targetText != nil) {
+                // 模型传了 target_landmark_id 而省略 points 时给出占位线段，后续由 PageLandmarkResolver 按真实 DOM 外框替换为精确轨迹
+                pts = [RealtimeNormPoint(x: 0.45, y: 0.50), RealtimeNormPoint(x: 0.55, y: 0.50)]
+            }
+            guard pts.count >= 2 else { return nil }
+            let rawTool = (arguments["tool_kind"] as? String ?? arguments["tool"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // 若模型误把橡皮当成 draw_polyline 的笔刷发送，自动转成真实 erase_ink 擦除，彻底杜绝“画白线冒充擦除”
+            if rawTool == "eraser" || rawTool == "erase" {
+                return .eraseInk(EraseInkCommand(
+                    id: commandID,
+                    scope: .region,
+                    bounds: RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"]),
+                    points: pts,
+                    radius: asDouble(arguments["radius"] ?? arguments["width"]) ?? 28
+                ))
+            }
+            let tool = RealtimeInkTool.parse(rawTool)
+            let annotateExisting = parseAnnotateExistingFlag(from: arguments) || landmarkID != nil || targetText != nil
+            let cmd = DrawPolylineCommand(
+                id: commandID,
+                points: pts,
+                tool: tool,
+                colorHex: arguments["color"] as? String,
+                lineWidth: asDouble(arguments["width"] ?? arguments["line_width"]) ?? 2.6,
+                arrowEnd: (arguments["arrow_end"] as? Bool) ?? false,
+                targetLandmarkID: landmarkID,
+                targetText: targetText,
+                annotateExisting: annotateExisting,
+                nearLandmarkID: parseNearLandmarkID(from: arguments)
+            )
+            return .drawPolyline(cmd)
+
+        case "erase_ink", "erase", "eraser":
+            let rawScope = (arguments["scope"] as? String ?? arguments["mode"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let bounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"] ?? arguments["area"])
+            let pts = (arguments["points"] as? [Any] ?? []).compactMap(RealtimeNormPoint.parse)
+            let scope: EraseInkCommand.Scope
+            if let explicit = EraseInkCommand.Scope(rawValue: rawScope) {
+                scope = explicit
+            } else if rawScope == "clear" || rawScope == "clear_all" {
+                scope = .all
+            } else if rawScope == "recent" || rawScope == "previous" || rawScope == "undo" {
+                scope = .last
+            } else if bounds != nil || !pts.isEmpty {
+                scope = .region
+            } else {
+                scope = .last
+            }
+            return .eraseInk(EraseInkCommand(
+                id: commandID,
+                scope: scope,
+                bounds: bounds,
+                points: pts,
+                radius: asDouble(arguments["radius"] ?? arguments["width"]) ?? 26,
+                includeItems: (arguments["include_items"] as? Bool) ?? true
+            ))
+
+        case "toolbox_action", "toolbox", "add_tape", "toggle_tape", "reveal_all_tapes", "cover_all_tapes", "remove_tape", "add_text_box", "highlight", "lasso_delete", "lasso_recolor", "lasso_move", "toggle_ruler", "laser_point", "set_brush":
+            let explicitOp = (
+                arguments["op"] as? String
+                ?? arguments["operation"] as? String
+                ?? (normalized == "toolbox_action" || normalized == "toolbox" ? (arguments["action"] as? String) : normalized)
+                ?? ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // 兼容模型经由 toolbox_action 发起便签指令（add_sticky_note / create_sticky_note / append_sticky_note / peel_sticky_note / unpeel_sticky_note / sticky_note）
+            if ["sticky_note", "add_sticky_note", "create_sticky_note", "append_sticky_note", "peel_sticky_note", "unpeel_sticky_note", "sticky"].contains(explicitOp) {
+                return parseStickyNoteAction(normalizedToolName: explicitOp, arguments: arguments, commandID: commandID)
+            }
+            let op: ToolboxActionCommand.Operation? = ToolboxActionCommand.Operation(rawValue: explicitOp) ?? {
+                switch explicitOp {
+                case "tape", "place_tape", "create_tape": return .addTape
+                case "reveal_tapes", "show_tapes": return .revealAllTapes
+                case "cover_tapes", "hide_tapes": return .coverAllTapes
+                case "delete_tape": return .removeTape
+                case "text_box", "textbox", "insert_text", "add_text": return .addTextBox
+                case "highlighter", "mark", "highlight_region": return .highlight
+                case "delete_region", "lasso_erase": return .lassoDelete
+                case "recolor", "change_color": return .lassoRecolor
+                case "move", "move_ink": return .lassoMove
+                case "ruler", "show_ruler", "hide_ruler": return .toggleRuler
+                case "laser", "point", "laser_circle": return .laserPoint
+                case "brush", "style", "pen_style": return .setBrush
+                default: return nil
+                }
+            }()
+            guard let op else { return nil }
+            let bounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"])
+            let point = RealtimeNormPoint.parse(arguments["point"] ?? arguments["at"] ?? arguments["origin"])
+                ?? pointFromXY(arguments["x"], arguments["y"])
+            let endPoint = RealtimeNormPoint.parse(arguments["end_point"] ?? arguments["endPoint"] ?? arguments["to"])
+                ?? pointFromXY(arguments["end_x"] ?? arguments["to_x"], arguments["end_y"] ?? arguments["to_y"])
+            let pts = (arguments["points"] as? [Any] ?? []).compactMap(RealtimeNormPoint.parse)
+            var visible = arguments["visible"] as? Bool
+            if visible == nil {
+                if explicitOp == "show_ruler" { visible = true }
+                else if explicitOp == "hide_ruler" { visible = false }
+            }
+            let text = arguments["text"] as? String ?? arguments["content"] as? String ?? arguments["label"] as? String
+            let tool = (arguments["tool_kind"] as? String) ?? (arguments["brush"] as? String) ?? ((arguments["tool"] as? String).flatMap { ($0 == "toolbox_action" || $0 == "toolbox") ? nil : $0 })
+            let landmarkID = parseLandmarkID(from: arguments)
+            let targetText = parseOverlayTargetText(from: arguments)
+            return .toolboxAction(ToolboxActionCommand(
+                id: commandID,
+                op: op,
+                bounds: bounds,
+                point: point,
+                endPoint: endPoint,
+                points: pts,
+                text: text,
+                colorHex: arguments["color"] as? String,
+                fontSizePt: asDouble(arguments["font_size"] ?? arguments["fontSize"]),
+                lineWidth: asDouble(arguments["width"] ?? arguments["line_width"]),
+                tool: tool,
+                dashed: arguments["dashed"] as? Bool,
+                visible: visible,
+                angleDeg: asDouble(arguments["angle_deg"] ?? arguments["angle"]),
+                tapeStyle: arguments["tape_style"] as? String ?? arguments["style"] as? String,
+                targetLandmarkID: landmarkID,
+                targetText: targetText
+            ))
+
+        case "draw_axes_plot", "draw_plot", "plot", "draw_axes":
+            let explicitBounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"])
+            let bounds = explicitBounds
+                ?? RealtimeNormRect(x: 0.48, y: 0.22, width: 0.44, height: 0.44)
+            let xRange = (arguments["x_range"] as? [Any])?.compactMap(asDouble)
+            let yRange = (arguments["y_range"] as? [Any])?.compactMap(asDouble)
+            let xMin = xRange?.first ?? -5
+            let xMax = (xRange?.count ?? 0) >= 2 ? xRange![1] : 5
+            let yMin = yRange?.first ?? -5
+            let yMax = (yRange?.count ?? 0) >= 2 ? yRange![1] : 5
+            let curves: [PlotCurveSpec] = (arguments["curves"] as? [[String: Any]] ?? []).compactMap { item in
+                guard let expr = (item["expr"] as? String ?? item["fn"] as? String ?? item["equation"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                    !expr.isEmpty else { return nil }
+                return PlotCurveSpec(
+                    expr: expr,
+                    colorHex: item["color"] as? String,
+                    dashed: (item["dashed"] as? Bool) ?? false,
+                    label: item["label"] as? String
+                )
+            }
+            var rawConicItems: [[String: Any]] = (arguments["conics"] as? [[String: Any]]) ?? []
+            if let singleConic = arguments["conic"] as? [String: Any] {
+                rawConicItems.append(singleConic)
+            }
+            let conics: [PlotConicSpec] = rawConicItems.compactMap { item in
+                guard let kind = PlotConicSpec.Kind.parse(item["kind"] as? String ?? item["type"] as? String) else {
+                    return nil
+                }
+                let rawOrientation = (item["orientation"] as? String ?? item["axis"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let resolvedKind: PlotConicSpec.Kind = (kind == .hyperbola && (rawOrientation == "vertical" || rawOrientation == "y"))
+                    ? .hyperbolaVertical
+                    : kind
+                let radius = asDouble(item["r"] ?? item["radius"])
+                let a = asDouble(item["a"]) ?? radius ?? 1.8
+                let b = asDouble(item["b"]) ?? radius ?? (resolvedKind == .circle ? a : 1.3)
+                return PlotConicSpec(
+                    kind: resolvedKind,
+                    cx: asDouble(item["cx"] ?? item["h"]) ?? 0,
+                    cy: asDouble(item["cy"] ?? item["k"]) ?? 0,
+                    a: a,
+                    b: b,
+                    orientation: rawOrientation,
+                    p: asDouble(item["p"]),
+                    showAsymptotes: item["show_asymptotes"] as? Bool ?? item["asymptotes"] as? Bool,
+                    showFoci: (item["show_foci"] as? Bool ?? item["foci"] as? Bool) ?? false,
+                    colorHex: item["color"] as? String,
+                    dashed: (item["dashed"] as? Bool) ?? false,
+                    label: item["label"] as? String
+                )
+            }
+            let keyPoints: [PlotKeyPointSpec] = (arguments["key_points"] as? [[String: Any]] ?? []).compactMap { item in
+                guard let x = asDouble(item["x"]), let y = asDouble(item["y"]) else { return nil }
+                return PlotKeyPointSpec(x: x, y: y, label: item["label"] as? String)
+            }
+            let anchorMode = (arguments["anchor_mode"] as? String).flatMap(parseAnchorMode)
+            let cmd = DrawAxesPlotCommand(
+                id: commandID,
+                bounds: bounds,
+                xMin: xMin,
+                xMax: xMax,
+                yMin: yMin,
+                yMax: yMax,
+                curves: curves,
+                conics: conics,
+                keyPoints: keyPoints,
+                axisColorHex: arguments["axis_color"] as? String,
+                lineWidth: asDouble(arguments["width"]) ?? 2.2,
+                anchorMode: anchorMode,
+                hasExplicitBounds: explicitBounds != nil,
+                nearLandmarkID: parseNearLandmarkID(from: arguments)
+            )
+            return .drawAxesPlot(cmd)
+
+        case "courseware_live_action", "courseware_action", "harness_action":
+            let rawOp = (
+                arguments["op"] as? String
+                ?? arguments["operation"] as? String
+                ?? arguments["action"] as? String
+                ?? ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let op: CoursewareLiveActionCommand.Operation? = CoursewareLiveActionCommand.Operation(rawValue: rawOp) ?? {
+                switch rawOp {
+                case "create", "new_slide", "add_slide": return .createSlide
+                case "edit", "modify", "update_slide": return .editCurrentSlide
+                case "steer", "redirect", "guide": return .steerRunning
+                case "next": return .nextSlide
+                case "prev", "previous": return .prevSlide
+                case "preview", "check", "verify": return .previewCheck
+                default: return nil
+                }
+            }()
+            guard let op else { return nil }
+            let page = asDouble(arguments["page"]).map { Int($0.rounded()) }
+            let instruction = (
+                arguments["instruction"] as? String
+                ?? arguments["prompt"] as? String
+                ?? arguments["text"] as? String
+                ?? arguments["detail"] as? String
+                ?? ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            return .coursewareLiveAction(CoursewareLiveActionCommand(
+                id: commandID,
+                op: op,
+                page: page,
+                instruction: instruction
+            ))
+
+        case "ui_action", "ui", "tap", "click", "double_tap", "set_value", "set_slider", "slider", "adjust", "scroll", "swipe", "drag", "turn_page", "zoom", "switch_tool", "undo", "redo", "clear_annotations":
+            let explicitOp = (
+                arguments["op"] as? String
+                ?? arguments["operation"] as? String
+                ?? (normalized == "ui_action" || normalized == "ui" ? (arguments["action"] as? String) : normalized)
+                ?? ""
+            ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let op: UIInteractionCommand.Operation? = UIInteractionCommand.Operation(rawValue: explicitOp) ?? {
+                switch explicitOp {
+                case "click", "press", "click_element": return .tap
+                case "dblclick", "double_click": return .doubleTap
+                case "set_slider", "slider", "adjust", "set", "change_value", "set_range": return .setValue
+                case "pan", "fling": return .swipe
+                case "page", "goto_page", "next_page", "prev_page": return .turnPage
+                case "zoom_in", "zoom_out", "zoom_reset": return .zoom
+                case "tool", "select_tool": return .switchTool
+                case "clear", "clear_ink": return .clearAnnotations
+                default: return nil
+                }
+            }()
+            guard let op else { return nil }
+            let point = RealtimeNormPoint.parse(arguments["point"] ?? arguments["at"] ?? arguments["start"] ?? arguments["from"])
+                ?? pointFromXY(arguments["x"], arguments["y"])
+            let endPoint = RealtimeNormPoint.parse(arguments["end_point"] ?? arguments["endPoint"] ?? arguments["to"] ?? arguments["end"])
+                ?? pointFromXY(arguments["end_x"] ?? arguments["to_x"], arguments["end_y"] ?? arguments["to_y"])
+            var direction = (arguments["direction"] as? String ?? arguments["dir"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if direction == nil || direction?.isEmpty == true {
+                switch explicitOp {
+                case "next_page": direction = "next"
+                case "prev_page": direction = "prev"
+                case "zoom_in": direction = "in"
+                case "zoom_out": direction = "out"
+                case "zoom_reset": direction = "reset"
+                default: break
+                }
+            }
+            let rawValue: String? = {
+                if let str = arguments["value"] as? String {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? nil : trimmed
+                }
+                if let num = asDouble(arguments["value"]) {
+                    if abs(num.rounded() - num) < 1e-6 {
+                        return String(Int(num.rounded()))
+                    }
+                    return String(num)
+                }
+                return nil
+            }()
+            let delta = asDouble(arguments["delta"] ?? arguments["step_delta"] ?? arguments["offset"])
+            let amount = asDouble(arguments["amount"] ?? arguments["distance"] ?? (op == .setValue ? nil : arguments["delta"]))
+            let target = (arguments["target"] as? String ?? arguments["label"] as? String ?? arguments["selector"] as? String)
+            let page = asDouble(arguments["page"]).map { Int($0.rounded()) }
+            let scale = asDouble(arguments["scale"])
+            let tool = (arguments["tool_kind"] as? String)
+                ?? (arguments["brush"] as? String)
+                ?? (arguments["mode"] as? String)
+                ?? ((arguments["tool"] as? String).flatMap { ($0 == "ui_action" || $0 == "switch_tool") ? nil : $0 })
+            return .uiAction(UIInteractionCommand(
+                id: commandID,
+                op: op,
+                point: point,
+                endPoint: endPoint,
+                direction: direction,
+                amount: amount,
+                target: target,
+                page: page,
+                scale: scale,
+                tool: tool,
+                value: rawValue,
+                delta: delta
+            ))
+
+        default:
+            return nil
+        }
+    }
+
+    private static func parseAnchorMode(_ raw: String) -> RealtimeAnchorMode? {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let exact = RealtimeAnchorMode(rawValue: key) { return exact }
+        switch key {
+        case "inside", "in_laser", "laser_in": return .laserInside
+        default: return nil
+        }
+    }
+
+    private static func pointFromXY(_ rawX: Any?, _ rawY: Any?) -> RealtimeNormPoint? {
+        guard let x = asDouble(rawX), let y = asDouble(rawY) else { return nil }
+        return RealtimeNormPoint(x: x, y: y)
+    }
+
+    private static func parseLandmarkID(from arguments: [String: Any]) -> String? {
+        let raw = (
+            arguments["target_landmark_id"] as? String
+            ?? arguments["targetLandmarkID"] as? String
+            ?? arguments["landmark_id"] as? String
+            ?? arguments["landmarkId"] as? String
+            ?? arguments["target_id"] as? String
+            ?? arguments["targetId"] as? String
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    private static func parseNearLandmarkID(from arguments: [String: Any]) -> String? {
+        let raw = (
+            arguments["near_landmark_id"] as? String
+            ?? arguments["nearLandmarkID"] as? String
+            ?? arguments["near_landmark"] as? String
+            ?? arguments["related_landmark_id"] as? String
+            ?? arguments["subject_landmark_id"] as? String
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    private static func parseStickyNoteAction(
+        normalizedToolName: String,
+        arguments: [String: Any],
+        commandID: String
+    ) -> RealtimeCanvasAction? {
+        let rawAction = (
+            arguments["action"] as? String
+            ?? arguments["op"] as? String
+            ?? arguments["operation"] as? String
+            ?? ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let inferredFromTool: StickyNoteActionCommand.Operation? = {
+            switch normalizedToolName {
+            case "add_sticky_note", "create_sticky_note": return .create
+            case "append_sticky_note": return .append
+            case "peel_sticky_note": return .peel
+            case "unpeel_sticky_note": return .unpeel
+            default: return nil
+            }
+        }()
+
+        let op: StickyNoteActionCommand.Operation? = {
+            if let exact = StickyNoteActionCommand.Operation(rawValue: rawAction) {
+                return exact
+            }
+            switch rawAction {
+            case "add", "new", "open_note", "stick", "place", "write", "add_sticky_note", "create_sticky_note":
+                return .create
+            case "continue", "write_more", "append_text", "add_lines", "append_sticky_note":
+                return .append
+            case "fold", "lift", "open", "reveal", "hide", "collapse", "peel_sticky_note":
+                return .peel
+            case "unfold", "cover", "close", "restore", "flatten", "show", "expand", "unpeel_sticky_note":
+                return .unpeel
+            default:
+                return inferredFromTool
+            }
+        }()
+
+        let resolvedOp: StickyNoteActionCommand.Operation
+        if let op {
+            resolvedOp = op
+        } else if arguments["text"] != nil || arguments["lines"] != nil || arguments["title"] != nil {
+            resolvedOp = (arguments["sticky_note_id"] != nil || arguments["stickyNoteID"] != nil) ? .append : .create
+        } else {
+            return nil
+        }
+
+        // 支持 text 字符串或 lines 字符串数组（自动拼接为多行过程并清洗 JSON 协议残留）
+        let rawText: String? = {
+            if let str = arguments["text"] as? String ?? arguments["content"] as? String ?? arguments["body"] as? String {
+                let clean = RealtimeFallbackActionSynthesizer.sanitizeCanvasInkText(str)
+                if !clean.isEmpty { return clean }
+            }
+            if let arr = arguments["lines"] as? [Any] {
+                let joined = arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                let clean = RealtimeFallbackActionSynthesizer.sanitizeCanvasInkText(joined)
+                if !clean.isEmpty { return clean }
+            }
+            return nil
+        }()
+
+        let bounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"])
+        let anchor = RealtimeNormPoint.parse(arguments["anchor"] ?? arguments["point"] ?? arguments["at"] ?? arguments["origin"])
+            ?? pointFromXY(arguments["x"], arguments["y"])
+            ?? bounds.map { RealtimeNormPoint(x: $0.x, y: $0.y) }
+        let width = asDouble(arguments["width"] ?? arguments["w"]) ?? bounds?.width
+        let height = asDouble(arguments["height"] ?? arguments["h"]) ?? bounds?.height
+        let style = RealtimeStickyNoteStyle.parse(
+            arguments["style"] as? String
+            ?? arguments["note_style"] as? String
+            ?? arguments["paper_style"] as? String
+        )
+        let stickyNoteID = (
+            arguments["sticky_note_id"] as? String
+            ?? arguments["stickyNoteID"] as? String
+            ?? arguments["note_id"] as? String
+            ?? arguments["noteId"] as? String
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (arguments["title"] as? String ?? arguments["header"] as? String ?? arguments["label"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let cmd = StickyNoteActionCommand(
+            id: commandID,
+            op: resolvedOp,
+            stickyNoteID: stickyNoteID,
+            title: title,
+            anchor: anchor,
+            width: width,
+            height: height,
+            style: style,
+            text: rawText,
+            colorHex: arguments["color"] as? String,
+            fontSizePt: asDouble(arguments["font_size"] ?? arguments["fontSize"]),
+            nearLandmarkID: parseNearLandmarkID(from: arguments) ?? parseLandmarkID(from: arguments)
+        )
+        return .stickyNote(cmd)
+    }
+
+    private static func parseOverlayTargetText(from arguments: [String: Any]) -> String? {
+        let raw = (
+            arguments["target_text"] as? String
+            ?? arguments["targetText"] as? String
+            ?? arguments["overlay_target"] as? String
+            ?? arguments["overlayTarget"] as? String
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    private static func parseAnnotateExistingFlag(from arguments: [String: Any]) -> Bool {
+        for key in ["annotate_existing", "annotateExisting", "overlay", "on_existing", "is_annotation"] {
+            if let b = arguments[key] as? Bool { return b }
+            if let s = (arguments[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                if s == "true" || s == "1" || s == "yes" { return true }
+                if s == "false" || s == "0" || s == "no" { return false }
+            }
+        }
+        return false
+    }
+}
+
+// MARK: - 增量流式 NDJSON / 多对象解析器（每闭合一个 JSON 立即产出一个动作，首笔零等待）
+
+public struct RealtimeParsedStreamItem: Equatable, Sendable {
+    public var action: RealtimeCanvasAction?
+    public var spokenText: String?
+
+    public init(action: RealtimeCanvasAction? = nil, spokenText: String? = nil) {
+        self.action = action
+        self.spokenText = spokenText
+    }
+}
+
+/// 增量括号深度追踪（brace-depth）流式 JSON 对象提取器：
+/// 同时兼容单行 NDJSON、多行格式化 JSON、Markdown ```json 代码围栏、JSON 数组 `[{...}]`、
+/// 外层包装对象（`actions`/`commands`/`tool_calls`）及前置说明文字夹杂；每闭合一个对象即刻产出，首笔零等待。
+public struct RealtimeNDJSONActionParser: Sendable {
+    private var byteBuffer: [UInt8] = []
+    private var scanIndex = 0
+    private var depth = 0
+    private var inString = false
+    private var escaped = false
+    private var objectStartOffset: Int?
+
+    public init() {}
+
+    public mutating func reset() {
+        byteBuffer.removeAll(keepingCapacity: true)
+        scanIndex = 0
+        depth = 0
+        inString = false
+        escaped = false
+        objectStartOffset = nil
+    }
+
+    /// 喂入一段新到达的流式文本，立刻返回所有已完整闭合的指令与语音播报片段。
+    public mutating func feed(_ chunk: String) -> [RealtimeParsedStreamItem] {
+        guard !chunk.isEmpty else { return [] }
+        byteBuffer.append(contentsOf: chunk.utf8)
+        var results: [RealtimeParsedStreamItem] = []
+
+        while scanIndex < byteBuffer.count {
+            let byte = byteBuffer[scanIndex]
+            if depth > 0 {
+                // 仅在已经进入 JSON 对象内部时追踪字符串引号与转义，绝不被外部说明文字中的孤立双引号破坏
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if byte == 0x5C { // '\'
+                        escaped = true
+                    } else if byte == 0x22 { // '"'
+                        inString = false
+                    }
+                } else {
+                    if byte == 0x22 { // '"'
+                        inString = true
+                    } else if byte == 0x7B { // '{'
+                        depth += 1
+                    } else if byte == 0x7D { // '}'
+                        depth -= 1
+                        if depth == 0, let start = objectStartOffset {
+                            let slice = Data(byteBuffer[start...scanIndex])
+                            let decoded = Self.decodeItems(from: slice)
+                            results.append(contentsOf: decoded)
+                            objectStartOffset = nil
+                            inString = false
+                            escaped = false
+                        }
+                    }
+                }
+            } else {
+                // depth == 0：忽略普通文字、Markdown 围栏、数组括号与逗号，遇到 `{` 立即开启对象采集
+                if byte == 0x7B { // '{'
+                    objectStartOffset = scanIndex
+                    depth = 1
+                    inString = false
+                    escaped = false
+                }
+            }
+            scanIndex += 1
+        }
+
+        // 及时释放已消费完毕的字节缓冲，避免长会话内存增长
+        if depth == 0 {
+            byteBuffer.removeAll(keepingCapacity: true)
+            scanIndex = 0
+            objectStartOffset = nil
+        } else if let start = objectStartOffset, start > 4096 {
+            byteBuffer.removeFirst(start)
+            scanIndex -= start
+            objectStartOffset = 0
+        }
+
+        return results
+    }
+
+    /// 流结束时调用：若末尾存在轻微截断的未闭合 JSON 对象，尝试自动补全闭合括号并尽力提取。
+    public mutating func finish() -> [RealtimeParsedStreamItem] {
+        defer { reset() }
+        guard depth > 0, let start = objectStartOffset, start < byteBuffer.count else {
+            return []
+        }
+        var tail = Data(byteBuffer[start...])
+        if inString {
+            tail.append(0x22) // '"'
+        }
+        for _ in 0..<depth {
+            tail.append(0x7D) // '}'
+        }
+        return Self.decodeItems(from: tail)
+    }
+
+    private static func decodeItems(from data: Data) -> [RealtimeParsedStreamItem] {
+        guard let root = parseJSONObjectLeniently(data) else {
+            return []
+        }
+        return extractItems(from: root)
+    }
+
+    private static func extractItems(from obj: [String: Any]) -> [RealtimeParsedStreamItem] {
+        var out: [RealtimeParsedStreamItem] = []
+
+        let spoken = (obj["speak"] as? String ?? obj["speech"] as? String ?? obj["say"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. 兼容包装数组：{"speak": "...", "actions": [...]} / {"commands": [...]} / {"tool_calls": [...]} / {"functionCalls": [...]}
+        let nestedKeys = ["actions", "commands", "tool_calls", "toolCalls", "functionCalls", "steps", "items"]
+        var extractedNested = false
+        for key in nestedKeys {
+            if let list = obj[key] as? [[String: Any]], !list.isEmpty {
+                extractedNested = true
+                if let spoken, !spoken.isEmpty {
+                    out.append(RealtimeParsedStreamItem(action: nil, spokenText: spoken))
+                }
+                for entry in list {
+                    out.append(contentsOf: extractItems(from: entry))
+                }
+                break
+            }
+        }
+        if extractedNested {
+            return out
+        }
+
+        // 2. 兼容 OpenAI function call 嵌套结构：{"function": {"name": "...", "arguments": "{...}"}}
+        var toolName = (
+            obj["tool"] as? String
+            ?? obj["action"] as? String
+            ?? obj["name"] as? String
+            ?? obj["type"] as? String
+        )?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var rawArgs: Any? = obj["arguments"] ?? obj["args"] ?? obj["params"] ?? obj["parameters"] ?? obj["input"]
+
+        if let fn = obj["function"] as? [String: Any] {
+            if toolName == nil || toolName == "function" {
+                toolName = (fn["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if rawArgs == nil {
+                rawArgs = fn["arguments"] ?? fn["args"] ?? fn["parameters"]
+            }
+        }
+
+        let resolvedArgs: [String: Any]
+        if let dict = rawArgs as? [String: Any] {
+            resolvedArgs = dict
+        } else if let str = rawArgs as? String,
+                  let strData = str.data(using: .utf8),
+                  let parsed = parseJSONObjectLeniently(strData) {
+            resolvedArgs = parsed
+        } else {
+            resolvedArgs = obj
+        }
+
+        let action = toolName.flatMap { RealtimeToolSchemaRegistry.parseAction(toolName: $0, arguments: resolvedArgs) }
+        if action != nil || (spoken?.isEmpty == false) {
+            out.append(RealtimeParsedStreamItem(
+                action: action,
+                spokenText: (spoken?.isEmpty == false) ? spoken : nil
+            ))
+        }
+        return out
+    }
+
+    private static func parseJSONObjectLeniently(_ data: Data) -> [String: Any]? {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return obj
+        }
+        guard let raw = String(data: data, encoding: .utf8) else { return nil }
+        let sanitized = sanitizeMalformedJSONString(raw)
+        guard let sanitizedData = sanitized.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: sanitizedData) as? [String: Any]
+    }
+
+    /// 修复模型偶发在 JSON 字符串内部输出裸换行符、未双写的 LaTeX 单反斜杠（如 `\kappa` / `\parallel` / `\Rightarrow`）或末尾多打逗号的问题。
+    private static func sanitizeMalformedJSONString(_ raw: String) -> String {
+        var escapedNewlines = ""
+        escapedNewlines.reserveCapacity(raw.count + 24)
+        var inStr = false
+        var esc = false
+        let validJSONEscapeFollowers = Set<Character>(["\"", "\\", "/", "b", "f", "n", "r", "t", "u"])
+        for ch in raw {
+            if inStr {
+                if esc {
+                    if !validJSONEscapeFollowers.contains(ch) {
+                        // 例如 `\kappa`、`\parallel`、`\Rightarrow`、`\alpha`、`\sqrt`、`\left` 中的非法单反斜杠自动补为合法 `\\`
+                        escapedNewlines.append("\\")
+                    }
+                    escapedNewlines.append(ch)
+                    esc = false
+                } else if ch == "\\" {
+                    escapedNewlines.append(ch)
+                    esc = true
+                } else if ch == "\"" {
+                    escapedNewlines.append(ch)
+                    inStr = false
+                } else if ch == "\n" {
+                    escapedNewlines.append("\\n")
+                } else if ch == "\r" {
+                    escapedNewlines.append("\\r")
+                } else if ch == "\t" {
+                    escapedNewlines.append("\\t")
+                } else {
+                    escapedNewlines.append(ch)
+                }
+            } else {
+                if ch == "\"" {
+                    inStr = true
+                }
+                escapedNewlines.append(ch)
+            }
+        }
+        // 移除对象/数组闭合前的非法尾逗号（例如 `, }` -> `}`）
+        let pattern = #",\s*([\}\]])"#
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let range = NSRange(escapedNewlines.startIndex..., in: escapedNewlines)
+            return regex.stringByReplacingMatches(in: escapedNewlines, range: range, withTemplate: "$1")
+        }
+        return escapedNewlines
+    }
+}
+
+// MARK: - 场景 A / 场景 B 零死角智能兜底推导器（模型忘包工具时自动补发动作或清晰播报）
+
+public enum RealtimeFallbackActionSynthesizer {
+    public struct Result: Equatable, Sendable {
+        public var action: RealtimeCanvasAction?
+        public var spokenText: String?
+
+        public init(action: RealtimeCanvasAction? = nil, spokenText: String? = nil) {
+            self.action = action
+            self.spokenText = spokenText
+        }
+    }
+
+    /// 当模型本轮回复未产出任何显式工具调用时，根据用户口述与模型纯文本回复智能兜底：
+    /// - 场景 A（`includeCoursewareTools == true`）：命中翻页/预览/新建/修改等明确课件口令时自动补发 `courseware_live_action`；
+    /// - 场景 B（纸张/HTML）：先剥离任意 JSON 协议包装（严禁把 `"speak":"..."` 或 `{...}` 写到画布），
+    ///   命中点击/滑动/翻页/缩放口令立即发 `ui_action`，命中明确书写请求或纯算式结论才补发 `write_ink`。
+    public static func synthesize(
+        utterance: String,
+        assistantText: String,
+        includeCoursewareTools: Bool,
+        isHarnessBusy: Bool = false,
+        currentPage: Int? = nil,
+        alreadySpoken: Bool = false,
+        pageLandmarks: [RealtimePageLandmark] = []
+    ) -> Result {
+        let cleanUtterance = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanReply = extractHumanText(from: assistantText)
+
+        if includeCoursewareTools {
+            if let coursewareAction = inferCoursewareAction(
+                utterance: cleanUtterance,
+                assistantReply: cleanReply,
+                isHarnessBusy: isHarnessBusy,
+                currentPage: currentPage
+            ) {
+                let brief = cleanReply.isEmpty ? "已按指令更新课件。" : String(cleanReply.prefix(64))
+                return Result(action: .coursewareLiveAction(coursewareAction), spokenText: brief)
+            }
+            if !cleanReply.isEmpty {
+                return Result(action: nil, spokenText: String(cleanReply.prefix(120)))
+            }
+            return Result()
+        }
+
+        // 场景 B：纸张 / PDF / 无限白板 / HTML 互动课件
+        // 1) 优先识别明确的擦除 / 工具箱口令（擦掉、胶带、文本框、直尺）
+        if let eraseOrToolbox = inferEraseOrToolboxAction(utterance: cleanUtterance) {
+            return Result(action: eraseOrToolbox, spokenText: nil)
+        }
+        // 1.2) 若用户明确要求圈出/框出/划出/高亮页面已有公式或文字，但模型只回了口头「圈好了」漏发工具，结合 pageLandmarks 自动精准补发
+        if !pageLandmarks.isEmpty,
+           let landmarkAnnotation = PageLandmarkResolver.inferFallbackAnnotationAction(
+               utterance: cleanUtterance,
+               landmarks: pageLandmarks
+           ) {
+            let spoken = cleanReply.isEmpty ? "已标出。" : String(cleanReply.prefix(40))
+            return Result(action: landmarkAnnotation, spokenText: spoken)
+        }
+        // 1.5) 识别追问补画坐标轴口令（例如模型仅口头回“坐标轴补上了”却忘了发工具指令时自动补发空坐标系，由布局协调器精准吸附到上一图形中心）
+        if let axesSupplement = inferAxesSupplementFallbackAction(utterance: cleanUtterance) {
+            let spoken = cleanReply.isEmpty ? "坐标轴补上了。" : String(cleanReply.prefix(40))
+            return Result(action: axesSupplement, spokenText: spoken)
+        }
+        // 2) 其次识别点击/调滑块/滑动/翻页/缩放/撤销/切换工具口令（即使用极速或纯文本模型也能直接办事）
+        if let uiAction = inferUIInteractionAction(utterance: cleanUtterance) {
+            return Result(action: .uiAction(uiAction), spokenText: nil)
+        }
+
+        if let writableText = extractWritableInkText(
+            utterance: cleanUtterance,
+            assistantReply: cleanReply,
+            alreadySpoken: alreadySpoken
+        ) {
+            let cmd = WriteInkCommand(
+                text: writableText,
+                anchorMode: .laserRight,
+                fontSizePt: 28
+            )
+            let spoken = cleanReply.isEmpty
+                ? "已帮你写好。"
+                : String(cleanReply.prefix(60))
+            return Result(action: .writeInk(cmd), spokenText: spoken)
+        }
+
+        if !cleanReply.isEmpty {
+            return Result(action: nil, spokenText: String(cleanReply.prefix(120)))
+        }
+        return Result()
+    }
+
+    /// 清洗即将写到画布上的文本，彻底拦截任何意外残留的 JSON 协议包装（如 `{"speak":"..."}` / `"speak":"..."`）。
+    public static func sanitizeCanvasInkText(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if looksLikeProtocolJSONFragment(trimmed) {
+            let unwrapped = extractHumanText(from: trimmed)
+            return unwrapped.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+
+    /// 从可能包含 `<think>`、Markdown 围栏或 NDJSON/JSON 协议对象的模型原文中提取纯人类可读文本；
+    /// 绝不把 `"speak":"..."`、`"tool":"..."` 或 `{...}` 原始结构泄漏到字幕或画布笔迹中。
+    public static func extractHumanText(from raw: String) -> String {
+        let stripped = stripThinkTagsAndFences(raw)
+        guard !stripped.isEmpty else { return "" }
+
+        // 1) 若整段就是一个或多个 JSON 对象，仅提取其中的自然语言字段（speak / speech / say / message / reply / answer）
+        if stripped.contains("{") && stripped.contains("}") {
+            var parser = RealtimeNDJSONActionParser()
+            var items = parser.feed(stripped)
+            items.append(contentsOf: parser.finish())
+            let spokenFromJSON = items.compactMap { $0.spokenText?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !spokenFromJSON.isEmpty {
+                return spokenFromJSON.joined(separator: "\n")
+            }
+            if let data = stripped.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for key in ["speak", "speech", "say", "message", "reply", "answer", "text"] {
+                    if let val = obj[key] as? String {
+                        let clean = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !clean.isEmpty { return clean }
+                    }
+                }
+                return ""
+            }
+        }
+
+        // 2) 逐行过滤并解包残缺多行 JSON 片段（例如 `"speak": "对，就是这条..."`、`{`、`}`、`"tool": ...`）
+        var cleanLines: [String] = []
+        let speakKeyRegex = try? NSRegularExpression(
+            pattern: #"^\s*\{?\s*"(?:speak|speech|say|message|reply|answer)"\s*:\s*"(.*?)"\s*,?\s*\}?\s*$"#,
+            options: [.caseInsensitive]
+        )
+        let protocolKeyRegex = try? NSRegularExpression(
+            pattern: #"^\s*\{?\s*"(?:tool|tool_kind|op|operation|action|anchor|anchor_mode|point|end_point|points|bounds|kind|color|font_size|width|height|dashed|direction|amount|target|page|scale|x_range|y_range|curves|instruction|sticky_note_id|near_landmark_id|lines|style|title)"\s*:"#,
+            options: [.caseInsensitive]
+        )
+
+        for rawLine in stripped.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line == "{" || line == "}" || line == "[" || line == "]" || line == "}," || line == "]," {
+                continue
+            }
+            // 若该行本身是独立 JSON 对象，直接提取 speak 字段或跳过纯工具行
+            if line.hasPrefix("{") && line.hasSuffix("}"),
+               let data = line.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                for key in ["speak", "speech", "say", "message", "reply", "answer"] {
+                    if let val = obj[key] as? String {
+                        let t = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty { cleanLines.append(t) }
+                    }
+                }
+                continue
+            }
+            let nsRange = NSRange(line.startIndex..., in: line)
+            if let m = speakKeyRegex?.firstMatch(in: line, range: nsRange),
+               let r = Range(m.range(at: 1), in: line) {
+                let extracted = String(line[r])
+                    .replacingOccurrences(of: #"\""#, with: "\"")
+                    .replacingOccurrences(of: #"\n"#, with: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !extracted.isEmpty {
+                    cleanLines.append(extracted)
+                }
+                continue
+            }
+            if protocolKeyRegex?.firstMatch(in: line, range: nsRange) != nil {
+                continue
+            }
+            cleanLines.append(line)
+        }
+        return cleanLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func looksLikeProtocolJSONFragment(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if (lower.hasPrefix("{") && lower.hasSuffix("}"))
+            || lower.contains(#""speak""#)
+            || lower.contains(#""speech""#)
+            || lower.contains(#""tool""#)
+            || lower.contains(#""anchor_mode""#) {
+            return true
+        }
+        return false
+    }
+
+    private static func inferAxesSupplementFallbackAction(utterance: String) -> RealtimeCanvasAction? {
+        guard !utterance.isEmpty, utterance.count <= 26 else { return nil }
+        let lower = utterance.lowercased()
+        let asksAxes = containsAny(lower, ["坐标轴", "坐标系", "x轴", "y轴", "横轴", "纵轴", "轴呢"])
+        guard asksAxes else { return nil }
+        let supplementCues = ["补上", "补画", "补一下", "加上", "加个", "画上", "坐标轴呢", "坐标系呢", "轴呢", "少画", "漏画", "没画", "没有画", "忘了画", "给它"]
+        guard containsAny(lower, supplementCues) else { return nil }
+        // 若用户同时要求画具体函数/新曲线，则不抢发空坐标轴
+        let hasNewCurve = containsAny(lower, ["双曲线", "椭圆", "抛物线", "sin", "cos", "x^2", "x²", "函数"])
+        if hasNewCurve { return nil }
+        return .drawAxesPlot(DrawAxesPlotCommand(
+            bounds: RealtimeNormRect(x: 0.48, y: 0.28, width: 0.34, height: 0.28),
+            xMin: -5,
+            xMax: 5,
+            yMin: -4,
+            yMax: 4,
+            curves: [],
+            conics: [],
+            keyPoints: [],
+            hasExplicitBounds: false
+        ))
+    }
+
+    private static func inferEraseOrToolboxAction(utterance: String) -> RealtimeCanvasAction? {
+        guard !utterance.isEmpty else { return nil }
+        let lower = utterance.lowercased()
+
+        // 真实擦除口令（避免被模型误回画白线或纯文字假装已擦）
+        if containsAny(lower, ["全部擦掉", "全擦掉", "擦掉全部", "擦掉所有", "清空全部笔迹", "清空本页批注", "清空批注", "清空笔迹"]) {
+            return .eraseInk(EraseInkCommand(scope: .all))
+        }
+        if containsAny(lower, ["擦掉我画的", "擦掉刚才", "擦掉这个", "擦掉这一个", "擦掉那条", "擦掉这条", "把刚才擦掉", "把我画的擦掉", "擦掉"]) && utterance.count <= 22 {
+            return .eraseInk(EraseInkCommand(scope: .last))
+        }
+
+        // 可揭开便签口令（揭开 / 盖回 / 贴新便签 / 续写）
+        if containsAny(lower, ["揭开便签", "掀开便签", "把便签揭开", "把便签掀开", "收起便签", "把便签收起来", "卷起便签", "打开便签看底下", "peel sticky"]) {
+            return .stickyNote(StickyNoteActionCommand(op: .peel))
+        }
+        if containsAny(lower, ["盖上便签", "盖回便签", "把便签盖上", "把便签盖回", "把便签盖回去", "合上便签", "放下便签", "恢复便签", "unpeel sticky"]) {
+            return .stickyNote(StickyNoteActionCommand(op: .unpeel))
+        }
+        for trigger in ["便签里接着写", "在便签里接着写", "便签续写", "便签上接着写", "在便签上接着写"] {
+            if let r = utterance.range(of: trigger) {
+                let body = String(utterance[r.upperBound...]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。")))
+                if !body.isEmpty {
+                    return .stickyNote(StickyNoteActionCommand(op: .append, text: body))
+                }
+            }
+        }
+        for trigger in ["贴个便签写", "贴一张便签写", "用便签写", "在便签里写", "便签里写", "便签上写"] {
+            if let r = utterance.range(of: trigger) {
+                let body = String(utterance[r.upperBound...]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。")))
+                if !body.isEmpty {
+                    return .stickyNote(StickyNoteActionCommand(op: .create, title: "解题过程", text: body))
+                }
+            }
+        }
+        if containsAny(lower, ["贴个便签", "贴一张便签", "加个便签", "新建便签", "添加便签"]) && utterance.count <= 16 {
+            return .stickyNote(StickyNoteActionCommand(op: .create, title: "便签笔记"))
+        }
+
+        // 工具箱：复习胶带
+        if containsAny(lower, ["揭开全部胶带", "揭开所有胶带", "打开所有胶带", "显示所有胶带"]) {
+            return .toolboxAction(ToolboxActionCommand(op: .revealAllTapes))
+        }
+        if containsAny(lower, ["盖上全部胶带", "盖上所有胶带", "遮住所有胶带", "隐藏所有胶带"]) {
+            return .toolboxAction(ToolboxActionCommand(op: .coverAllTapes))
+        }
+        if containsAny(lower, ["贴个胶带", "贴一个胶带", "加个胶带", "加一个胶带", "放个胶带", "添加胶带", "添加复习胶带"]) {
+            return .toolboxAction(ToolboxActionCommand(op: .addTape))
+        }
+        if containsAny(lower, ["删掉胶带", "删除胶带", "去掉胶带", "移除胶带"]) {
+            return .toolboxAction(ToolboxActionCommand(op: .removeTape))
+        }
+
+        // 工具箱：直尺
+        if containsAny(lower, ["打开直尺", "显示直尺", "拿直尺", "用直尺", "开直尺"]) {
+            return .toolboxAction(ToolboxActionCommand(op: .toggleRuler, visible: true))
+        }
+        if containsAny(lower, ["关闭直尺", "收起直尺", "隐藏直尺", "关掉直尺"]) {
+            return .toolboxAction(ToolboxActionCommand(op: .toggleRuler, visible: false))
+        }
+
+        // 工具箱：文本框
+        for trigger in ["插个文本框写", "加个文本框写", "新建文本框写", "添加文本框写", "文本框里写"] {
+            if let r = utterance.range(of: trigger) {
+                let body = String(utterance[r.upperBound...]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。")))
+                if !body.isEmpty {
+                    return .toolboxAction(ToolboxActionCommand(op: .addTextBox, text: body))
+                }
+            }
+        }
+        if containsAny(lower, ["插个文本框", "加个文本框", "新建文本框", "添加文本框"]) && utterance.count <= 16 {
+            return .toolboxAction(ToolboxActionCommand(op: .addTextBox, text: "笔记备注"))
+        }
+        return nil
+    }
+
+    private static func inferUIInteractionAction(utterance: String) -> UIInteractionCommand? {
+        guard !utterance.isEmpty else { return nil }
+        let lower = utterance.lowercased()
+
+        // 撤销 / 重做
+        if containsAny(lower, ["撤销", "撤回", "上一步", "undo"]) && utterance.count <= 14 {
+            return UIInteractionCommand(op: .undo)
+        }
+        if containsAny(lower, ["重做", "恢复刚才", "redo"]) && utterance.count <= 14 {
+            return UIInteractionCommand(op: .redo)
+        }
+
+        // 翻页（支持指定页码如「翻到第 3 页」「翻到第3页」或上下页）
+        if let pageRegex = try? NSRegularExpression(pattern: #"(?:第|page)\s*(\d{1,3})\s*页?"#, options: [.caseInsensitive]) {
+            let range = NSRange(utterance.startIndex..., in: utterance)
+            if containsAny(lower, ["翻到", "跳到", "切到", "去第", "go to"]),
+               let m = pageRegex.firstMatch(in: utterance, range: range),
+               let r = Range(m.range(at: 1), in: utterance),
+               let pageNum = Int(utterance[r]), pageNum >= 1 {
+                return UIInteractionCommand(op: .turnPage, page: pageNum)
+            }
+        }
+        if containsAny(lower, ["下一页", "下页", "往后翻", "向后翻", "next page", "next slide"]) && utterance.count <= 18 {
+            return UIInteractionCommand(op: .turnPage, direction: "next")
+        }
+        if containsAny(lower, ["上一页", "上页", "往前翻", "向前翻", "prev page", "previous page", "prev slide"]) && utterance.count <= 18 {
+            return UIInteractionCommand(op: .turnPage, direction: "prev")
+        }
+
+        // 滑块 / 角度 / 数值精准设值（如「把倾斜角调成70度」「我说调成70度」「调到 45°」「挑成60度」）
+        if let setValRegex = try? NSRegularExpression(
+            pattern: #"(?:把|将)?([^，。！？!?]{0,18}?)(?:调成|调到|调至|挑成|挑到|设为|设置为|改成|改为|拉到|拖到|变成)\s*(-?\d+(?:\.\d+)?)\s*(?:度|°|%|px|倍)?"#,
+            options: [.caseInsensitive]
+        ) {
+            let range = NSRange(utterance.startIndex..., in: utterance)
+            if let m = setValRegex.firstMatch(in: utterance, range: range),
+               let valRange = Range(m.range(at: 2), in: utterance) {
+                let valueStr = String(utterance[valRange])
+                var targetStr: String?
+                if let tRange = Range(m.range(at: 1), in: utterance) {
+                    var candidate = String(utterance[tRange])
+                        .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。！!？?")))
+                    for prefix in ["我说", "帮我把", "请你把", "帮我", "请你", "给我", "你把", "把", "将", "这个", "那个"] {
+                        if candidate.hasPrefix(prefix) {
+                            candidate = String(candidate.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                    for suffix in ["滑块", "的值", "数值", "参数", "的"] {
+                        if candidate.hasSuffix(suffix) && candidate.count > suffix.count {
+                            candidate = String(candidate.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                        }
+                    }
+                    if !candidate.isEmpty && candidate.count <= 16 {
+                        targetStr = candidate
+                    }
+                }
+                return UIInteractionCommand(op: .setValue, target: targetStr, value: valueStr)
+            }
+        }
+
+        // 滑块相对微调（如「再往左调一点」「往右调一点」「调大一点」「调小一点」；注意不得误拦截「放大一点」「缩小一点」缩放口令）
+        if containsAny(lower, ["往左调", "向左调", "调小一点", "调小", "往左拉", "向左拉"]) {
+            return UIInteractionCommand(op: .setValue, direction: "left", delta: -10)
+        }
+        if containsAny(lower, ["往右调", "向右调", "调大一点", "调大", "往右拉", "向右拉"]) {
+            return UIInteractionCommand(op: .setValue, direction: "right", delta: 10)
+        }
+
+        // 滚动 / 滑动
+        if containsAny(lower, ["往下滑", "向下滑", "往下滚", "向下滚", "下滑一点", "下滑", "scroll down"]) {
+            return UIInteractionCommand(op: .scroll, direction: "down", amount: 0.5)
+        }
+        if containsAny(lower, ["往上滑", "向上滑", "往上滚", "向上滚", "上滑一点", "上滑", "scroll up"]) {
+            return UIInteractionCommand(op: .scroll, direction: "up", amount: 0.5)
+        }
+        if containsAny(lower, ["往左滑", "向左滑", "左滑", "scroll left", "swipe left"]) {
+            return UIInteractionCommand(op: .scroll, direction: "left", amount: 0.5)
+        }
+        if containsAny(lower, ["往右滑", "向右滑", "右滑", "scroll right", "swipe right"]) {
+            return UIInteractionCommand(op: .scroll, direction: "right", amount: 0.5)
+        }
+
+        // 缩放
+        if containsAny(lower, ["放大一点", "放大画面", "放大视图", "zoom in"]) || lower == "放大" {
+            return UIInteractionCommand(op: .zoom, direction: "in")
+        }
+        if containsAny(lower, ["缩小一点", "缩小画面", "缩小视图", "zoom out"]) || lower == "缩小" {
+            return UIInteractionCommand(op: .zoom, direction: "out")
+        }
+        if containsAny(lower, ["还原缩放", "重置缩放", "恢复缩放", "原始大小", "reset zoom"]) {
+            return UIInteractionCommand(op: .zoom, direction: "reset")
+        }
+
+        // 切换工具
+        if containsAny(lower, ["切到橡皮", "切换橡皮", "换橡皮", "用橡皮"]) {
+            return UIInteractionCommand(op: .switchTool, tool: "eraser")
+        }
+        if containsAny(lower, ["切到激光笔", "用激光笔", "开激光笔"]) {
+            return UIInteractionCommand(op: .switchTool, tool: "laser")
+        }
+        if containsAny(lower, ["切到荧光笔", "用荧光笔", "换荧光笔"]) {
+            return UIInteractionCommand(op: .switchTool, tool: "highlighter")
+        }
+        if containsAny(lower, ["切到钢笔", "切到画笔", "用钢笔", "换笔"]) {
+            return UIInteractionCommand(op: .switchTool, tool: "pen")
+        }
+        if containsAny(lower, ["切到套索", "用套索"]) {
+            return UIInteractionCommand(op: .switchTool, tool: "lasso")
+        }
+        if containsAny(lower, ["切到浏览", "浏览模式", "手掌模式"]) {
+            return UIInteractionCommand(op: .switchTool, tool: "hand")
+        }
+
+        // 点击指定标签文字（如「点一下开始按钮」「点击提交」）
+        let tapTriggers = ["点一下", "点击一下", "点击", "按下", "按一下", "点开", "打开"]
+        for trigger in tapTriggers {
+            if let range = utterance.range(of: trigger) {
+                var tail = String(utterance[range.upperBound...])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。！!？?\"'「」“”")))
+                for suffix in ["按钮", "按键", "这个按钮", "吧", "呀"] {
+                    if tail.hasSuffix(suffix) && tail.count > suffix.count {
+                        tail = String(tail.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                if !tail.isEmpty, tail.count <= 20 {
+                    return UIInteractionCommand(op: .tap, target: tail)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func inferCoursewareAction(
+        utterance: String,
+        assistantReply: String,
+        isHarnessBusy: Bool,
+        currentPage: Int?
+    ) -> CoursewareLiveActionCommand? {
+        guard !utterance.isEmpty else { return nil }
+        let lower = utterance.lowercased()
+
+        if containsAny(lower, ["下一页", "下一张", "向后翻", "往后翻", "next slide", "next page"]) {
+            return CoursewareLiveActionCommand(op: .nextSlide, page: currentPage, instruction: utterance)
+        }
+        if containsAny(lower, ["上一页", "上一张", "向前翻", "往前翻", "prev slide", "previous page"]) {
+            return CoursewareLiveActionCommand(op: .prevSlide, page: currentPage, instruction: utterance)
+        }
+        if containsAny(lower, ["预览检查", "视觉验收", "检查页面", "检查一下排版", "preview check"]) {
+            return CoursewareLiveActionCommand(op: .previewCheck, page: currentPage, instruction: utterance)
+        }
+        if containsAny(lower, ["新建一页", "加一页", "增加一页", "新增一页", "生成课件", "做一页", "做一个", "新建课件", "create slide"]) {
+            let detail = assistantReply.isEmpty ? utterance : "\(utterance)\n（参考要点：\(String(assistantReply.prefix(160)))）"
+            return CoursewareLiveActionCommand(op: .createSlide, page: currentPage, instruction: detail)
+        }
+        if containsAny(lower, [
+            "修改", "改成", "改为", "换成", "换个", "换一下", "调大", "调小", "放大", "缩小",
+            "删掉", "删除", "去掉", "加上", "添加", "增加", "调整", "优化", "重做", "润色",
+            "配色", "字体", "动画", "排版", "布局", "标题", "按钮", "图表", "公式", "这一页", "这页"
+        ]) {
+            let op: CoursewareLiveActionCommand.Operation = isHarnessBusy ? .steerRunning : .editCurrentSlide
+            return CoursewareLiveActionCommand(op: op, page: currentPage, instruction: utterance)
+        }
+        return nil
+    }
+
+    private static func extractWritableInkText(
+        utterance: String,
+        assistantReply: String,
+        alreadySpoken: Bool
+    ) -> String? {
+        let lowerUtterance = utterance.lowercased()
+        let writeIntentKeywords = [
+            "写个", "写一个", "写上", "写出", "写下", "帮我写", "这里写", "旁边写", "标出", "标上",
+            "算一下", "算出", "解答", "解题", "推导", "化简", "求值", "因式分解", "写公式", "写算式",
+            "write ", "solve "
+        ]
+        let hasExplicitWriteIntent = containsAny(lowerUtterance, writeIntentKeywords)
+
+        // 若模型已经明确只回了口语回答（如 {"speak":"对，就是这条 y=x² 的抛物线。"}）且用户并未要求写字/解题，
+        // 严禁把闲聊/解释句误判为公式强行写到画布上！
+        if alreadySpoken && !hasExplicitWriteIntent {
+            return nil
+        }
+
+        // 优先从模型回复中提取干净的独立算式或板书行
+        if !assistantReply.isEmpty {
+            let lines = assistantReply
+                .components(separatedBy: .newlines)
+                .map { cleanBoardLine($0) }
+                .filter { !$0.isEmpty && !looksLikeProtocolJSONFragment($0) }
+
+            let formulaLines = lines.filter { looksLikeMathOrFormula($0) }
+            if !formulaLines.isEmpty {
+                return formulaLines.prefix(3).joined(separator: "\n")
+            }
+            if hasExplicitWriteIntent, let first = lines.first {
+                let candidate = String(lines.prefix(2).joined(separator: "\n").prefix(64))
+                if !candidate.isEmpty {
+                    return candidate
+                }
+                return String(first.prefix(64))
+            }
+        }
+
+        // 如果模型根本没给算式文本，但用户明确口述了“写个 1+2=3”这类直接内容，也能提取出来落笔
+        if hasExplicitWriteIntent {
+            if let extracted = extractQuotedOrDirectFormula(from: utterance) {
+                return extracted
+            }
+        }
+        return nil
+    }
+
+    private static func cleanBoardLine(_ raw: String) -> String {
+        var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ") {
+            line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+        }
+        line = line.replacingOccurrences(of: "$$", with: "")
+        line = line.replacingOccurrences(of: "$", with: "")
+        line = line.replacingOccurrences(of: "**", with: "")
+        line = line.replacingOccurrences(of: "`", with: "")
+        return line.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func looksLikeMathOrFormula(_ text: String) -> Bool {
+        guard text.count <= 80, !looksLikeProtocolJSONFragment(text) else { return false }
+        // 拦截口语解释句（例如「对，就是这条 y=x² 的抛物线。」），防止对话句子里含 `=` 被误写成板书
+        let conversationalMarkers = ["。", "！", "？", "对，", "是的", "好的", "就是", "这条", "这是", "帮你", "已经", "请问", "你好", "你看", "因为这个"]
+        if conversationalMarkers.contains(where: { text.contains($0) }) {
+            return false
+        }
+        let cjkCount = text.unicodeScalars.filter { $0.value >= 0x4E00 && $0.value <= 0x9FFF }.count
+        if cjkCount > 5 {
+            return false
+        }
+        let markers = ["=", "+", "−", "×", "÷", "\\frac", "\\sqrt", "^", "²", "³", "≤", "≥", "≠", "∫", "∑", "π", "∠", "△"]
+        if markers.contains(where: { text.contains($0) }) {
+            return true
+        }
+        return text.contains("/") && text.rangeOfCharacter(from: .decimalDigits) != nil
+    }
+
+    private static func extractQuotedOrDirectFormula(from utterance: String) -> String? {
+        let triggers = ["写个", "写一个", "写上", "写出", "写下", "写公式", "写算式", "标上", "标出"]
+        for trigger in triggers {
+            if let range = utterance.range(of: trigger) {
+                var tail = String(utterance[range.upperBound...])
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。！!？?\"'「」“”")))
+                if tail.hasSuffix("吧") || tail.hasSuffix("呀") {
+                    tail.removeLast()
+                }
+                if !tail.isEmpty, tail.count <= 48 {
+                    return tail
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func stripThinkTagsAndFences(_ raw: String) -> String {
+        var text = raw
+        if let thinkRegex = try? NSRegularExpression(pattern: #"<think>[\s\S]*?</think>"#, options: [.caseInsensitive]) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = thinkRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        }
+        if let fenceRegex = try? NSRegularExpression(pattern: #"```[a-zA-Z0-9_-]*\s*"#) {
+            let range = NSRange(text.startIndex..., in: text)
+            text = fenceRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        }
+        text = text.replacingOccurrences(of: "```", with: "")
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func containsAny(_ text: String, _ keywords: [String]) -> Bool {
+        keywords.contains { text.contains($0) }
+    }
+}
+
+private func asDouble(_ raw: Any?) -> Double? {
+    if let d = raw as? Double, d.isFinite { return d }
+    if let i = raw as? Int { return Double(i) }
+    if let f = raw as? Float, f.isFinite { return Double(f) }
+    if let n = raw as? NSNumber {
+        let v = n.doubleValue
+        return v.isFinite ? v : nil
+    }
+    if let s = raw as? String, let v = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)), v.isFinite {
+        return v
+    }
+    return nil
+}

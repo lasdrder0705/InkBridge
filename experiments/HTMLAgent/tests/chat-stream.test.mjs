@@ -1,0 +1,179 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {chatCompletion,ChatResponseError} from '../src/dsh-go/chat-stream.js';
+
+const payload=JSON.stringify({model:'offline',messages:[{role:'user',content:'本地单元测试'}]});
+const reply=body=>({status:200,body});
+const stream=(...parts)=>parts.map(p=>'data: '+(typeof p==='string'?p:JSON.stringify(p))).join('\r\n\r\n');
+const part=(delta,finish_reason=null,index=0)=>({choices:[{index,delta,finish_reason}]});
+const call=(index,piece,name,id)=>({index,id,type:'function',function:{name,arguments:piece}});
+const decode=async body=>JSON.parse((await chatCompletion(async()=>reply(body),payload)).body);
+const plain=reply(JSON.stringify({choices:[{index:0,message:{role:'assistant',content:'完成'},finish_reason:'stop'}]}));
+
+test('Chat SSE 保留协议参数和最终用量，按选择序号分别合并文本、思考及拒绝字段',async()=>{
+  const usage={prompt_tokens:47,completion_tokens:32,total_tokens:79,completion_tokens_details:{reasoning_tokens:21}};
+  const first={...part({role:'assistant',reasoning_content:'思'}),id:'reply',created:27,usage:null};
+  const body='\ufeff: keep-alive\r\n\r\n'+stream(first,
+    part({content:'第二',refusal:'暂'},null,1),
+    part({reasoning_content:'考',reasoning:'计划'}),
+    part({content:'结果',refusal:'停'},'stop',1),
+    part({content:'通',reasoning:'完毕'}),
+    part({content:'过'},'stop'),
+    {choices:[],usage},'[DONE]');
+  const {signal}=new AbortController();
+  const raw=await chatCompletion(async (json,s)=>{
+    assert.equal(s,signal);
+    assert.deepEqual(JSON.parse(json),{...JSON.parse(payload),stream:true,stream_options:{include_usage:true}});
+    return reply(body);
+  },payload,signal);
+  assert.equal(raw.status,200);
+  const data=JSON.parse(raw.body);
+  assert.deepEqual(data.usage,usage);
+  assert.equal(data.created,27);
+  assert.equal(data.id,'reply');
+  assert.equal(data.model,'offline');
+  assert.equal(data.object,'chat.completion');
+  assert.deepEqual(data.choices.map(c=>c.message),[
+    {role:'assistant',content:'通过',reasoning_content:'思考',reasoning:'计划完毕'},
+    {role:'assistant',content:'第二结果',refusal:'暂停'}
+  ]);
+});
+
+test('Chat SSE 并行工具按 index 重组拆分的 ID、函数与参数，保留多个思考字段',async()=>{
+  const r=await decode(stream(
+    part({tool_calls:[call(1,'{"query":','find_','call_'),call(0,'{"p','read_','tool_')],
+      reasoning_details:[{type:'reasoning.summary',summary:'检'},{type:'reasoning.text',text:'查'}]}),
+    part({tool_calls:[call(0,'ath":"index.html"}','file','0')],reasoning_details:[{index:1,text:'找'},{index:0,summary:'查'}]}),
+    part({tool_calls:[call(1,'"标题"}','text','1')]}),part({},'tool_calls'),'[DONE]'));
+  const {message,finish_reason}=r.choices[0];
+  assert.equal(finish_reason,'tool_calls');
+  assert.deepEqual(message.tool_calls,[
+    {type:'function',id:'tool_0',function:{name:'read_file',arguments:'{"path":"index.html"}'}},
+    {type:'function',id:'call_1',function:{name:'find_text',arguments:'{"query":"标题"}'}}
+  ]);
+  assert.deepEqual(message.reasoning_details,[
+    {index:0,type:'reasoning.summary',summary:'检查'},{index:1,type:'reasoning.text',text:'查找'}
+  ]);
+});
+
+test('兼容标准多行 data、单换行 JSON、最后无换行、缺省序号和非流式 JSON',async()=>{
+  const first='event: message\ndata: {"choices":[{"delta":{"content":"首"},\ndata: "finish_reason":null}]}\n\n';
+  const second=stream(part({content:'尾'},'stop'),'[DONE]').replaceAll('\r\n\r\n','\n');
+  assert.equal((await decode(first+second)).choices[0].message.content,'首尾');
+  const tools=(await decode(stream(part({tool_calls:[call(undefined,'{}','a','a'),call(undefined,'{}','b','b')]},'tool_calls'))));
+  assert.deepEqual(tools.choices[0].message.tool_calls.map(t=>t.id),['a','b']);
+  const result=await decode(stream({choices:['甲','乙'].map(content=>({delta:{content},finish_reason:'stop'}))}));
+  assert.deepEqual(result.choices.map(c=>[c.index,c.message.content]),[[0,'甲'],[1,'乙']]);
+  assert.equal(await chatCompletion(async()=>plain,payload),plain);
+});
+
+test('接口只拒绝统计时保留流式，明确拒绝流式才回退 JSON，最多再试一次',async()=>{
+  for(const error of [
+    {status:400,body:'{"error":{"param":"stream_options","code":"unsupported_parameter"}}'},
+    {status:400,body:'{"error":{"message":"Unknown parameter: stream_options"}}'},
+    {status:400,body:'{"error":{"message":"stream_options.include_usage is not supported"}}'},
+    {status:400,body:'{"error":{"message":"不支持参数 include_usage"}}'},
+    {status:422,body:'{"detail":[{"loc":["body","stream_options"],"type":"extra_forbidden"}]}'}
+  ]){
+    const requests=[];
+    const ret=await chatCompletion(async raw=>{
+      requests.push(raw);
+      return requests.length===1?error:reply(stream(part({content:'继'}),part({content:'续'},'stop'),'[DONE]'));
+    },payload);
+    assert.deepEqual(requests.slice(1).map(raw=>JSON.parse(raw)),[{...JSON.parse(payload),stream:true}]);
+    assert.equal(JSON.parse(ret.body).choices[0].message.content,'继续');
+  }
+  for(const error of [
+    {status:400,body:'{"error":{"message":"此模型不支持流式输出"}}'},
+    {status:400,body:'{"error":{"param":"stream","code":"unsupported_parameter"}}'},
+    {status:422,body:'{"detail":[{"loc":["body","stream"],"type":"extra_forbidden"}]}'}
+  ]){
+    const requests=[];
+    const ret=await chatCompletion(async raw=>{requests.push(raw);return requests.length===1?error:plain},payload);
+    assert.deepEqual(requests.slice(1),[payload]);
+    assert.equal(ret,plain);
+  }
+  let calls=0;
+  const reject={status:400,body:'unsupported stream_options'};
+  assert.equal(await chatCompletion(async()=>{calls++;return reject},payload),reject);
+  assert.equal(calls,2);
+});
+
+test('网络失败、非参数错误、已产生用量或取消均不重发',async()=>{
+  for(const response of [
+    {status:400,body:'{"error":{"message":"unsupported model"}}'},
+    {status:400,body:'{"error":{"message":"stream interrupted"}}'},
+    {status:400,body:'{"error":{"message":"unsupported parameter stream"},"usage":{"completion_tokens":1}}'},
+    {status:429,body:'stream not supported'},{status:504,body:'stream not supported'}
+  ]){
+    let count=0;
+    assert.equal(await chatCompletion(async()=>{count++;return response},payload),response);
+    assert.equal(count,1);
+  }
+  let count=0;
+  await assert.rejects(chatCompletion(async()=>{count++;throw new Error('请求超时')},payload),/请求超时/);
+  assert.equal(count,1);
+  const controller=new AbortController();
+  const transmit=async()=>{count++;controller.abort();return {status:400,body:'stream not supported'}};
+  await assert.rejects(chatCompletion(transmit,payload,controller.signal),{name:'AbortError'});
+  await assert.rejects(chatCompletion(transmit,payload,controller.signal),{name:'AbortError'});
+  assert.equal(count,2);
+});
+
+test('截断工具、错误包和无效 JSON 不交给 SDK，不泄漏错误详情或重试',async()=>{
+  const tool={tool_calls:[call(0,'{}','read','id')]};
+  for(const body of [
+    stream(part(tool),'[DONE]'),stream(part(tool,'length'),'[DONE]'),
+    stream(part(tool,'content_filter')),stream(part({},'tool_calls')),
+    stream(part({tool_calls:[call(0,'{"private":','read','id')]},'tool_calls')),
+    stream(part({tool_calls:[call(0,'{}','read')]},'tool_calls')),
+    stream(part(tool,'tool_calls'),{error:{message:'private'}},'[DONE]'),
+    stream(part(tool,'tool_calls'),'[DONE]',{error:{message:'private'}}),
+    JSON.stringify({choices:[{message:tool,finish_reason:'length'}]}),
+    'event: error\ndata: {"message":"private"}','data: {private\n\n','{"error":{"message":"private"}}'
+  ]){
+    let count=0;
+    await assert.rejects(chatCompletion(async()=>{count++;return reply(body)},payload),e=>
+      !e.message.includes('private')&&e.message.includes('未执行工具'));
+    assert.equal(count,1);
+  }
+});
+
+test('结束后只接受纯用量占位，不忽略第二次结束或迟到的内容',async()=>{
+  const first=part({tool_calls:[call(0,'{"html":"甲','write_document','id')]});
+  const end=part({tool_calls:[call(0,'甲"}','write_document','id')]},'tool_calls');
+  const usage={prompt_tokens:3012,completion_tokens:4135};
+  const packet=await decode(stream(first,end,{...part({}),usage},'[DONE]'));
+  assert.deepEqual(packet.usage,usage);
+  assert.deepEqual(packet.choices[0].message.tool_calls[0],
+    {id:'id',type:'function',function:{name:'write_document',arguments:'{"html":"甲甲"}'}});
+  for(const extra of [part({}),{...part({},'stop'),usage},{...part({content:'x'}),usage},
+    {...part({tool_calls:[call(0,'{}','read_file','other')]}),usage},
+    {choices:[{index:0,delta:{},message:{content:'y'}}],usage}]){
+    await assert.rejects(decode(stream(first,end,extra,'[DONE]')),ChatResponseError);
+  }
+});
+
+test('截断优先于工具参数校验，区分断流、过滤、服务错误和参数错误，只保留安全计数',async()=>{
+  const functionPart={tool_calls:[call(0,'{"html":"hidden','write_document','id')]};
+  const usage={prompt_tokens:3500,completion_tokens:8192,unsafe:'hidden'};
+  for(const [finish,reason] of [['length','limit'],['max_tokens','limit'],[null,'interrupted'],
+    ['tool_calls','arguments'],['stop','arguments'],['error','service'],['content_filter','blocked']]){
+    for(const text of [
+      stream(part(functionPart,finish),{choices:[],usage},'[DONE]'),
+      JSON.stringify({choices:[{message:functionPart,finish_reason:finish}],usage})
+    ]){
+      await assert.rejects(decode(text),error=>{
+        assert.ok(error instanceof ChatResponseError);
+        assert.equal(error.reason,reason);
+        assert.deepEqual(error.usage,{inputTokens:{total:3500},outputTokens:{total:8192}});
+        assert.doesNotMatch(error.message+JSON.stringify(error),/hidden/);
+        return true;
+      });
+    }
+  }
+  const both={tool_calls:[call(0,'{}','inspect_project','good'),call(1,'{','write_document','bad')]};
+  await assert.rejects(decode(stream(part(both,'tool_calls'),'[DONE]')),{reason:'arguments'});
+  await assert.rejects(decode(stream(part({},'stop'),{choices:[],usage},{error:{message:'hidden'}})),e=>
+    e.reason==='service'&&e.usage.outputTokens.total===8192&&e.usage.inputTokens.total===3500);
+});

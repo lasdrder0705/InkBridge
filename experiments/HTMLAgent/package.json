@@ -1,0 +1,36 @@
+{
+  "name": "inkbridge-html-lab",
+  "private": true,
+  "version": "0.3.0",
+  "description": "墨页内置 HTML 课件编辑器与编程助手",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/bundle.mjs",
+    "build:embedded": "LAB_RESOURCES=native/Packed node scripts/bundle.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "build:mac": "bash scripts/build.sh mac",
+    "check:ios": "bash scripts/build.sh ios"
+  },
+  "dependencies": {
+    "@ai-sdk/alibaba": "2.0.111",
+    "@ai-sdk/amazon-bedrock": "5.0.172",
+    "@ai-sdk/anthropic": "4.0.128",
+    "@ai-sdk/cohere": "4.0.104",
+    "@ai-sdk/deepseek": "3.0.105",
+    "@ai-sdk/google": "4.0.149",
+    "@ai-sdk/mistral": "4.0.107",
+    "@ai-sdk/openai": "4.0.144",
+    "@ai-sdk/openai-compatible": "3.0.112",
+    "ai": "7.1.20",
+    "diff": "10.0.1",
+    "fflate": "0.8.4",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "sucrase": "3.35.1",
+    "vue": "3.5.13",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}
