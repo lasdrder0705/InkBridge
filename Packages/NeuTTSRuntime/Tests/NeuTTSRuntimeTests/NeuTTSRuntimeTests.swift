@@ -5,26 +5,53 @@ import XCTest
 final class NeuTTSRuntimeTests: XCTestCase {
     func testBundledVoicesPresentAndMatchManifest() throws {
         let manifest = try NeuTTSBundledVoices.loadManifestFromBundle()
-        XCTAssertEqual(Set(manifest.keys), Set(["lin", "jun", "wei"]))
+        XCTAssertEqual(Set(manifest.keys), Set(["lin", "jun", "wei", "lin_en", "jun_en", "wei_en"]))
+        // 对外 UI 列表仍仅暴露 3 个主中文音色
+        XCTAssertEqual(NeuTTSBundledVoices.all.map(\.id), ["lin", "jun", "wei"])
 
-        var totalBytes: Int64 = 0
+        var primaryBytes: Int64 = 0
         for voice in NeuTTSBundledVoices.all {
             let url = try XCTUnwrap(voice.fileURL, "Missing bundled voice file for \(voice.id)")
             XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "Voice file missing at \(url.path)")
             let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
             XCTAssertGreaterThan(size, 40_000, "Voice file \(voice.fileName) unexpectedly small: \(size) bytes")
-            totalBytes += size
+            primaryBytes += size
 
             let entry = try XCTUnwrap(manifest[voice.id])
             XCTAssertEqual(entry.language, voice.language)
             XCTAssertEqual(entry.transcript, voice.transcript)
         }
+        XCTAssertLessThan(primaryBytes, 300 * 1024, "Primary bundled voices exceed 300 KB budget: \(primaryBytes) bytes")
 
-        XCTAssertLessThan(totalBytes, 300 * 1024, "Bundled voices exceed 300 KB budget: \(totalBytes) bytes")
+        var companionBytes: Int64 = 0
+        for companion in NeuTTSBundledVoices.englishCompanions {
+            let url = try XCTUnwrap(companion.fileURL, "Missing companion voice file for \(companion.id)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "Companion file missing at \(url.path)")
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            XCTAssertGreaterThan(size, 40_000, "Companion file \(companion.fileName) unexpectedly small: \(size) bytes")
+            companionBytes += size
+
+            let entry = try XCTUnwrap(manifest[companion.id])
+            XCTAssertEqual(entry.language, "en")
+            XCTAssertEqual(entry.language, companion.language)
+            XCTAssertEqual(entry.transcript, companion.transcript)
+        }
+        XCTAssertLessThan(companionBytes, 350 * 1024, "English companion voices exceed 350 KB budget: \(companionBytes) bytes")
+
         XCTAssertEqual(NeuTTSBundledVoices.voice(id: "neutts:lin"), NeuTTSBundledVoices.lin)
         XCTAssertEqual(NeuTTSBundledVoices.voice(id: "JUN"), NeuTTSBundledVoices.jun)
         XCTAssertEqual(NeuTTSBundledVoices.voice(id: "wei.mtv"), NeuTTSBundledVoices.wei)
+        XCTAssertNil(NeuTTSBundledVoices.voice(id: "lin_en"), "UI 主音色查询不应暴露英文伴侣")
+
+        XCTAssertEqual(NeuTTSBundledVoices.englishCompanionVoice(forVoiceID: "lin"), NeuTTSBundledVoices.linEnglish)
+        XCTAssertEqual(NeuTTSBundledVoices.englishCompanionVoice(forVoiceID: "neutts:jun"), NeuTTSBundledVoices.junEnglish)
+        XCTAssertEqual(NeuTTSBundledVoices.englishCompanionVoice(forVoiceID: "WEI.mtv"), NeuTTSBundledVoices.weiEnglish)
+        XCTAssertEqual(NeuTTSBundledVoices.englishCompanionVoice(forVoiceID: "lin_en"), NeuTTSBundledVoices.linEnglish)
+        XCTAssertNotNil(NeuTTSBundledVoices.englishCompanionURL(forVoiceID: "neutts:lin"))
+        XCTAssertNotNil(NeuTTSBundledVoices.englishCompanionURL(forVoiceID: "jun"))
+        XCTAssertNotNil(NeuTTSBundledVoices.englishCompanionURL(forVoiceID: "wei"))
     }
 
     func testDataBundleLocatorFindsZhG2PAndAcronyms() throws {
@@ -116,13 +143,13 @@ final class NeuTTSRuntimeTests: XCTestCase {
         print("[NeuTTSRuntimeTests] en normalise => \(enProbe.normalizedText)")
         XCTAssertTrue(enProbe.normalizedText.lowercased().contains("five dollars"))
 
-        for voice in NeuTTSBundledVoices.all {
+        for voice in NeuTTSBundledVoices.all + NeuTTSBundledVoices.englishCompanions {
             let warnings = try NeuTTSRuntimeAvailability.verifyBundledVoiceWithModelFiles(
                 backbonePath: backbone,
                 decoderPath: decoder,
                 voice: voice
             )
-            XCTAssertEqual(warnings, 0, "Bundled voice \(voice.id) reported transcript/voice warnings: \(warnings)")
+            XCTAssertEqual(warnings, 0, "Bundled voice \(voice.id) (\(voice.language)) reported transcript/voice warnings: \(warnings)")
         }
         #endif
     }

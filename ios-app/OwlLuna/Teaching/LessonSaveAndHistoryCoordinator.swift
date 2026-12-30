@@ -350,7 +350,8 @@ public struct LessonHistoryRecord: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var indexEntry: LessonHistoryIndexEntry {
-        LessonHistoryIndexEntry(
+        let completed = Set(checkpoint.shownHistory.lazy.filter { $0.percent >= 100 }.map(\.stepID))
+        return LessonHistoryIndexEntry(
             id: id,
             createdAt: createdAt,
             updatedAt: updatedAt,
@@ -363,7 +364,7 @@ public struct LessonHistoryRecord: Codable, Hashable, Sendable, Identifiable {
             sceneKey: checkpoint.source.sceneKey,
             layerKey: checkpoint.source.layerKey,
             stepCount: plan.steps.count,
-            completedStepCount: checkpoint.shownHistory.filter { $0.percent >= 100 }.count,
+            completedStepCount: plan.steps.filter { completed.contains($0.stepID) }.count,
             hasDynamicGeometry: geometrySpec != nil
         )
     }

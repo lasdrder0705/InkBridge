@@ -16,7 +16,7 @@ struct LocalVoiceSettingsView: View {
     @MainActor static var defaultAuditionHandler: AuditionHandler?
     @MainActor static var defaultStopAuditionHandler: (@MainActor () -> Void)?
 
-    private static let auditionSampleText = "连接 A B，观察三角形 A B C，求 f(x) 在 x 等于 2 时的导数。"
+    fileprivate static let auditionSampleText = "你好，在三角形 ABC 中，已知 f(x) 等于 2x 加 3F，求点 F 到线段 AB 的距离。"
 
     @Bindable var store: UnifiedAIServiceStore
     @Bindable var modelStore: LocalVoiceModelStore
@@ -25,31 +25,11 @@ struct LocalVoiceSettingsView: View {
 
     @State private var viewportWidth: CGFloat = 560
     @State private var showAdvancedOptions = false
-    @State private var selectedSourceKind: DownloadSourceOption = .verifiedMirror
-    @State private var customMirrorDraft: String = ""
-    @State private var customMirrorFeedback: (text: String, isError: Bool)?
-
-    @State private var hfTokenDraft: String = ""
-    @State private var hasSavedHFToken: Bool = false
-    @State private var hfTokenFeedback: (text: String, isError: Bool)?
-
     @State private var isImportingFolder = false
     @State private var pendingImportModelID: LocalVoiceModelID?
     @State private var pendingDeleteModelID: LocalVoiceModelID?
     @State private var operationErrorMessage: String?
-
-    @State private var isAuditionLoading = false
-    @State private var isAuditionPlaying = false
-    @State private var auditionCaption: (text: String, isError: Bool)?
-    @State private var auditionTask: Task<Void, Never>?
-
-    private enum DownloadSourceOption: String, CaseIterable, Identifiable {
-        case verifiedMirror = "校验镜像"
-        case huggingFaceOfficial = "官方源"
-        case customBaseURL = "自定义镜像"
-
-        var id: String { rawValue }
-    }
+    @State private var auditionController = LocalVoiceAuditionController()
 
     private var isNarrowLayout: Bool { viewportWidth < 460 }
 
@@ -69,12 +49,38 @@ struct LocalVoiceSettingsView: View {
         ScrollView(.vertical, showsIndicators: true) {
             VStack(alignment: .leading, spacing: 18) {
                 if let errorText = operationErrorMessage, !errorText.isEmpty {
-                    inlineErrorBanner(errorText)
+                    LocalVoiceInlineErrorBanner(message: errorText) {
+                        operationErrorMessage = nil
+                    }
                 }
 
-                ttsSection
-                asrSection
-                advancedOptionsSection
+                LocalVoiceTTSSectionView(
+                    store: store,
+                    modelStore: modelStore,
+                    audition: auditionController,
+                    isNarrowLayout: isNarrowLayout,
+                    onDownload: { startDownload($0) },
+                    onImport: { beginImport($0) },
+                    onRequestDelete: { pendingDeleteModelID = $0 },
+                    onToggleAudition: { toggleAudition() },
+                    onStopAudition: { stopAudition() }
+                )
+
+                LocalVoiceASRSectionView(
+                    store: store,
+                    modelStore: modelStore,
+                    isNarrowLayout: isNarrowLayout,
+                    onDownload: { startDownload($0) },
+                    onImport: { beginImport($0) },
+                    onRequestDelete: { pendingDeleteModelID = $0 }
+                )
+
+                LocalVoiceAdvancedOptionsSectionView(
+                    store: store,
+                    modelStore: modelStore,
+                    isExpanded: $showAdvancedOptions,
+                    isNarrowLayout: isNarrowLayout
+                )
             }
             .padding(.horizontal, isNarrowLayout ? 14 : 20)
             .padding(.vertical, 16)
@@ -93,7 +99,6 @@ struct LocalVoiceSettingsView: View {
         .onAppear {
             RealtimeVoiceAuditionPlayer.installDefaultLocalVoiceAuditionHandlers()
             modelStore.refreshStatuses()
-            syncDraftsFromStore()
         }
         .onDisappear {
             stopAudition()
@@ -120,709 +125,16 @@ struct LocalVoiceSettingsView: View {
                 performDelete(modelID)
             }
         } message: { modelID in
-            Text(deleteConfirmationMessage(for: modelID))
+            Text(Self.deleteConfirmationMessage(for: modelID))
         }
     }
 
-    // MARK: - 1. 本地语音播报（NeuTTS Mini 1）
+    // MARK: - 操作逻辑
 
-    private var ttsSection: some View {
-        let binding = store.bindings.localVoice
-        let ttsDiskBytes = (modelStore.isInstalled(.neuTTSMiniCore) ? modelStore.diskBytes(for: .neuTTSMiniCore) : 0)
-            + (modelStore.isInstalled(.neuTTSMiniANE) ? modelStore.diskBytes(for: .neuTTSMiniANE) : 0)
-        let trailingBadge = ttsDiskBytes > 0 ? "已占 \(Self.formatBytes(ttsDiskBytes))" : "未下载"
-
-        return settingsSection(title: "本地语音播报（NeuTTS Mini 1）", trailing: trailingBadge) {
-            toggleRow(
-                title: "启用本地 NeuTTS Mini 1 播报",
-                subtitle: "24kHz 离线端侧自然中文人声，默认替代系统机械播报，零云端 API 费用",
-                isOn: Binding(
-                    get: { store.bindings.localVoice.preferLocalNeuTTS },
-                    set: { value in store.updateLocalVoiceBinding { $0.preferLocalNeuTTS = value } }
-                )
-            )
-
-            rowDivider
-
-            modelPackageRow(
-                modelID: .neuTTSMiniCore,
-                title: "核心语音包",
-                sizeTag: "78.5 MB",
-                idleSubtitle: "Backbone + Decoder Q8_0 GGUF · 纯 CPU 即可本地实时流式发声",
-                runtimeNote: LocalVoiceRuntimeSupport.isMacCatalyst
-                    ? "当前为 Mac Catalyst，将自动沿用系统语音"
-                    : nil
-            )
-
-            rowDivider
-
-            modelPackageRow(
-                modelID: .neuTTSMiniANE,
-                title: "神经网络加速包（可选）",
-                sizeTag: "122 MB",
-                idleSubtitle: modelStore.isInstalled(.neuTTSMiniCore)
-                    ? "Apple Neural Engine CoreML 权重 · 进一步降低真机首音延迟与功耗"
-                    : "可选扩展 · 需配合核心语音包使用，真机启用 ANE 硬件加速",
-                runtimeNote: nil
-            )
-
-            if modelStore.isInstalled(.neuTTSMiniANE) {
-                rowDivider
-                toggleRow(
-                    title: "启用 ANE 神经网络引擎加速",
-                    subtitle: "真机自动调用 CoreML 加速首音推理；模拟器构建始终安全走纯 CPU",
-                    isOn: Binding(
-                        get: { store.bindings.localVoice.enableNeuTTSANEAcceleration },
-                        set: { value in store.updateLocalVoiceBinding { $0.enableNeuTTSANEAcceleration = value } }
-                    )
-                )
-                .opacity(binding.preferLocalNeuTTS ? 1.0 : 0.48)
-            }
-
-            rowDivider
-
-            VStack(alignment: .leading, spacing: 6) {
-                formRow(label: "中文音色") {
-                    if isNarrowLayout {
-                        VStack(alignment: .leading, spacing: 8) {
-                            voicePresetSegmentedControl
-                            HStack {
-                                Spacer()
-                                auditionButton
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 8) {
-                            voicePresetSegmentedControl
-                                .frame(minWidth: 0, maxWidth: .infinity)
-                            auditionButton
-                        }
-                    }
-                }
-
-                if let caption = auditionCaption {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(caption.isError ? IBColor.danger : (isAuditionPlaying ? IBColor.success : IBColor.accent))
-                            .frame(width: 6, height: 6)
-                        Text(caption.text)
-                            .font(IBFont.caption2)
-                            .foregroundStyle(caption.isError ? IBColor.danger : IBColor.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
-                }
-            }
-            .opacity(binding.preferLocalNeuTTS ? 1.0 : 0.48)
-
-            rowDivider
-
-            toggleRow(
-                title: "数学与字母读音优化",
-                subtitle: "规范孤立英文字母、几何顶点串（如 AB / △ABC）与数学公式口播，避免吞音与误拼",
-                isOn: Binding(
-                    get: { store.bindings.localVoice.enableMathLetterSpeechNormalization },
-                    set: { value in store.updateLocalVoiceBinding { $0.enableMathLetterSpeechNormalization = value } }
-                )
-            )
-            .opacity(binding.preferLocalNeuTTS ? 1.0 : 0.48)
-        }
+    private func beginImport(_ modelID: LocalVoiceModelID) {
+        pendingImportModelID = modelID
+        isImportingFolder = true
     }
-
-    private var voicePresetSegmentedControl: some View {
-        let selectedVoiceID = store.bindings.localVoice.preferredNeuTTSVoiceID
-        let activeKey = LocalTTSVoicePreset.preset(id: selectedVoiceID)?.voiceKey ?? "lin"
-
-        return HStack(spacing: 2) {
-            ForEach(LocalTTSVoicePreset.builtInPresets) { preset in
-                let selected = preset.voiceKey == activeKey
-                Button {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    stopAudition()
-                    auditionCaption = nil
-                    store.updateLocalVoiceBinding { $0.preferredNeuTTSVoiceID = preset.id }
-                } label: {
-                    Text(Self.shortVoiceLabel(for: preset))
-                        .font(IBFont.caption)
-                        .fontWeight(selected ? .semibold : .regular)
-                        .foregroundStyle(selected ? IBColor.textPrimary : IBColor.textSecondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
-                                .fill(selected ? IBColor.surfaceRaised : .clear)
-                                .ibShadow(selected ? .sm : .xs)
-                        )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(2)
-        .background(segmentedTrackBackground)
-    }
-
-    private var auditionButton: some View {
-        let active = isAuditionLoading || isAuditionPlaying
-        return Button {
-            UISelectionFeedbackGenerator().selectionChanged()
-            if active {
-                stopAudition()
-            } else {
-                startAudition()
-            }
-        } label: {
-            HStack(spacing: 5) {
-                if isAuditionLoading {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else {
-                    LocalVoiceAuditionGlyph(isStop: isAuditionPlaying)
-                        .fill(active ? IBColor.danger : IBColor.accent)
-                        .frame(width: 8, height: 8)
-                }
-                Text(active ? "停止" : "试听")
-                    .font(IBFont.caption)
-                    .fontWeight(.medium)
-                    .foregroundStyle(active ? IBColor.danger : IBColor.accent)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 11)
-            .frame(height: 32)
-            .background(
-                RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                    .fill(active ? IBColor.dangerSoft : IBColor.accentSoft)
-            )
-        }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    // MARK: - 2. 本地语音识别（SenseVoice-Small）
-
-    private var asrSection: some View {
-        let binding = store.bindings.localVoice
-        let asrDiskBytes = modelStore.isInstalled(.senseVoiceSmallInt8)
-            ? modelStore.diskBytes(for: .senseVoiceSmallInt8)
-            : 0
-        let trailingBadge = asrDiskBytes > 0 ? "已占 \(Self.formatBytes(asrDiskBytes))" : "未下载"
-
-        return settingsSection(title: "本地语音识别（SenseVoice-Small）", trailing: trailingBadge) {
-            toggleRow(
-                title: "启用本地 SenseVoice-Small 抗口音识别",
-                subtitle: "离线高精度多语种识别，统一覆盖实时语音协同、AI 讲题与课堂录音转写",
-                isOn: Binding(
-                    get: { store.bindings.localVoice.preferLocalSenseVoiceASR },
-                    set: { value in store.updateLocalVoiceBinding { $0.preferLocalSenseVoiceASR = value } }
-                )
-            )
-
-            rowDivider
-
-            modelPackageRow(
-                modelID: .senseVoiceSmallInt8,
-                title: "核心识别模型（2024-07-17 int8）",
-                sizeTag: "228 MB",
-                idleSubtitle: "内置 Silero VAD v5 零等待断句 · 支持带口音普通话与中英混说，免登录直接下载",
-                runtimeNote: LocalVoiceRuntimeSupport.isMacCatalyst
-                    ? "当前为 Mac Catalyst，将自动沿用系统听写"
-                    : nil
-            )
-
-            rowDivider
-
-            formRow(label: "语言偏好") {
-                HStack(spacing: 2) {
-                    asrLanguageSegment("自动混说", mode: .auto)
-                    asrLanguageSegment("普通话", mode: .zh)
-                    asrLanguageSegment("英文", mode: .en)
-                    asrLanguageSegment("粤语", mode: .yue)
-                }
-                .padding(2)
-                .background(segmentedTrackBackground)
-            }
-            .opacity(binding.preferLocalSenseVoiceASR ? 1.0 : 0.48)
-
-            rowDivider
-
-            toggleRow(
-                title: "数学字母与同音词后处理",
-                subtitle: "自动规整几何点名（如三角形 ABC）、函数符号与课堂高频同音误识",
-                isOn: Binding(
-                    get: { store.bindings.localVoice.enableASRMathPostProcessing },
-                    set: { value in store.updateLocalVoiceBinding { $0.enableASRMathPostProcessing = value } }
-                )
-            )
-            .opacity(binding.preferLocalSenseVoiceASR ? 1.0 : 0.48)
-        }
-    }
-
-    private func asrLanguageSegment(_ title: String, mode: LocalASRLanguageMode) -> some View {
-        let selected = store.bindings.localVoice.asrLanguageMode == mode
-        return Button {
-            UISelectionFeedbackGenerator().selectionChanged()
-            store.updateLocalVoiceBinding { $0.asrLanguageMode = mode }
-        } label: {
-            Text(title)
-                .font(IBFont.caption)
-                .fontWeight(selected ? .semibold : .regular)
-                .foregroundStyle(selected ? IBColor.textPrimary : IBColor.textSecondary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .frame(height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
-                        .fill(selected ? IBColor.surfaceRaised : .clear)
-                        .ibShadow(selected ? .sm : .xs)
-                )
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - 3. 下载源与高级选项（默认折叠，紧凑展示）
-
-    private var advancedOptionsSection: some View {
-        let totalBytes = modelStore.totalInstalledDiskBytes()
-        let trailing = totalBytes > 0 ? "合计 \(Self.formatBytes(totalBytes))" : nil
-
-        return settingsSection(title: "下载源与高级选项", trailing: trailing) {
-            Button {
-                UISelectionFeedbackGenerator().selectionChanged()
-                withAnimation(IBMotion.easeFast) {
-                    showAdvancedOptions.toggle()
-                }
-            } label: {
-                HStack(alignment: .center, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("下载源、访问令牌与回退策略")
-                            .font(IBFont.footnote)
-                            .fontWeight(.medium)
-                            .foregroundStyle(IBColor.textPrimary)
-                        Text(advancedSummaryText)
-                            .font(IBFont.caption2)
-                            .foregroundStyle(IBColor.textTertiary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
-                    InkBridgeIcon(
-                        showAdvancedOptions ? .chevronDown : .chevronRight,
-                        size: 13,
-                        color: IBColor.textTertiary
-                    )
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if showAdvancedOptions {
-                rowDivider
-                downloadSourceControls
-
-                rowDivider
-                huggingFaceTokenControls
-
-                rowDivider
-                toggleRow(
-                    title: "模型未就绪时临时回退系统语音",
-                    subtitle: "尚未下载本地模型时自动临时使用 Apple 系统语音播报与听写，避免功能中断",
-                    isOn: Binding(
-                        get: { store.bindings.localVoice.fallbackToSystemVoiceWhenModelMissing },
-                        set: { value in store.updateLocalVoiceBinding { $0.fallbackToSystemVoiceWhenModelMissing = value } }
-                    )
-                )
-            }
-        }
-    }
-
-    private var advancedSummaryText: String {
-        let sourceText = selectedSourceKind.rawValue
-        let tokenText = hasSavedHFToken ? "HF 令牌已保存" : "未配置 HF 令牌"
-        let fallbackText = store.bindings.localVoice.fallbackToSystemVoiceWhenModelMissing ? "缺失自动回退" : "严格离线"
-        return "\(sourceText) · \(tokenText) · \(fallbackText)"
-    }
-
-    private var downloadSourceControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            formRow(label: "下载源") {
-                HStack(spacing: 2) {
-                    ForEach(DownloadSourceOption.allCases) { option in
-                        let selected = selectedSourceKind == option
-                        Button {
-                            UISelectionFeedbackGenerator().selectionChanged()
-                            applyDownloadSourceOption(option)
-                        } label: {
-                            Text(option.rawValue)
-                                .font(IBFont.caption)
-                                .fontWeight(selected ? .semibold : .regular)
-                                .foregroundStyle(selected ? IBColor.textPrimary : IBColor.textSecondary)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 28)
-                                .background(
-                                    RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
-                                        .fill(selected ? IBColor.surfaceRaised : .clear)
-                                        .ibShadow(selected ? .sm : .xs)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(2)
-                .background(segmentedTrackBackground)
-            }
-
-            if selectedSourceKind == .customBaseURL {
-                formRow(label: "镜像根地址") {
-                    HStack(spacing: 8) {
-                        TextField("https://example.com/models/", text: $customMirrorDraft)
-                            .font(IBFont.mono(12))
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                            .foregroundStyle(IBColor.textPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 32)
-                            .background(inputBoxBackground)
-
-                        Button("保存") {
-                            saveCustomMirrorURL()
-                        }
-                        .font(IBFont.caption)
-                        .fontWeight(.medium)
-                        .foregroundStyle(IBColor.onAccent)
-                        .padding(.horizontal, 11)
-                        .frame(height: 32)
-                        .background(
-                            RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                                .fill(IBColor.accent)
-                        )
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                if let feedback = customMirrorFeedback {
-                    Text(feedback.text)
-                        .font(IBFont.caption2)
-                        .foregroundStyle(feedback.isError ? IBColor.danger : IBColor.success)
-                        .padding(.horizontal, 16)
-                }
-            }
-
-            Text("所有下载源与本地导入均强制执行官方 SHA-256 校验，文件损坏或不完整会自动删除。")
-                .font(IBFont.caption2)
-                .foregroundStyle(IBColor.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
-        }
-    }
-
-    private var huggingFaceTokenControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            formRow(label: "HF 令牌") {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        SecureField(
-                            hasSavedHFToken ? "已保存（输入新令牌可覆盖）" : "可选，官方源下载 NeuTTS 时填写（hf_…）",
-                            text: $hfTokenDraft
-                        )
-                        .font(IBFont.mono(12))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .foregroundStyle(IBColor.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .background(inputBoxBackground)
-
-                        Button("保存") {
-                            saveHFToken()
-                        }
-                        .font(IBFont.caption)
-                        .fontWeight(.medium)
-                        .foregroundStyle(IBColor.accent)
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .background(
-                            RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                                .fill(IBColor.accentSoft)
-                        )
-                        .buttonStyle(.plain)
-                        .disabled(hfTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .opacity(hfTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
-
-                        if hasSavedHFToken {
-                            Button("清除") {
-                                clearHFToken()
-                            }
-                            .font(IBFont.caption)
-                            .fontWeight(.medium)
-                            .foregroundStyle(IBColor.danger)
-                            .padding(.horizontal, 10)
-                            .frame(height: 32)
-                            .background(
-                                RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                                    .fill(IBColor.dangerSoft)
-                            )
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(hasSavedHFToken ? IBColor.success : IBColor.textDisabled)
-                            .frame(width: 6, height: 6)
-                        Text(hasSavedHFToken ? "状态：已保存至本机 Keychain（不回显明文）" : "状态：未配置（使用默认校验镜像可免令牌下载）")
-                            .font(IBFont.caption2)
-                            .foregroundStyle(hasSavedHFToken ? IBColor.success : IBColor.textTertiary)
-                    }
-                }
-            }
-
-            if let feedback = hfTokenFeedback {
-                Text(feedback.text)
-                    .font(IBFont.caption2)
-                    .foregroundStyle(feedback.isError ? IBColor.danger : IBColor.success)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-            }
-        }
-    }
-
-    // MARK: - 模型包通用管理行
-
-    private func modelPackageRow(
-        modelID: LocalVoiceModelID,
-        title: String,
-        sizeTag: String,
-        idleSubtitle: String,
-        runtimeNote: String?
-    ) -> some View {
-        let status = modelStore.status(for: modelID)
-        let installedBytes = status.isInstalled ? modelStore.diskBytes(for: modelID) : 0
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        modelStatusDot(for: status)
-                        Text(title)
-                            .font(IBFont.footnote)
-                            .fontWeight(.medium)
-                            .foregroundStyle(IBColor.textPrimary)
-                            .lineLimit(1)
-                        Text(installedBytes > 0 ? Self.formatBytes(installedBytes) : sizeTag)
-                            .font(IBFont.mono(10.5, weight: .medium))
-                            .foregroundStyle(status.isInstalled ? IBColor.success : IBColor.textSecondary)
-                            .padding(.horizontal, 6)
-                            .frame(height: 18)
-                            .background(
-                                RoundedRectangle(cornerRadius: IBRadius.xs, style: .continuous)
-                                    .fill(status.isInstalled ? IBColor.successSoft : IBColor.surfaceSunken)
-                            )
-                    }
-
-                    modelStatusSubtitle(
-                        status: status,
-                        idleSubtitle: idleSubtitle,
-                        installedBytes: installedBytes
-                    )
-
-                    if let runtimeNote {
-                        Text(runtimeNote)
-                            .font(IBFont.caption2)
-                            .foregroundStyle(IBColor.warning)
-                    }
-                }
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
-                modelActionButtons(for: modelID, status: status)
-            }
-
-            if case .downloading(let progress, let downloaded, let total, let currentFile) = status {
-                VStack(alignment: .leading, spacing: 4) {
-                    ProgressView(value: min(max(progress, 0), 1))
-                        .tint(IBColor.accent)
-                    HStack(spacing: 8) {
-                        Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))% · \(Self.formatBytes(downloaded)) / \(Self.formatBytes(total))")
-                            .font(IBFont.mono(10.5))
-                            .foregroundStyle(IBColor.textSecondary)
-                            .monospacedDigit()
-                        Spacer(minLength: 4)
-                        Text(currentFile)
-                            .font(IBFont.mono(10.5))
-                            .foregroundStyle(IBColor.textTertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-            } else if case .verifying = status {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("正在执行 SHA-256 完整性校验…")
-                        .font(IBFont.caption2)
-                        .foregroundStyle(IBColor.accent)
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-    }
-
-    @ViewBuilder
-    private func modelStatusDot(for status: LocalVoiceModelStatus) -> some View {
-        switch status {
-        case .installed:
-            Circle()
-                .fill(IBColor.success)
-                .frame(width: 6, height: 6)
-        case .downloading, .verifying:
-            Circle()
-                .fill(IBColor.accent)
-                .frame(width: 6, height: 6)
-        case .failed:
-            Circle()
-                .fill(IBColor.danger)
-                .frame(width: 6, height: 6)
-        case .notInstalled:
-            Circle()
-                .stroke(IBColor.textTertiary, lineWidth: 1.4)
-                .frame(width: 6, height: 6)
-        }
-    }
-
-    @ViewBuilder
-    private func modelStatusSubtitle(
-        status: LocalVoiceModelStatus,
-        idleSubtitle: String,
-        installedBytes: Int64
-    ) -> some View {
-        switch status {
-        case .notInstalled:
-            Text(idleSubtitle)
-                .font(IBFont.caption2)
-                .foregroundStyle(IBColor.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-        case .downloading:
-            Text("正在通过 SHA-256 校验源下载权重…")
-                .font(IBFont.caption2)
-                .foregroundStyle(IBColor.accent)
-        case .verifying:
-            Text("下载完成，正在核对文件大小与校验摘要…")
-                .font(IBFont.caption2)
-                .foregroundStyle(IBColor.accent)
-        case .installed(_, let diskBytes):
-            let effective = installedBytes > 0 ? installedBytes : diskBytes
-            Text("已就绪 · 磁盘占用 \(Self.formatBytes(effective))（已自动排除 iCloud 备份）")
-                .font(IBFont.caption2)
-                .foregroundStyle(IBColor.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-        case .failed(let message):
-            Text(message)
-                .font(IBFont.caption2)
-                .foregroundStyle(IBColor.danger)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    @ViewBuilder
-    private func modelActionButtons(for modelID: LocalVoiceModelID, status: LocalVoiceModelStatus) -> some View {
-        switch status {
-        case .notInstalled, .failed:
-            HStack(spacing: 6) {
-                Button {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    startDownload(modelID)
-                } label: {
-                    Text(status.errorMessage == nil ? "下载" : "重试")
-                        .font(IBFont.caption)
-                        .fontWeight(.medium)
-                        .foregroundStyle(IBColor.accent)
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                                .fill(IBColor.accentSoft)
-                        )
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    pendingImportModelID = modelID
-                    isImportingFolder = true
-                } label: {
-                    Text("导入")
-                        .font(IBFont.caption)
-                        .foregroundStyle(IBColor.textSecondary)
-                        .padding(.horizontal, 9)
-                        .frame(height: 28)
-                        .background(
-                            RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                                .fill(IBColor.surfaceSunken)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                                        .stroke(IBColor.line, lineWidth: 1)
-                                )
-                        )
-                }
-                .buttonStyle(.plain)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-
-        case .downloading:
-            Button {
-                UISelectionFeedbackGenerator().selectionChanged()
-                modelStore.cancelDownload(modelID)
-            } label: {
-                Text("取消")
-                    .font(IBFont.caption)
-                    .fontWeight(.medium)
-                    .foregroundStyle(IBColor.danger)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(
-                        RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                            .fill(IBColor.dangerSoft)
-                    )
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-
-        case .verifying:
-            Text("校验中")
-                .font(IBFont.caption2)
-                .foregroundStyle(IBColor.textTertiary)
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-
-        case .installed:
-            Button {
-                UISelectionFeedbackGenerator().selectionChanged()
-                pendingDeleteModelID = modelID
-            } label: {
-                Text("删除")
-                    .font(IBFont.caption)
-                    .fontWeight(.medium)
-                    .foregroundStyle(IBColor.danger)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(
-                        RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                            .fill(IBColor.dangerSoft)
-                    )
-            }
-            .buttonStyle(.plain)
-            .fixedSize(horizontal: true, vertical: false)
-        }
-    }
-
-    // MARK: - 操作逻辑（下载 / 导入 / 删除 / 试听 / 令牌）
 
     private func startDownload(_ modelID: LocalVoiceModelID) {
         operationErrorMessage = nil
@@ -880,7 +192,24 @@ struct LocalVoiceSettingsView: View {
         }
     }
 
-    private func deleteConfirmationMessage(for modelID: LocalVoiceModelID) -> String {
+    private func toggleAudition() {
+        if auditionController.isLoading || auditionController.isPlaying {
+            stopAudition()
+        } else {
+            auditionController.start(
+                voiceID: store.bindings.localVoice.preferredNeuTTSVoiceID,
+                isCoreInstalled: modelStore.isInstalled(.neuTTSMiniCore),
+                handler: onAuditionVoice ?? Self.defaultAuditionHandler,
+                stopHandler: onStopAudition ?? Self.defaultStopAuditionHandler
+            )
+        }
+    }
+
+    private func stopAudition() {
+        auditionController.stop(stopHandler: onStopAudition ?? Self.defaultStopAuditionHandler)
+    }
+
+    private static func deleteConfirmationMessage(for modelID: LocalVoiceModelID) -> String {
         switch modelID {
         case .neuTTSMiniCore:
             return "将删除 NeuTTS Mini 1 核心语音权重及运行时重排缓存（.neutts-tiles / .neutts-sme），释放本地存储空间。需要时可随时重新下载。"
@@ -890,50 +219,511 @@ struct LocalVoiceSettingsView: View {
             return "将删除 SenseVoice-Small 本地识别权重（约 228 MB）。删除后如开启回退，将临时使用系统语音识别。"
         }
     }
+}
 
-    private func startAudition() {
-        stopAudition()
-        let voiceID = store.bindings.localVoice.preferredNeuTTSVoiceID
+// MARK: - 试听状态控制器（引用类型收拢瞬态字段，减少 View 值拷贝体积）
+
+@MainActor
+@Observable
+private final class LocalVoiceAuditionController {
+    var isLoading = false
+    var isPlaying = false
+    var caption: (text: String, isError: Bool)?
+    @ObservationIgnored private var auditionTask: Task<Void, Never>?
+
+    func start(
+        voiceID: String,
+        isCoreInstalled: Bool,
+        handler: LocalVoiceSettingsView.AuditionHandler?,
+        stopHandler: (@MainActor () -> Void)?
+    ) {
+        stop(stopHandler: stopHandler)
         let preset = LocalTTSVoicePreset.preset(id: voiceID) ?? LocalTTSVoicePreset.builtInPresets[0]
 
-        guard modelStore.isInstalled(.neuTTSMiniCore) else {
-            auditionCaption = ("请先下载 NeuTTS Mini 1 核心语音包（78.5 MB）后再试听音色。", true)
+        guard isCoreInstalled else {
+            caption = ("请先下载 NeuTTS Mini 1 核心语音包（78.5 MB）后再试听音色。", true)
             return
         }
 
-        guard let handler = onAuditionVoice ?? Self.defaultAuditionHandler else {
-            auditionCaption = ("\(preset.title) 权重已就绪，将在语音播报链路就绪后自动支持试听。", false)
+        guard let handler else {
+            caption = ("\(preset.title) 权重已就绪，将在语音播报链路就绪后自动支持试听。", false)
             return
         }
 
-        isAuditionLoading = true
-        isAuditionPlaying = false
-        auditionCaption = ("正在合成「\(preset.title)」试听样本…", false)
+        isLoading = true
+        isPlaying = false
+        caption = ("正在合成「\(preset.title)」试听样本…", false)
 
-        auditionTask = Task { @MainActor in
+        auditionTask = Task { @MainActor [weak self] in
             do {
-                let statusText = try await handler(preset.id, Self.auditionSampleText)
-                guard !Task.isCancelled else { return }
-                isAuditionLoading = false
-                isAuditionPlaying = false
-                auditionCaption = (statusText ?? "试听完成 · \(preset.title)", false)
+                let statusText = try await handler(preset.id, LocalVoiceSettingsView.auditionSampleText)
+                guard !Task.isCancelled, let self else { return }
+                self.isLoading = false
+                self.isPlaying = false
+                self.caption = (statusText ?? "试听完成 · \(preset.title)", false)
             } catch is CancellationError {
-                isAuditionLoading = false
-                isAuditionPlaying = false
+                self?.isLoading = false
+                self?.isPlaying = false
             } catch {
-                isAuditionLoading = false
-                isAuditionPlaying = false
-                auditionCaption = (error.localizedDescription, true)
+                self?.isLoading = false
+                self?.isPlaying = false
+                self?.caption = (error.localizedDescription, true)
             }
         }
     }
 
-    private func stopAudition() {
+    func stop(stopHandler: (@MainActor () -> Void)?) {
         auditionTask?.cancel()
         auditionTask = nil
-        (onStopAudition ?? Self.defaultStopAuditionHandler)?()
-        isAuditionLoading = false
-        isAuditionPlaying = false
+        stopHandler?()
+        isLoading = false
+        isPlaying = false
+    }
+}
+
+// MARK: - 1. 本地语音播报（NeuTTS Mini 1）独立子视图
+
+private struct LocalVoiceTTSSectionView: View {
+    @Bindable var store: UnifiedAIServiceStore
+    @Bindable var modelStore: LocalVoiceModelStore
+    let audition: LocalVoiceAuditionController
+    let isNarrowLayout: Bool
+    let onDownload: (LocalVoiceModelID) -> Void
+    let onImport: (LocalVoiceModelID) -> Void
+    let onRequestDelete: (LocalVoiceModelID) -> Void
+    let onToggleAudition: () -> Void
+    let onStopAudition: () -> Void
+
+    var body: some View {
+        let binding = store.bindings.localVoice
+        let ttsDiskBytes = (modelStore.isInstalled(.neuTTSMiniCore) ? modelStore.diskBytes(for: .neuTTSMiniCore) : 0)
+            + (modelStore.isInstalled(.neuTTSMiniANE) ? modelStore.diskBytes(for: .neuTTSMiniANE) : 0)
+        let trailingBadge = ttsDiskBytes > 0 ? "已占 \(LocalVoiceFormatting.formatBytes(ttsDiskBytes))" : "未下载"
+
+        LocalVoiceSectionCard(title: "本地语音播报（NeuTTS Mini 1）", trailing: trailingBadge) {
+            LocalVoiceToggleRow(
+                title: "启用本地 NeuTTS Mini 1 播报",
+                subtitle: "24kHz 离线端侧自然中文人声，默认替代系统机械播报，零云端 API 费用",
+                isOn: Binding(
+                    get: { store.bindings.localVoice.preferLocalNeuTTS },
+                    set: { value in store.updateLocalVoiceBinding { $0.preferLocalNeuTTS = value } }
+                )
+            )
+
+            LocalVoiceRowDivider()
+
+            LocalVoiceModelPackageRowView(
+                modelStore: modelStore,
+                modelID: .neuTTSMiniCore,
+                title: "核心语音包",
+                sizeTag: "78.5 MB",
+                idleSubtitle: "Backbone + Decoder Q8_0 GGUF · 纯 CPU 即可本地实时流式发声",
+                runtimeNote: LocalVoiceRuntimeSupport.isMacCatalyst
+                    ? "当前为 Mac Catalyst，将自动沿用系统语音"
+                    : nil,
+                onDownload: { onDownload(.neuTTSMiniCore) },
+                onImport: { onImport(.neuTTSMiniCore) },
+                onRequestDelete: { onRequestDelete(.neuTTSMiniCore) }
+            )
+
+            LocalVoiceRowDivider()
+
+            LocalVoiceModelPackageRowView(
+                modelStore: modelStore,
+                modelID: .neuTTSMiniANE,
+                title: "神经网络加速包（可选）",
+                sizeTag: "122 MB",
+                idleSubtitle: modelStore.isInstalled(.neuTTSMiniCore)
+                    ? "Apple Neural Engine CoreML 权重 · 进一步降低真机首音延迟与功耗"
+                    : "可选扩展 · 需配合核心语音包使用，真机启用 ANE 硬件加速",
+                runtimeNote: nil,
+                onDownload: { onDownload(.neuTTSMiniANE) },
+                onImport: { onImport(.neuTTSMiniANE) },
+                onRequestDelete: { onRequestDelete(.neuTTSMiniANE) }
+            )
+
+            if modelStore.isInstalled(.neuTTSMiniANE) {
+                LocalVoiceRowDivider()
+                LocalVoiceToggleRow(
+                    title: "启用 ANE 神经网络引擎加速",
+                    subtitle: "真机自动调用 CoreML 加速首音推理；模拟器构建始终安全走纯 CPU",
+                    isOn: Binding(
+                        get: { store.bindings.localVoice.enableNeuTTSANEAcceleration },
+                        set: { value in store.updateLocalVoiceBinding { $0.enableNeuTTSANEAcceleration = value } }
+                    )
+                )
+                .opacity(binding.preferLocalNeuTTS ? 1.0 : 0.48)
+            }
+
+            LocalVoiceRowDivider()
+
+            LocalVoicePresetAuditionBlock(
+                store: store,
+                audition: audition,
+                isNarrowLayout: isNarrowLayout,
+                onToggleAudition: onToggleAudition,
+                onStopAudition: onStopAudition
+            )
+            .opacity(binding.preferLocalNeuTTS ? 1.0 : 0.48)
+
+            LocalVoiceRowDivider()
+
+            LocalVoiceToggleRow(
+                title: "数学与字母读音优化",
+                subtitle: "规范孤立英文字母、几何顶点串（如 AB / △ABC）与数学公式口播，避免吞音与误拼",
+                isOn: Binding(
+                    get: { store.bindings.localVoice.enableMathLetterSpeechNormalization },
+                    set: { value in store.updateLocalVoiceBinding { $0.enableMathLetterSpeechNormalization = value } }
+                )
+            )
+            .opacity(binding.preferLocalNeuTTS ? 1.0 : 0.48)
+        }
+    }
+}
+
+private struct LocalVoicePresetAuditionBlock: View {
+    @Bindable var store: UnifiedAIServiceStore
+    let audition: LocalVoiceAuditionController
+    let isNarrowLayout: Bool
+    let onToggleAudition: () -> Void
+    let onStopAudition: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LocalVoiceFormRow(label: "中文音色", isNarrowLayout: isNarrowLayout) {
+                if isNarrowLayout {
+                    VStack(alignment: .leading, spacing: 8) {
+                        LocalVoicePresetSegmentedControl(
+                            store: store,
+                            audition: audition,
+                            onStopAudition: onStopAudition
+                        )
+                        HStack {
+                            Spacer()
+                            LocalVoiceAuditionButton(
+                                isLoading: audition.isLoading,
+                                isPlaying: audition.isPlaying,
+                                action: onToggleAudition
+                            )
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        LocalVoicePresetSegmentedControl(
+                            store: store,
+                            audition: audition,
+                            onStopAudition: onStopAudition
+                        )
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                        LocalVoiceAuditionButton(
+                            isLoading: audition.isLoading,
+                            isPlaying: audition.isPlaying,
+                            action: onToggleAudition
+                        )
+                    }
+                }
+            }
+
+            if let caption = audition.caption {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(caption.isError ? IBColor.danger : (audition.isPlaying ? IBColor.success : IBColor.accent))
+                        .frame(width: 6, height: 6)
+                    Text(caption.text)
+                        .font(IBFont.caption2)
+                        .foregroundStyle(caption.isError ? IBColor.danger : IBColor.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            }
+        }
+    }
+}
+
+private struct LocalVoicePresetSegmentedControl: View {
+    @Bindable var store: UnifiedAIServiceStore
+    let audition: LocalVoiceAuditionController
+    let onStopAudition: () -> Void
+
+    var body: some View {
+        let selectedVoiceID = store.bindings.localVoice.preferredNeuTTSVoiceID
+        let activeKey = LocalTTSVoicePreset.preset(id: selectedVoiceID)?.voiceKey ?? "lin"
+
+        HStack(spacing: 2) {
+            ForEach(LocalTTSVoicePreset.builtInPresets) { preset in
+                let selected = preset.voiceKey == activeKey
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    onStopAudition()
+                    audition.caption = nil
+                    store.updateLocalVoiceBinding { $0.preferredNeuTTSVoiceID = preset.id }
+                } label: {
+                    Text(LocalVoiceFormatting.shortVoiceLabel(for: preset))
+                        .font(IBFont.caption)
+                        .fontWeight(selected ? .semibold : .regular)
+                        .foregroundStyle(selected ? IBColor.textPrimary : IBColor.textSecondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                                .fill(selected ? IBColor.surfaceRaised : .clear)
+                                .ibShadow(selected ? .sm : .xs)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(LocalVoiceSegmentedTrackBackground())
+    }
+}
+
+private struct LocalVoiceAuditionButton: View {
+    let isLoading: Bool
+    let isPlaying: Bool
+    let action: () -> Void
+
+    var body: some View {
+        let active = isLoading || isPlaying
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            action()
+        } label: {
+            HStack(spacing: 5) {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    LocalVoiceAuditionGlyph(isStop: isPlaying)
+                        .fill(active ? IBColor.danger : IBColor.accent)
+                        .frame(width: 8, height: 8)
+                }
+                Text(active ? "停止" : "试听")
+                    .font(IBFont.caption)
+                    .fontWeight(.medium)
+                    .foregroundStyle(active ? IBColor.danger : IBColor.accent)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 32)
+            .background(
+                RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                    .fill(active ? IBColor.dangerSoft : IBColor.accentSoft)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+// MARK: - 2. 本地语音识别（SenseVoice-Small）独立子视图
+
+private struct LocalVoiceASRSectionView: View {
+    @Bindable var store: UnifiedAIServiceStore
+    @Bindable var modelStore: LocalVoiceModelStore
+    let isNarrowLayout: Bool
+    let onDownload: (LocalVoiceModelID) -> Void
+    let onImport: (LocalVoiceModelID) -> Void
+    let onRequestDelete: (LocalVoiceModelID) -> Void
+
+    var body: some View {
+        let binding = store.bindings.localVoice
+        let asrDiskBytes = modelStore.isInstalled(.senseVoiceSmallInt8)
+            ? modelStore.diskBytes(for: .senseVoiceSmallInt8)
+            : 0
+        let trailingBadge = asrDiskBytes > 0 ? "已占 \(LocalVoiceFormatting.formatBytes(asrDiskBytes))" : "未下载"
+
+        LocalVoiceSectionCard(title: "本地语音识别（SenseVoice-Small）", trailing: trailingBadge) {
+            LocalVoiceToggleRow(
+                title: "启用本地 SenseVoice-Small 抗口音识别",
+                subtitle: "离线高精度多语种识别，统一覆盖实时语音协同、AI 讲题与课堂录音转写",
+                isOn: Binding(
+                    get: { store.bindings.localVoice.preferLocalSenseVoiceASR },
+                    set: { value in store.updateLocalVoiceBinding { $0.preferLocalSenseVoiceASR = value } }
+                )
+            )
+
+            LocalVoiceRowDivider()
+
+            LocalVoiceModelPackageRowView(
+                modelStore: modelStore,
+                modelID: .senseVoiceSmallInt8,
+                title: "核心识别模型（2024-07-17 int8）",
+                sizeTag: "228 MB",
+                idleSubtitle: "内置 Silero VAD v5 零等待断句 · 支持带口音普通话与中英混说，免登录直接下载",
+                runtimeNote: LocalVoiceRuntimeSupport.isMacCatalyst
+                    ? "当前为 Mac Catalyst，将自动沿用系统听写"
+                    : nil,
+                onDownload: { onDownload(.senseVoiceSmallInt8) },
+                onImport: { onImport(.senseVoiceSmallInt8) },
+                onRequestDelete: { onRequestDelete(.senseVoiceSmallInt8) }
+            )
+
+            LocalVoiceRowDivider()
+
+            LocalVoiceFormRow(label: "语言偏好", isNarrowLayout: isNarrowLayout) {
+                LocalVoiceASRLanguageBar(store: store)
+            }
+            .opacity(binding.preferLocalSenseVoiceASR ? 1.0 : 0.48)
+
+            LocalVoiceRowDivider()
+
+            LocalVoiceToggleRow(
+                title: "数学字母与同音词后处理",
+                subtitle: "自动规整几何点名（如三角形 ABC）、函数符号与课堂高频同音误识",
+                isOn: Binding(
+                    get: { store.bindings.localVoice.enableASRMathPostProcessing },
+                    set: { value in store.updateLocalVoiceBinding { $0.enableASRMathPostProcessing = value } }
+                )
+            )
+            .opacity(binding.preferLocalSenseVoiceASR ? 1.0 : 0.48)
+        }
+    }
+}
+
+private struct LocalVoiceASRLanguageBar: View {
+    @Bindable var store: UnifiedAIServiceStore
+
+    private let options: [(title: String, mode: LocalASRLanguageMode)] = [
+        ("自动混说", .auto),
+        ("普通话", .zh),
+        ("英文", .en),
+        ("粤语", .yue),
+    ]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.mode) { option in
+                let selected = store.bindings.localVoice.asrLanguageMode == option.mode
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    store.updateLocalVoiceBinding { $0.asrLanguageMode = option.mode }
+                } label: {
+                    Text(option.title)
+                        .font(IBFont.caption)
+                        .fontWeight(selected ? .semibold : .regular)
+                        .foregroundStyle(selected ? IBColor.textPrimary : IBColor.textSecondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                                .fill(selected ? IBColor.surfaceRaised : .clear)
+                                .ibShadow(selected ? .sm : .xs)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(LocalVoiceSegmentedTrackBackground())
+    }
+}
+
+// MARK: - 3. 下载源与高级选项（独立子视图，按需管理草稿状态）
+
+private enum LocalVoiceDownloadSourceOption: String, CaseIterable, Identifiable {
+    case verifiedMirror = "校验镜像"
+    case huggingFaceOfficial = "官方源"
+    case customBaseURL = "自定义镜像"
+
+    var id: String { rawValue }
+}
+
+private struct LocalVoiceAdvancedOptionsSectionView: View {
+    @Bindable var store: UnifiedAIServiceStore
+    @Bindable var modelStore: LocalVoiceModelStore
+    @Binding var isExpanded: Bool
+    let isNarrowLayout: Bool
+
+    @State private var selectedSourceKind: LocalVoiceDownloadSourceOption = .verifiedMirror
+    @State private var customMirrorDraft: String = ""
+    @State private var customMirrorFeedback: (text: String, isError: Bool)?
+    @State private var hfTokenDraft: String = ""
+    @State private var hasSavedHFToken: Bool = false
+    @State private var hfTokenFeedback: (text: String, isError: Bool)?
+
+    private var summaryText: String {
+        let sourceText = selectedSourceKind.rawValue
+        let tokenText = hasSavedHFToken ? "HF 令牌已保存" : "未配置 HF 令牌"
+        let fallbackText = store.bindings.localVoice.fallbackToSystemVoiceWhenModelMissing ? "缺失自动回退" : "严格离线"
+        return "\(sourceText) · \(tokenText) · \(fallbackText)"
+    }
+
+    var body: some View {
+        let totalBytes = modelStore.totalInstalledDiskBytes()
+        let trailing = totalBytes > 0 ? "合计 \(LocalVoiceFormatting.formatBytes(totalBytes))" : nil
+
+        LocalVoiceSectionCard(title: "下载源与高级选项", trailing: trailing) {
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                withAnimation(IBMotion.easeFast) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("下载源、访问令牌与回退策略")
+                            .font(IBFont.footnote)
+                            .fontWeight(.medium)
+                            .foregroundStyle(IBColor.textPrimary)
+                        Text(summaryText)
+                            .font(IBFont.caption2)
+                            .foregroundStyle(IBColor.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                    InkBridgeIcon(
+                        isExpanded ? .chevronDown : .chevronRight,
+                        size: 13,
+                        color: IBColor.textTertiary
+                    )
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                LocalVoiceRowDivider()
+                LocalVoiceDownloadSourceControlsView(
+                    selectedSourceKind: selectedSourceKind,
+                    customMirrorDraft: $customMirrorDraft,
+                    feedback: customMirrorFeedback,
+                    isNarrowLayout: isNarrowLayout,
+                    onSelectOption: { applyDownloadSourceOption($0) },
+                    onSaveCustomMirror: { saveCustomMirrorURL() }
+                )
+
+                LocalVoiceRowDivider()
+                LocalVoiceHFTokenControlsView(
+                    hfTokenDraft: $hfTokenDraft,
+                    hasSavedHFToken: hasSavedHFToken,
+                    feedback: hfTokenFeedback,
+                    isNarrowLayout: isNarrowLayout,
+                    onSave: { saveHFToken() },
+                    onClear: { clearHFToken() }
+                )
+
+                LocalVoiceRowDivider()
+                LocalVoiceToggleRow(
+                    title: "模型未就绪时临时回退系统语音",
+                    subtitle: "尚未下载本地模型时自动临时使用 Apple 系统语音播报与听写，避免功能中断",
+                    isOn: Binding(
+                        get: { store.bindings.localVoice.fallbackToSystemVoiceWhenModelMissing },
+                        set: { value in store.updateLocalVoiceBinding { $0.fallbackToSystemVoiceWhenModelMissing = value } }
+                    )
+                )
+            }
+        }
+        .onAppear {
+            syncDraftsFromStore()
+        }
     }
 
     private func syncDraftsFromStore() {
@@ -953,7 +743,7 @@ struct LocalVoiceSettingsView: View {
         hasSavedHFToken = store.hasHuggingFaceToken()
     }
 
-    private func applyDownloadSourceOption(_ option: DownloadSourceOption) {
+    private func applyDownloadSourceOption(_ option: LocalVoiceDownloadSourceOption) {
         selectedSourceKind = option
         customMirrorFeedback = nil
         switch option {
@@ -1009,10 +799,435 @@ struct LocalVoiceSettingsView: View {
             hfTokenFeedback = ("清除失败：\(error.localizedDescription)", true)
         }
     }
+}
 
-    // MARK: - 通用视觉构建器（严格对齐 AITeachingSettingsView 规范）
+private struct LocalVoiceDownloadSourceControlsView: View {
+    let selectedSourceKind: LocalVoiceDownloadSourceOption
+    @Binding var customMirrorDraft: String
+    let feedback: (text: String, isError: Bool)?
+    let isNarrowLayout: Bool
+    let onSelectOption: (LocalVoiceDownloadSourceOption) -> Void
+    let onSaveCustomMirror: () -> Void
 
-    private func inlineErrorBanner(_ message: String) -> some View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LocalVoiceFormRow(label: "下载源", isNarrowLayout: isNarrowLayout) {
+                HStack(spacing: 2) {
+                    ForEach(LocalVoiceDownloadSourceOption.allCases) { option in
+                        let selected = selectedSourceKind == option
+                        Button {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                            onSelectOption(option)
+                        } label: {
+                            Text(option.rawValue)
+                                .font(IBFont.caption)
+                                .fontWeight(selected ? .semibold : .regular)
+                                .foregroundStyle(selected ? IBColor.textPrimary : IBColor.textSecondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(
+                                    RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                                        .fill(selected ? IBColor.surfaceRaised : .clear)
+                                        .ibShadow(selected ? .sm : .xs)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(LocalVoiceSegmentedTrackBackground())
+            }
+
+            if selectedSourceKind == .customBaseURL {
+                LocalVoiceFormRow(label: "镜像根地址", isNarrowLayout: isNarrowLayout) {
+                    HStack(spacing: 8) {
+                        TextField("https://example.com/models/", text: $customMirrorDraft)
+                            .font(IBFont.mono(12))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .foregroundStyle(IBColor.textPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                            .background(LocalVoiceInputBoxBackground())
+
+                        Button("保存", action: onSaveCustomMirror)
+                            .font(IBFont.caption)
+                            .fontWeight(.medium)
+                            .foregroundStyle(IBColor.onAccent)
+                            .padding(.horizontal, 11)
+                            .frame(height: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                    .fill(IBColor.accent)
+                            )
+                            .buttonStyle(.plain)
+                    }
+                }
+
+                if let feedback {
+                    Text(feedback.text)
+                        .font(IBFont.caption2)
+                        .foregroundStyle(feedback.isError ? IBColor.danger : IBColor.success)
+                        .padding(.horizontal, 16)
+                }
+            }
+
+            Text("所有下载源与本地导入均强制执行官方 SHA-256 校验，文件损坏或不完整会自动删除。")
+                .font(IBFont.caption2)
+                .foregroundStyle(IBColor.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+        }
+    }
+}
+
+private struct LocalVoiceHFTokenControlsView: View {
+    @Binding var hfTokenDraft: String
+    let hasSavedHFToken: Bool
+    let feedback: (text: String, isError: Bool)?
+    let isNarrowLayout: Bool
+    let onSave: () -> Void
+    let onClear: () -> Void
+
+    var body: some View {
+        let canSave = !hfTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(alignment: .leading, spacing: 6) {
+            LocalVoiceFormRow(label: "HF 令牌", isNarrowLayout: isNarrowLayout) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        SecureField(
+                            hasSavedHFToken ? "已保存（输入新令牌可覆盖）" : "可选，官方源下载 NeuTTS 时填写（hf_…）",
+                            text: $hfTokenDraft
+                        )
+                        .font(IBFont.mono(12))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .foregroundStyle(IBColor.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(LocalVoiceInputBoxBackground())
+
+                        Button("保存", action: onSave)
+                            .font(IBFont.caption)
+                            .fontWeight(.medium)
+                            .foregroundStyle(IBColor.accent)
+                            .padding(.horizontal, 10)
+                            .frame(height: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                    .fill(IBColor.accentSoft)
+                            )
+                            .buttonStyle(.plain)
+                            .disabled(!canSave)
+                            .opacity(canSave ? 1.0 : 0.45)
+
+                        if hasSavedHFToken {
+                            Button("清除", action: onClear)
+                                .font(IBFont.caption)
+                                .fontWeight(.medium)
+                                .foregroundStyle(IBColor.danger)
+                                .padding(.horizontal, 10)
+                                .frame(height: 32)
+                                .background(
+                                    RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                        .fill(IBColor.dangerSoft)
+                                )
+                                .buttonStyle(.plain)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(hasSavedHFToken ? IBColor.success : IBColor.textDisabled)
+                            .frame(width: 6, height: 6)
+                        Text(hasSavedHFToken ? "状态：已保存至本机 Keychain（不回显明文）" : "状态：未配置（使用默认校验镜像可免令牌下载）")
+                            .font(IBFont.caption2)
+                            .foregroundStyle(hasSavedHFToken ? IBColor.success : IBColor.textTertiary)
+                    }
+                }
+            }
+
+            if let feedback {
+                Text(feedback.text)
+                    .font(IBFont.caption2)
+                    .foregroundStyle(feedback.isError ? IBColor.danger : IBColor.success)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
+        }
+    }
+}
+
+// MARK: - 模型包通用管理行（独立子视图）
+
+private struct LocalVoiceModelPackageRowView: View {
+    @Bindable var modelStore: LocalVoiceModelStore
+    let modelID: LocalVoiceModelID
+    let title: String
+    let sizeTag: String
+    let idleSubtitle: String
+    let runtimeNote: String?
+    let onDownload: () -> Void
+    let onImport: () -> Void
+    let onRequestDelete: () -> Void
+
+    var body: some View {
+        let status = modelStore.status(for: modelID)
+        let installedBytes = status.isInstalled ? modelStore.diskBytes(for: modelID) : 0
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        LocalVoiceModelStatusDot(status: status)
+                        Text(title)
+                            .font(IBFont.footnote)
+                            .fontWeight(.medium)
+                            .foregroundStyle(IBColor.textPrimary)
+                            .lineLimit(1)
+                        Text(installedBytes > 0 ? LocalVoiceFormatting.formatBytes(installedBytes) : sizeTag)
+                            .font(IBFont.mono(10.5, weight: .medium))
+                            .foregroundStyle(status.isInstalled ? IBColor.success : IBColor.textSecondary)
+                            .padding(.horizontal, 6)
+                            .frame(height: 18)
+                            .background(
+                                RoundedRectangle(cornerRadius: IBRadius.xs, style: .continuous)
+                                    .fill(status.isInstalled ? IBColor.successSoft : IBColor.surfaceSunken)
+                            )
+                    }
+
+                    LocalVoiceModelStatusSubtitle(
+                        status: status,
+                        idleSubtitle: idleSubtitle,
+                        installedBytes: installedBytes
+                    )
+
+                    if let runtimeNote {
+                        Text(runtimeNote)
+                            .font(IBFont.caption2)
+                            .foregroundStyle(IBColor.warning)
+                    }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                LocalVoiceModelActionButtons(
+                    status: status,
+                    onDownload: onDownload,
+                    onImport: onImport,
+                    onCancel: { modelStore.cancelDownload(modelID) },
+                    onDelete: onRequestDelete
+                )
+            }
+
+            if case .downloading(let progress, let downloaded, let total, let currentFile) = status {
+                LocalVoiceDownloadProgressView(
+                    progress: progress,
+                    downloaded: downloaded,
+                    total: total,
+                    currentFile: currentFile
+                )
+            } else if case .verifying = status {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("正在执行 SHA-256 完整性校验…")
+                        .font(IBFont.caption2)
+                        .foregroundStyle(IBColor.accent)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+    }
+}
+
+private struct LocalVoiceModelStatusDot: View {
+    let status: LocalVoiceModelStatus
+
+    var body: some View {
+        switch status {
+        case .installed:
+            Circle().fill(IBColor.success).frame(width: 6, height: 6)
+        case .downloading, .verifying:
+            Circle().fill(IBColor.accent).frame(width: 6, height: 6)
+        case .failed:
+            Circle().fill(IBColor.danger).frame(width: 6, height: 6)
+        case .notInstalled:
+            Circle().stroke(IBColor.textTertiary, lineWidth: 1.4).frame(width: 6, height: 6)
+        }
+    }
+}
+
+private struct LocalVoiceModelStatusSubtitle: View {
+    let status: LocalVoiceModelStatus
+    let idleSubtitle: String
+    let installedBytes: Int64
+
+    var body: some View {
+        switch status {
+        case .notInstalled:
+            Text(idleSubtitle)
+                .font(IBFont.caption2)
+                .foregroundStyle(IBColor.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .downloading:
+            Text("正在通过 SHA-256 校验源下载权重…")
+                .font(IBFont.caption2)
+                .foregroundStyle(IBColor.accent)
+        case .verifying:
+            Text("下载完成，正在核对文件大小与校验摘要…")
+                .font(IBFont.caption2)
+                .foregroundStyle(IBColor.accent)
+        case .installed(_, let diskBytes):
+            let effective = installedBytes > 0 ? installedBytes : diskBytes
+            Text("已就绪 · 磁盘占用 \(LocalVoiceFormatting.formatBytes(effective))（已自动排除 iCloud 备份）")
+                .font(IBFont.caption2)
+                .foregroundStyle(IBColor.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .failed(let message):
+            Text(message)
+                .font(IBFont.caption2)
+                .foregroundStyle(IBColor.danger)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct LocalVoiceModelActionButtons: View {
+    let status: LocalVoiceModelStatus
+    let onDownload: () -> Void
+    let onImport: () -> Void
+    let onCancel: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        switch status {
+        case .notInstalled, .failed:
+            HStack(spacing: 6) {
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    onDownload()
+                } label: {
+                    Text(status.errorMessage == nil ? "下载" : "重试")
+                        .font(IBFont.caption)
+                        .fontWeight(.medium)
+                        .foregroundStyle(IBColor.accent)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                .fill(IBColor.accentSoft)
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    onImport()
+                } label: {
+                    Text("导入")
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textSecondary)
+                        .padding(.horizontal, 9)
+                        .frame(height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                .fill(IBColor.surfaceSunken)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                        .stroke(IBColor.line, lineWidth: 1)
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+        case .downloading:
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                onCancel()
+            } label: {
+                Text("取消")
+                    .font(IBFont.caption)
+                    .fontWeight(.medium)
+                    .foregroundStyle(IBColor.danger)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                            .fill(IBColor.dangerSoft)
+                    )
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+
+        case .verifying:
+            Text("校验中")
+                .font(IBFont.caption2)
+                .foregroundStyle(IBColor.textTertiary)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+
+        case .installed:
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                onDelete()
+            } label: {
+                Text("删除")
+                    .font(IBFont.caption)
+                    .fontWeight(.medium)
+                    .foregroundStyle(IBColor.danger)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                            .fill(IBColor.dangerSoft)
+                    )
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}
+
+private struct LocalVoiceDownloadProgressView: View {
+    let progress: Double
+    let downloaded: Int64
+    let total: Int64
+    let currentFile: String
+
+    var body: some View {
+        let clamped = min(max(progress, 0), 1)
+        VStack(alignment: .leading, spacing: 4) {
+            ProgressView(value: clamped)
+                .tint(IBColor.accent)
+            HStack(spacing: 8) {
+                Text("\(Int((clamped * 100).rounded()))% · \(LocalVoiceFormatting.formatBytes(downloaded)) / \(LocalVoiceFormatting.formatBytes(total))")
+                    .font(IBFont.mono(10.5))
+                    .foregroundStyle(IBColor.textSecondary)
+                    .monospacedDigit()
+                Spacer(minLength: 4)
+                Text(currentFile)
+                    .font(IBFont.mono(10.5))
+                    .foregroundStyle(IBColor.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+}
+
+// MARK: - 通用轻量子视图
+
+private struct LocalVoiceInlineErrorBanner: View {
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
         HStack(spacing: 8) {
             Circle()
                 .fill(IBColor.danger)
@@ -1021,9 +1236,7 @@ struct LocalVoiceSettingsView: View {
                 .font(IBFont.caption)
                 .foregroundStyle(IBColor.danger)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            Button {
-                operationErrorMessage = nil
-            } label: {
+            Button(action: onDismiss) {
                 InkBridgeIcon(.close, size: 12, color: IBColor.danger)
                     .frame(width: 24, height: 24)
             }
@@ -1036,12 +1249,14 @@ struct LocalVoiceSettingsView: View {
                 .fill(IBColor.dangerSoft)
         )
     }
+}
 
-    private func settingsSection<Content: View>(
-        title: String,
-        trailing: String? = nil,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
+private struct LocalVoiceSectionCard<Content: View>: View {
+    let title: String
+    var trailing: String? = nil
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 Text(title)
@@ -1069,8 +1284,14 @@ struct LocalVoiceSettingsView: View {
             )
         }
     }
+}
 
-    private func toggleRow(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+private struct LocalVoiceToggleRow: View {
+    let title: String
+    let subtitle: String
+    @Binding var isOn: Bool
+
+    var body: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -1084,7 +1305,7 @@ struct LocalVoiceSettingsView: View {
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            Toggle(title, isOn: isOn)
+            Toggle(title, isOn: $isOn)
                 .labelsHidden()
                 .tint(IBColor.accent)
                 .scaleEffect(0.84)
@@ -1093,9 +1314,14 @@ struct LocalVoiceSettingsView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
     }
+}
 
-    @ViewBuilder
-    private func formRow<Content: View>(label: String, @ViewBuilder content: () -> Content) -> some View {
+private struct LocalVoiceFormRow<Content: View>: View {
+    let label: String
+    let isNarrowLayout: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
         if isNarrowLayout {
             VStack(alignment: .leading, spacing: 8) {
                 Text(label)
@@ -1122,8 +1348,10 @@ struct LocalVoiceSettingsView: View {
             .frame(minHeight: 46)
         }
     }
+}
 
-    private var segmentedTrackBackground: some View {
+private struct LocalVoiceSegmentedTrackBackground: View {
+    var body: some View {
         RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
             .fill(IBColor.surfaceSunken)
             .overlay(
@@ -1131,8 +1359,10 @@ struct LocalVoiceSettingsView: View {
                     .stroke(IBColor.lineHairline, lineWidth: 1)
             )
     }
+}
 
-    private var inputBoxBackground: some View {
+private struct LocalVoiceInputBoxBackground: View {
+    var body: some View {
         RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
             .fill(IBColor.surfaceSunken)
             .overlay(
@@ -1140,14 +1370,16 @@ struct LocalVoiceSettingsView: View {
                     .stroke(IBColor.line, lineWidth: 1)
             )
     }
+}
 
-    private var rowDivider: some View {
+private struct LocalVoiceRowDivider: View {
+    var body: some View {
         Rectangle().fill(IBColor.line).frame(height: 1)
     }
+}
 
-    // MARK: - 纯函数格式化辅助
-
-    private static func shortVoiceLabel(for preset: LocalTTSVoicePreset) -> String {
+private enum LocalVoiceFormatting {
+    static func shortVoiceLabel(for preset: LocalTTSVoicePreset) -> String {
         switch preset.voiceKey {
         case "lin": return "林老师 · 女"
         case "jun": return "俊老师 · 男"
@@ -1156,7 +1388,7 @@ struct LocalVoiceSettingsView: View {
         }
     }
 
-    private static func formatBytes(_ bytes: Int64) -> String {
+    static func formatBytes(_ bytes: Int64) -> String {
         let value = Double(max(0, bytes))
         if value >= 1_000_000_000 {
             return String(format: "%.2f GB", value / 1_000_000_000.0)

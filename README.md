@@ -8,11 +8,11 @@
 - **可揭开物理便签（Sticky Note）**：HTML 课件与纸张/PDF 双端通用，提供 5 款纸感配色、整条顶栏自由拖移、右下角卷边一键揭开/盖回，手写笔迹归属便签图层随纸联动，超长推导支持便签内滚动。
 - **Skydive 双 AI 并行语音协同**：同模型并发运行「内容与教学 AI + 视觉排版导演 AI（带私有 `0..1000` 标尺网格与 DOM 语义锚点）」，支持激光笔圈选定位、原生单线中轴骨架中文手写、标准上下分式、圆锥曲线自动带坐标轴、便签内手写推导与免费端侧自然中文人声。
 - **内置离线 AI 课件工坊（Harness）**：自带离线 KaTeX 自动数学渲染（`MutationObserver` 动态 DOM 零漏渲染）、全交互态一键巡检、跨轮上下文持久化与自动压缩、大工程跨文件检索与编辑工具。
-- **动态二维几何引擎与拍题实时 AI 讲题**：内置离线 JSXGraph 1.14.4 动态几何运行时（含静态 SVG 兜底）与拍题答疑台（双路并发备图 + 讲写同步、矢量白板重构、双向几何引用高亮与分拍回放）。
+- **动态二维几何引擎与拍题实时 AI 讲题**：内置离线 JSXGraph 1.14.4 动态几何运行时（含静态 SVG 兜底）与拍题答疑台（双路并发备图 + 讲写同步、矢量白板重构与椭圆/多图域对齐、逐拍续画、题面量值同步标注、旋转三角板几何校正、避让防遮挡排版、双向几何引用高亮与离线历史重绑回放）。
 - **本地端侧离线语音引擎（NeuTTS Mini 1 + SenseVoice-Small）**：
-  - **本地神经播报（NeuTTS Mini 1）**：核心模型仅 78.5 MB（另提供可选 122 MB ANE 加速包），无遥测编译，内置 3 款中文预置人声与数学/单字母口播规范化，自然清晰朗读几何点名与公式，全程离线零 API 费用。
+  - **本地神经播报（NeuTTS Mini 1）**：核心模型仅 78.5 MB（另提供可选 122 MB ANE 加速包），无遥测编译，内置 3 款中文预置人声及同源派生英文伴侣参考向量（`lin_en`/`jun_en`/`wei_en`），配合 26 字母零延迟内存库与 18ms 余弦无缝中英拼接，告别中文拟音汉字，自然清晰朗读几何点名、公式与英文专词，全程离线零 API 费用。
   - **本地抗口音识别（SenseVoice-Small）**：228 MB int8 轻量模型配合内置 Silero VAD v5 零等待断句，专为带地方口音普通话与中英混说优化，统一覆盖实时语音协同、AI 讲题与课堂录音转写。
-- **统一 AI 服务商池**：笔记识别、AI 讲题、HTML 课件开发、视觉验收与实时语音统一管理，密钥仅存本地 Keychain，绝不明文落盘。
+- **统一 AI 服务商池与轻量化设置中心**：笔记识别、AI 讲题、HTML 课件开发、视觉验收与实时语音统一管理，密钥仅存本地 Keychain（含锁屏安全的存在性缓存）绝不明文落盘，设置弹窗全量组件化拆解保障 iPadOS 主线程栈空间安全。
 
 ## 目录结构
 
@@ -20,7 +20,7 @@
 InkBridge/
 ├── ios-app/                    # iPadOS 原生应用工程（基于 MIT OwlLuna 底座扩展）
 ├── Packages/InkBridgeKit/      # Swift 6 核心引擎（HTML 锚定、动态几何、实时 AI 讲题、本地语音管理、Skydive 双 AI 与骨架手写、AI 客户端、局域网接收）
-├── Packages/NeuTTSRuntime/     # 本地 NeuTTS v2.1.0 无遥测 XCFramework 与内置中文参考音色（<300 KB）
+├── Packages/NeuTTSRuntime/     # 本地 NeuTTS v2.1.0 无遥测 XCFramework 与内置中英同音色参考向量
 ├── experiments/HTMLAgent/      # 内置 AI 课件开发 Harness 与离线打包脚本
 ├── design/                     # 界面视觉规范、线性 SVG 图标库与设计令牌
 ├── web-preview/                # Mac 浏览器版「墨页 Studio」前端应用
@@ -93,7 +93,8 @@ python3 tools/push_to_ipad.py /path/to/courseware --target http://<IPAD_LAN_IP>:
 ## 自动化测试
 
 ```bash
-# Swift 核心引擎测试
+# Swift 核心引擎与本地语音运行时测试
+swift test --package-path Packages/NeuTTSRuntime
 swift test --package-path Packages/InkBridgeKit
 
 # 内置 HTMLAgent 测试与离线构建

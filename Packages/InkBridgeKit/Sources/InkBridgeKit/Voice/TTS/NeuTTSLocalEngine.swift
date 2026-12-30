@@ -6,19 +6,27 @@ import NeuTTSRuntime
 import NeuTTS
 #endif
 
-// MARK: - NeuTTS Mini 1 本地端侧神经语音合成引擎（Swift 6 严格并发 + 流式 24kHz PCM + 精确词标 + 毫秒打断）
+// MARK: - NeuTTS Mini 1 本地端侧神经语音合成引擎（同音色英文伴侣 + 26 字母零延迟库 + 18ms 余弦无缝拼接）
 
 /// 基于 `neuphonic/neutts` v2.1.0 原生 C 运行时（`NeuTTS.xcframework`）的离线端侧神经 TTS 引擎。
 ///
 /// 工程保障：
 /// - 全部原生 `neutts_model*` / `neutts_voice*` 句柄严格由专用高优串行 `DispatchQueue` 独占访问，
-///   彻底遵循 `neutts.h` 单模型串行调用约束，释放时严格先 `neutts_voice_close` 再 `neutts_model_close`；
+///   同时管理主中文音色（`lin`/`jun`/`wei`）与对应同音色英文伴侣（`lin_en`/`jun_en`/`wei_en`），
+///   释放时严格先关闭全部 `neutts_voice*` 再关闭 `neutts_model*`；
 /// - 强制 `options.telemetry = 0` 零遥测；`#if targetEnvironment(simulator)` 强制 `NEUTTS_NEURAL_ENGINE_OFF`
 ///   规避 Apple Silicon Simulator 上 CoreML ANE 异常；真机与 macOS 遵循 `enableNeuTTSANEAcceleration`；
-/// - 通过无锁/轻量锁原子取消代际令牌，使 `cancelCurrentSynthesis()` 在毫秒内令 C 回调返回 `0` 瞬间终止推理；
-/// - 超过 380 字长文本自动按句/子句界限二次分批，规避引擎单次 600 无空格字符限制，并自动拼接连续词标时间偏移；
+/// - **同音色 26 字母零延迟内存库（Exp D1-v2 冠军方案）**：
+///   在 `prepare()` 或首次遇到英文字母时，使用当前中文音色对应的同音色英文伴侣 `.mtv` 执行单次
+///   `neutts_synthesize("Start, A, B, ..., Z, end.", "en", seed: 42)` 并按 `neutts_audio_word` 裁出 26 个标准 24kHz PCM 字母片段缓存；
+///   `-38 dB` 温和静音修剪保护 `/f/ /s/ /x/` 清擦音不削尾，随 `unload()` / `handleMemoryWarning()` 一同释放；
+/// - **中英分段 18ms 余弦无缝拼接**：
+///   纯中文句直走原生流式通路零额外延迟；中英混排句按 `NeuTTSMathSpeechNormalizer.segmentForNeuTTS` 分段，
+///   英文段自动对齐邻近中文段 RMS（限幅 `0.80–1.25×`）并采用 18ms（432 samples）余弦交叉淡变无缝衔接，
+///   同时为中文词与每个英文字母产出单调递增、位于原文 UTF-16 坐标系的精确 `LocalTTSWordMark`；
+/// - 通过原子取消代际令牌，使 `cancelCurrentSynthesis()` 在毫秒内令 C 回调返回 `0` 并立即终止剩余分段；
 /// - `speechRate` 倍速播放由下游 `AVAudioUnitTimePitch` / `AVAudioPlayer.rate` 统一完成，本引擎始终输出
-///   1.0x 原速 24kHz 单声道 PCM 与未变速 1.0x 媒体秒词标，确保倍速与边说边画不重复换算。
+///   1.0x 原速 24kHz 单声道 PCM 与未变速 1.0x 媒体秒词标。
 public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked Sendable {
 
     /// 全局共享单例（供实时语音、AI 讲题与音色试听共用，避免重复加载 ~80 MB 权重）。
@@ -28,7 +36,15 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
     /// 单次喂入引擎的最大安全字符数（留出足够余量，远低于 `neutts.cpp` 的 600 无空格字符硬上限）。
     public static let maxBatchCharacters: Int = 360
 
-    // MARK: - 依赖与配置覆盖（支持测试注入自定义模型目录，无须依赖 @MainActor 单例）
+    /// 段交界余弦交叉淡变时长（18ms @ 24kHz = 432 samples）。
+    private static let crossfadeDurationMs: Int = 18
+    private static let crossfadeSampleCount: Int = (outputSampleRate * crossfadeDurationMs) / 1000
+    /// 26 字母库单次合成模板（前后以 `Start,` / `, end.` 夹心稳定稳态韵律，词标索引 `1...26` 对应 `A...Z`）。
+    private static let letterBankPrompt: String =
+        "Start, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z, end."
+    private static let letterBankSeed: UInt64 = 42
+
+    // MARK: - 依赖与配置覆盖
 
     private let injectedModelStore: LocalVoiceModelStore?
     private let injectedSettingsStore: UnifiedAIServiceStore?
@@ -37,7 +53,7 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
     private let overrideMathNormalization: Bool?
     private let overrideDefaultVoiceID: String?
 
-    /// 专用高优串行队列：独占管理全部 `neutts_model*` / `neutts_voice*` 原生指针与推理调用。
+    /// 专用高优串行队列：独占管理全部 `neutts_model*` / `neutts_voice*` 原生指针与 26 字母内存库。
     private let engineQueue = DispatchQueue(
         label: "com.inkbridge.tts.neutts.serial",
         qos: .userInitiated
@@ -49,10 +65,13 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
     private var activeSynthesisCount: Int = 0
     private var pendingUnloadOnMemoryWarning: Bool = false
 
-    // 以下原生指针状态仅允许在 `engineQueue` 内读写
+    // 以下原生指针与内存库状态仅允许在 `engineQueue` 内读写
     #if canImport(NeuTTS) && !targetEnvironment(macCatalyst)
     private var modelPointer: OpaquePointer?
+    /// 键为主中文 ID（`"lin"`/`"jun"`/`"wei"`）或同音色英文伴侣 ID（`"lin_en"`/`"jun_en"`/`"wei_en"`）。
     private var cachedVoicePointers: [String: OpaquePointer] = [:]
+    /// 按主中文音色 ID 缓存的 26 字母 24kHz Float32 PCM 零延迟库（约 0.8 MB/音色）。
+    private var cachedLetterBanks: [String: [Character: [Float]]] = [:]
     #endif
     private var loadedModelDirectory: URL?
     private var loadedWithANE: Bool = false
@@ -82,7 +101,7 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
 
     deinit {
         #if canImport(NeuTTS) && !targetEnvironment(macCatalyst)
-        // deinit 时外部不再持有引用，直接安全关闭全部原生句柄（先 voice 后 model）
+        cachedLetterBanks.removeAll(keepingCapacity: false)
         for voicePtr in cachedVoicePointers.values {
             neutts_voice_close(voicePtr)
         }
@@ -116,11 +135,15 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         guard let dir = cfg.modelDirectory, Self.coreModelFilesExist(in: dir) else {
             throw LocalVoiceError.modelNotInstalled(.neuTTSMiniCore)
         }
-        let voiceID = cfg.defaultVoiceID
+        let voiceID = Self.normalizedVoiceID(cfg.defaultVoiceID)
         try await runOnEngineQueue { [self] in
             let model = try self.ensureModelLoadedOnQueue(directory: dir, enableANE: cfg.enableANE)
             _ = try self.ensureVoiceLoadedOnQueue(model: model, requestedVoiceID: voiceID)
             _ = neutts_model_prepare(model)
+            // 预热默认音色的同音色英文伴侣与 26 字母零延迟库，确保首句含字母即 0ms 瞬出
+            if cfg.enableMathNormalization {
+                _ = try? self.ensureLetterBankOnQueue(model: model, primaryVoiceID: voiceID)
+            }
         }
         #else
         throw LocalVoiceError.runtimeUnavailable("当前平台不支持原生 NeuTTS 推理（例如 Mac Catalyst）。")
@@ -140,7 +163,7 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         }
     }
 
-    /// 响应系统内存警告：空闲时立即卸载底层模型与音色；正在合成时标记推迟到本句结束立刻释放。
+    /// 响应系统内存警告：空闲时立即卸载底层模型、音色与 26 字母缓存库；正在合成时推迟到本句结束立刻释放。
     public func handleMemoryWarning() {
         let shouldUnloadImmediately = controlLock.withLock { () -> Bool in
             if activeSynthesisCount > 0 {
@@ -156,8 +179,7 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         }
     }
 
-    /// 同步诊断接口：调用原生 `neutts_normalise` 检查文本在真实中文前端中的拼音规范化结果。
-    /// 若尚未加载模型，则自动按配置目录懒加载并在串行队列内安全执行。
+    /// 同步诊断接口：调用原生 `neutts_normalise` 检查文本在真实前端中的规范化结果。
     public func normaliseForDiagnostics(_ text: String, language: String = "zh") -> String? {
         #if canImport(NeuTTS) && !targetEnvironment(macCatalyst)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -202,7 +224,6 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         }
 
         let effectiveVoiceID = Self.normalizedVoiceID(voiceID ?? cfg.defaultVoiceID)
-        // 严禁跨语种硬读（规避 NeuTTS Issue #143）：内置中文音色始终使用 language="zh"
         let effectiveLanguage = Self.effectiveSynthesisLanguage(requestedLanguage: language, voiceID: effectiveVoiceID)
         let batches = Self.splitIntoSafeBatches(rawText: text, maxChars: Self.maxBatchCharacters)
         guard !batches.isEmpty else { return }
@@ -236,84 +257,194 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                     throw LocalVoiceError.cancelled
                 }
                 let model = try self.ensureModelLoadedOnQueue(directory: dir, enableANE: cfg.enableANE)
-                let voice = try self.ensureVoiceLoadedOnQueue(model: model, requestedVoiceID: effectiveVoiceID)
+                let zhVoice = try self.ensureVoiceLoadedOnQueue(model: model, requestedVoiceID: effectiveVoiceID)
 
-                var globalChunkIndex = 0
-                var cumulativeSamples: Int = 0
+                let emitter = StreamingCrossfadeEmitter(
+                    crossfadeSamples: Self.crossfadeSampleCount,
+                    sampleRate: Self.outputSampleRate,
+                    onPCM24kChunk: onPCM24kChunk
+                )
+                let rawUTF16Total = text.utf16.count
+                var lastWordMarkStart: Double = 0.0
+
+                func emitMonotonicWordMark(utf16Location: Int, utf16Length: Int, startSeconds: Double, endSeconds: Double) {
+                    guard let onWordMark else { return }
+                    let clampedLoc = min(max(0, utf16Location), rawUTF16Total)
+                    let clampedLen = min(max(0, utf16Length), max(0, rawUTF16Total - clampedLoc))
+                    let safeStart = max(lastWordMarkStart, max(0, startSeconds))
+                    let safeEnd = max(safeStart + 0.01, endSeconds)
+                    lastWordMarkStart = safeStart
+                    onWordMark(
+                        LocalTTSWordMark(
+                            utf16Location: clampedLoc,
+                            utf16Length: clampedLen,
+                            startSeconds: safeStart,
+                            endSeconds: safeEnd
+                        )
+                    )
+                }
 
                 for batch in batches {
                     if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
                         throw LocalVoiceError.cancelled
                     }
 
-                    let normalizedBatch: NormalizedLessonSpeech
-                    if cfg.enableMathNormalization && effectiveLanguage == "zh" {
-                        normalizedBatch = NeuTTSMathSpeechNormalizer.normalizeForLesson(
-                            batch.rawSlice,
-                            target: .neuTTSChinese
+                    // 1) 若关闭数学规范化或非中文模式，沿用原生单语直出流式通路
+                    guard cfg.enableMathNormalization && effectiveLanguage == "zh" else {
+                        try self.synthesizeDirectChineseBatchOnQueue(
+                            model: model,
+                            voice: zhVoice,
+                            spoken: batch.rawSlice,
+                            language: effectiveLanguage,
+                            mappingSegments: [],
+                            rawBatchUTF16Offset: batch.rawUTF16Offset,
+                            myGeneration: myGeneration,
+                            taskCancelFlag: taskCancelledFlag,
+                            emitter: emitter,
+                            emitMark: onWordMark != nil ? emitMonotonicWordMark : nil
                         )
-                    } else {
-                        normalizedBatch = NormalizedLessonSpeech(
-                            rawText: batch.rawSlice,
-                            spokenText: batch.rawSlice,
-                            segments: []
-                        )
+                        continue
                     }
 
-                    let spokenForModel = normalizedBatch.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !spokenForModel.isEmpty else { continue }
+                    let speechSegments = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(batch.rawSlice)
+                    guard !speechSegments.isEmpty else { continue }
 
-                    let bridge = StreamBridgeContext(
-                        engine: self,
-                        generation: myGeneration,
-                        taskCancelFlag: taskCancelledFlag,
-                        normalizedBatch: normalizedBatch,
-                        spokenTextSubmitted: spokenForModel,
-                        rawBatchUTF16Offset: batch.rawUTF16Offset,
-                        timeOffsetSeconds: Double(cumulativeSamples) / Double(Self.outputSampleRate),
-                        startingChunkIndex: globalChunkIndex,
-                        onWordMark: onWordMark,
-                        onPCM24kChunk: onPCM24kChunk
-                    )
+                    let hasEnglishSegment = speechSegments.contains { seg in
+                        switch seg {
+                        case .chinese: return false
+                        case .englishLetters, .englishPhrase: return true
+                        }
+                    }
 
-                    var streamOpts = neutts_stream_options_default()
-                    streamOpts.sentences = 1
+                    // 2) 纯中文批次（零英文字母/专词）：零缓冲直通原生流式合成，保持最低首字延迟
+                    if !hasEnglishSegment,
+                       speechSegments.count == 1,
+                       case let .chinese(spoken, _, mappingSegments) = speechSegments[0] {
+                        try self.synthesizeDirectChineseBatchOnQueue(
+                            model: model,
+                            voice: zhVoice,
+                            spoken: spoken,
+                            language: "zh",
+                            mappingSegments: mappingSegments,
+                            rawBatchUTF16Offset: batch.rawUTF16Offset,
+                            myGeneration: myGeneration,
+                            taskCancelFlag: taskCancelledFlag,
+                            emitter: emitter,
+                            emitMark: onWordMark != nil ? emitMonotonicWordMark : nil
+                        )
+                        continue
+                    }
 
-                    let status: neutts_status = spokenForModel.withCString { cText in
-                        effectiveLanguage.withCString { cLang in
-                            let userPtr = Unmanaged.passUnretained(bridge).toOpaque()
-                            return neutts_synthesize_stream_ex(
-                                model,
-                                voice,
-                                cText,
-                                cLang,
-                                0,
-                                &streamOpts,
-                                Self.cOnAudioCallback,
-                                onWordMark != nil ? Self.cOnSourcesCallback : nil,
-                                onWordMark != nil ? Self.cOnWordCallback : nil,
-                                userPtr,
-                                nil
+                    // 3) 中英混排批次：按段路由 + 26 字母零延迟内存库 + -38 dB 清擦音安全裁剪 + RMS 对齐 + 18ms 余弦拼接
+                    let hasLetters = speechSegments.contains {
+                        if case .englishLetters = $0 { return true }
+                        return false
+                    }
+                    let hasPhrases = speechSegments.contains {
+                        if case .englishPhrase = $0 { return true }
+                        return false
+                    }
+
+                    var letterBank: [Character: [Float]] = [:]
+                    if hasLetters {
+                        letterBank = (try? self.ensureLetterBankOnQueue(model: model, primaryVoiceID: effectiveVoiceID)) ?? [:]
+                    }
+                    let companionVoice: OpaquePointer? = (hasPhrases || (hasLetters && letterBank.isEmpty))
+                        ? (try? self.ensureEnglishCompanionVoiceLoadedOnQueue(model: model, primaryVoiceID: effectiveVoiceID))
+                        : nil
+
+                    for segment in speechSegments {
+                        if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
+                            throw LocalVoiceError.cancelled
+                        }
+
+                        switch segment {
+                        case let .chinese(spoken, _, mappingSegments):
+                            try self.synthesizeMixedChineseSegmentOnQueue(
+                                model: model,
+                                voice: zhVoice,
+                                spoken: spoken,
+                                mappingSegments: mappingSegments,
+                                rawBatchUTF16Offset: batch.rawUTF16Offset,
+                                myGeneration: myGeneration,
+                                taskCancelFlag: taskCancelledFlag,
+                                emitter: emitter,
+                                emitMark: onWordMark != nil ? emitMonotonicWordMark : nil
                             )
+
+                        case let .englishLetters(letters, trailingPauseMs):
+                            for letterUnit in letters {
+                                if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
+                                    throw LocalVoiceError.cancelled
+                                }
+                                var letterPCM: [Float]
+                                if let cached = letterBank[letterUnit.uppercaseLetter], !cached.isEmpty {
+                                    letterPCM = cached
+                                } else if let enVoice = companionVoice {
+                                    letterPCM = self.synthesizeEnglishCarrierPhraseOnQueue(
+                                        model: model,
+                                        englishVoice: enVoice,
+                                        targetText: String(letterUnit.uppercaseLetter),
+                                        myGeneration: myGeneration,
+                                        taskCancelFlag: taskCancelledFlag
+                                    )
+                                } else {
+                                    letterPCM = []
+                                }
+                                if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
+                                    throw LocalVoiceError.cancelled
+                                }
+                                guard !letterPCM.isEmpty else { continue }
+                                let scaled = emitter.scaleEnglishToReferenceRMS(letterPCM)
+                                let segStart = emitter.append(samples: scaled, isEnglish: true)
+                                let segEnd = emitter.currentEndSeconds
+                                emitMonotonicWordMark(
+                                    utf16Location: batch.rawUTF16Offset + letterUnit.rawUTF16Range.location,
+                                    utf16Length: letterUnit.rawUTF16Range.length,
+                                    startSeconds: segStart,
+                                    endSeconds: segEnd
+                                )
+                            }
+                            if trailingPauseMs > 0 {
+                                emitter.appendSilence(milliseconds: trailingPauseMs)
+                            }
+
+                        case let .englishPhrase(phrase, rawRange, trailingPauseMs):
+                            guard let enVoice = companionVoice ?? (try? self.ensureEnglishCompanionVoiceLoadedOnQueue(model: model, primaryVoiceID: effectiveVoiceID)) else {
+                                continue
+                            }
+                            let phrasePCM = self.synthesizeEnglishCarrierPhraseOnQueue(
+                                model: model,
+                                englishVoice: enVoice,
+                                targetText: phrase,
+                                myGeneration: myGeneration,
+                                taskCancelFlag: taskCancelledFlag
+                            )
+                            if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
+                                throw LocalVoiceError.cancelled
+                            }
+                            if !phrasePCM.isEmpty {
+                                let scaled = emitter.scaleEnglishToReferenceRMS(phrasePCM)
+                                let segStart = emitter.append(samples: scaled, isEnglish: true)
+                                let segEnd = emitter.currentEndSeconds
+                                emitMonotonicWordMark(
+                                    utf16Location: batch.rawUTF16Offset + rawRange.location,
+                                    utf16Length: rawRange.length,
+                                    startSeconds: segStart,
+                                    endSeconds: segEnd
+                                )
+                            }
+                            if trailingPauseMs > 0 {
+                                emitter.appendSilence(milliseconds: trailingPauseMs)
+                            }
                         }
-                    }
-
-                    globalChunkIndex = bridge.nextChunkIndex
-                    cumulativeSamples += bridge.emittedSamples
-
-                    if bridge.didCancelEarly || self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
-                        throw LocalVoiceError.cancelled
-                    }
-
-                    if status != NEUTTS_OK {
-                        let msg = neutts_last_error().map { String(cString: $0) } ?? "unknown error"
-                        // 若整段无可朗读内容（如纯标点碎片）跳过本批，不中断整句
-                        if status == NEUTTS_ERR_INVALID_ARG && msg.lowercased().contains("nothing to say") {
-                            continue
-                        }
-                        throw LocalVoiceError.synthesisFailed("\(msg) (status=\(status.rawValue))")
                     }
                 }
+
+                if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
+                    throw LocalVoiceError.cancelled
+                }
+                emitter.flushFinal()
             }
         } onCancel: {
             taskCancelledFlag.cancel()
@@ -411,7 +542,6 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
 
             let targetEnd = cursor + limit
             var cut = -1
-            // 优先在 [cursor + limit/2, targetEnd] 内找强句末标点
             let searchFloor = cursor + max(16, limit / 2)
             for idx in stride(from: targetEnd - 1, through: searchFloor, by: -1) {
                 if strongDelims.contains(chars[idx]) {
@@ -428,7 +558,6 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                 }
             }
             if cut < 0 {
-                // 硬切时退到非 ASCII 字母/数字边界，绝不截断 `ABC` / `f(x)` / `12.5`
                 cut = targetEnd
                 while cut > searchFloor && isProtectedTokenInterior(chars: chars, cutIndex: cut) {
                     cut -= 1
@@ -514,7 +643,6 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
     }
 
     private static func effectiveSynthesisLanguage(requestedLanguage: String, voiceID: String) -> String {
-        // 预置中文音色（lin/jun/wei）严禁传 "en" 跨语种硬读（NeuTTS Issue #143 会引发开头幻觉与截断）
         if ["lin", "jun", "wei"].contains(voiceID) {
             return "zh"
         }
@@ -551,6 +679,7 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
 
     private func unloadNativeHandlesOnQueue() {
         #if canImport(NeuTTS) && !targetEnvironment(macCatalyst)
+        cachedLetterBanks.removeAll(keepingCapacity: false)
         for voicePtr in cachedVoicePointers.values {
             neutts_voice_close(voicePtr)
         }
@@ -578,7 +707,6 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
             return existing
         }
 
-        // 目录或 ANE 配置变更时先安全释放旧句柄（先 voice 后 model）
         unloadNativeHandlesOnQueue()
 
         guard let dataLocation = NeuTTSDataBundleLocator.locate() else {
@@ -642,6 +770,600 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         return validVoice
     }
 
+    /// 加载主中文音色对应的同音色纯英文伴侣 `.mtv`（`lin_en`/`jun_en`/`wei_en`，`language = "en"`）。
+    private func ensureEnglishCompanionVoiceLoadedOnQueue(model: OpaquePointer, primaryVoiceID: String) throws -> OpaquePointer {
+        let primaryKey = Self.normalizedVoiceID(primaryVoiceID)
+        let companion = NeuTTSBundledVoices.englishCompanionVoice(forVoiceID: primaryKey) ?? NeuTTSBundledVoices.linEnglish
+        if let cached = cachedVoicePointers[companion.id] {
+            return cached
+        }
+        guard let voicePath = companion.filePath else {
+            throw LocalVoiceError.runtimeUnavailable("未能在 NeuTTSRuntime 资源包中找到同音色英文伴侣 \(companion.fileName)。")
+        }
+
+        var openedVoice: OpaquePointer?
+        let status = neutts_voice_open(
+            model,
+            voicePath,
+            companion.transcript,
+            companion.language,
+            &openedVoice
+        )
+        guard status == NEUTTS_OK, let validVoice = openedVoice else {
+            let err = neutts_last_error().map { String(cString: $0) } ?? "unknown error"
+            throw LocalVoiceError.synthesisFailed("加载同音色英文伴侣 \(companion.id) 失败：\(err) (status=\(status.rawValue))")
+        }
+
+        cachedVoicePointers[companion.id] = validVoice
+        return validVoice
+    }
+
+    /// 单次合成 `"Start, A, B, ..., Z, end."` 并用 `neutts_audio_word` 裁出 26 字母零延迟 24kHz PCM 缓存库。
+    private func ensureLetterBankOnQueue(model: OpaquePointer, primaryVoiceID: String) throws -> [Character: [Float]] {
+        let primaryKey = Self.normalizedVoiceID(primaryVoiceID)
+        if let cached = cachedLetterBanks[primaryKey], cached.count == 26 {
+            return cached
+        }
+
+        let enVoice = try ensureEnglishCompanionVoiceLoadedOnQueue(model: model, primaryVoiceID: primaryKey)
+        var audioPtr: OpaquePointer?
+        let status: neutts_status = Self.letterBankPrompt.withCString { cText in
+            "en".withCString { cLang in
+                neutts_synthesize(model, enVoice, cText, cLang, Self.letterBankSeed, &audioPtr)
+            }
+        }
+        guard status == NEUTTS_OK, let audio = audioPtr else {
+            let err = neutts_last_error().map { String(cString: $0) } ?? "unknown error"
+            throw LocalVoiceError.synthesisFailed("构建 26 字母零延迟库失败：\(err) (status=\(status.rawValue))")
+        }
+        defer { neutts_audio_free(audio) }
+
+        var sampleCount: Int = 0
+        guard let rawSamples = neutts_audio_samples(audio, &sampleCount), sampleCount > 0 else {
+            throw LocalVoiceError.synthesisFailed("26 字母库合成输出为空。")
+        }
+        let pcm = Self.sanitizeFloats(rawSamples, count: sampleCount)
+        let wordCount = Int(neutts_audio_word_count(audio))
+        var words: [(start: Double, end: Double)] = []
+        words.reserveCapacity(wordCount)
+        for idx in 0..<wordCount {
+            var a: Double = 0
+            var b: Double = 0
+            if neutts_audio_word(audio, Int32(idx), nil, &a, &b) == NEUTTS_OK {
+                words.append((a, b))
+            }
+        }
+
+        var bank: [Character: [Float]] = [:]
+        bank.reserveCapacity(26)
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        if words.count >= 28 {
+            for i in 0..<26 {
+                let cropped = Self.cropWordSpan(
+                    pcm: pcm,
+                    words: words,
+                    firstIndex: i + 1,
+                    lastIndex: i + 1,
+                    prePadMs: 16.0,
+                    postPadMs: 40.0
+                )
+                if !cropped.isEmpty {
+                    bank[alphabet[i]] = cropped
+                }
+            }
+        }
+
+        // 若极少数异常情况缺漏个别字母，用载体短句单独补齐
+        for letter in alphabet where bank[letter] == nil {
+            let fallback = synthesizeEnglishCarrierPhraseSyncOnQueue(
+                model: model,
+                englishVoice: enVoice,
+                targetText: String(letter)
+            )
+            if !fallback.isEmpty {
+                bank[letter] = fallback
+            }
+        }
+
+        cachedLetterBanks[primaryKey] = bank
+        return bank
+    }
+
+    /// 用同音色英文伴侣 `.mtv` 合成单个英文短语/专词（以 `"Point <target>, next."` 保持平直中句韵律并按词标精准裁剪）。
+    private func synthesizeEnglishCarrierPhraseOnQueue(
+        model: OpaquePointer,
+        englishVoice: OpaquePointer,
+        targetText: String,
+        myGeneration: UInt64,
+        taskCancelFlag: AtomicCancelFlag
+    ) -> [Float] {
+        let cleaned = targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return [] }
+        let prompt = "Point \(cleaned), next."
+
+        let collector = SegmentPCMCollector(
+            engine: self,
+            generation: myGeneration,
+            taskCancelFlag: taskCancelFlag
+        )
+        var audioPtr: OpaquePointer?
+        var streamOpts = neutts_stream_options_default()
+        streamOpts.sentences = 0
+
+        let status: neutts_status = prompt.withCString { cText in
+            "en".withCString { cLang in
+                let userPtr = Unmanaged.passUnretained(collector).toOpaque()
+                return neutts_synthesize_stream_ex(
+                    model,
+                    englishVoice,
+                    cText,
+                    cLang,
+                    Self.letterBankSeed,
+                    &streamOpts,
+                    Self.cCollectAudioCallback,
+                    nil,
+                    nil,
+                    userPtr,
+                    &audioPtr
+                )
+            }
+        }
+        defer {
+            if let audioPtr { neutts_audio_free(audioPtr) }
+        }
+        guard !collector.didCancelEarly, status == NEUTTS_OK, let audio = audioPtr else {
+            return []
+        }
+
+        var sampleCount: Int = 0
+        guard let rawSamples = neutts_audio_samples(audio, &sampleCount), sampleCount > 0 else {
+            return []
+        }
+        let pcm = Self.sanitizeFloats(rawSamples, count: sampleCount)
+        let wc = Int(neutts_audio_word_count(audio))
+        var words: [(start: Double, end: Double)] = []
+        words.reserveCapacity(wc)
+        for i in 0..<wc {
+            var a: Double = 0
+            var b: Double = 0
+            if neutts_audio_word(audio, Int32(i), nil, &a, &b) == NEUTTS_OK {
+                words.append((a, b))
+            }
+        }
+        if words.count >= 3 {
+            return Self.cropWordSpan(
+                pcm: pcm,
+                words: words,
+                firstIndex: 1,
+                lastIndex: words.count - 2,
+                prePadMs: 16.0,
+                postPadMs: 40.0
+            )
+        }
+        return Self.trimSilence(pcm: pcm, leadKeepMs: 12, trailKeepMs: 24).trimmed
+    }
+
+    private func synthesizeEnglishCarrierPhraseSyncOnQueue(
+        model: OpaquePointer,
+        englishVoice: OpaquePointer,
+        targetText: String
+    ) -> [Float] {
+        let prompt = "Point \(targetText), next."
+        var audioPtr: OpaquePointer?
+        let status: neutts_status = prompt.withCString { cText in
+            "en".withCString { cLang in
+                neutts_synthesize(model, englishVoice, cText, cLang, Self.letterBankSeed, &audioPtr)
+            }
+        }
+        guard status == NEUTTS_OK, let audio = audioPtr else { return [] }
+        defer { neutts_audio_free(audio) }
+        var sampleCount: Int = 0
+        guard let rawSamples = neutts_audio_samples(audio, &sampleCount), sampleCount > 0 else { return [] }
+        let pcm = Self.sanitizeFloats(rawSamples, count: sampleCount)
+        let wc = Int(neutts_audio_word_count(audio))
+        var words: [(start: Double, end: Double)] = []
+        for i in 0..<wc {
+            var a: Double = 0
+            var b: Double = 0
+            if neutts_audio_word(audio, Int32(i), nil, &a, &b) == NEUTTS_OK {
+                words.append((a, b))
+            }
+        }
+        if words.count >= 3 {
+            return Self.cropWordSpan(pcm: pcm, words: words, firstIndex: 1, lastIndex: words.count - 2, prePadMs: 16.0, postPadMs: 40.0)
+        }
+        return Self.trimSilence(pcm: pcm, leadKeepMs: 12, trailKeepMs: 24).trimmed
+    }
+
+    /// 纯中文单段直出流式合成（零额外缓冲延迟）。
+    private func synthesizeDirectChineseBatchOnQueue(
+        model: OpaquePointer,
+        voice: OpaquePointer,
+        spoken: String,
+        language: String,
+        mappingSegments: [LessonTextMappingSegment],
+        rawBatchUTF16Offset: Int,
+        myGeneration: UInt64,
+        taskCancelFlag: AtomicCancelFlag,
+        emitter: StreamingCrossfadeEmitter,
+        emitMark: ((Int, Int, Double, Double) -> Void)?
+    ) throws {
+        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        // 先将之前可能残留的跨批 tail 刷新出来，保证时间起点精确
+        emitter.flushFinal()
+        let baseTimeOffset = emitter.currentEndSeconds
+
+        let bridge = DirectStreamBridgeContext(
+            engine: self,
+            generation: myGeneration,
+            taskCancelFlag: taskCancelFlag,
+            fullSpokenText: spoken,
+            spokenTextSubmitted: trimmed,
+            mappingSegments: mappingSegments,
+            rawBatchUTF16Offset: rawBatchUTF16Offset,
+            timeOffsetSeconds: baseTimeOffset,
+            emitter: emitter,
+            emitMark: emitMark
+        )
+
+        var streamOpts = neutts_stream_options_default()
+        streamOpts.sentences = 1
+
+        let status: neutts_status = trimmed.withCString { cText in
+            language.withCString { cLang in
+                let userPtr = Unmanaged.passUnretained(bridge).toOpaque()
+                return neutts_synthesize_stream_ex(
+                    model,
+                    voice,
+                    cText,
+                    cLang,
+                    0,
+                    &streamOpts,
+                    Self.cDirectAudioCallback,
+                    emitMark != nil ? Self.cDirectSourcesCallback : nil,
+                    emitMark != nil ? Self.cDirectWordCallback : nil,
+                    userPtr,
+                    nil
+                )
+            }
+        }
+
+        if bridge.didCancelEarly || isGenerationCancelled(myGeneration) || taskCancelFlag.isCancelled {
+            throw LocalVoiceError.cancelled
+        }
+
+        if status != NEUTTS_OK {
+            let msg = neutts_last_error().map { String(cString: $0) } ?? "unknown error"
+            if status == NEUTTS_ERR_INVALID_ARG && msg.lowercased().contains("nothing to say") {
+                return
+            }
+            throw LocalVoiceError.synthesisFailed("\(msg) (status=\(status.rawValue))")
+        }
+    }
+
+    /// 中英混排中的中文子句合成：收集短段 PCM → `-38 dB` 温和修剪首尾死静音 → 更新中文参考 RMS → 18ms 余弦拼接吐出 + 精确回映词标。
+    private func synthesizeMixedChineseSegmentOnQueue(
+        model: OpaquePointer,
+        voice: OpaquePointer,
+        spoken: String,
+        mappingSegments: [LessonTextMappingSegment],
+        rawBatchUTF16Offset: Int,
+        myGeneration: UInt64,
+        taskCancelFlag: AtomicCancelFlag,
+        emitter: StreamingCrossfadeEmitter,
+        emitMark: ((Int, Int, Double, Double) -> Void)?
+    ) throws {
+        let trimmed = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let bridge = BufferedChineseBridgeContext(
+            engine: self,
+            generation: myGeneration,
+            taskCancelFlag: taskCancelFlag,
+            fullSpokenText: spoken,
+            spokenTextSubmitted: trimmed,
+            mappingSegments: mappingSegments,
+            rawBatchUTF16Offset: rawBatchUTF16Offset
+        )
+
+        var streamOpts = neutts_stream_options_default()
+        streamOpts.sentences = 1
+
+        let status: neutts_status = trimmed.withCString { cText in
+            "zh".withCString { cLang in
+                let userPtr = Unmanaged.passUnretained(bridge).toOpaque()
+                return neutts_synthesize_stream_ex(
+                    model,
+                    voice,
+                    cText,
+                    cLang,
+                    Self.letterBankSeed,
+                    &streamOpts,
+                    Self.cBufferedAudioCallback,
+                    emitMark != nil ? Self.cBufferedSourcesCallback : nil,
+                    emitMark != nil ? Self.cBufferedWordCallback : nil,
+                    userPtr,
+                    nil
+                )
+            }
+        }
+
+        if bridge.didCancelEarly || isGenerationCancelled(myGeneration) || taskCancelFlag.isCancelled {
+            throw LocalVoiceError.cancelled
+        }
+
+        if status != NEUTTS_OK {
+            let msg = neutts_last_error().map { String(cString: $0) } ?? "unknown error"
+            if status == NEUTTS_ERR_INVALID_ARG && msg.lowercased().contains("nothing to say") {
+                return
+            }
+            throw LocalVoiceError.synthesisFailed("\(msg) (status=\(status.rawValue))")
+        }
+
+        guard !bridge.pcmBuffer.isEmpty else { return }
+        let trimResult = Self.trimSilence(pcm: bridge.pcmBuffer, leadKeepMs: 12, trailKeepMs: 16)
+        guard !trimResult.trimmed.isEmpty else { return }
+
+        let segStartSeconds = emitter.append(samples: trimResult.trimmed, isEnglish: false)
+        let trimmedLeadSeconds = Double(trimResult.leadTrimmedSamples) / Double(Self.outputSampleRate)
+
+        if let emitMark {
+            for w in bridge.collectedWords {
+                let adjStart = max(segStartSeconds, segStartSeconds + w.startSeconds - trimmedLeadSeconds)
+                let adjEnd = max(adjStart + 0.01, segStartSeconds + w.endSeconds - trimmedLeadSeconds)
+                emitMark(w.rawStart, max(0, w.rawEnd - w.rawStart), adjStart, adjEnd)
+            }
+        }
+    }
+
+    // MARK: - DSP 音频处理辅助（-38 dB 清擦音保护裁剪 / 词标切片 / RMS 对齐 / 18ms 余弦交叉淡变）
+
+    private static func sanitizeFloats(_ ptr: UnsafePointer<Float>, count: Int) -> [Float] {
+        var out = [Float](repeating: 0, count: count)
+        for i in 0..<count {
+            let s = ptr[i]
+            out[i] = s.isFinite ? max(-1.0, min(1.0, s)) : 0.0
+        }
+        return out
+    }
+
+    private static func computeRMS(_ pcm: [Float], start: Int = 0, end: Int? = nil) -> Float {
+        let a = max(0, start)
+        let b = min(pcm.count, end ?? pcm.count)
+        guard b > a else { return 0 }
+        var sumSq: Double = 0
+        for i in a..<b {
+            let v = Double(pcm[i])
+            sumSq += v * v
+        }
+        return Float(sqrt(sumSq / Double(b - a)))
+    }
+
+    /// 5ms 能量窗温和静音裁剪（`-38 dB` 相对阈值 + `0.0028` 下限，保护 `/f/ /s/ /x/` 清擦音不被削尾）。
+    private static func trimSilence(
+        pcm: [Float],
+        leadKeepMs: Int,
+        trailKeepMs: Int,
+        threshRelDB: Float = -38.0,
+        absFloor: Float = 0.0028
+    ) -> (trimmed: [Float], leadTrimmedSamples: Int) {
+        let win = 120 // 5ms @ 24kHz
+        guard pcm.count >= win * 2 else { return (pcm, 0) }
+        let nwin = pcm.count / win
+        var env = [Float](repeating: 0, count: nwin)
+        var peak: Float = 0
+        for w in 0..<nwin {
+            let r = computeRMS(pcm, start: w * win, end: (w + 1) * win)
+            env[w] = r
+            if r > peak { peak = r }
+        }
+        guard peak >= 1e-4 else { return (pcm, 0) }
+        let thresh = max(absFloor, peak * powf(10.0, threshRelDB / 20.0))
+
+        var firstW = 0
+        while firstW < nwin && env[firstW] < thresh { firstW += 1 }
+        var lastW = nwin
+        while lastW > firstW && env[lastW - 1] < thresh { lastW -= 1 }
+        guard firstW < lastW else { return (pcm, 0) }
+
+        let leadSamples = (leadKeepMs * outputSampleRate) / 1000
+        let trailSamples = (trailKeepMs * outputSampleRate) / 1000
+        let start = max(0, firstW * win - leadSamples)
+        let end = min(pcm.count, lastW * win + trailSamples)
+        guard end > start else { return (pcm, 0) }
+        return (Array(pcm[start..<end]), start)
+    }
+
+    private static func cropWordSpan(
+        pcm: [Float],
+        words: [(start: Double, end: Double)],
+        firstIndex: Int,
+        lastIndex: Int,
+        prePadMs: Double,
+        postPadMs: Double
+    ) -> [Float] {
+        guard !pcm.isEmpty, firstIndex >= 0, lastIndex < words.count, firstIndex <= lastIndex else {
+            return []
+        }
+        let totalDur = Double(pcm.count) / Double(outputSampleRate)
+        let t0 = words[firstIndex].start
+        let t1 = words[lastIndex].end
+        let minT0 = firstIndex > 0 ? (words[firstIndex - 1].end + 0.015) : 0.0
+        let maxT1 = (lastIndex + 1 < words.count) ? (words[lastIndex + 1].start - 0.015) : totalDur
+        var aSec = max(minT0, t0 - prePadMs / 1000.0)
+        var bSec = min(maxT1, t1 + postPadMs / 1000.0)
+        if bSec <= aSec {
+            aSec = max(0.0, t0)
+            bSec = min(totalDur, t1)
+        }
+        let a = min(pcm.count, max(0, Int((aSec * Double(outputSampleRate)).rounded())))
+        let b = min(pcm.count, max(a, Int((bSec * Double(outputSampleRate)).rounded())))
+        guard b > a else { return [] }
+        let rawSlice = Array(pcm[a..<b])
+        return trimSilence(pcm: rawSlice, leadKeepMs: 12, trailKeepMs: 24).trimmed
+    }
+
+    /// 流式 18ms 余弦交叉淡变输出器（每段仅尾部保留 ≤18ms 缓冲，其余采样即刻吐给下游播放）。
+    private final class StreamingCrossfadeEmitter {
+        private let crossfadeSamples: Int
+        private let sampleRate: Int
+        private let onPCM24kChunk: @Sendable (LocalTTSAudioChunk) -> Void
+
+        private var pendingTail: [Float] = []
+        private var emittedSamples: Int = 0
+        private var nextChunkIndex: Int = 0
+        private var zhRMSSum: Double = 0
+        private var zhRMSCount: Int = 0
+        private var lastEndedWithSilence: Bool = false
+
+        var currentEndSeconds: Double {
+            Double(emittedSamples + pendingTail.count) / Double(sampleRate)
+        }
+
+        init(
+            crossfadeSamples: Int,
+            sampleRate: Int,
+            onPCM24kChunk: @escaping @Sendable (LocalTTSAudioChunk) -> Void
+        ) {
+            self.crossfadeSamples = max(1, crossfadeSamples)
+            self.sampleRate = sampleRate
+            self.onPCM24kChunk = onPCM24kChunk
+        }
+
+        /// 直接透传纯中文流式块（不留尾巴，确保纯中文零额外延迟）。
+        func emitDirectStreamChunk(_ samples: [Float]) {
+            guard !samples.isEmpty else { return }
+            recordChineseRMSIfValid(samples)
+            lastEndedWithSilence = false
+            deliverToCallback(samples)
+        }
+
+        /// 将英文片段按邻近中文 RMS 自动对齐响度（限幅 `0.80–1.25×`）。
+        func scaleEnglishToReferenceRMS(_ samples: [Float]) -> [Float] {
+            guard zhRMSCount > 0, !samples.isEmpty else { return samples }
+            let targetRMS = Float(zhRMSSum / Double(zhRMSCount))
+            guard targetRMS > 0.005 else { return samples }
+            let curRMS = NeuTTSLocalEngine.computeRMS(samples)
+            guard curRMS > 0.005 else { return samples }
+            let gain = max(0.80, min(1.25, targetRMS / curRMS))
+            guard abs(gain - 1.0) > 0.01 else { return samples }
+            var out = samples
+            for i in 0..<out.count {
+                out[i] = max(-0.98, min(0.98, out[i] * gain))
+            }
+            return out
+        }
+
+        /// 追加一段音频：与上段尾部做 18ms 余弦交叉淡变，立即吐出已确定部分并暂存末尾 ≤18ms。
+        /// 返回本段在最终输出时间轴上的起始秒数。
+        @discardableResult
+        func append(samples: [Float], isEnglish: Bool) -> Double {
+            guard !samples.isEmpty else { return currentEndSeconds }
+            if !isEnglish {
+                recordChineseRMSIfValid(samples)
+            }
+
+            let segmentStartSample: Int
+            var combined: [Float] = []
+
+            if pendingTail.isEmpty || lastEndedWithSilence {
+                if !pendingTail.isEmpty {
+                    deliverToCallback(pendingTail)
+                    pendingTail.removeAll(keepingCapacity: true)
+                }
+                segmentStartSample = emittedSamples
+                combined = samples
+            } else {
+                let ov = min(crossfadeSamples, min(pendingTail.count, samples.count / 2))
+                let keepPrefix = pendingTail.count - ov
+                segmentStartSample = emittedSamples + keepPrefix
+                combined.reserveCapacity(pendingTail.count + samples.count - ov)
+                if keepPrefix > 0 {
+                    combined.append(contentsOf: pendingTail[0..<keepPrefix])
+                }
+                if ov > 0 {
+                    let denom = Float(max(1, ov - 1))
+                    for k in 0..<ov {
+                        let t = Float(k) / denom
+                        let wOut = 0.5 * (1.0 + cosf(Float.pi * t))
+                        let wIn = 1.0 - wOut
+                        combined.append(pendingTail[keepPrefix + k] * wOut + samples[k] * wIn)
+                    }
+                    combined.append(contentsOf: samples[ov..<samples.count])
+                } else {
+                    combined.append(contentsOf: pendingTail)
+                    combined.append(contentsOf: samples)
+                }
+                pendingTail.removeAll(keepingCapacity: true)
+            }
+
+            lastEndedWithSilence = false
+
+            if combined.count > crossfadeSamples {
+                let emitCount = combined.count - crossfadeSamples
+                deliverToCallback(Array(combined[0..<emitCount]))
+                pendingTail = Array(combined[emitCount..<combined.count])
+            } else {
+                pendingTail = combined
+            }
+
+            return Double(segmentStartSample) / Double(sampleRate)
+        }
+
+        /// 插入显式柔和停顿（先对上段尾部做 6ms 软淡出防爆音，再吐出静音采样）。
+        func appendSilence(milliseconds: Int) {
+            guard milliseconds > 0 else { return }
+            if !pendingTail.isEmpty {
+                let fade = min((6 * sampleRate) / 1000, pendingTail.count)
+                if fade > 1 {
+                    let start = pendingTail.count - fade
+                    for k in 0..<fade {
+                        let w = 0.5 * (1.0 + cosf(Float.pi * Float(k) / Float(fade)))
+                        pendingTail[start + k] *= w
+                    }
+                }
+                deliverToCallback(pendingTail)
+                pendingTail.removeAll(keepingCapacity: true)
+            }
+            let silCount = (milliseconds * sampleRate) / 1000
+            if silCount > 0 {
+                deliverToCallback([Float](repeating: 0, count: silCount))
+                lastEndedWithSilence = true
+            }
+        }
+
+        func flushFinal() {
+            guard !pendingTail.isEmpty else { return }
+            deliverToCallback(pendingTail)
+            pendingTail.removeAll(keepingCapacity: true)
+        }
+
+        private func recordChineseRMSIfValid(_ samples: [Float]) {
+            let r = NeuTTSLocalEngine.computeRMS(samples)
+            if r > 0.005 {
+                zhRMSSum += Double(r)
+                zhRMSCount += 1
+            }
+        }
+
+        private func deliverToCallback(_ samples: [Float]) {
+            guard !samples.isEmpty else { return }
+            let chunk = LocalTTSAudioChunk.fromFloat32(
+                samples,
+                sampleRate: sampleRate,
+                chunkIndex: nextChunkIndex,
+                retainFloat32: false
+            )
+            nextChunkIndex += 1
+            emittedSamples += samples.count
+            if !chunk.pcm16Data.isEmpty {
+                onPCM24kChunk(chunk)
+            }
+        }
+    }
+
     // MARK: - 静态 nonisolated C 回调桥接（Swift 6 严防 @MainActor 隔离断言闪退）
 
     private final class AtomicCancelFlag: @unchecked Sendable {
@@ -651,20 +1373,87 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         func cancel() { lock.withLock { cancelled = true } }
     }
 
-    private final class StreamBridgeContext: @unchecked Sendable {
+    private static func mapSourcesToRaw(
+        fullSpokenText: String,
+        spokenTextSubmitted: String,
+        mappingSegments: [LessonTextMappingSegment],
+        rawBatchUTF16Offset: Int,
+        count: Int,
+        begins: UnsafePointer<Int>,
+        ends: UnsafePointer<Int>
+    ) -> [LessonUTF16Range] {
+        let utf8View = spokenTextSubmitted.utf8
+        let utf16View = spokenTextSubmitted.utf16
+        let utf8Total = utf8View.count
+        let leadingTrimUTF16: Int = {
+            guard let range = fullSpokenText.range(of: spokenTextSubmitted) else { return 0 }
+            return fullSpokenText.utf16.distance(from: fullSpokenText.startIndex, to: range.lowerBound)
+        }()
+        let dummyNormalized = NormalizedLessonSpeech(rawText: "", spokenText: fullSpokenText, segments: mappingSegments)
+
+        var ranges: [LessonUTF16Range] = []
+        ranges.reserveCapacity(count)
+        for i in 0..<count {
+            let bByte = min(max(0, begins[i]), utf8Total)
+            let eByte = min(max(bByte, ends[i]), utf8Total)
+            let startIdx = utf8View.index(utf8View.startIndex, offsetBy: bByte)
+            let endIdx = utf8View.index(utf8View.startIndex, offsetBy: eByte)
+            let sStart = utf16View.distance(from: utf16View.startIndex, to: startIdx) + leadingTrimUTF16
+            let sEnd = utf16View.distance(from: utf16View.startIndex, to: endIdx) + leadingTrimUTF16
+
+            if mappingSegments.isEmpty {
+                ranges.append(
+                    LessonUTF16Range(
+                        start: rawBatchUTF16Offset + sStart,
+                        end: rawBatchUTF16Offset + max(sStart, sEnd)
+                    )
+                )
+            } else {
+                let mapped = dummyNormalized.mapSpokenRangeToRaw(LessonUTF16Range(start: sStart, end: max(sStart, sEnd)))
+                ranges.append(
+                    LessonUTF16Range(
+                        start: rawBatchUTF16Offset + mapped.start,
+                        end: rawBatchUTF16Offset + mapped.end
+                    )
+                )
+            }
+        }
+        return ranges
+    }
+
+    private final class SegmentPCMCollector: @unchecked Sendable {
         let engine: NeuTTSLocalEngine
         let generation: UInt64
         let taskCancelFlag: AtomicCancelFlag
-        let normalizedBatch: NormalizedLessonSpeech
+        var didCancelEarly = false
+
+        init(engine: NeuTTSLocalEngine, generation: UInt64, taskCancelFlag: AtomicCancelFlag) {
+            self.engine = engine
+            self.generation = generation
+            self.taskCancelFlag = taskCancelFlag
+        }
+
+        func handleAudio() -> Int32 {
+            if taskCancelFlag.isCancelled || engine.isGenerationCancelled(generation) {
+                didCancelEarly = true
+                return 0
+            }
+            return 1
+        }
+    }
+
+    private final class DirectStreamBridgeContext: @unchecked Sendable {
+        let engine: NeuTTSLocalEngine
+        let generation: UInt64
+        let taskCancelFlag: AtomicCancelFlag
+        let fullSpokenText: String
         let spokenTextSubmitted: String
-        let spokenUTF8ByteCount: Int
+        let mappingSegments: [LessonTextMappingSegment]
         let rawBatchUTF16Offset: Int
         let timeOffsetSeconds: Double
-        let onWordMark: (@Sendable (LocalTTSWordMark) -> Void)?
-        let onPCM24kChunk: @Sendable (LocalTTSAudioChunk) -> Void
+        let emitter: StreamingCrossfadeEmitter
+        let emitMark: ((Int, Int, Double, Double) -> Void)?
 
-        var nextChunkIndex: Int
-        var emittedSamples: Int = 0
         var didCancelEarly: Bool = false
         var mappedWordRanges: [LessonUTF16Range] = []
 
@@ -672,25 +1461,24 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
             engine: NeuTTSLocalEngine,
             generation: UInt64,
             taskCancelFlag: AtomicCancelFlag,
-            normalizedBatch: NormalizedLessonSpeech,
+            fullSpokenText: String,
             spokenTextSubmitted: String,
+            mappingSegments: [LessonTextMappingSegment],
             rawBatchUTF16Offset: Int,
             timeOffsetSeconds: Double,
-            startingChunkIndex: Int,
-            onWordMark: (@Sendable (LocalTTSWordMark) -> Void)?,
-            onPCM24kChunk: @escaping @Sendable (LocalTTSAudioChunk) -> Void
+            emitter: StreamingCrossfadeEmitter,
+            emitMark: ((Int, Int, Double, Double) -> Void)?
         ) {
             self.engine = engine
             self.generation = generation
             self.taskCancelFlag = taskCancelFlag
-            self.normalizedBatch = normalizedBatch
+            self.fullSpokenText = fullSpokenText
             self.spokenTextSubmitted = spokenTextSubmitted
-            self.spokenUTF8ByteCount = spokenTextSubmitted.utf8.count
+            self.mappingSegments = mappingSegments
             self.rawBatchUTF16Offset = rawBatchUTF16Offset
             self.timeOffsetSeconds = timeOffsetSeconds
-            self.nextChunkIndex = startingChunkIndex
-            self.onWordMark = onWordMark
-            self.onPCM24kChunk = onPCM24kChunk
+            self.emitter = emitter
+            self.emitMark = emitMark
         }
 
         func shouldStop() -> Bool {
@@ -703,22 +1491,94 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                 return 0
             }
             guard count > 0 else { return 1 }
-
-            var cleanFloats = [Float](repeating: 0, count: count)
-            for idx in 0..<count {
-                let s = samples[idx]
-                cleanFloats[idx] = s.isFinite ? max(-1.0, min(1.0, s)) : 0.0
+            let clean = NeuTTSLocalEngine.sanitizeFloats(samples, count: count)
+            emitter.emitDirectStreamChunk(clean)
+            if shouldStop() {
+                didCancelEarly = true
+                return 0
             }
-            let chunk = LocalTTSAudioChunk.fromFloat32(
-                cleanFloats,
-                sampleRate: NeuTTSLocalEngine.outputSampleRate,
-                chunkIndex: nextChunkIndex,
-                retainFloat32: false
+            return 1
+        }
+
+        func handleSources(count: Int, begins: UnsafePointer<Int>?, ends: UnsafePointer<Int>?) {
+            guard count > 0, let begins, let ends else { return }
+            mappedWordRanges = NeuTTSLocalEngine.mapSourcesToRaw(
+                fullSpokenText: fullSpokenText,
+                spokenTextSubmitted: spokenTextSubmitted,
+                mappingSegments: mappingSegments,
+                rawBatchUTF16Offset: rawBatchUTF16Offset,
+                count: count,
+                begins: begins,
+                ends: ends
             )
-            nextChunkIndex += 1
-            emittedSamples += count
-            if !chunk.pcm16Data.isEmpty {
-                onPCM24kChunk(chunk)
+        }
+
+        func handleWord(index: Int, startSeconds: Double, endSeconds: Double) {
+            guard !shouldStop(), let emitMark else { return }
+            let startT = max(0, startSeconds + timeOffsetSeconds)
+            let endT = max(startT, endSeconds + timeOffsetSeconds)
+            if index >= 0 && index < mappedWordRanges.count {
+                let r = mappedWordRanges[index]
+                emitMark(r.start, max(0, r.end - r.start), startT, endT)
+            } else {
+                emitMark(rawBatchUTF16Offset, 0, startT, endT)
+            }
+        }
+    }
+
+    private final class BufferedChineseBridgeContext: @unchecked Sendable {
+        struct RawWordTiming {
+            let rawStart: Int
+            let rawEnd: Int
+            let startSeconds: Double
+            let endSeconds: Double
+        }
+
+        let engine: NeuTTSLocalEngine
+        let generation: UInt64
+        let taskCancelFlag: AtomicCancelFlag
+        let fullSpokenText: String
+        let spokenTextSubmitted: String
+        let mappingSegments: [LessonTextMappingSegment]
+        let rawBatchUTF16Offset: Int
+
+        var didCancelEarly: Bool = false
+        var pcmBuffer: [Float] = []
+        var mappedWordRanges: [LessonUTF16Range] = []
+        var collectedWords: [RawWordTiming] = []
+
+        init(
+            engine: NeuTTSLocalEngine,
+            generation: UInt64,
+            taskCancelFlag: AtomicCancelFlag,
+            fullSpokenText: String,
+            spokenTextSubmitted: String,
+            mappingSegments: [LessonTextMappingSegment],
+            rawBatchUTF16Offset: Int
+        ) {
+            self.engine = engine
+            self.generation = generation
+            self.taskCancelFlag = taskCancelFlag
+            self.fullSpokenText = fullSpokenText
+            self.spokenTextSubmitted = spokenTextSubmitted
+            self.mappingSegments = mappingSegments
+            self.rawBatchUTF16Offset = rawBatchUTF16Offset
+        }
+
+        func shouldStop() -> Bool {
+            taskCancelFlag.isCancelled || engine.isGenerationCancelled(generation)
+        }
+
+        func handleAudio(samples: UnsafePointer<Float>, count: Int) -> Int32 {
+            if shouldStop() {
+                didCancelEarly = true
+                return 0
+            }
+            guard count > 0 else { return 1 }
+            pcmBuffer.reserveCapacity(pcmBuffer.count + count)
+            for i in 0..<count {
+                let s = samples[i]
+                pcmBuffer.append(s.isFinite ? max(-1.0, min(1.0, s)) : 0.0)
             }
             if shouldStop() {
                 didCancelEarly = true
@@ -729,91 +1589,67 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
 
         func handleSources(count: Int, begins: UnsafePointer<Int>?, ends: UnsafePointer<Int>?) {
             guard count > 0, let begins, let ends else { return }
-            let utf8View = spokenTextSubmitted.utf8
-            let utf16View = spokenTextSubmitted.utf16
-
-            // 若 spokenTextSubmitted 是 normalizedBatch.spokenText 去除前导空白后的子串，计算前导 UTF-16 偏移
-            let leadingTrimUTF16: Int = {
-                guard let range = normalizedBatch.spokenText.range(of: spokenTextSubmitted) else { return 0 }
-                return normalizedBatch.spokenText.utf16.distance(
-                    from: normalizedBatch.spokenText.startIndex,
-                    to: range.lowerBound
-                )
-            }()
-
-            var ranges: [LessonUTF16Range] = []
-            ranges.reserveCapacity(count)
-
-            for i in 0..<count {
-                let bByte = min(max(0, begins[i]), spokenUTF8ByteCount)
-                let eByte = min(max(bByte, ends[i]), spokenUTF8ByteCount)
-                let startIdx = utf8View.index(utf8View.startIndex, offsetBy: bByte)
-                let endIdx = utf8View.index(utf8View.startIndex, offsetBy: eByte)
-                let sUTF16Start = utf16View.distance(from: utf16View.startIndex, to: startIdx) + leadingTrimUTF16
-                let sUTF16End = utf16View.distance(from: utf16View.startIndex, to: endIdx) + leadingTrimUTF16
-
-                let rawRange: LessonUTF16Range
-                if normalizedBatch.segments.isEmpty {
-                    rawRange = LessonUTF16Range(
-                        start: rawBatchUTF16Offset + sUTF16Start,
-                        end: rawBatchUTF16Offset + max(sUTF16Start, sUTF16End)
-                    )
-                } else {
-                    let mapped = normalizedBatch.mapSpokenRangeToRaw(
-                        LessonUTF16Range(start: sUTF16Start, end: max(sUTF16Start, sUTF16End))
-                    )
-                    rawRange = LessonUTF16Range(
-                        start: rawBatchUTF16Offset + mapped.start,
-                        end: rawBatchUTF16Offset + mapped.end
-                    )
-                }
-                ranges.append(rawRange)
-            }
-            mappedWordRanges = ranges
+            mappedWordRanges = NeuTTSLocalEngine.mapSourcesToRaw(
+                fullSpokenText: fullSpokenText,
+                spokenTextSubmitted: spokenTextSubmitted,
+                mappingSegments: mappingSegments,
+                rawBatchUTF16Offset: rawBatchUTF16Offset,
+                count: count,
+                begins: begins,
+                ends: ends
+            )
         }
 
         func handleWord(index: Int, startSeconds: Double, endSeconds: Double) {
-            guard !shouldStop(), let onWordMark else { return }
-            let startT = max(0, startSeconds + timeOffsetSeconds)
-            let endT = max(startT, endSeconds + timeOffsetSeconds)
+            guard !shouldStop() else { return }
             if index >= 0 && index < mappedWordRanges.count {
                 let r = mappedWordRanges[index]
-                onWordMark(
-                    LocalTTSWordMark(
-                        utf16Location: r.start,
-                        utf16Length: max(0, r.end - r.start),
-                        startSeconds: startT,
-                        endSeconds: endT
-                    )
-                )
+                collectedWords.append(RawWordTiming(rawStart: r.start, rawEnd: r.end, startSeconds: startSeconds, endSeconds: endSeconds))
             } else {
-                onWordMark(
-                    LocalTTSWordMark(
-                        utf16Location: rawBatchUTF16Offset,
-                        utf16Length: 0,
-                        startSeconds: startT,
-                        endSeconds: endT
-                    )
-                )
+                collectedWords.append(RawWordTiming(rawStart: rawBatchUTF16Offset, rawEnd: rawBatchUTF16Offset, startSeconds: startSeconds, endSeconds: endSeconds))
             }
         }
     }
 
-    private nonisolated static let cOnAudioCallback: neutts_audio_callback = { samples, count, user in
+    private nonisolated static let cCollectAudioCallback: neutts_audio_callback = { _, _, user in
+        guard let user else { return 0 }
+        let context = Unmanaged<SegmentPCMCollector>.fromOpaque(user).takeUnretainedValue()
+        return context.handleAudio()
+    }
+
+    private nonisolated static let cDirectAudioCallback: neutts_audio_callback = { samples, count, user in
         guard let samples, let user else { return 0 }
-        let context = Unmanaged<StreamBridgeContext>.fromOpaque(user).takeUnretainedValue()
+        let context = Unmanaged<DirectStreamBridgeContext>.fromOpaque(user).takeUnretainedValue()
         return context.handleAudio(samples: samples, count: count)
     }
 
-    private nonisolated static let cOnSourcesCallback: neutts_sources_callback = { count, begins, ends, user in
+    private nonisolated static let cDirectSourcesCallback: neutts_sources_callback = { count, begins, ends, user in
         guard let user else { return }
-        let context = Unmanaged<StreamBridgeContext>.fromOpaque(user).takeUnretainedValue()
+        let context = Unmanaged<DirectStreamBridgeContext>.fromOpaque(user).takeUnretainedValue()
         context.handleSources(count: Int(count), begins: begins, ends: ends)
     }
 
-    private nonisolated static let cOnWordCallback: neutts_word_callback = { index, _, startS, endS, user in
+    private nonisolated static let cDirectWordCallback: neutts_word_callback = { index, _, startS, endS, user in
         guard let user else { return }
-        let context = Unmanaged<StreamBridgeContext>.fromOpaque(user).takeUnretainedValue()
+        let context = Unmanaged<DirectStreamBridgeContext>.fromOpaque(user).takeUnretainedValue()
+        context.handleWord(index: Int(index), startSeconds: startS, endSeconds: endS)
+    }
+
+    private nonisolated static let cBufferedAudioCallback: neutts_audio_callback = { samples, count, user in
+        guard let samples, let user else { return 0 }
+        let context = Unmanaged<BufferedChineseBridgeContext>.fromOpaque(user).takeUnretainedValue()
+        return context.handleAudio(samples: samples, count: count)
+    }
+
+    private nonisolated static let cBufferedSourcesCallback: neutts_sources_callback = { count, begins, ends, user in
+        guard let user else { return }
+        let context = Unmanaged<BufferedChineseBridgeContext>.fromOpaque(user).takeUnretainedValue()
+        context.handleSources(count: Int(count), begins: begins, ends: ends)
+    }
+
+    private nonisolated static let cBufferedWordCallback: neutts_word_callback = { index, _, startS, endS, user in
+        guard let user else { return }
+        let context = Unmanaged<BufferedChineseBridgeContext>.fromOpaque(user).takeUnretainedValue()
         context.handleWord(index: Int(index), startSeconds: startS, endSeconds: endS)
     }
     #endif

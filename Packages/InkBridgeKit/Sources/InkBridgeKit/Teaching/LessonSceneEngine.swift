@@ -435,6 +435,10 @@ public enum LessonReferenceResolver {
 
         // 排序并去重过近时间点
         for i in items.indices {
+            if let aliases = step.figureAliases, items[i].targetID == nil {
+                items[i].pointNames = items[i].pointNames.map { aliases[$0] ?? $0 }
+                items[i].directionPreservedPoints = items[i].directionPreservedPoints.map { aliases[$0] ?? $0 }
+            }
             items[i].cueTimes.sort()
             var dedup: [Double] = []
             for t in items[i].cueTimes {
@@ -1875,6 +1879,7 @@ public struct LessonState: Codable, Hashable, Sendable {
     public var selectedReferenceKey: String?
     public var activeTurnExpectedBaseRevision: Int
     public var activeTurnIsBranch: Bool
+    public var activeQuestion: String?
     public var lastErrorMessage: String?
     // Sync-Beat IR 持久视觉状态（快进/回退/恢复时 10ms 无损重放，自动跳过瞬态 ephemeral 动作）
     public var persistentSyncVisuals: [LessonActiveSyncVisual]
@@ -2039,21 +2044,32 @@ public enum LessonReducer {
                     partialInks: Array(state.partialInks.values),
                     shownHistory: state.shownHistory,
                     baseSceneRevision: state.sceneRevision,
-                    objectReceipts: state.receipts
+                    objectReceipts: state.receipts,
+                    savedVisuals: state.persistentSyncVisuals,
+                    savedFormulaDock: state.formulaDockItems
                 )
                 state.branchStack.append(frame)
             } else if !isBranch && (!state.shownHistory.isEmpty || !state.objects.isEmpty) {
                 // 开启新一轮非分支问答时归档上一板状态并重置本轮右栏展示，防止新旧轮编号混拼（如 9/9 下挂出 10..21）
                 let archived = makeCheckpoint(from: state, heardText: state.shownHistory.last?.say ?? "", writtenText: state.shownHistory.last?.line ?? "", now: now)
                 state.archivedBoardCheckpoints.append(archived)
-                state.shownHistory.removeAll()
             }
+            // stepIndex 每轮从零开始。上一轮的公式、令牌和步骤不能进入新一轮的同号板书。
+            state.shownHistory.removeAll()
+            state.persistentSyncVisuals.removeAll { $0.zone == .zoneDerivation || $0.zone == .zoneFormulaDock }
+            for i in state.persistentSyncVisuals.indices where state.persistentSyncVisuals[i].zone == .zoneVisual {
+                state.persistentSyncVisuals[i].stepIndex = -1
+            }
+            state.formulaDockItems.removeAll()
+            state.lastCheckpoint = nil
+            state.activeVoiceClip = nil
             // 递增 epoch 令所有旧异步任务失效
             state.identity.turnID = newTurnID
             state.identity.epoch += 1
             state.identity.requestID = UUID()
             state.playbackToken = UUID()
             state.activeTurnIsBranch = isBranch
+            state.activeQuestion = question
             state.activeTurnExpectedBaseRevision = state.sceneRevision
             state.speechPreviews.removeAll()
             state.selectedReferenceKey = nil
@@ -2076,7 +2092,8 @@ public enum LessonReducer {
             state.phase = isBranch ? .answeringBranch : .requesting
             return [
                 .stopAudioAndFreezePen(playbackToken: state.playbackToken),
-                .cancelRemoteTurn(identity: oldIdentity)
+                .cancelRemoteTurn(identity: oldIdentity),
+                .emitPresentationSnapshot(buildPresentationSnapshot(from: state, showSubtitles: false))
             ]
 
         case .remoteAccepted(let identity, _):
@@ -2115,15 +2132,29 @@ public enum LessonReducer {
             }
 
             // 在候选中校验权限与依赖：结合前面已排队但尚未播完步骤的点位与对象（绝不提前泄露到公开 visiblePoints/objects）
-            let projected = projectedQueuedScene(for: state)
-            let validation = LessonStepNormalizer.validateStepAgainstScene(
-                step,
-                knownPoints: projected.knownPoints,
-                readOnlyPointNames: state.readOnlyPointNames,
-                existingObjects: projected.existingObjects,
-                baseRevision: state.sceneRevision,
-                expectedRevision: state.sceneRevision
-            )
+            var projected = projectedQueuedScene(for: state)
+            let diagram = state.source.photoLayout == .vectorBoard && (!step.say.isEmpty || !step.line.isEmpty)
+            if diagram {
+                if !step.ops.isEmpty {
+                    let scope = LessonFigureScope(state: state, step: step, points: projected.visiblePoints)
+                    scope.bindDrawing(&step)
+                }
+                step = LessonDiagramReconciliation.align(step, with: projected)
+            }
+            let supplied = step
+            if diagram { step = LessonDiagramContinuation.augment(step, in: projected) }
+            func validate(_ candidate: LessonStep) -> Result<[ActionReceipt], LessonStepRejection> {
+                LessonStepNormalizer.validateStepAgainstScene(
+                    candidate, knownPoints: projected.visiblePoints,
+                    readOnlyPointNames: state.readOnlyPointNames, existingObjects: projected.objects,
+                    baseRevision: state.sceneRevision, expectedRevision: state.sceneRevision)
+            }
+            var validation = validate(step)
+            // 自动补图不应吞掉原本可以正常讲解的回复。
+            if case .failure = validation, step != supplied {
+                step = supplied
+                validation = validate(step)
+            }
             switch validation {
             case .failure(let rej):
                 state.renderingErrors.append("\(rej.errorCode.rawValue): \(rej.detail)")
@@ -2135,7 +2166,7 @@ public enum LessonReducer {
             }
 
             // 预分配稳定顶点名（结合前序排队点位避免跨步重名，但不提前暴露到公开 visiblePoints，待笔尖抵达再显露！）
-            let known = step.ops.contains { $0.op.kind == .clearAI } ? state.originalPoints : projected.knownPoints
+            let known = step.ops.contains { $0.op.kind == .clearAI } ? state.originalPoints : projected.visiblePoints
             _ = VertexLabelAllocator.assignVertices(
                 for: &step,
                 knownPoints: known,
@@ -2154,12 +2185,15 @@ public enum LessonReducer {
             }
 
             // 流式生成可能领先播放多拍。只用私有副本解析口语目标，不把尚未到达的点提前显示给学生。
-            if !step.say.isEmpty && (state.source.photoLayout == .vectorBoard ||
-                (state.source.sourceImagePosition == nil && (!known.isEmpty || !projected.existingObjects.isEmpty))) {
-                var scene = state
-                scene.visiblePoints = known
-                scene.objects = projected.existingObjects
-                step = LessonDiagramCues.synchronize(step, in: scene)
+            if diagram || (!step.say.isEmpty && state.source.sourceImagePosition == nil &&
+                            (!known.isEmpty || !projected.objects.isEmpty)) {
+                if diagram, !step.ops.isEmpty {
+                    // 本拍补的三角形也应能被本拍口播指到。仅推演私有副本，不提前画在学生白板上。
+                    applyStepOpsProgress(step: step, stepIndex: state.plan.steps.count,
+                        opProgresses: Array(repeating: 1, count: step.ops.count), frozen: true,
+                        projecting: true, state: &projected)
+                }
+                step = LessonDiagramCues.synchronize(step, in: projected)
             }
 
             let appendedIndex = state.plan.steps.count
@@ -2457,6 +2491,13 @@ public enum LessonReducer {
         state.identity.epoch += 1
         state.playbackToken = UUID()
         state.plan = frame.plan
+        state.shownHistory = frame.shownHistory
+        let completed = frame.stepCursor + (frame.stepProgress >= 1 ? 1 : 0)
+        state.persistentSyncVisuals = frame.savedVisuals ?? rebuildPersistentSyncVisuals(
+            from: frame.plan.steps, upToExclusive: completed, knownPoints: state.visiblePoints)
+        state.formulaDockItems = frame.savedFormulaDock ?? frame.plan.steps.prefix(completed).compactMap(\.formulaDockText)
+        state.lastCheckpoint = nil
+        state.activeVoiceClip = nil
         state.currentStepIndex = frame.stepCursor
         state.currentStepProgress = frame.stepProgress
         state.selectedReferenceKey = nil
@@ -2505,9 +2546,7 @@ public enum LessonReducer {
     }
 
     /// 推演队列中尚未播完的前序步骤将产生的点位与对象（仅用于校验同轮后续流式步骤，绝不提前写入公开 `state.visiblePoints` / `state.objects`）。
-    private static func projectedQueuedScene(
-        for state: LessonState
-    ) -> (knownPoints: [String: LessonPoint], existingObjects: [String: LessonObject]) {
+    private static func projectedQueuedScene(for state: LessonState) -> LessonState {
         // 使用同一个求值器在私有副本上快进。重放已完成步骤会把移动后的顶点还原到旧位置，
         // 略过变换则无法验证下一拍引用的 A′、B′ 等新顶点。
         var projected = state
@@ -2529,7 +2568,8 @@ public enum LessonReducer {
             projected.stepBaseVisiblePoints = nil
             projected.stepBaseSyncVisuals = nil
         }
-        return (projected.visiblePoints, projected.objects.filter { $0.value.status != .erased })
+        projected.objects = projected.objects.filter { $0.value.status != .erased }
+        return projected
     }
 
     private static func reconcileProgressesWithReceipts(
@@ -3442,7 +3482,8 @@ public enum LessonReducer {
             visiblePoints: state.visiblePoints,
             shownHistory: state.shownHistory,
             partialInks: Array(state.partialInks.values),
-            receipts: state.receipts
+            receipts: state.receipts,
+            diagramBaseVisuals: state.persistentSyncVisuals.filter { $0.zone == .zoneVisual && $0.stepIndex < 0 }
         )
     }
 
@@ -3627,10 +3668,11 @@ public enum LessonReducer {
     public static func rebuildPersistentSyncVisuals(
         from steps: [LessonStep],
         upToExclusive count: Int,
-        knownPoints: [String: LessonPoint] = [:]
+        knownPoints: [String: LessonPoint] = [:],
+        baseVisuals: [LessonActiveSyncVisual] = []
     ) -> [LessonActiveSyncVisual] {
         let upper = min(max(0, count), steps.count)
-        var visuals: [LessonActiveSyncVisual] = []
+        var visuals = baseVisuals
         var ptsMap = knownPoints
         for idx in 0..<upper {
             let step = steps[idx]
@@ -3666,11 +3708,7 @@ public enum LessonReducer {
                     tokens: action.contentTokens,
                     revealedTokenCount: action.contentTokens.count
                 )
-                if let existing = visuals.firstIndex(where: { $0.id == v.id }) {
-                    visuals[existing] = v
-                } else {
-                    visuals.append(v)
-                }
+                LessonActiveSyncVisual.merge(v, into: &visuals)
             }
         }
         return visuals
@@ -3715,11 +3753,7 @@ public enum LessonReducer {
                 tokens: action.contentTokens,
                 revealedTokenCount: action.contentTokens.count
             )
-            if let existing = state.persistentSyncVisuals.firstIndex(where: { $0.id == v.id }) {
-                state.persistentSyncVisuals[existing] = v
-            } else {
-                state.persistentSyncVisuals.append(v)
-            }
+            LessonActiveSyncVisual.merge(v, into: &state.persistentSyncVisuals)
             if action.zone == .zoneFormulaDock, let ct = action.contentText, !ct.isEmpty, !state.formulaDockItems.contains(ct) {
                 state.formulaDockItems.append(ct)
             }

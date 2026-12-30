@@ -8,6 +8,7 @@ public enum LessonPhotoBoard {
     problem_text 排版到右栏顶部，核对原照和 OCR，给出完整的题目、选项、已知和所求，保留填空。分式在 JSON 中写为 \\frac{分子}{分母}，幂与下标用 ^ 和 _。数学式保持前后一致。
     左图白板宽 550、高 548，原点在左上，向右向下为正。按题目关系自行选择比例和位置，画大而清楚，周围预留写点名、加旁注的空白。不使用图片像素、sourceUV 或截图。originalPoints 给出的人工定位要沿用。尽量保持原图方位、对齐和角度比例。同一交点只命名一次，用实际题中的点名；F₁、F₂ 写成 F1、F2。
     anchors 对象给出所有重要顶点、焦点、交点、圆心等，键为点名，值是 [x,y]。系统会写点名。ops 是不超过 32 条的动作数组，按落笔先后组织。各点可写已声明的名字或直接坐标数组。仅有 anchors 不能生成图形！
+    有“图1、图2”等多幅图且顶点名称重复时，在图下方写明图号。第一幅用 A、B、P，第二幅同名点用 A2、B2、P2，依此类推。题干仍保留原点名。
     允许动作举例（仅说明语法，须换成本题数据）：
     线段 ["line","A","B","blue"]，闭合图 ["poly",["A","B","C"],"blue"]，折线或曲线采样 ["chain",[[45,320],[100,225],[178,181]],"blue"]，圆 ["circle","O",125,"blue"]，椭圆 ["ring","O",190,114,"blue"]，坐标轴 ["arrow",[30,260],[520,260],"black"]，直角 ["right","A","B","C","green"]，数值或轴名 ["text",[100,160],"45°","blue"]。
     几何图照题意逐边画出，已知长度、角度紧贴对应边角，辅助线留待解题时再补。坐标图先画坐标轴，再画曲线与题中已有的弦、连线；椭圆使用 ring，半径按题中半轴等比换算，焦点、弦、交点要准确共线。文字应用题可按条件画线段示意图。仅当题目既无图也无需图解时才可空 ops。
@@ -29,7 +30,9 @@ extension LessonPhotoBoard {
         let vector = state.source.photoLayout == .vectorBoard
         let rect = vector ? nil : state.source.sourceImagePosition
         let drawing = vector
-            ? LessonDiagramReconstruction.rebuild(prepared, statement: state.problemText)
+            ? LessonDiagramReconstruction.rebuild(
+                LessonDiagramReconciliation.align(prepared, with: state, preparing: true),
+                statement: state.problemText)
             : prepared
         let allowed: Set<LessonOpKind> = [.point, .line, .arrow, .poly, .chain, .circle, .arc, .right, .ring, .rect, .text, .path]
         let cleanProblem = state.problemText.filter { !$0.isWhitespace }
@@ -125,6 +128,12 @@ extension LessonPhotoBoard {
             state.objectOrder.append(object.objectID)
             changed = true
         }
+        if vector, changed {
+            LessonDiagramReconciliation.alignGivenGeometry(in: &state)
+            for visual in LessonDiagramCues.givenVisuals(in: state) {
+                LessonActiveSyncVisual.merge(visual, into: &state.persistentSyncVisuals)
+            }
+        }
         if changed { state.sceneRevision += 1 }
         return changed
     }
@@ -144,7 +153,7 @@ extension LessonPhotoBoard {
             }
         }
         let opening = state.plan.steps.isEmpty && !state.objects.values.contains(where: { $0.origin == .aiTemporary })
-            && state.persistentSyncVisuals.isEmpty
+            && !state.persistentSyncVisuals.contains(where: { $0.stepIndex >= 0 })
         if state.source.photoLayout == .vectorBoard {
             // 原照从不占用白板。显式的图片 UV 不能再拿来当作重画后的板图坐标。
             step.syncActions.removeAll { $0.zone == .zoneVisual && $0.target?.lowercased().contains("sourceuv") == true }

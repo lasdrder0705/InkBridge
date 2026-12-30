@@ -9,109 +9,194 @@ import NeuTTSRuntime
 
 final class LocalTTSTests: XCTestCase {
 
-    // MARK: 1. 数学与字母读音规范化（根治 5 大误读根因）
+    // MARK: 1. 数学与字母双语分段规范化（零中文拟音 + 同音色英文伴侣路由）
 
-    func testAll26LettersUppercaseAndLowercaseNormalizedForNeuTTS() {
-        let expected: [(Character, String)] = [
-            ("A", "诶"), ("B", "比"), ("C", "西"), ("D", "迪"), ("E", "伊"),
-            ("F", "艾弗"), ("G", "吉"), ("H", "艾奇"), ("I", "艾"), ("J", "杰"),
-            ("K", "凯"), ("L", "艾勒"), ("M", "艾姆"), ("N", "恩"), ("O", "欧"),
-            ("P", "皮"), ("Q", "丘"), ("R", "艾尔"), ("S", "艾斯"), ("T", "提"),
-            ("U", "优"), ("V", "维"), ("W", "达不溜"), ("X", "艾克斯"), ("Y", "歪"),
-            ("Z", "贼")
-        ]
+    private static let forbiddenChineseLetterPhonetics: [String] = [
+        "艾弗", "艾奇", "艾勒", "艾姆", "艾尔", "艾斯", "达不溜", "艾克斯", "贼"
+    ]
 
-        for (upper, phonetic) in expected {
-            let upperOut = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("点\(upper)在直线上")
-            XCTAssertTrue(
-                upperOut.contains(phonetic),
-                "大写单字母 \(upper) 应映射为 \(phonetic)，实际：\(upperOut)"
-            )
+    private func assertNoChineseLetterPhonetics(_ text: String, file: StaticString = #filePath, line: UInt = #line) {
+        for bad in Self.forbiddenChineseLetterPhonetics {
             XCTAssertFalse(
-                upperOut.contains(String(upper)),
-                "大写单字母 \(upper) 不应裸露给 NeuTTS，实际：\(upperOut)"
-            )
-
-            let lower = Character(String(upper).lowercased())
-            let lowerOut = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("参数\(lower)的值")
-            XCTAssertTrue(
-                lowerOut.contains(phonetic),
-                "小写单字母 \(lower) 应映射为 \(phonetic)，实际：\(lowerOut)"
-            )
-            XCTAssertFalse(
-                lowerOut.contains(String(lower)),
-                "小写单字母 \(lower) 不应裸露给 NeuTTS，实际：\(lowerOut)"
+                text.contains(bad),
+                "严禁出现割裂中文拟音 '\(bad)'，实际：\(text)",
+                file: file,
+                line: line
             )
         }
     }
 
-    func testGeometricVerticesSubscriptsAndPrimesNormalizedAccurately() {
-        let s1 = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("在△ABC中，∠ABC = 90°，连接AD、AM、ON与CD。")
-        XCTAssertTrue(s1.contains("三角形诶比西"), "实测：\(s1)")
-        XCTAssertTrue(s1.contains("角诶比西"), "实测：\(s1)")
-        XCTAssertTrue(s1.contains("诶迪"), "实测：\(s1)")
-        XCTAssertTrue(s1.contains("诶艾姆"), "实测：\(s1)")
-        XCTAssertTrue(s1.contains("欧恩"), "实测：\(s1)")
-        XCTAssertTrue(s1.contains("西迪"), "实测：\(s1)")
-        XCTAssertFalse(s1.range(of: #"[A-Za-z]"#, options: .regularExpression) != nil, "不应残留裸拉丁字母：\(s1)")
+    func testAll26LettersUppercaseAndLowercaseRoutedToEnglishLettersWithoutChinesePhonetics() {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
-        let s2 = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("将A₁B₁C₁沿点A'和P'平移，求|AB|。")
-        XCTAssertTrue(s2.contains("诶一比一西一"), "实测：\(s2)")
-        XCTAssertTrue(s2.contains("诶撇"), "实测：\(s2)")
-        XCTAssertTrue(s2.contains("皮撇"), "实测：\(s2)")
-        XCTAssertTrue(s2.contains("诶比的长度"), "实测：\(s2)")
+        for upper in alphabet {
+            let upperInput = "点\(upper)在直线上"
+            let upperOut = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(upperInput)
+            assertNoChineseLetterPhonetics(upperOut)
+            XCTAssertTrue(upperOut.contains(String(upper)), "大写单字母 \(upper) 应保留拉丁字母：\(upperOut)")
+
+            let upperSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(upperInput)
+            let upperLetters = upperSegs.flatMap { seg -> [Character] in
+                if case let .englishLetters(units, _) = seg { return units.map(\.uppercaseLetter) }
+                return []
+            }
+            XCTAssertEqual(upperLetters, [upper], "大写单字母 \(upper) 必须路由到 .englishLetters：\(upperSegs)")
+
+            let lower = Character(String(upper).lowercased())
+            let lowerInput = "参数\(lower)的值"
+            let lowerOut = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(lowerInput)
+            assertNoChineseLetterPhonetics(lowerOut)
+            XCTAssertTrue(lowerOut.contains(String(lower)), "小写单字母 \(lower) 应保留拉丁字母：\(lowerOut)")
+
+            let lowerSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(lowerInput)
+            let lowerLetters = lowerSegs.flatMap { seg -> [Character] in
+                if case let .englishLetters(units, _) = seg { return units.map(\.uppercaseLetter) }
+                return []
+            }
+            XCTAssertEqual(lowerLetters, [upper], "小写单字母 \(lower) 必须路由到 .englishLetters([\'\(upper)\'])：\(lowerSegs)")
+        }
+    }
+
+    func testGeometricVerticesSubscriptsPrimesAndEnumerationPauses() {
+        let s1Raw = "在△ABC中，∠ABC = 90°，连接AD、AM、ON与CD。"
+        let s1 = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(s1Raw)
+        assertNoChineseLetterPhonetics(s1)
+        XCTAssertTrue(s1.contains("三角形"), "实测：\(s1)")
+        XCTAssertTrue(s1.contains("A B C"), "实测：\(s1)")
+        XCTAssertTrue(s1.contains("角"), "实测：\(s1)")
+        XCTAssertTrue(s1.contains("A D"), "实测：\(s1)")
+        XCTAssertTrue(s1.contains("A M"), "实测：\(s1)")
+        XCTAssertTrue(s1.contains("O N"), "实测：\(s1)")
+        XCTAssertTrue(s1.contains("C D"), "实测：\(s1)")
+
+        let s1Segs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(s1Raw)
+        let s1LetterGroups: [(String, Int)] = s1Segs.compactMap { seg in
+            if case let .englishLetters(units, pause) = seg {
+                return (String(units.map(\.uppercaseLetter)), pause)
+            }
+            return nil
+        }
+        XCTAssertEqual(s1LetterGroups.map(\.0), ["ABC", "ABC", "AD", "AM", "ON", "CD"])
+        XCTAssertGreaterThanOrEqual(s1LetterGroups[2].1, 90, "顿号分隔的 AD 后应保留柔和停顿")
+        XCTAssertGreaterThanOrEqual(s1LetterGroups[3].1, 90, "顿号分隔的 AM 后应保留柔和停顿")
+
+        let s2Raw = "将A₁B₁C₁沿点A'和P'平移，求|AB|。"
+        let s2 = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(s2Raw)
+        assertNoChineseLetterPhonetics(s2)
+        XCTAssertTrue(s2.contains("A一B一C一") || s2.contains("A一 B一 C一"), "实测：\(s2)")
+        XCTAssertTrue(s2.contains("A撇"), "实测：\(s2)")
+        XCTAssertTrue(s2.contains("P撇"), "实测：\(s2)")
+        XCTAssertTrue(s2.contains("A B的长度"), "实测：\(s2)")
+
+        let s2Segs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(s2Raw)
+        let s2Letters = s2Segs.flatMap { seg -> [Character] in
+            if case let .englishLetters(units, _) = seg { return units.map(\.uppercaseLetter) }
+            return []
+        }
+        XCTAssertEqual(String(s2Letters), "ABCAPAB")
+
+        // 列举型单字母停顿：点 F、点 H、点 L...
+        let enumRaw = "请分别看点 F、点 H、点 L、点 M、点 R、点 S、点 X、点 Z 的位置。"
+        let enumSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(enumRaw)
+        let enumLetterGroups: [(String, Int)] = enumSegs.compactMap { seg in
+            if case let .englishLetters(units, pause) = seg {
+                return (String(units.map(\.uppercaseLetter)), pause)
+            }
+            return nil
+        }
+        XCTAssertEqual(enumLetterGroups.map(\.0), ["F", "H", "L", "M", "R", "S", "X", "Z"])
+        for idx in 0..<7 {
+            XCTAssertGreaterThanOrEqual(enumLetterGroups[idx].1, 90, "第 \(idx) 个列举字母后应有顿号停顿")
+        }
     }
 
     func testChineseUnitsInterceptionDistinguishesMathFromPhysicalUnits() {
-        let mathExpr = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("已知f(x) = 2x + 3A - 2m，且f'(x) = 2。")
-        XCTAssertTrue(mathExpr.contains("艾弗艾克斯"), "f(x) 应平滑读出：\(mathExpr)")
-        XCTAssertTrue(mathExpr.contains("二倍艾克斯"), "2x 应读为二倍艾克斯：\(mathExpr)")
-        XCTAssertTrue(mathExpr.contains("三诶"), "3A 不得被误读成安培：\(mathExpr)")
-        XCTAssertTrue(mathExpr.contains("二倍艾姆"), "2m 在代数式中不得误读成米：\(mathExpr)")
-        XCTAssertTrue(mathExpr.contains("艾弗撇艾克斯"), "f'(x) 应读为艾弗撇艾克斯：\(mathExpr)")
+        let mathRaw = "已知f(x) = 2x + 3F + 3A - 2m，且f'(x) = 2。"
+        let mathExpr = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(mathRaw)
+        assertNoChineseLetterPhonetics(mathExpr)
+        XCTAssertTrue(mathExpr.contains("f x"), "f(x) 应平滑拆为 f x：\(mathExpr)")
+        XCTAssertTrue(mathExpr.contains("二倍x") || mathExpr.contains("二倍 x"), "2x 应读为二倍 + x：\(mathExpr)")
+        XCTAssertTrue(mathExpr.contains("三F") || mathExpr.contains("三 F"), "3F 应读为三 + F：\(mathExpr)")
+        XCTAssertTrue(mathExpr.contains("三A") || mathExpr.contains("三 A"), "3A 不得被误读成安培：\(mathExpr)")
+        XCTAssertTrue(mathExpr.contains("二倍m") || mathExpr.contains("二倍 m"), "2m 在代数式中不得误读成米：\(mathExpr)")
+        XCTAssertTrue(mathExpr.contains("f撇x") || mathExpr.contains("f撇 x"), "f'(x) 应读为 f + 撇 + x：\(mathExpr)")
         XCTAssertFalse(mathExpr.contains("安培"), "数学式不应出现安培：\(mathExpr)")
         XCTAssertFalse(mathExpr.contains("米"), "数学式不应出现米：\(mathExpr)")
         XCTAssertFalse(mathExpr.contains("到"), "减号不得误判为范围词'到'：\(mathExpr)")
 
-        let physics = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("物体重5kg，线段长10cm，行驶30km，速度10 m/s，身高长5m，电流3A。")
+        let mathSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(mathRaw)
+        let mathLetters = mathSegs.flatMap { seg -> [Character] in
+            if case let .englishLetters(units, _) = seg { return units.map(\.uppercaseLetter) }
+            return []
+        }
+        XCTAssertEqual(String(mathLetters), "FXXFAMFX")
+
+        let physicsRaw = "物体重5kg，线段长10cm，行驶30km，速度10 m/s，身高长5m，电流3A。"
+        let physics = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(physicsRaw)
         XCTAssertTrue(physics.contains("五千克"), "5kg 应保留千克：\(physics)")
         XCTAssertTrue(physics.contains("十厘米"), "10cm 应保留厘米：\(physics)")
         XCTAssertTrue(physics.contains("三十千米"), "30km 应保留千米：\(physics)")
         XCTAssertTrue(physics.contains("十米每秒"), "10 m/s 应保留米每秒：\(physics)")
         XCTAssertTrue(physics.contains("五米"), "计量上下文 5m 应读米：\(physics)")
         XCTAssertTrue(physics.contains("三安培"), "电流上下文 3A 应读安培：\(physics)")
+
+        // 纯物理单位句应合并为单一 .chinese 段，零英文切换开销
+        let physicsSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(physicsRaw)
+        XCTAssertEqual(physicsSegs.count, 1, "纯物理单位句不应切出英文段：\(physicsSegs)")
+        if case .chinese = physicsSegs[0] { } else {
+            XCTFail("纯物理单位句应为 .chinese 段：\(physicsSegs)")
+        }
     }
 
     func testRangesBracketsFunctionsCoordsAndPreservedEnglishWords() {
-        let rangeAndCoord = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("计算 A - B 与 x - y，点P(x, y)满足 sin(x) + cos(x) = tan(x) + log(x) + ln(x)，lim 趋近于 0。")
-        XCTAssertTrue(rangeAndCoord.contains("诶 减 比") || rangeAndCoord.contains("诶减比"), "A - B 应读减：\(rangeAndCoord)")
-        XCTAssertTrue(rangeAndCoord.contains("艾克斯 减 歪") || rangeAndCoord.contains("艾克斯减歪"), "x - y 应读减：\(rangeAndCoord)")
-        XCTAssertTrue(rangeAndCoord.contains("正弦艾克斯"), "sin(x) 应读正弦：\(rangeAndCoord)")
-        XCTAssertTrue(rangeAndCoord.contains("余弦艾克斯"), "cos(x) 应读余弦：\(rangeAndCoord)")
-        XCTAssertTrue(rangeAndCoord.contains("正切艾克斯"), "tan(x) 应读正切：\(rangeAndCoord)")
-        XCTAssertTrue(rangeAndCoord.contains("对数艾克斯"), "log(x) 应读对数：\(rangeAndCoord)")
-        XCTAssertTrue(rangeAndCoord.contains("自然对数艾克斯"), "ln(x) 应读自然对数：\(rangeAndCoord)")
+        let rangeRaw = "计算 A - B 与 x - y，点P(x, y)满足 sin(x) + cos(x) = tan(x) + log(x) + ln(x)，lim 趋近于 0。"
+        let rangeAndCoord = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(rangeRaw)
+        assertNoChineseLetterPhonetics(rangeAndCoord)
+        XCTAssertTrue(rangeAndCoord.contains("A 减 B") || rangeAndCoord.contains("A减B"), "A - B 应读减：\(rangeAndCoord)")
+        XCTAssertTrue(rangeAndCoord.contains("x 减 y") || rangeAndCoord.contains("x减y"), "x - y 应读减：\(rangeAndCoord)")
+        XCTAssertTrue(rangeAndCoord.contains("正弦x") || rangeAndCoord.contains("正弦 x"), "sin(x) 应读正弦：\(rangeAndCoord)")
+        XCTAssertTrue(rangeAndCoord.contains("余弦x") || rangeAndCoord.contains("余弦 x"), "cos(x) 应读余弦：\(rangeAndCoord)")
+        XCTAssertTrue(rangeAndCoord.contains("正切x") || rangeAndCoord.contains("正切 x"), "tan(x) 应读正切：\(rangeAndCoord)")
+        XCTAssertTrue(rangeAndCoord.contains("对数x") || rangeAndCoord.contains("对数 x"), "log(x) 应读对数：\(rangeAndCoord)")
+        XCTAssertTrue(rangeAndCoord.contains("自然对数x") || rangeAndCoord.contains("自然对数 x"), "ln(x) 应读自然对数：\(rangeAndCoord)")
         XCTAssertTrue(rangeAndCoord.contains("极限"), "lim 应读极限：\(rangeAndCoord)")
-        XCTAssertTrue(rangeAndCoord.contains("艾克斯逗号歪"), "坐标 (x, y) 应流畅读出：\(rangeAndCoord)")
-        XCTAssertFalse(rangeAndCoord.contains("艾斯艾恩"), "sin 严禁被拆字母：\(rangeAndCoord)")
+        XCTAssertTrue(rangeAndCoord.contains("x逗号y"), "坐标 (x, y) 应流畅读出：\(rangeAndCoord)")
 
-        let preserved = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("在 iPad 上用 Swift 调试几何图形△ABC。")
-        XCTAssertTrue(preserved.contains("iPad"), "常见专有名词 iPad 不应被拆散：\(preserved)")
-        XCTAssertTrue(preserved.contains("Swift"), "常见专有名词 Swift 不应被拆散：\(preserved)")
-        XCTAssertTrue(preserved.contains("三角形诶比西"), "几何顶点仍应准确规范化：\(preserved)")
+        let preservedRaw = "在 iPad 上用 Swift 和 Python 调 API 调试几何图形△ABC。"
+        let preserved = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(preservedRaw)
+        assertNoChineseLetterPhonetics(preserved)
+        XCTAssertTrue(preserved.contains("iPad"))
+        XCTAssertTrue(preserved.contains("Swift"))
+        XCTAssertTrue(preserved.contains("Python"))
+        XCTAssertTrue(preserved.contains("API"))
+        XCTAssertTrue(preserved.contains("三角形"))
+
+        let preservedSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(preservedRaw)
+        let phrases: [String] = preservedSegs.compactMap { seg in
+            if case let .englishPhrase(word, _, _) = seg { return word }
+            return nil
+        }
+        XCTAssertEqual(phrases, ["iPad", "Swift", "Python", "API"], "常见英文专词必须路由至 .englishPhrase：\(preservedSegs)")
+        let letterGroups: [String] = preservedSegs.compactMap { seg in
+            if case let .englishLetters(units, _) = seg { return String(units.map(\.uppercaseLetter)) }
+            return nil
+        }
+        XCTAssertEqual(letterGroups, ["ABC"], "几何顶点必须路由至 .englishLetters：\(preservedSegs)")
     }
 
     func testLessonSpeechNormalizerUTF16MappingIsReversibleAndBackwardCompatible() {
-        let raw = "在△ABC中，已知f(x) = 2x + 3A，求点P到线段AB的距离。"
+        let raw = "在△ABC中，已知f(x) = 2x + 3F，求点F到线段AB的距离。"
         let neuNorm = LessonSpeechNormalizer.normalizeForSpeech(raw, target: .neuTTSChinese)
 
         XCTAssertEqual(neuNorm.rawText, raw)
-        XCTAssertTrue(neuNorm.spokenText.contains("三角形诶比西"))
-        XCTAssertTrue(neuNorm.spokenText.contains("艾弗艾克斯"))
-        XCTAssertTrue(neuNorm.spokenText.contains("二倍艾克斯"))
-        XCTAssertTrue(neuNorm.spokenText.contains("三诶"))
-        XCTAssertTrue(neuNorm.spokenText.contains("点皮"))
-        XCTAssertTrue(neuNorm.spokenText.contains("线段诶比"))
+        assertNoChineseLetterPhonetics(neuNorm.spokenText)
+        XCTAssertTrue(neuNorm.spokenText.contains("三角形"))
+        XCTAssertTrue(neuNorm.spokenText.contains("A B C"))
+        XCTAssertTrue(neuNorm.spokenText.contains("f x"))
+        XCTAssertTrue(neuNorm.spokenText.contains("二倍x") || neuNorm.spokenText.contains("二倍 x"))
+        XCTAssertTrue(neuNorm.spokenText.contains("三F") || neuNorm.spokenText.contains("三 F"))
+        XCTAssertTrue(neuNorm.spokenText.contains("点F") || neuNorm.spokenText.contains("点 F"))
+        XCTAssertTrue(neuNorm.spokenText.contains("线段A B") || neuNorm.spokenText.contains("线段 A B"))
         XCTAssertFalse(neuNorm.segments.isEmpty)
 
         // 验证每一段 UTF-16 坐标严格合法且单调不越界
@@ -126,8 +211,8 @@ final class LocalTTSTests: XCTestCase {
             prevSpokenStart = seg.spokenRange.start
         }
 
-        // 验证反向映射："艾弗艾克斯" 应精确映射回原文中的 "f(x)"
-        let fxSpokenRange = (neuNorm.spokenText as NSString).range(of: "艾弗艾克斯")
+        // 验证反向映射："f x" 应精确映射回原文中的 "f(x)"
+        let fxSpokenRange = (neuNorm.spokenText as NSString).range(of: "f x")
         XCTAssertNotEqual(fxSpokenRange.location, NSNotFound)
         let mappedRaw = neuNorm.mapSpokenRangeToRaw(
             LessonUTF16Range(start: fxSpokenRange.location, end: fxSpokenRange.location + fxSpokenRange.length)
@@ -568,7 +653,7 @@ final class LocalTTSTests: XCTestCase {
         XCTAssertNil(engine.normaliseForDiagnostics("三角形ABC"))
     }
 
-    // MARK: 6. 真实 78.5MB NeuTTS Mini 1 权重端到端合成与拼音实测（无权重 CI 自动 skip）
+    // MARK: 6. 真实 78.5MB NeuTTS Mini 1 权重端到端合成、S1/S2 导出与 SenseVoice 闭环验收
 
     func testRealNeuTTSMini1EndToEndSynthesisAndPinyinVerification() async throws {
         guard LocalVoiceRuntimeSupport.isNeuTTSAvailable else {
@@ -594,26 +679,13 @@ final class LocalTTSTests: XCTestCase {
 
         try await engine.prepare()
 
-        let rawSentence = "三角形ABC中，已知f(x) = 2x + 3A，求点P到线段AB的距离。"
-        let normalizedSentence = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(rawSentence)
-        let pinyin = try XCTUnwrap(
-            engine.normaliseForDiagnostics(normalizedSentence, language: "zh"),
-            "neutts_normalise 必须返回中文拼音规范化文本"
-        )
+        let sentence1 = "在三角形 ABC 中，已知 f(x) 等于 2x 加 3F，求点 F 到线段 AB 的距离。"
+        let sentence2 = "请分别看点 F、点 H、点 L、点 M、点 R、点 S、点 X、点 Z 的位置。"
 
-        print("[NeuTTS-Verify] raw=\(rawSentence)")
-        print("[NeuTTS-Verify] normalized=\(normalizedSentence)")
-        print("[NeuTTS-Verify] neutts_normalise=\(pinyin)")
-
-        // 断言拼音准确覆盖字母且彻底根除“安培”和裸拉丁字符
-        XCTAssertFalse(pinyin.isEmpty)
-        XCTAssertFalse(pinyin.contains("an1 pei2"), "3A 不得被前端误读为安培！pinyin=\(pinyin)")
-        XCTAssertTrue(pinyin.contains("ei") || pinyin.contains("ê"), "应包含字母 A(诶) 读音：\(pinyin)")
-        XCTAssertTrue(pinyin.contains("bi3") || pinyin.contains("bi"), "应包含字母 B(比) 读音：\(pinyin)")
-        XCTAssertTrue(pinyin.contains("xi1") || pinyin.contains("xi"), "应包含字母 C(西) 读音：\(pinyin)")
-        XCTAssertTrue(pinyin.contains("ai4") && pinyin.contains("fu2"), "应包含字母 f(艾弗) 读音：\(pinyin)")
-        XCTAssertTrue(pinyin.contains("ke4") && pinyin.contains("si1"), "应包含字母 x(艾克斯) 读音：\(pinyin)")
-        XCTAssertTrue(pinyin.contains("pi2") || pinyin.contains("pi"), "应包含字母 P(皮) 读音：\(pinyin)")
+        let normalized1 = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(sentence1)
+        assertNoChineseLetterPhonetics(normalized1)
+        let enNormProbe = try XCTUnwrap(engine.normaliseForDiagnostics("Start, A, B, C, F, H, L, M, R, S, X, Z, end.", language: "en"))
+        XCTAssertTrue(enNormProbe.contains("F,"))
 
         final class LiveCollector: @unchecked Sendable {
             private let lock = NSLock()
@@ -643,35 +715,31 @@ final class LocalTTSTests: XCTestCase {
             }
         }
 
-        let liveCollector = LiveCollector()
-        let startWall = Date()
+        // 1) 真实流式合成 S1 并写出 /tmp/neutts-final-verify-s1.wav（同步写出 /tmp/neutts-verify-sample.wav）
+        let s1Collector = LiveCollector()
+        let startWall1 = Date()
         try await engine.synthesizeStream(
-            text: rawSentence,
+            text: sentence1,
             voiceID: "neutts:lin",
             language: "zh",
             speechRate: 1.0,
-            onWordMark: { mark in
-                liveCollector.addMark(mark)
-            },
-            onPCM24kChunk: { chunk in
-                liveCollector.addChunk(chunk)
-            }
+            onWordMark: { mark in s1Collector.addMark(mark) },
+            onPCM24kChunk: { chunk in s1Collector.addChunk(chunk) }
         )
-        let wallSeconds = Date().timeIntervalSince(startWall)
-        let (pcmData, chunkCount, wordMarks, sampleRate) = liveCollector.snapshot()
+        let wall1 = Date().timeIntervalSince(startWall1)
+        let (pcm1, chunks1, marks1, rate1) = s1Collector.snapshot()
 
-        XCTAssertEqual(sampleRate, 24_000)
-        XCTAssertGreaterThan(chunkCount, 0)
-        XCTAssertEqual(pcmData.count % 2, 0)
+        XCTAssertEqual(rate1, 24_000)
+        XCTAssertGreaterThan(chunks1, 0)
+        XCTAssertEqual(pcm1.count % 2, 0)
 
-        let totalSamples = pcmData.count / MemoryLayout<Int16>.size
-        let durationSeconds = Double(totalSamples) / Double(sampleRate)
-        XCTAssertGreaterThan(durationSeconds, 1.0, "合成音频有效时长应大于 1 秒，实际 \(durationSeconds)s")
+        let totalSamples1 = pcm1.count / MemoryLayout<Int16>.size
+        let dur1 = Double(totalSamples1) / Double(rate1)
+        XCTAssertGreaterThan(dur1, 2.0, "S1 合成有效时长应大于 2 秒，实际 \(dur1)s")
 
-        // 统计峰值振幅与 RMS，确认非静音、无溢出畸变
         var maxAbs: Int32 = 0
         var sumSq: Double = 0
-        pcmData.withUnsafeBytes { rawBuf in
+        pcm1.withUnsafeBytes { rawBuf in
             let samples = rawBuf.bindMemory(to: Int16.self)
             for s in samples {
                 let v = Int32(Int16(littleEndian: s))
@@ -682,49 +750,101 @@ final class LocalTTSTests: XCTestCase {
             }
         }
         let peakAmplitude = Double(maxAbs) / 32768.0
-        let rms = sqrt(sumSq / Double(max(1, totalSamples)))
+        let rms = sqrt(sumSq / Double(max(1, totalSamples1)))
         XCTAssertGreaterThan(peakAmplitude, 0.05, "合成音频不得接近静音，peak=\(peakAmplitude)")
         XCTAssertLessThanOrEqual(peakAmplitude, 1.0)
         XCTAssertGreaterThan(rms, 0.01, "合成音频 RMS 应处于正常语音能量区间，rms=\(rms)")
 
-        // 验证词级时间戳真实递增且坐标落在原文 UTF-16 范围内
-        XCTAssertGreaterThan(wordMarks.count, 5, "on_word 应产出充足的真实词级时间戳，实际 \(wordMarks.count)")
-        let rawUTF16Len = rawSentence.utf16.count
+        // 验证词级时间戳严格递增且精准覆盖中文与英文字母 UTF-16 坐标
+        XCTAssertGreaterThan(marks1.count, 10, "S1 应产出覆盖中文字与英文字母的词标，实际 \(marks1.count)")
+        let rawUTF16Len1 = sentence1.utf16.count
         var lastStart = -0.001
-        for mark in wordMarks {
+        for mark in marks1 {
             XCTAssertGreaterThanOrEqual(mark.startSeconds, lastStart - 0.0001)
-            XCTAssertLessThanOrEqual(mark.utf16End, rawUTF16Len)
+            XCTAssertLessThanOrEqual(mark.utf16End, rawUTF16Len1)
             lastStart = mark.startSeconds
         }
-        XCTAssertGreaterThan(wordMarks.last?.startSeconds ?? 0, 0.5)
-
-        // 写出实测 WAV 供复听与 ASR 闭环验证
-        let wavData = RealtimeWAVEncoder.encodePCM16ToWAV(
-            pcm16Data: pcmData,
-            sampleRate: sampleRate,
-            channels: 1
+        let s1NS = sentence1 as NSString
+        let rangeOfFirstF = s1NS.range(of: "3F")
+        XCTAssertTrue(
+            marks1.contains { $0.utf16Location == rangeOfFirstF.location + 1 && $0.utf16Length == 1 },
+            "词标必须精准回映 3F 中字母 F 的原文 UTF-16 坐标"
         )
-        let wavURL = URL(fileURLWithPath: "/tmp/neutts-verify-sample.wav")
-        try wavData.write(to: wavURL, options: .atomic)
-        let writtenBytes = (try? Data(contentsOf: wavURL).count) ?? 0
-        XCTAssertEqual(writtenBytes, wavData.count)
-        XCTAssertGreaterThan(writtenBytes, 48_044)
+
+        let wav1 = RealtimeWAVEncoder.encodePCM16ToWAV(pcm16Data: pcm1, sampleRate: rate1, channels: 1)
+        let s1URL = URL(fileURLWithPath: "/tmp/neutts-final-verify-s1.wav")
+        let legacyVerifyURL = URL(fileURLWithPath: "/tmp/neutts-verify-sample.wav")
+        try wav1.write(to: s1URL, options: .atomic)
+        try wav1.write(to: legacyVerifyURL, options: .atomic)
+        XCTAssertGreaterThan(wav1.count, 48_044)
 
         print(String(
-            format: "[NeuTTS-Verify] sampleRate=%dHz duration=%.2fs wall=%.2fs rtf=%.2f chunks=%d peak=%.3f rms=%.3f wordMarks=%d wavBytes=%d",
-            sampleRate, durationSeconds, wallSeconds, wallSeconds / max(0.01, durationSeconds),
-            chunkCount, peakAmplitude, rms, wordMarks.count, writtenBytes
+            format: "[NeuTTS-Verify-S1] sampleRate=%dHz duration=%.2fs wall=%.2fs rtf=%.2f chunks=%d peak=%.3f rms=%.3f wordMarks=%d wavBytes=%d",
+            rate1, dur1, wall1, wall1 / max(0.01, dur1), chunks1, peakAmplitude, rms, marks1.count, wav1.count
         ))
 
-        // 校验全部 26 个英文字母经真实 neutts_normalise 后零裸拉丁字符且均为标准中文拼音
-        let allLettersRaw = "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z"
-        let allLettersNorm = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(allLettersRaw)
-        let allLettersPinyin = try XCTUnwrap(engine.normaliseForDiagnostics(allLettersNorm, language: "zh"))
-        print("[NeuTTS-Verify] 26letters_norm=\(allLettersNorm)")
-        print("[NeuTTS-Verify] 26letters_pinyin=\(allLettersPinyin)")
-        XCTAssertFalse(allLettersPinyin.isEmpty)
+        // 2) 真实合成 S2（8 个高频易割裂字母 F/H/L/M/R/S/X/Z）并写出 /tmp/neutts-final-verify-s2.wav
+        let startWall2 = Date()
+        let (pcm2, marks2, rate2) = try await engine.synthesizeCompletePCM24k(
+            text: sentence2,
+            voiceID: "neutts:lin",
+            language: "zh",
+            speechRate: 1.0
+        )
+        let wall2 = Date().timeIntervalSince(startWall2)
+        let dur2 = Double(pcm2.count / MemoryLayout<Int16>.size) / Double(rate2)
+        XCTAssertEqual(rate2, 24_000)
+        XCTAssertGreaterThan(dur2, 2.0)
+        XCTAssertGreaterThan(marks2.count, 10)
+        var prevS2 = -0.001
+        for m in marks2 {
+            XCTAssertGreaterThanOrEqual(m.startSeconds, prevS2 - 0.0001)
+            XCTAssertLessThanOrEqual(m.utf16End, sentence2.utf16.count)
+            prevS2 = m.startSeconds
+        }
+        let wav2 = RealtimeWAVEncoder.encodePCM16ToWAV(pcm16Data: pcm2, sampleRate: rate2, channels: 1)
+        let s2URL = URL(fileURLWithPath: "/tmp/neutts-final-verify-s2.wav")
+        try wav2.write(to: s2URL, options: .atomic)
+        print(String(
+            format: "[NeuTTS-Verify-S2] duration=%.2fs wall=%.2fs rtf=%.2f wordMarks=%d wavBytes=%d",
+            dur2, wall2, wall2 / max(0.01, dur2), marks2.count, wav2.count
+        ))
 
-        // 校验多句流式（sentences=1）的词标单调递增与跨句 UTF-16 覆盖
+        // 3) SenseVoice 真实闭环验证：断言 S1 与 S2 中 A/B/C/F/H/L/M/R/S/X/Z 全部准确识别、零中文拟音
+        if LocalVoiceRuntimeSupport.isSherpaOnnxAvailable {
+            let svDirCandidates: [URL] = [
+                ProcessInfo.processInfo.environment["SENSEVOICE_TEST_MODEL_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) },
+                URL(fileURLWithPath: "/tmp/sensevoice-test-models", isDirectory: true)
+            ].compactMap { $0 }
+            if let svDir = svDirCandidates.first(where: {
+                FileManager.default.fileExists(atPath: $0.appendingPathComponent("model.int8.onnx").path)
+                    && FileManager.default.fileExists(atPath: $0.appendingPathComponent("tokens.txt").path)
+            }) {
+                let asr = SherpaSenseVoiceEngine(
+                    overrideModelDirectory: svDir,
+                    overrideVADModelURL: LocalVoiceBundledResources.sileroVADModelURL()
+                )
+                defer { Task { await asr.unload() } }
+
+                let r1 = try await asr.transcribeAudioFile(at: s1URL, language: .auto, contextHints: [])
+                let r2 = try await asr.transcribeAudioFile(at: s2URL, language: .auto, contextHints: [])
+                print("[NeuTTS->SenseVoice S1] \(r1.text)")
+                print("[NeuTTS->SenseVoice S2] \(r2.text)")
+
+                let u1 = r1.text.uppercased()
+                let u2 = r2.text.uppercased()
+                for letter in ["A", "B", "C", "F", "X"] {
+                    XCTAssertTrue(u1.contains(letter), "S1 闭环 ASR 必须识别出标准字母 \(letter)，实际：\(r1.text)")
+                }
+                for letter in ["F", "H", "L", "M", "R", "S", "X", "Z"] {
+                    XCTAssertTrue(u2.contains(letter), "S2 闭环 ASR 必须识别出标准字母 \(letter)，实际：\(r2.text)")
+                }
+                assertNoChineseLetterPhonetics(r1.text)
+                assertNoChineseLetterPhonetics(r2.text)
+            }
+        }
+
+        // 4) 校验多句流式的词标单调递增与跨句 UTF-16 覆盖
         let multiSentence = "第一句看三角形ABC。第二句求点P到线段AB的距离。"
         let (_, multiMarks, multiRate) = try await engine.synthesizeCompletePCM24k(
             text: multiSentence,
@@ -748,9 +868,8 @@ final class LocalTTSTests: XCTestCase {
             secondSentenceUTF16Start,
             "多句流式词标 UTF-16 坐标必须覆盖到第二句（maxLoc=\(maxMappedLocation), secondStart=\(secondSentenceUTF16Start)）"
         )
-        print("[NeuTTS-Verify] multiSentence marks=\(multiMarks.count) firstStart=\(multiMarks.first?.startSeconds ?? -1) lastStart=\(multiMarks.last?.startSeconds ?? -1) maxUTF16Loc=\(maxMappedLocation)/\(multiSentence.utf16.count)")
 
-        // 验证流式合成中途毫秒级取消（cancelCurrentSynthesis() 令 C 回调返回 0）
+        // 5) 验证流式合成中途毫秒级取消（cancelCurrentSynthesis() 令 C 回调返回 0 并终止剩余分段）
         final class CancelProbe: @unchecked Sendable {
             private let lock = NSLock()
             var chunksBeforeCancel = 0
@@ -774,7 +893,7 @@ final class LocalTTSTests: XCTestCase {
             XCTAssertEqual(err, .cancelled)
         }
 
-        // 卸载与内存警告后干净释放句柄
+        // 6) 卸载与内存警告后干净释放句柄与 26 字母库
         engine.handleMemoryWarning()
         await engine.unload()
     }

@@ -2,11 +2,53 @@ import Foundation
 
 /// 在讲解步骤入队时把口播指代绑定到题图。只产生同步视觉，不修改题图和几何构造。
 public enum LessonDiagramCues {
+    /// 题干里的条件属于题面。先定出各图中对应的真实对象，同一条边不重复贴字。
+    public static func givenVisuals(in state: LessonState) -> [LessonActiveSyncVisual] {
+        guard state.source.photoLayout == .vectorBoard, !state.problemText.isEmpty else { return [] }
+        let facts = LessonDiagramMeasurements.facts(in: state.problemText)
+        guard !facts.isEmpty else { return [] }
+        var scene = Diagram(step: LessonStep(say: ""), state: state)
+        var result: [LessonActiveSyncVisual] = []
+        let numbers = scene.scope.groups.isEmpty ? [1] : scene.scope.groups.keys.sorted()
+        for number in numbers {
+            scene.figure = number
+            for fact in facts {
+                guard let target = scene.target(fact.target), let p = target.annotationPosition,
+                      !scene.printed(fact.value, at: p) else { continue }
+                let visual = LessonActiveSyncVisual(
+                    id: "given_\(number)_\(target.label)", beatID: 0, stepIndex: -1, op: .badgeTag,
+                    zone: .zoneVisual, colorRole: .focus, points: target.placement(at: p),
+                    targetText: target.label, contentText: fact.value)
+                LessonActiveSyncVisual.merge(visual, into: &result)
+            }
+        }
+        return result
+    }
+
     public static func synchronize(_ step: LessonStep, in state: LessonState) -> LessonStep {
         let scene = Diagram(step: step, state: state)
         var output = step
+        output.figureAliases = scene.scope.active > 1 ? scene.scope.groups[scene.scope.active] : nil
         var mentions = scene.mentions(in: step.say)
         let speech = step.say as NSString
+        let vector = state.source.photoLayout == .vectorBoard
+        let spoken = vector ? LessonDiagramMeasurements.facts(in: step.say) : []
+        let written = vector ? LessonDiagramMeasurements.facts(in: step.line) : []
+        let lineMentions = step.line.isEmpty ? [] : scene.mentions(in: step.line)
+        // 有的讲稿说“焦点三角形”或“这个角”，几何名只出现在板书里。
+        // 这时可从本拍板书补指，不能让整条椭圆盖住真正要讲的角和三角形。
+        if vector, !step.line.isEmpty {
+            for item in lineMentions where item.target.path.count >= 3 {
+                let keys: [String]
+                if item.target.label.hasPrefix("∠") { keys = ["角", "夹角", "西塔"] }
+                else if item.target.label.hasPrefix("△") { keys = ["焦点三角形", "三角形", "面积"] }
+                else { continue }
+                guard !mentions.contains(where: { $0.target.matches(item.target) }),
+                      let range = keys.lazy.map({ speech.range(of: $0) }).first(where: { $0.location != NSNotFound })
+                else { continue }
+                mentions.append(Mention(target: item.target, range: range))
+            }
+        }
         var focusOffsets = [String: Int]()
         for focus in step.focus {
             guard let target = scene.focusTarget(focus) else { continue }
@@ -24,7 +66,7 @@ public enum LessonDiagramCues {
         }
         // 只写了板书而口播使用代词时，绑定实际的指代词或板书提示词，不把板书下标当作语音位置。
         if mentions.isEmpty, !step.line.isEmpty {
-            let labels = scene.mentions(in: step.line)
+            let labels = lineMentions
             let cues = [step.lineCue, step.cue].compactMap { $0 } + ["这条边", "这条线", "这个角", "这个点", "这个图", "这里"]
             if let range = cues.map({ speech.range(of: $0) }).first(where: { $0.location != NSNotFound && $0.length > 0 }),
                let first = labels.first, labels.allSatisfy({ $0.target.matches(first.target) }) {
@@ -59,13 +101,20 @@ public enum LessonDiagramCues {
         var actions = [LessonSyncBeatAction]()
         for (index, original) in step.syncActions.enumerated() {
             guard original.zone == .zoneVisual, cueOps.contains(original.op), !isLayout(original.target) else {
-                actions.append(original)
+                var resolved = original
                 // 已经在画的边不再同时叠一条荧光笔。
                 if original.zone == .zoneVisual, original.op == .drawSegment || original.op == .drawAuxLine,
-                   let text = original.target, !isLayout(text), let drawn = scene.target(text),
-                   let match = hits.indices.first(where: { !used.contains($0) && hits[$0].target.matches(drawn) }) {
-                    used.insert(match)
+                   let text = original.target, !isLayout(text), let drawn = scene.target(text) {
+                    if vector, drawn.path.count == 2 {
+                        resolved.target = drawn.label
+                        resolved.resolvedPoints = drawn.path
+                        resolved.resolvedRect = nil
+                    }
+                    if let match = hits.indices.first(where: { !used.contains($0) && hits[$0].target.matches(drawn) }) {
+                        used.insert(match)
+                    }
                 }
+                actions.append(resolved)
                 continue
             }
             var action = original
@@ -85,8 +134,20 @@ public enum LessonDiagramCues {
                 abs(hits[$0].range.location - (offset ?? 0)) < abs(hits[$1].range.location - (offset ?? 0))
             }
             action.resolvedRect = nil
+            if !scene.scope.groups.isEmpty { action.target = target.label }
             if action.op == .badgeTag {
-                guard let point = target.tagPoint ?? (target.path.count == 1 ? target.path.first : nil),
+                // 优先使用能与真实口播或已公开板书对齐的数值，替换模型给的占位坐标与早到的标注。
+                if vector, (spoken + written).contains(where: { scene.target($0.target)?.matches(target) == true }) {
+                    if original.afterLineUTF16 != nil {
+                        action.resolvedPoints = target.annotationPosition.map { target.placement(at: $0) } ?? []
+                        if let text = action.contentText, !action.resolvedPoints.isEmpty {
+                            actions.append(action)
+                            tags.append((target, text))
+                        }
+                    }
+                    continue
+                }
+                guard let point = target.annotationPosition ?? (target.path.count == 1 ? target.path.first : nil),
                       var text = action.contentText?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { continue }
                 // 只接受该对象自己的短标签。不能把等式、两条边的和或整行推导盖到一条边上。
                 if let split = text.firstIndex(where: { "=＝".contains($0) }) {
@@ -96,7 +157,7 @@ public enum LessonDiagramCues {
                 }
                 guard !text.isEmpty, text.count <= 10, !text.contains(where: { "=＝＋+×÷".contains($0) }),
                       !tags.contains(where: { $0.0.matches(target) && $0.1 == text }) else { continue }
-                action.resolvedPoints = [point]
+                action.resolvedPoints = vector ? target.placement(at: point) : [point]
                 action.contentText = text
                 action.contentTokens = []
                 if let value = matching.lazy.compactMap({ hits[$0].measurement(in: speech) }).first {
@@ -145,6 +206,7 @@ public enum LessonDiagramCues {
                     ephemeral: true, durationMs: point ? 360 : 520, resolvedPoints: target.path))
             }
             guard actions.count < LessonProtocolLimits.maxExternalOpsPerStep,
+                  !vector || !spoken.contains(where: { scene.target($0.target)?.matches(target) == true }),
                   let position = target.tagPoint, let value = hit.measurement(in: speech),
                   !tags.contains(where: { $0.0.matches(target) }),
                   !state.persistentSyncVisuals.contains(where: {
@@ -152,8 +214,75 @@ public enum LessonDiagramCues {
                   }) else { continue }
             actions.append(LessonSyncBeatAction(
                 anchor: mark(value.offset), op: .badgeTag, target: target.label, contentText: value.text,
-                colorRole: .focus, ephemeral: false, durationMs: 280, resolvedPoints: [position]))
+                colorRole: .focus, ephemeral: false, durationMs: 280,
+                resolvedPoints: vector ? target.placement(at: position) : [position]))
             tags.append((target, value.text))
+        }
+        if vector {
+            func addNote(_ target: Target, value: String, speechOffset: Int? = nil, afterLine: Int? = nil) {
+                guard actions.count < LessonProtocolLimits.maxExternalOpsPerStep,
+                      let p = target.annotationPosition, !scene.printed(value, at: p),
+                      !tags.contains(where: { $0.0.matches(target) && $0.1 == value }),
+                      !state.persistentSyncVisuals.contains(where: {
+                          $0.op == .badgeTag && $0.points.first == p && $0.contentText == value
+                      }) else { return }
+                var action = LessonSyncBeatAction(
+                    anchor: speechOffset.map(mark), op: .badgeTag, target: target.label, contentText: value,
+                    colorRole: .focus, ephemeral: false, durationMs: 220, resolvedPoints: target.placement(at: p))
+                action.afterLineUTF16 = afterLine
+                actions.append(action)
+                tags.append((target, value))
+            }
+            for fact in spoken {
+                guard let target = scene.target(fact.target) else { continue }
+                addNote(target, value: fact.value, speechOffset: fact.utf16Offset)
+            }
+            for fact in written {
+                guard let target = scene.target(fact.target) else { continue }
+                if let spoken = spoken.last(where: { scene.target($0.target)?.matches(target) == true }),
+                   spoken.value == fact.value { continue }
+                // 只说“代入就得到答案”时，在右栏写到对象名时先指它，写完数值才留字。
+                if actions.count + 1 < LessonProtocolLimits.maxExternalOpsPerStep,
+                   !hits.contains(where: { $0.target.matches(target) }),
+                   !actions.contains(where: { $0.op == .highlighterStroke && $0.resolvedPoints == target.path }),
+                   let label = lineMentions.last(where: {
+                       NSMaxRange($0.range) <= fact.utf16Offset && $0.target.matches(target)
+                   }) {
+                    var cue = LessonSyncBeatAction(op: .highlighterStroke, target: target.label,
+                        colorRole: .highlighter, ephemeral: true, durationMs: 460, resolvedPoints: target.path)
+                    cue.afterLineUTF16 = NSMaxRange(label.range)
+                    actions.append(cue)
+                }
+                addNote(target, value: fact.value, afterLine: fact.utf16Offset + 1)
+            }
+            // 只写 S=πab 时也要能从图上直接读出 a、b 各指哪一段。
+            if let measure = (written + spoken).first(where: { $0.target == "椭圆" && $0.value.hasPrefix("S=") }) {
+                let line = written.contains(measure)
+                for axis in ["a", "b"] {
+                    guard let target = scene.axisTarget(axis), let p = target.tagPoint,
+                          !tags.contains(where: { $0.0.matches(target) }),
+                          !state.persistentSyncVisuals.contains(where: { $0.op == .badgeTag && $0.points.first == p })
+                    else { continue }
+                    addNote(target, value: axis, speechOffset: line ? nil : measure.utf16Offset,
+                            afterLine: line ? measure.utf16Offset + 1 : nil)
+                }
+            }
+            // 用 m、n 推导焦点三角形面积时，将两个代号分别落在对应的焦半径旁。
+            let compact = step.line.filter { !$0.isWhitespace }
+            if compact.contains("mn"), compact.contains("cos") || compact.contains("sin"),
+               state.plan.steps.contains(where: { $0.say.contains("焦点三角形") || $0.line.contains("焦点三角形") }),
+               let point = scene.index.points["P"], let ellipse = scene.ellipse,
+               let center = ellipse.geometry.points.first, let rx = ellipse.geometry.rx, let ry = ellipse.geometry.ry,
+               abs(pow((point.x - center.x) / rx, 2) + pow((point.y - center.y) / ry, 2) - 1) < 0.03 {
+                for (side, symbol) in [("PF1", "m"), ("PF2", "n")] {
+                    guard let target = scene.target(side), let p = target.tagPoint,
+                          !tags.contains(where: { $0.0.matches(target) }),
+                          !state.persistentSyncVisuals.contains(where: { $0.op == .badgeTag && $0.points.first == p })
+                    else { continue }
+                    let range = (step.line as NSString).range(of: symbol)
+                    if range.location != NSNotFound { addNote(target, value: symbol, afterLine: NSMaxRange(range)) }
+                }
+            }
         }
         if !actions.isEmpty, actions.allSatisfy({ $0.anchor.flatMap { offsets[$0] } != nil }) {
             // 语音调度以后一动作的时间裁剪笔画，补齐动作后也必须维持时间顺序。
@@ -177,6 +306,25 @@ public enum LessonDiagramCues {
         let label: String
         let path: [LessonPoint]
         var tagPoint: LessonPoint?
+        var vertex: LessonPoint?
+
+        // 首点始终为兼容旧记录的建议字位。渲染器还可用真实边和顶点放置短引线。
+        func placement(at point: LessonPoint) -> [LessonPoint] {
+            if let vertex { return [point, vertex] }
+            return path.count == 2 ? [point] + path : [point]
+        }
+
+        var annotationPosition: LessonPoint? {
+            if let tagPoint { return tagPoint }
+            guard path.count >= 4, path.first == path.last else { return nil }
+            let vertices = path.dropLast()
+            let center = vertices.reduce(LessonPoint(x: 0, y: 0), +) * (1 / Double(vertices.count))
+            // 椭圆中心通常已有坐标原点，将面积写在上半部的留白区。
+            if path.count > 16, let y = vertices.map(\.y).min() {
+                return LessonPoint(x: center.x, y: center.y + (y - center.y) * 0.52)
+            }
+            return center
+        }
 
         func matches(_ other: Target) -> Bool {
             path == other.path || path.elementsEqual(other.path.reversed())
@@ -225,6 +373,8 @@ private extension LessonDiagramCues {
         let index: LessonSceneIndex
         let original: Set<String>
         let ellipse: LessonObject?
+        let scope: LessonFigureScope
+        var figure: Int?
 
         init(step: LessonStep, state: LessonState) {
             var frame = state
@@ -259,10 +409,20 @@ private extension LessonDiagramCues {
             }
             scene.points = points
             index = scene
+            scope = LessonFigureScope(state: state, step: step, points: points)
             let rings = scene.objects.values.filter { $0.kind == .ring }
             let isEllipse = state.problemText.contains("椭圆") || step.problemText?.contains("椭圆") == true
+                || step.say.contains("椭圆") || step.line.contains("椭圆") || state.activeQuestion?.contains("椭圆") == true
+                || step.line.contains("πab") || step.line.contains(#"\pi ab"#)
                 || (points["F1"] != nil && points["F2"] != nil)
             ellipse = isEllipse && rings.count == 1 ? rings.first : nil
+        }
+
+        func printed(_ value: String, at point: LessonPoint) -> Bool {
+            index.objects.values.contains { item in
+                item.kind == .text && item.geometry.text?.filter({ !$0.isWhitespace }) == value &&
+                    (item.geometry.points.first?.distance(to: point) ?? .infinity) < 38
+            }
         }
 
         func mentions(in text: String) -> [Mention] {
@@ -303,6 +463,10 @@ private extension LessonDiagramCues {
 
         func target(_ raw: String) -> Target? {
             guard !raw.isEmpty else { return nil }
+            if raw.first?.isUppercase == true, VertexLabelAllocator.isVertexName(canonical(raw)) {
+                let name = scope.resolve(canonical(raw), in: figure)
+                if let point = index.points[name] { return Target(label: name, path: [point]) }
+            }
             if let object = namedObject(raw) { return contour(of: object) }
             if let target = semanticTarget(raw) { return target }
             let cleaned = normalizedSpeech(raw.replacingOccurrences(of: #"(?i)^(?:segment|point|angle|polygon|object)\s*[:：]\s*"#,
@@ -334,7 +498,7 @@ private extension LessonDiagramCues {
 
         func resolved(_ token: ScannedGeometryReference) -> Target? {
             if let id = token.objectID { return namedObject(id).flatMap(contour) }
-            let names = token.pointNames.map(canonical)
+            let names = token.pointNames.map { scope.resolve(canonical($0), in: figure) }
             guard names.allSatisfy({ index.points[$0] != nil }) else { return nil }
             var scene = index
             // 原照已有的边通常只有点名锚点，没有独立的矢量对象。高亮只用确认过的端点。
@@ -375,7 +539,21 @@ private extension LessonDiagramCues {
             default: return nil
             }
             let horizontal = (rx > ry) != (name == "b")
-            let end = center + (horizontal ? LessonPoint(x: length, y: 0) : LessonPoint(x: 0, y: -length))
+            let d = horizontal ? LessonPoint(x: length, y: 0) : LessonPoint(x: 0, y: -length)
+            // 例如题面画了由 O 向下的短半轴 OB，标注 b 应贴在 OB 旁，不应去找对面的顶点。
+            func evidence(_ end: LessonPoint) -> Int {
+                let line = index.edges.contains {
+                    ($0.a.distance(to: center) < 1 && $0.b.distance(to: end) < 1) ||
+                    ($0.b.distance(to: center) < 1 && $0.a.distance(to: end) < 1)
+                }
+                // 整条轴都已经画出时，优先标题面给了坐标的那个顶点。
+                let labelled = index.objects.values.contains {
+                    $0.kind == .text && ($0.geometry.points.first?.distance(to: end) ?? .infinity) < 38 &&
+                    $0.geometry.text?.range(of: #"[（(].*[,，].*[)）]"#, options: .regularExpression) != nil
+                }
+                return (line ? 2 : 0) + (labelled ? 1 : 0)
+            }
+            let end = evidence(center - d) > evidence(center + d) ? center - d : center + d
             return segment(name, [center, end])
         }
 
@@ -487,7 +665,7 @@ private extension LessonDiagramCues {
         }
         let mid = start + sweep * 0.5
         let position = center + LessonPoint(x: cos(mid), y: sin(mid)) * (radius + 15)
-        return Target(label: label, path: path, tagPoint: position)
+        return Target(label: label, path: path, tagPoint: position, vertex: center)
     }
 
     private static func curve(

@@ -112,6 +112,8 @@ struct LessonPresentationTests {
 
     @Test("兼容数字、变量、括号、上下标和 LaTeX 分式，同时保留日期、网址、单位和页码")
     func commonFractions() {
+        #expect(fractions("S=½mn·sinθ=b²·tan(θ/2)") == ["1|2", "θ|2"])
+        #expect(fractions("¼、¾、⅔、⅞") == ["1|4", "3|4", "2|3", "7|8"])
         #expect(fractions("1/2AB + 3 / 4x + x／y + a⁄b") == ["1|2", "3|4", "x|y", "a|b"])
         #expect(fractions("x^2 / y_1 = (a+b)/(c-d)") == ["x²|y₁", "(a+b)|(c-d)"])
         #expect(fractions("2b² / a = 0.5x / 3.25") == ["2b²|a", "0.5x|3.25"])

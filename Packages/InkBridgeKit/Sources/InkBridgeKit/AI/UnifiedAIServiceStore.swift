@@ -972,6 +972,7 @@ public final class UnifiedAIServiceStore {
     @ObservationIgnored private let legacyRecognitionBackupURL: URL?
     @ObservationIgnored private let legacyURLCache: URLCache
     @ObservationIgnored private let legacySavedProfilesProvider: (() throws -> [UUID: Date])?
+    @ObservationIgnored private var apiKeyPresenceCache: [UUID: Bool] = [:]
 
     public init(
         storageURL: URL?,
@@ -1174,6 +1175,7 @@ public final class UnifiedAIServiceStore {
                     if existingUnifiedKey == nil || existingUnifiedKey?.isEmpty == true {
                         do {
                             try unifiedKeychain.saveAPIKey(key, for: profiles[existingIndex].keychainAccount)
+                            apiKeyPresenceCache[profiles[existingIndex].id] = true
                             changed = true
                         } catch {
                             readFailed = true
@@ -1205,6 +1207,7 @@ public final class UnifiedAIServiceStore {
             if let key = legacyKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
                 do {
                     try unifiedKeychain.saveAPIKey(key, for: newProfile.keychainAccount)
+                    apiKeyPresenceCache[newProfile.id] = true
                 } catch {
                     readFailed = true
                     continue
@@ -1301,6 +1304,7 @@ public final class UnifiedAIServiceStore {
         if !rawKey.isEmpty && authMode != .none {
             do {
                 try unifiedKeychain.saveAPIKey(rawKey, for: newProfile.keychainAccount)
+                apiKeyPresenceCache[newProfile.id] = true
             } catch {
                 return (false, nil, true, false)
             }
@@ -1367,8 +1371,31 @@ public final class UnifiedAIServiceStore {
     }
 
     public func hasAPIKey(for profileID: UUID) -> Bool {
-        guard let key = try? loadAPIKey(for: profileID) else { return false }
-        return !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if let cached = apiKeyPresenceCache[profileID] {
+            return cached
+        }
+        do {
+            guard let key = try loadAPIKey(for: profileID) else {
+                if profile(id: profileID) != nil {
+                    apiKeyPresenceCache[profileID] = false
+                }
+                return false
+            }
+            let present = !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            apiKeyPresenceCache[profileID] = present
+            return present
+        } catch {
+            // 锁屏/钥匙串暂不可访问时不写死 false，解锁后自动重查
+            return false
+        }
+    }
+
+    public func invalidateAPIKeyPresenceCache(for profileID: UUID? = nil) {
+        if let profileID {
+            apiKeyPresenceCache.removeValue(forKey: profileID)
+        } else {
+            apiKeyPresenceCache.removeAll()
+        }
     }
 
     public func saveAPIKey(_ apiKey: String, for profileID: UUID) throws {
@@ -1381,6 +1408,7 @@ public final class UnifiedAIServiceStore {
         } catch {
             throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
         }
+        apiKeyPresenceCache[profileID] = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         profiles[index].updatedAt = Date()
         persistToDisk()
         notifyRelevantRoles(forProfileID: profileID)
@@ -1396,6 +1424,7 @@ public final class UnifiedAIServiceStore {
         } catch {
             throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
         }
+        apiKeyPresenceCache[profileID] = false
         profiles[index].updatedAt = Date()
         persistToDisk()
         notifyRelevantRoles(forProfileID: profileID)
@@ -1422,14 +1451,17 @@ public final class UnifiedAIServiceStore {
             do {
                 if !trimmedKey.isEmpty && normalized.auth != .none {
                     try unifiedKeychain.saveAPIKey(trimmedKey, for: normalized.keychainAccount)
+                    apiKeyPresenceCache[normalized.id] = true
                 } else if removeKeyIfEmpty || normalized.auth == .none {
                     try unifiedKeychain.deleteAPIKey(for: normalized.keychainAccount)
+                    apiKeyPresenceCache[normalized.id] = false
                 }
             } catch {
                 throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
             }
         } else if normalized.auth == .none {
             try? unifiedKeychain.deleteAPIKey(for: normalized.keychainAccount)
+            apiKeyPresenceCache[normalized.id] = false
         }
 
         if let index = profiles.firstIndex(where: { $0.id == normalized.id }) {
@@ -1464,6 +1496,7 @@ public final class UnifiedAIServiceStore {
         } catch {
             throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
         }
+        apiKeyPresenceCache.removeValue(forKey: id)
 
         let affectedRecognition = bindings.recognition.profileID == id
         let affectedAuthoring = bindings.authoring.profileID == id
@@ -1541,7 +1574,9 @@ public final class UnifiedAIServiceStore {
                 )
                 if let legacyKey = try? legacyRecognitionKeychain?.loadAPIKey(for: cfg.keychainAccount),
                    !legacyKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    try? unifiedKeychain.saveAPIKey(legacyKey, for: imported.keychainAccount)
+                    if (try? unifiedKeychain.saveAPIKey(legacyKey, for: imported.keychainAccount)) != nil {
+                        apiKeyPresenceCache[imported.id] = true
+                    }
                 }
                 profiles.append(imported)
                 changed = true
@@ -2458,9 +2493,11 @@ public final class UnifiedAIServiceStore {
             if let providedKey {
                 if authMode == .none {
                     try? unifiedKeychain.deleteAPIKey(for: updated.keychainAccount)
+                    apiKeyPresenceCache[updated.id] = false
                 } else if !providedKey.isEmpty {
                     do {
                         try unifiedKeychain.saveAPIKey(providedKey, for: updated.keychainAccount)
+                        apiKeyPresenceCache[updated.id] = true
                     } catch {
                         throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
                     }
@@ -2487,6 +2524,7 @@ public final class UnifiedAIServiceStore {
             if let providedKey, !providedKey.isEmpty, authMode != .none {
                 do {
                     try unifiedKeychain.saveAPIKey(providedKey, for: created.keychainAccount)
+                    apiKeyPresenceCache[created.id] = true
                 } catch {
                     throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
                 }

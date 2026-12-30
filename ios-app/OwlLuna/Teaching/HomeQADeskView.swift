@@ -277,6 +277,7 @@ struct HomeQADeskView: View {
         .sheet(isPresented: $showingSettings) {
             InkBridgeSettingsModalView(initialTab: showingSettingsModelTab ? .aiAssistant : .aiTeaching)
                 .presentationCornerRadius(Radius.sheet)
+                .appModels()
                 .presentationSizing(.page)
         }
         .alert(

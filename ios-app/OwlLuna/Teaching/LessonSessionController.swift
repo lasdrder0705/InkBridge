@@ -768,12 +768,13 @@ public final class LessonSessionController {
         needsModelSetup = false
         bannerErrorMessage = nil
 
-        let isAtCompletedEndOfTurn = state.phase == .waiting
-            && state.branchStack.isEmpty
+        // 讲完后麦克风可能已回到 listening，历史重开则是 paused。两者都应开启独立新轮。
+        let isAtCompletedEndOfTurn = state.branchStack.isEmpty
             && state.currentStep?.waitForStudent != true
             && !state.plan.steps.isEmpty
             && state.currentStepIndex >= state.plan.steps.count - 1
             && state.currentStepProgress >= 1.0 - 1e-6
+            && state.shownHistory.contains { $0.stepID == state.currentStep?.stepID && $0.percent == 100 }
 
         // 判断是首次/新轮还是在播放、暂停、插话收音或未播完等待中途发起原图追问分支
         let isBranch = !state.plan.steps.isEmpty && !isAtCompletedEndOfTurn && (
@@ -1215,6 +1216,10 @@ public final class LessonSessionController {
         showingOriginalSourceOnly = false
         teachingStyle = record.teachingStyle
         questionHistory = record.questionHistory
+        previousBoardStates.removeAll()
+        preparedClipsByStepID.removeAll()
+        preparedPlansByStepID.removeAll()
+        stepTextNormalizationsByStepID.removeAll()
 
         attachmentPreEncodeTask?.cancel()
         attachmentPreEncodeTask = nil
@@ -1264,6 +1269,12 @@ public final class LessonSessionController {
 
         configureGeometryBridge(spec: record.geometrySpec, state: record.geometryState)
         restoreFromCheckpoint(record.checkpoint, plan: record.plan)
+        if let question = questionHistory.last {
+            currentQuestionText = question
+            lastSubmittedQuestionText = question
+            turnHistory = [LessonPreviousTurnSummary(
+                question: question, heardSummary: state.shownHistory.suffix(6).map(\.say).joined(separator: " "))]
+        }
         publishQuestionImages()
 
         isPresented = true
@@ -1910,7 +1921,8 @@ public final class LessonSessionController {
             visiblePoints: state.visiblePoints,
             pointingAt: pointingAtTargets,
             visibleObjects: Array(state.objects.values),
-            shownHistory: state.shownHistory,
+            shownHistory: state.activeTurnIsBranch && state.shownHistory.isEmpty
+                ? (state.branchStack.last?.shownHistory ?? []) : state.shownHistory,
             lastOpDescriptions: [],
             partialInks: Array(state.partialInks.values),
             boardNotes: boardNotes,
@@ -1937,8 +1949,11 @@ public final class LessonSessionController {
         if state.source.photoLayout == .vectorBoard && !preparePhoto {
             request.systemPrompt += """
 
-            学生在重画好的板图上追问。originalPoints 和 visiblePoints 是当前板图的精确坐标。照片仅供核对题意。
-            不清板、不重画、不用照片坐标。直接引用已有点名，沿对应边角逐句讲，指图用 focus，画辅助线用已有点名和虚线。
+            这是学生的新问题。先判断问题指向原题还是另一个概念，以本次问题为准，不要继续抄原题步骤。
+            originalPoints 和 visiblePoints 是当前板图的精确坐标。照片仅供核对题意。指图可用 focus，作图用 anchors 和 ops，新增辅助线用虚线。
+            lastOps 里的图形参数和点坐标共用同一个画板。ring 的 rx、ry 分别为水平、竖直半径。在椭圆上新选示意点时，自选合适角度，用中心和半径计算坐标，并沿用已经标明的点。图上的画板距离不代表题目的数值单位。
+            若有关联，复用已画出的几何对象和真实坐标，自行选择新点与辅助图位置。若是独立问题，可自由新建图形，不受原题已有点名限制，避免同名冲突。
+            讲新公式时把涉及的对象画出来，不可只写公式。比如讲焦点三角形，应给出椭圆上的示意点、两个焦点和连线，指出角的顶点和弧，再把符号写在对应边、角旁。若只是求椭圆本身面积，应指出两条半轴。不要重复画已有的同一轮廓。
             """
         }
         isRemoteTurnStreaming = true
@@ -2030,6 +2045,7 @@ public final class LessonSessionController {
         state.problemText = prepared.problemText
         state.originalPoints = prepared.originalPoints
         state.readOnlyPointNames = prepared.readOnlyPointNames
+        state.persistentSyncVisuals = prepared.persistentSyncVisuals
         state.visiblePoints.merge(prepared.originalPoints) { _, point in point }
         for id in prepared.objectOrder where state.objects[id] == nil && prepared.objects[id]?.origin == .problem {
             state.objects[id] = prepared.objects[id]
@@ -2560,6 +2576,8 @@ public final class LessonSessionController {
         interBeatPauseTask = nil
         isWaitingBetweenBeats = false
         audioEngine.stop(releaseSession: !isListening)
+        let base = state.persistentSyncVisuals.filter { $0.zone == .zoneVisual && $0.stepIndex < 0 }
+        LessonReducer.rewindVectorBoard(in: &state, to: index)
         state.currentStepIndex = index
         state.currentStepProgress = 0
         state.currentOpProgresses = Array(repeating: 0, count: state.plan.steps[index].ops.count)
@@ -2567,11 +2585,7 @@ public final class LessonSessionController {
         state.stepBaseVisiblePoints = nil
         state.stepBaseSyncVisuals = nil
         state.activeLassoOverlay = nil
-        state.persistentSyncVisuals = LessonReducer.rebuildPersistentSyncVisuals(
-            from: state.plan.steps,
-            upToExclusive: index,
-            knownPoints: state.visiblePoints
-        )
+        LessonReducer.restoreVectorBoard(in: &state, before: index, migrateLegacy: false, baseVisuals: base)
         state.selectedReferenceKey = nil
         currentTimelinePlan = nil
         currentFrame = nil
@@ -2586,6 +2600,8 @@ public final class LessonSessionController {
         state.readOnlyPointNames = Set(cp.source.anchors.filter { $0.origin == .problem || $0.origin == .userConfirmed }
             .map { LessonSafetyValidator.canonicalPointName($0.name) })
         state.plan = plan
+        state.activeQuestion = questionHistory.last
+        state.lastCheckpoint = nil
         state.sceneRevision = cp.sceneRevision
         state.currentStepIndex = min(cp.mainCursor, max(0, plan.steps.count - 1))
         state.branchStack = cp.branchStack
@@ -2593,23 +2609,25 @@ public final class LessonSessionController {
         state.objects = Dictionary(uniqueKeysWithValues: cp.objects.map { ($0.objectID, $0) })
         state.objectOrder = cp.objects.map(\.objectID)
         state.visiblePoints = cp.visiblePoints
-        state.shownHistory = cp.shownHistory
+        let currentIDs = Set(plan.steps.map(\.stepID))
+        state.shownHistory = currentIDs.isEmpty ? cp.shownHistory : cp.shownHistory.filter { currentIDs.contains($0.stepID) }
         state.partialInks = Dictionary(uniqueKeysWithValues: cp.partialInks.map { ($0.objectID, $0) })
         state.receipts = cp.receipts
         // 完成时的检查点仍指向刚播完的步骤。只回放已经公开的整步，暂停在半步时不能提前露出后文。
         let currentWasCompleted = state.currentStep.map { step in
             cp.shownHistory.contains { $0.stepID == step.stepID && $0.percent == 100 }
         } ?? false
-        state.persistentSyncVisuals = LessonReducer.rebuildPersistentSyncVisuals(
-            from: plan.steps,
-            upToExclusive: state.currentStepIndex + (currentWasCompleted ? 1 : 0),
-            knownPoints: state.visiblePoints
-        )
+        state.currentStepProgress = Double(cp.shownHistory.last(where: {
+            $0.stepID == state.currentStep?.stepID
+        })?.percent ?? 0) / 100
         if let firstProblem = plan.steps.first?.problemText, !firstProblem.isEmpty {
             state.problemText = firstProblem
         } else if !cp.source.summary.isEmpty {
             state.problemText = cp.source.summary
         }
+        LessonReducer.restoreVectorBoard(in: &state,
+            before: state.currentStepIndex + (currentWasCompleted ? 1 : 0),
+            migrateLegacy: cp.diagramBaseVisuals == nil, baseVisuals: cp.diagramBaseVisuals ?? [])
         state.phase = .paused
         currentSnapshot = LessonReducer.buildPresentationSnapshot(from: state, showSubtitles: showSubtitles)
         publishExternalSnapshot()
@@ -2617,7 +2635,11 @@ public final class LessonSessionController {
 
     private func persistCurrentHistoryRecord() {
         guard !state.shownHistory.isEmpty || !state.objects.isEmpty || geometryCoordinator != nil else { return }
-        let cp = state.lastCheckpoint ?? LessonCheckpoint(
+        let saved = state.lastCheckpoint.flatMap {
+            $0.planRevision == state.plan.planRevision && $0.mainCursor == state.currentStepIndex &&
+                $0.sceneRevision == state.sceneRevision ? $0 : nil
+        }
+        let cp = saved ?? LessonCheckpoint(
             lessonID: state.identity.lessonID,
             source: state.source,
             planRevision: state.plan.planRevision,
@@ -2629,7 +2651,8 @@ public final class LessonSessionController {
             visiblePoints: state.visiblePoints,
             shownHistory: state.shownHistory,
             partialInks: Array(state.partialInks.values),
-            receipts: state.receipts
+            receipts: state.receipts,
+            diagramBaseVisuals: state.persistentSyncVisuals.filter { $0.zone == .zoneVisual && $0.stepIndex < 0 }
         )
         let title = state.plan.steps.first?.title
             ?? (state.source.summary.isEmpty ? "AI 讲题" : String(state.source.summary.prefix(24)))

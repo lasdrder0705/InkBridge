@@ -114,8 +114,54 @@ public enum NeuTTSBundledVoices: Sendable {
         durationSeconds: 3.44
     )
 
-    /// 全部内置中文预置音色列表（按推荐顺序排列）。
+    /// 全部内置中文预置音色列表（对外 UI 仅展示 3 个主中文音色，按推荐顺序排列）。
     public static let all: [NeuTTSBundledVoice] = [lin, jun, wei]
+
+    /// 同音色英文伴侣参考文本（与 `lin_en.mtv` / `jun_en.mtv` / `wei_en.mtv` 精确对齐）。
+    public static let englishCompanionTranscript: String =
+        "The clear line passes through points A, B, C, F, H, and X."
+
+    /// 与 `lin` 同音色的纯英文伴侣参考音色（供 `NeuTTSLocalEngine` 内部构建 26 字母零延迟库与英文专词合成，不暴露给用户 UI）。
+    public static let linEnglish = NeuTTSBundledVoice(
+        id: "lin_en",
+        displayName: "林清（英文伴侣）",
+        subtitle: "与 lin 同音色英文伴侣",
+        gender: .female,
+        language: "en",
+        transcript: englishCompanionTranscript,
+        fileName: "lin_en.mtv",
+        isCleanedReference: true,
+        durationSeconds: 3.60
+    )
+
+    /// 与 `jun` 同音色的纯英文伴侣参考音色（内部使用，不暴露给用户 UI）。
+    public static let junEnglish = NeuTTSBundledVoice(
+        id: "jun_en",
+        displayName: "俊朗（英文伴侣）",
+        subtitle: "与 jun 同音色英文伴侣",
+        gender: .male,
+        language: "en",
+        transcript: englishCompanionTranscript,
+        fileName: "jun_en.mtv",
+        isCleanedReference: true,
+        durationSeconds: 3.84
+    )
+
+    /// 与 `wei` 同音色的纯英文伴侣参考音色（内部使用，不暴露给用户 UI）。
+    public static let weiEnglish = NeuTTSBundledVoice(
+        id: "wei_en",
+        displayName: "温和（英文伴侣）",
+        subtitle: "与 wei 同音色英文伴侣",
+        gender: .male,
+        language: "en",
+        transcript: englishCompanionTranscript,
+        fileName: "wei_en.mtv",
+        isCleanedReference: false,
+        durationSeconds: 4.32
+    )
+
+    /// 全部内置同音色英文伴侣列表（仅供内部引擎与测试使用）。
+    public static let englishCompanions: [NeuTTSBundledVoice] = [linEnglish, junEnglish, weiEnglish]
 
     /// 默认音色描述符。
     public static var defaultVoice: NeuTTSBundledVoice { lin }
@@ -137,10 +183,29 @@ public enum NeuTTSBundledVoices: Sendable {
             ?? Bundle.module.url(forResource: "voices", withExtension: "json")
     }
 
-    /// 按音色 ID 查找预置音色（兼容 `"lin"` 与 `"neutts:lin"` 前缀，忽略大小写）。
+    /// 按音色 ID 查找预置主中文音色（兼容 `"lin"` 与 `"neutts:lin"` 前缀，忽略大小写）。
     public static func voice(id rawID: String) -> NeuTTSBundledVoice? {
         let normalized = normalizedVoiceID(rawID)
         return all.first { $0.id == normalized }
+    }
+
+    /// 查找主中文音色对应的同音色英文伴侣描述符（兼容 `"lin"`、`"neutts:lin"`、`"lin_en"`）。
+    public static func englishCompanionVoice(forVoiceID rawID: String) -> NeuTTSBundledVoice? {
+        var normalized = normalizedVoiceID(rawID)
+        if normalized.hasSuffix("_en") {
+            normalized = String(normalized.dropLast("_en".count))
+        }
+        switch normalized {
+        case "lin": return linEnglish
+        case "jun": return junEnglish
+        case "wei": return weiEnglish
+        default: return nil
+        }
+    }
+
+    /// 返回主中文音色对应的同音色英文伴侣 `.mtv` 文件 URL。
+    public static func englishCompanionURL(forVoiceID rawID: String) -> URL? {
+        englishCompanionVoice(forVoiceID: rawID)?.fileURL
     }
 
     /// 解析指定音色的 `.mtv` 文件 URL。

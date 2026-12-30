@@ -10,5 +10,17 @@
   "wei": {
     "language": "zh",
     "transcript": "原子如此微小,以至于这句话末尾的句号处可以"
+  },
+  "lin_en": {
+    "language": "en",
+    "transcript": "The clear line passes through points A, B, C, F, H, and X."
+  },
+  "jun_en": {
+    "language": "en",
+    "transcript": "The clear line passes through points A, B, C, F, H, and X."
+  },
+  "wei_en": {
+    "language": "en",
+    "transcript": "The clear line passes through points A, B, C, F, H, and X."
   }
 }

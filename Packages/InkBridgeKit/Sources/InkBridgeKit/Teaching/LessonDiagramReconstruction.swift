@@ -22,9 +22,9 @@ public enum LessonDiagramReconstruction {
     private static let name = #"[A-Z](?:[0-9]{1,2}|['′″]{1,2})?"#
     private static let pair = "(\(name))(?:、|,|和|与|及)?(\(name))"
     private static let board = LessonRect.board550
-    private typealias Point = LessonPoint
+    typealias Point = LessonPoint
 
-    private static func normalized(_ source: String) -> String {
+    static func normalized(_ source: String) -> String {
         var s = String(source.prefix(2400)).replacingOccurrences(of: "²", with: "^2")
             .precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace && $0 != "$" }
         for (pattern, replacement) in [
@@ -47,7 +47,7 @@ public enum LessonDiagramReconstruction {
         }
     }
 
-    private struct Ellipse {
+    struct Ellipse {
         var center: Point
         var rx: Double
         var ry: Double
@@ -67,7 +67,7 @@ public enum LessonDiagramReconstruction {
         }
     }
 
-    private struct FocalChord {
+    fileprivate struct FocalChord {
         var ellipse: Ellipse
         var ends: [String]
         var points: [String: Point]
@@ -177,17 +177,20 @@ public enum LessonDiagramReconstruction {
         }
     }
 
-    private struct Diagram {
+    struct Diagram {
         var step: LessonStep
         var points: [String: Point] = [:]
         var rings: [Ellipse] = []
         var labels = Set<String>()
         var edges: [(Point, Point)] = []
 
-        init(_ draft: LessonStep) {
+        init(_ draft: LessonStep, knownPoints: [String: Point] = [:]) {
             step = draft
             for anchor in draft.anchors where board.contains(anchor.point) {
                 points[canonical(anchor.name)] = anchor.point
+            }
+            for (name, point) in knownPoints where board.contains(point) {
+                points[canonical(name)] = point
             }
             for item in draft.ops {
                 switch item.op {
@@ -214,7 +217,7 @@ public enum LessonDiagramReconstruction {
         }
 
         /// 保留模型选定的中心、大小、颜色和命名连线。把仍引用旧坐标的弦端点改为引用校正后的点。
-        mutating func apply(_ chord: FocalChord) {
+        fileprivate mutating func apply(_ chord: FocalChord) {
             let ring = chord.ellipse
             let old = points
             let center = ring.center
@@ -308,13 +311,16 @@ public enum LessonDiagramReconstruction {
             }
         }
 
-        mutating func connect(_ a: String, _ b: String, color: LessonColor = .defaultBlue) {
-            guard let p = points[a], let q = points[b], p.distance(to: q) > 1 else { return }
-            let drawn = edges.contains { edge in
+        func hasEdge(_ p: Point, _ q: Point) -> Bool {
+            edges.contains { edge in
                 LessonReferenceResolver.pointLiesOnSegment(p, segStart: edge.0, segEnd: edge.1, tol: 0.8)
                     && LessonReferenceResolver.pointLiesOnSegment(q, segStart: edge.0, segEnd: edge.1, tol: 0.8)
             }
-            if !drawn {
+        }
+
+        mutating func connect(_ a: String, _ b: String, color: LessonColor = .defaultBlue) {
+            guard let p = points[a], let q = points[b], p.distance(to: q) > 1 else { return }
+            if !hasEdge(p, q) {
                 add(.line(from: .named(a), to: .named(b), color: color, dashed: false))
                 edges.append((p, q))
             }

@@ -15,7 +15,7 @@ public enum LessonMathTextFormatter {
 
     /// 将常见 ASCII / LaTeX 数学算符与上下标转为标准数学 Unicode 排版。
     public static func formatPlainMath(_ raw: String) -> String {
-        guard raw.contains(where: { "\\^_<>!+-".contains($0) }) || raw.contains("log2") else { return raw }
+        guard raw.contains(where: { "\\^_<>!+-".contains($0) }) || raw.contains("log2") || raw.contains("√{") else { return raw }
         var s = raw
         let replacements: [(String, String)] = [
             ("<==>", "⇔"), ("<=>", "⇔"), ("<=", "≤"), (">=", "≥"), ("!=", "≠"),
@@ -23,12 +23,17 @@ public enum LessonMathTextFormatter {
             ("\\times", "×"), ("\\cdot", "·"), ("\\div", "÷"),
             ("\\leq", "≤"), ("\\geq", "≥"), ("\\neq", "≠"), ("\\approx", "≈"),
             ("\\pm", "±"), ("\\pi", "π"), ("\\alpha", "α"), ("\\beta", "β"),
-            ("\\theta", "θ"), ("\\degree", "°"), ("^\\circ", "°"), ("\\sqrt", "√"),
+            ("\\theta", "θ"), ("\\gamma", "γ"), ("\\degree", "°"), ("^\\circ", "°"), ("^{\\circ}", "°"),
+            ("\\sqrt", "√"), ("\\sin", "sin"), ("\\cos", "cos"), ("\\tan", "tan"), ("\\cot", "cot"),
+            ("\\left(", "("), ("\\right)", ")"), ("\\(", ""), ("\\)", ""), ("\\[", ""), ("\\]", ""),
             ("\\perp", "⊥"), ("\\parallel", "∥"),
             ("\\angle", "∠"), ("\\triangle", "△"), ("\\cong", "≌"), ("\\sim", "∽")
         ]
         for (k, v) in replacements where s.contains(k) {
             s = s.replacingOccurrences(of: k, with: v)
+        }
+        if s.contains("√{"), let root = simpleRadical {
+            s = root.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: s.utf16.count), withTemplate: "√$1")
         }
         // `^{...}` / `^2` / `^n` 转为标准上标
         if s.contains("^") { s = replaceScript(s, using: superscriptPattern, map: superMap) }
@@ -37,6 +42,7 @@ public enum LessonMathTextFormatter {
         return s
     }
 
+    private static let simpleRadical = try? NSRegularExpression(pattern: #"√\{([0-9]+(?:\.[0-9]+)?|[a-zα-ω])\}"#)
     private static let superscriptPattern = try? NSRegularExpression(
         pattern: #"(?<=[A-Za-z0-9\)\]])\^(?:\{([0-9ni+\-()]{1,8})\}|\(([0-9ni+\-]{1,8})\)|([0-9ni]{1,2}))"#
     )
@@ -117,7 +123,7 @@ public enum LessonMathTextFormatter {
         let slash = #"(?<![a-zA-Z0-9_.:/／∕⁄\\])(\#(number)\#(variable)|\#(atom))\h*[/／∕⁄]\h*(\#(atom))(?![0-9_/／∕⁄]|\.[0-9])"#
         let group = #"\{((?:[^{}\r\n]|\{[^{}\r\n]*\})+)\}"#
         let latex = #"\\[dt]?frac\h*\#(group)\h*\#(group)"#
-        return try? NSRegularExpression(pattern: latex + "|" + slash)
+        return try? NSRegularExpression(pattern: latex + "|" + slash + "|([¼½¾⅐-⅞])")
     }()
 
     private static let nonMathRatios: Set<String> = ["I/O", "B/S", "m/s", "C/S"]
@@ -149,9 +155,30 @@ public enum LessonMathTextFormatter {
             }
             // 长题干按分句换行，给分式后的等号和常数留在同一行的机会。保留原始 UTF-16 标注位置。
             if wrapProse {
+                var tuple: (start: Int, boundaryCount: Int)?
+                var hasComma = false
                 for i in lower..<upper {
                     switch ns.character(at: i) {
-                    case 0xFF0C, 0x3002, 0xFF1B, 0xFF1F, 0xFF1A, 0xFF01: boundaries.append(i + 1)
+                    case 0x28, 0xFF08: // ( 或 （
+                        tuple = (i, boundaries.count)
+                        hasComma = false
+                    case 0x2C, 0xFF0C:
+                        hasComma = true
+                        if ns.character(at: i) == 0xFF0C { boundaries.append(i + 1) }
+                    case 0x29, 0xFF09:
+                        // （0，-8）作为整体参与换行。只撤销括号内的断句点，不改高亮下标。
+                        if let tuple, hasComma, i - tuple.start <= 32 {
+                            boundaries.removeLast(boundaries.count - tuple.boundaryCount)
+                            boundaries.append(tuple.start)
+                            if i + 1 == upper || ![0xFF0C, 0x3002, 0xFF1B, 0xFF1F, 0xFF1A, 0xFF01].contains(ns.character(at: i + 1)) {
+                                boundaries.append(i + 1)
+                            }
+                        }
+                        tuple = nil
+                    case 0x3002, 0xFF1B, 0xFF1F, 0xFF1A, 0xFF01:
+                        tuple = nil
+                        boundaries.append(i + 1)
+                    case 0x4E00...0x9FFF: tuple = nil // 中文括注仍按原来的分句规则换行
                     default: break
                     }
                 }
@@ -163,8 +190,20 @@ public enum LessonMathTextFormatter {
         }
 
         var cursor = 0
-        if let fractionPattern, text.contains(where: ratioSeparators.contains) || text.contains("frac") {
+        let hasFraction = text.unicodeScalars.contains { (0xBC...0xBE).contains($0.value) || (0x2150...0x215E).contains($0.value) }
+        if let fractionPattern, hasFraction || text.contains(where: ratioSeparators.contains) || text.contains("frac") {
             for match in fractionPattern.matches(in: text, range: NSRange(location: 0, length: length)) {
+                // 模型也会直接写 “½mn”。两层都指向同一个原字符，后面的图文联动下标不移动。
+                if match.range(at: 5).location != NSNotFound {
+                    let source = part(match.range)
+                    let ratio = ns.substring(with: match.range).decomposedStringWithCompatibilityMapping.split(separator: "⁄")
+                    guard ratio.count == 2 else { continue }
+                    addText(from: cursor, to: match.range.location)
+                    let parts = ratio.map { Part(text: String($0), utf16Start: source.utf16Start, highlight: source.highlight) }
+                    output.append(.fraction(numerator: parts[0], denominator: parts[1]))
+                    cursor = NSMaxRange(match.range)
+                    continue
+                }
                 let isLatex = match.range(at: 1).location != NSNotFound
                 let num = match.range(at: isLatex ? 1 : 3)
                 let den = match.range(at: isLatex ? 2 : 4)

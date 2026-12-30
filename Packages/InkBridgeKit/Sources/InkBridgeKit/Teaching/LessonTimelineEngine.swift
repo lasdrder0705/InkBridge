@@ -818,7 +818,8 @@ public enum LessonTimelineEngine {
         let syncSchedules = planSyncActions(
             step: step,
             voice: voice,
-            duration: duration
+            duration: duration,
+            lineInstant: lineInstant
         )
 
         return LessonStepTimelinePlan(
@@ -876,7 +877,8 @@ public enum LessonTimelineEngine {
     private static func planSyncActions(
         step: LessonStep,
         voice: SpeechIndex,
-        duration: Double
+        duration: Double,
+        lineInstant: (Int) -> Double
     ) -> [LessonSyncActionSchedule] {
         guard !step.syncActions.isEmpty else { return [] }
         let sayUTF16Len = max(1, step.say.utf16.count)
@@ -901,7 +903,9 @@ public enum LessonTimelineEngine {
         for (idx, action) in step.syncActions.enumerated() {
             let offsetOpt = action.anchor.flatMap { anchorOffsetsByID[$0] }
             let tMark: Double
-            if let offset = offsetOpt {
+            if let position = action.afterLineUTF16 {
+                tMark = lineInstant(position) - audioLeadDelaySeconds
+            } else if let offset = offsetOpt {
                 tMark = estimatedMarkTime(forUTF16Offset: offset)
             } else {
                 // 未显式绑定锚点时按顺序均匀分布在步长前 75%
@@ -1178,6 +1182,7 @@ public enum LessonTimelineEngine {
         for sched in plan.syncActionSchedules {
             if selectedReferenceKey != nil && sched.action.zone == .zoneVisual && sched.action.ephemeral { continue }
             if sched.action.op.isCanvasManipulationTool { continue }
+            if let offset = sched.action.afterLineUTF16, written.utf16.count < offset { continue }
             guard clampedTime >= sched.triggerTime - 1e-6 else { continue }
             let span = max(1e-4, sched.endTime - sched.triggerTime)
             let prog = clamp((clampedTime - sched.triggerTime) / span, min: 0.0, max: 1.0)
@@ -1243,11 +1248,7 @@ public enum LessonTimelineEngine {
                 tokens: tokens,
                 revealedTokenCount: revealedCount
             )
-            if let existingIdx = syncVisuals.firstIndex(where: { $0.id == visual.id }) {
-                syncVisuals[existingIdx] = visual
-            } else {
-                syncVisuals.append(visual)
-            }
+            LessonActiveSyncVisual.merge(visual, into: &syncVisuals)
         }
 
         snapshot.activeSyncVisuals = syncVisuals

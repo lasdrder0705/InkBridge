@@ -607,6 +607,7 @@ final class InkBridgeTeachingAppTests: XCTestCase {
         XCTAssertNotEqual(followUp.systemPrompt, LessonPhotoBoard.preparationPrompt)
         XCTAssertTrue(followUp.contextPayload.originalPoints.keys.contains("A"))
         XCTAssertTrue(followUp.contextPayload.objectIds.contains(base.objectID))
+        XCTAssertTrue(followUp.contextPayload.lastOps.contains { $0.contains("line (100.0,120.0) (280.0,180.0)") })
     }
 
     func testPhotographedFocalChordRebuildsBeforeSpeakingTracksSegmentsAndRestores() async throws {

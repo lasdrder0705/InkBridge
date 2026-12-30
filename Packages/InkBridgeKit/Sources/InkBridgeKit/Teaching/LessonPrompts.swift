@@ -631,9 +631,26 @@ public enum LessonPromptBuilder {
         question: String
     ) -> LessonContextPayload {
         // 仅纳入真正公开且可见的图元 ID（排除未开始、已擦除、隐形未触发对象）
-        let publicObjectIDs = visibleObjects
-            .filter { $0.visibleFraction > 0 && $0.status != .erased && $0.status != .rejected && $0.status != .cancelled }
-            .map(\.objectID)
+        let visible = visibleObjects.filter {
+            $0.visibleFraction > 0 && $0.status != .queued && $0.status != .erased &&
+                $0.status != .rejected && $0.status != .cancelled
+        }
+        let publicObjectIDs = visible.map(\.objectID)
+        var lastOps = Array(lastOpDescriptions.suffix(8))
+        if source.photoLayout == .vectorBoard, lastOps.count < 8 {
+            // 只有 O、B 的坐标不能确定椭圆。沿用原有上下文预算，仅传已画完的几何参数，
+            // 不把排队中的构造、半笔的终点、识别出的文字和模型的预想答案放进来。
+            let shapes = visible.prefix(64).filter {
+                ($0.status == .completed || $0.status == .retained) && $0.visibleFraction >= 1
+            }.sorted {
+                let first = $0.kind == .ring || $0.kind == .circle
+                let second = $1.kind == .ring || $1.kind == .circle
+                if first != second { return first }
+                return $0.stepIndex != $1.stepIndex ? $0.stepIndex > $1.stepIndex : $0.objectID < $1.objectID
+            }
+            let layout = shapes.lazy.compactMap(boardGeometry).prefix(8 - lastOps.count)
+            lastOps.insert(contentsOf: layout, at: 0)
+        }
 
         // 仅保留最近 4 轮真正听到的摘要
         let trimmedPrevious = Array(previousTurns.suffix(maxHistoryTurns)).map { item in
@@ -672,7 +689,7 @@ public enum LessonPromptBuilder {
             pointingAt: Array(pointingAt.prefix(12)),
             objectIds: Array(publicObjectIDs.prefix(64)),
             shown: Array(shownHistory.suffix(12)),
-            lastOps: Array(lastOpDescriptions.suffix(8)),
+            lastOps: lastOps,
             partialInk: Array(partialInks.prefix(8)),
             boardNotes: sanitizeDataText(boardNotes, limit: maxBoardNotesChars),
             geometry: geometrySummary,
@@ -702,6 +719,26 @@ public enum LessonPromptBuilder {
         \(isolated)
         </LESSON_DATA>
         """
+    }
+
+    private static func boardGeometry(_ object: LessonObject) -> String? {
+        let g = object.geometry
+        guard let first = g.points.first, first.isFinite else { return nil }
+        func number(_ n: Double) -> String { String((n * 100).rounded() / 100) }
+        func point(_ p: LessonPoint) -> String { "(\(number(p.x)),\(number(p.y)))" }
+        let id = sanitizeDataText(object.objectID, limit: 72)
+        switch object.kind {
+        case .ring:
+            guard let x = g.rx, let y = g.ry, x.isFinite, y.isFinite, x > 0, y > 0 else { return nil }
+            return "#\(id) ring center=\(point(first)) rx=\(number(x)) ry=\(number(y))"
+        case .circle:
+            guard let r = g.radius, r.isFinite, r > 0 else { return nil }
+            return "#\(id) circle center=\(point(first)) r=\(number(r))"
+        case .line, .poly, .chain, .arrow:
+            guard (2...8).contains(g.points.count), g.points.allSatisfy(\.isFinite) else { return nil }
+            return "#\(id) \(object.kind.rawValue) " + g.points.map(point).joined(separator: " ")
+        default: return nil
+        }
     }
 
     private static func encodePointMap(_ map: [String: LessonPoint]) -> [String: [Double]] {

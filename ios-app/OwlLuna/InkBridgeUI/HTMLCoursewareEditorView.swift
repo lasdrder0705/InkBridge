@@ -733,6 +733,7 @@ struct HTMLCoursewareEditorView: View {
         }
         .sheet(isPresented: $showSettingsSheet) {
             InkBridgeSettingsModalView(initialTab: settingsInitialTab)
+                .appModels()
                 .presentationSizing(.page)
         }
         .sheet(isPresented: Binding(get: { shareImageItems != nil }, set: { if !$0 { shareImageItems = nil } })) {

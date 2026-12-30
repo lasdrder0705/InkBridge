@@ -331,6 +331,7 @@ THIRD PARTY RIGHTS.
 - **Google FLEURS**（Conneau et al., 2022，`cmn_hans_cn` 录音样本 `17026845897337153619` / `3985004303504002085` / `12644417971489582797`）：采用 **Creative Commons Attribution 4.0 International (CC BY 4.0)**（https://creativecommons.org/licenses/by/4.0/ ，数据源：https://huggingface.co/datasets/google/fleurs ）。
 - **Meta FLoRes 参考转写文本**（`voices.json` 中与上述录音对应的参考句）：采用 **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)**（https://creativecommons.org/licenses/by-sa/4.0/ ，仓库：https://github.com/facebookresearch/flores ）。
 - **语音降噪处理归属**：`lin.mtv` 与 `jun.mtv` 的参考录音经 NVIDIA NemotronLabs RE-USE 管线去噪处理（OpenMDW 1.1）。
+- **同音色英文伴侣参考向量**：`lin_en.mtv`、`jun_en.mtv`、`wei_en.mtv` 均由本项目离线使用 NeuTTS Mini 1 从上述同一组预置中文参考音色同源派生（参考句为自编英文测试句 `"The clear line passes through points A, B, C, F, H, and X."`），用于中英混排标准单字母与英文专词朗读，未引入新的第三方数据集或外部依赖。
 
 ---
 

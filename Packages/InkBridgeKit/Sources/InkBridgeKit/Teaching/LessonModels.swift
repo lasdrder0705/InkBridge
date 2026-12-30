@@ -932,6 +932,8 @@ public struct LessonSyncBeatAction: Codable, Hashable, Sendable, Identifiable {
     public var durationMs: Int
     public var resolvedPoints: [LessonPoint]
     public var resolvedRect: LessonRect?
+    /// 只有板书写出、口播未逐字念出的值必须等待相应字符真正可见。
+    public var afterLineUTF16: Int?
 
     public init(
         id: String = UUID().uuidString,
@@ -1518,6 +1520,8 @@ public struct LessonStep: Codable, Hashable, Sendable {
     public var gradeLevel: LessonGradeLevel?
     public var canvasTheme: LessonCanvasTheme?
     public var formulaDockText: String?
+    /// 图号只影响点的定位，字幕、口播和板书仍保持原来的点名。
+    public var figureAliases: [String: String]?
 
     public init(
         stepID: String = UUID().uuidString,
@@ -2084,6 +2088,9 @@ public struct LessonBranchFrame: Codable, Hashable, Sendable {
     public var shownHistory: [LessonShownEntry]
     public var baseSceneRevision: Int
     public var objectReceipts: [String: ActionReceipt]
+    /// 老记录没有这两个字段，回到主线时可由已讲步骤重建。
+    public var savedVisuals: [LessonActiveSyncVisual]?
+    public var savedFormulaDock: [String]?
 
     public init(
         branchID: UUID = UUID(),
@@ -2096,7 +2103,9 @@ public struct LessonBranchFrame: Codable, Hashable, Sendable {
         partialInks: [LessonPartialInkState] = [],
         shownHistory: [LessonShownEntry] = [],
         baseSceneRevision: Int = 0,
-        objectReceipts: [String: ActionReceipt] = [:]
+        objectReceipts: [String: ActionReceipt] = [:],
+        savedVisuals: [LessonActiveSyncVisual]? = nil,
+        savedFormulaDock: [String]? = nil
     ) {
         self.branchID = branchID
         self.parentTurnID = parentTurnID
@@ -2109,6 +2118,8 @@ public struct LessonBranchFrame: Codable, Hashable, Sendable {
         self.shownHistory = shownHistory
         self.baseSceneRevision = baseSceneRevision
         self.objectReceipts = objectReceipts
+        self.savedVisuals = savedVisuals
+        self.savedFormulaDock = savedFormulaDock
     }
 }
 
@@ -2133,6 +2144,8 @@ public struct LessonCheckpoint: Codable, Hashable, Sendable {
     public var shownHistory: [LessonShownEntry]
     public var partialInks: [LessonPartialInkState]
     public var receipts: [String: ActionReceipt]
+    /// 从前轮带入的图上已知量。右栏始终按当前轮实际公开的步骤重建。
+    public var diagramBaseVisuals: [LessonActiveSyncVisual]?
 
     public init(
         schemaVersion: Int = 1,
@@ -2153,7 +2166,8 @@ public struct LessonCheckpoint: Codable, Hashable, Sendable {
         visiblePoints: [String: LessonPoint] = [:],
         shownHistory: [LessonShownEntry] = [],
         partialInks: [LessonPartialInkState] = [],
-        receipts: [String: ActionReceipt] = [:]
+        receipts: [String: ActionReceipt] = [:],
+        diagramBaseVisuals: [LessonActiveSyncVisual]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.savedAt = savedAt
@@ -2174,6 +2188,7 @@ public struct LessonCheckpoint: Codable, Hashable, Sendable {
         self.shownHistory = shownHistory
         self.partialInks = partialInks
         self.receipts = receipts
+        self.diagramBaseVisuals = diagramBaseVisuals
     }
 }
 

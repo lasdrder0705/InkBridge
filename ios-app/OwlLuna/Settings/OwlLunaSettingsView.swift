@@ -3,86 +3,12 @@ import SwiftUI
 
 struct OwlLunaSettingsView: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(LibraryStore.self) private var store
-    @Environment(WritingActivity.self) private var activity
-    @Environment(AppModel.self) private var app: AppModel?
-    @AppStorage(SettingsKey.drawingInput) private var drawingInput: DrawingInput = .initial
-    @AppStorage(SettingsKey.defaultTemplate) private var template: PaperTemplate = .narrowRuled
-    @AppStorage(SettingsKey.defaultPaperColor) private var color: PaperColor = .white
-    @AppStorage(SettingsKey.defaultPageSize) private var size: PageSize = .letter
-    @AppStorage(SettingsKey.defaultPaper) private var ownPaper = ""
-    @State private var ownPaperName: String?
-    @AppStorage(SettingsKey.darkPaper) private var darkPaper = true
-    @AppStorage(SettingsKey.dailyJournalID) private var journalID = ""
-    @AppStorage(SettingsKey.showsOnThisDay) private var showsOnThisDay = true
-    @AppStorage(SettingsKey.lineSmoothness) private var lineSmoothness: LineSmoothness = .standard
-    @AppStorage(SettingsKey.snapsShapes) private var snapsShapes = true
-    @AppStorage(SettingsKey.snapsHighlighter) private var snapsHighlighter = true
-    @AppStorage(SettingsKey.scribbleErases) private var scribbleErases = false
-    @AppStorage(SettingsKey.scribbleSensitivity) private var scribbleSensitivity: ScribbleSensitivity = .standard
-    @AppStorage(SettingsKey.circleSelects) private var circleSelects = true
-    @AppStorage(SettingsKey.pencilDoubleTap) private var pencilDoubleTap: GestureAction = .system
-    @AppStorage(SettingsKey.pencilSqueeze) private var pencilSqueeze: GestureAction = .system
-    @AppStorage(SettingsKey.fingerDoubleTap) private var fingerDoubleTap = FingerTap.doubleTap.initial
-    @AppStorage(SettingsKey.twoFingerTap) private var twoFingerTap = FingerTap.twoFingers.initial
-    @AppStorage(SettingsKey.threeFingerTap) private var threeFingerTap = FingerTap.threeFingers.initial
-    @AppStorage(SettingsKey.topTapScrolls) private var topTapScrolls = false
-    @AppStorage(SettingsKey.pencilSeen) private var pencilSeen = false
-
-    /// An iPhone shows the Pencil's choices once a Pencil has touched it; a Mac never does.
-    private var hasPencil: Bool { !Device.isMac && (!Device.isPhone || pencilSeen) }
-    @AppStorage(SettingsKey.journalAgenda) private var printsAgenda = false
-    @AppStorage(SettingsKey.spotlight) private var showsInSpotlight = true
-    @AppStorage(SettingsKey.appearance) private var appearance: AppAppearance = .initial
-    @AppStorage(SettingsKey.leftHanded) private var leftHanded = false
-    @AppStorage(SettingsKey.trashLength) private var trashLength: TrashLength = .initial
-    @AppStorage(SettingsKey.transcriptLanguage) private var transcriptLanguage = ""
-    @State private var transcriptLanguages: [Locale] = []
-    @State private var localVoiceModelStore = LocalVoiceModelStore.shared
-    @State private var aiServiceStore = UnifiedAIServiceStore.shared
-    @State private var toolbox = Toolbox.shared
-    @State private var confirmingPenReset = false
-    @State private var agendaMessage: String?
-    @State private var confirmingHistoryClear = false
-    @State private var backupWork: BackupWork?
-    @State private var backupProgress: LibraryBackup.Progress?
-    @State private var backingUp: Task<Void, Never>?
-    @State private var lastBackup: URL?
-    @State private var sharedBackup: SharedFile?
-    @State private var choosingBackup = false
-    @State private var backupMessage: String?
-
-    private enum BackupWork { case backingUp, restoring }
-
-    private struct SharedFile: Identifiable {
-        let id = UUID()
-        let url: URL
-    }
-
-    private let repository = URL(string: "https://github.com/owaisazmal/OwlLuna")!
-    private let author = URL(string: "https://github.com/owaisazmal")!
-    private let website = URL(string: "https://owaisazmal.github.io/OwlLuna")!
 
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: Space.x8) {
-                appearanceSection
-                inputSection
-                pencilSection
-                if !Device.isMac { fingerSection }
-                penTraySection
-                paperSection
-                if UIApplication.shared.supportsAlternateIcons {
-                    SettingsSection("App Icon") { AppIconPicker().settingsRow() }
-                }
-                recordingsSection
-                journalSection
-                historySection
-                trashSection
-                searchSection
-                syncSection
-                backupSection
-                aboutSection
+                OwlLunaSettingsTopSections()
+                OwlLunaSettingsBottomSections()
             }
             .settingsPage("Settings")
             .toggleStyle(.owlLuna)
@@ -95,19 +21,51 @@ struct OwlLunaSettingsView: View {
             }
         }
         .tint(Color.accentColor)
-        .sheet(item: $sharedBackup) { file in ShareSheet(items: [file.url]).presentationCornerRadius(Radius.sheet).appModels() }
-        // The backup is kept to share again while Settings is open.
-        .onDisappear {
-            backingUp?.cancel()
-            if let lastBackup { ExportFolder.discard([lastBackup]) }
-        }
-        .fileImporter(isPresented: $choosingBackup, allowedContentTypes: LibraryBackup.importContentTypes) { result in
-            if case .success(let url) = result { restore(url) }
-        }
-        .notice("Backup", message: $backupMessage)
     }
+}
 
-    private var appearanceSection: some View {
+// MARK: - 分组容器（独立子视图彻底消除 61 个动态 alloca 单体 VStack）
+
+private struct OwlLunaSettingsTopSections: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.x8) {
+            OwlLunaAppearanceSection()
+            OwlLunaInputSection()
+            OwlLunaPencilSection()
+            if !Device.isMac {
+                OwlLunaFingerSection()
+            }
+            OwlLunaPenTraySection()
+            OwlLunaPaperSection()
+            if UIApplication.shared.supportsAlternateIcons {
+                SettingsSection("App Icon") { AppIconPicker().settingsRow() }
+            }
+        }
+    }
+}
+
+private struct OwlLunaSettingsBottomSections: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.x8) {
+            OwlLunaRecordingsSection()
+            OwlLunaJournalSection()
+            OwlLunaHistorySection()
+            OwlLunaTrashSection()
+            OwlLunaSearchSection()
+            OwlLunaSyncSection()
+            OwlLunaBackupSection()
+            OwlLunaAboutSection()
+        }
+    }
+}
+
+// MARK: - 独立 Section 子视图
+
+private struct OwlLunaAppearanceSection: View {
+    @AppStorage(SettingsKey.appearance) private var appearance: AppAppearance = .initial
+    @AppStorage(SettingsKey.darkPaper) private var darkPaper = true
+
+    var body: some View {
         SettingsSection("Appearance", note: Device.isMac
             ? "“System” follows the Mac's Light or Dark appearance. With Keep Paper Light on, pages, paper colours and templates stay light in Dark Mode, and ink looks as it does on light paper. A PDF, a photo and everything you export keep their own colours."
             : "“System” follows the iPad's Light or Dark appearance. With Keep Paper Light on, pages, paper colours and templates stay light in Dark Mode, and ink looks as it does on light paper. A PDF, a photo and everything you export keep their own colours.") {
@@ -121,9 +79,17 @@ struct OwlLunaSettingsView: View {
                 .settingsRow()
         }
     }
+}
 
-    /// An iPhone that has never had a Pencil on it draws with a finger, so there is nothing to choose.
-    private var inputSection: some View {
+/// An iPhone that has never had a Pencil on it draws with a finger, so there is nothing to choose.
+private struct OwlLunaInputSection: View {
+    @AppStorage(SettingsKey.drawingInput) private var drawingInput: DrawingInput = .initial
+    @AppStorage(SettingsKey.leftHanded) private var leftHanded = false
+    @AppStorage(SettingsKey.pencilSeen) private var pencilSeen = false
+
+    private var hasPencil: Bool { !Device.isMac && (!Device.isPhone || pencilSeen) }
+
+    var body: some View {
         SettingsSection("Input", note: !hasPencil
                         ? "With Left-Handed on, the page ribbon, the zoom window's buttons and the panels beside the page are on the left."
                         : "“System Setting” follows Settings › Apple Pencil › Only Draw with Apple Pencil. With Left-Handed on, the page ribbon, the zoom window's buttons and the panels beside the page are on the left.") {
@@ -140,8 +106,13 @@ struct OwlLunaSettingsView: View {
                 .settingsRow()
         }
     }
+}
 
-    private var penTraySection: some View {
+private struct OwlLunaPenTraySection: View {
+    @State private var toolbox = Toolbox.shared
+    @State private var confirmingPenReset = false
+
+    var body: some View {
         SettingsSection("Pen Tray") {
             SettingsActionRow(title: "Reset Pen Tray…", systemImage: "arrow.counterclockwise", role: .destructive) { confirmingPenReset = true }
                 .disabled(toolbox.shelf.isAsItStarted)
@@ -153,8 +124,15 @@ struct OwlLunaSettingsView: View {
                 }
         }
     }
+}
 
-    private var recordingsSection: some View {
+private struct OwlLunaRecordingsSection: View {
+    @AppStorage(SettingsKey.transcriptLanguage) private var transcriptLanguage = ""
+    @State private var transcriptLanguages: [Locale] = []
+    @State private var localVoiceModelStore = LocalVoiceModelStore.shared
+    @State private var aiServiceStore = UnifiedAIServiceStore.shared
+
+    var body: some View {
         let chosen = transcriptLanguage.isEmpty ? nil : Locale(identifier: transcriptLanguage)
         let localVoice = aiServiceStore.bindings.localVoice
         let senseVoiceReady = localVoice.preferLocalSenseVoiceASR && localVoiceModelStore.isInstalled(.senseVoiceSmallInt8)
@@ -170,7 +148,7 @@ struct OwlLunaSettingsView: View {
             return "当前使用系统本机听写（可在「设置 → 离线语音」启用 SenseVoice）"
         }()
 
-        return SettingsSection("Recordings", note: Device.isMac
+        SettingsSection("Recordings", note: Device.isMac
             ? "Recordings are transcribed on this Mac, in this language unless you pick another for one. Only the languages this Mac can transcribe without sending a recording away are listed."
             : "Recordings are transcribed on this iPad, in this language unless you pick another for one. Only the languages this iPad can transcribe without sending a recording away are listed.") {
             HStack(spacing: Space.x2) {
@@ -201,8 +179,13 @@ struct OwlLunaSettingsView: View {
             transcriptLanguages = await Task.detached(priority: .userInitiated) { Transcription.onDeviceLanguages() }.value
         }
     }
+}
 
-    private var trashSection: some View {
+private struct OwlLunaTrashSection: View {
+    @Environment(AppModel.self) private var app: AppModel?
+    @AppStorage(SettingsKey.trashLength) private var trashLength: TrashLength = .initial
+
+    var body: some View {
         SettingsSection("Recently Deleted", note: "Notebooks in Recently Deleted are deleted for good once they have been there this long. Each device keeps to its own setting: with iCloud sync on, a notebook whose time runs out here stays on another device set to keep it longer, until its time there runs out too.") {
             VStack(alignment: .leading, spacing: Space.x2) {
                 Text("Keep Deleted Notebooks For")
@@ -217,9 +200,23 @@ struct OwlLunaSettingsView: View {
             }
         }
     }
+}
 
-    /// Without a Pencil the same gestures are drawn with a finger, and there is nothing to double-tap or squeeze.
-    private var pencilSection: some View {
+/// Without a Pencil the same gestures are drawn with a finger, and there is nothing to double-tap or squeeze.
+private struct OwlLunaPencilSection: View {
+    @AppStorage(SettingsKey.lineSmoothness) private var lineSmoothness: LineSmoothness = .standard
+    @AppStorage(SettingsKey.snapsShapes) private var snapsShapes = true
+    @AppStorage(SettingsKey.snapsHighlighter) private var snapsHighlighter = true
+    @AppStorage(SettingsKey.circleSelects) private var circleSelects = true
+    @AppStorage(SettingsKey.scribbleErases) private var scribbleErases = false
+    @AppStorage(SettingsKey.scribbleSensitivity) private var scribbleSensitivity: ScribbleSensitivity = .standard
+    @AppStorage(SettingsKey.pencilDoubleTap) private var pencilDoubleTap: GestureAction = .system
+    @AppStorage(SettingsKey.pencilSqueeze) private var pencilSqueeze: GestureAction = .system
+    @AppStorage(SettingsKey.pencilSeen) private var pencilSeen = false
+
+    private var hasPencil: Bool { !Device.isMac && (!Device.isPhone || pencilSeen) }
+
+    var body: some View {
         SettingsSection(hasPencil ? "Apple Pencil" : "Drawing", note: !hasPencil
                         ? "Draw a line, arrow, circle, rectangle or triangle and hold still before lifting to straighten it, or draw a loop round ink and hold still to select it. When Scribble to Erase is enabled, scribble back and forth over ink with a pen to erase it; Undo brings it back. A highlighter drawn along a line of a PDF's text is laid straight over that line."
                         : "Draw a line, arrow, circle, rectangle or triangle and hold still before lifting to straighten it, or draw a loop round ink and hold still to select it. When Scribble to Erase is enabled, scribble back and forth over ink with a pen to erase it; Undo brings it back. A highlighter drawn along a line of a PDF's text is laid straight over that line. For Double-Tap and Squeeze, “System Setting” follows Settings › Apple Pencil.") {
@@ -245,9 +242,19 @@ struct OwlLunaSettingsView: View {
             }
         }
     }
+}
 
-    /// Where fingers draw, a double-tap would draw two dots first, so it is only offered where a Pencil draws.
-    private var fingerSection: some View {
+/// Where fingers draw, a double-tap would draw two dots first, so it is only offered where a Pencil draws.
+private struct OwlLunaFingerSection: View {
+    @AppStorage(SettingsKey.fingerDoubleTap) private var fingerDoubleTap = FingerTap.doubleTap.initial
+    @AppStorage(SettingsKey.twoFingerTap) private var twoFingerTap = FingerTap.twoFingers.initial
+    @AppStorage(SettingsKey.threeFingerTap) private var threeFingerTap = FingerTap.threeFingers.initial
+    @AppStorage(SettingsKey.topTapScrolls) private var topTapScrolls = false
+    @AppStorage(SettingsKey.pencilSeen) private var pencilSeen = false
+
+    private var hasPencil: Bool { !Device.isMac && (!Device.isPhone || pencilSeen) }
+
+    var body: some View {
         SettingsSection("Finger Gestures", note: hasPencil
                         ? "Tap with two or three fingers anywhere on the pages. Double-Tap works with one finger on bare paper, while only Apple Pencil draws. With Tap Status Bar to Scroll to Top on, a tap on the strip with the clock scrolls the pages back to the top."
                         : "Tap with two or three fingers anywhere on the pages. With Tap Status Bar to Scroll to Top on, a tap on the strip with the clock scrolls the pages back to the top.") {
@@ -270,8 +277,17 @@ struct OwlLunaSettingsView: View {
                 .settingsRow()
         }
     }
+}
 
-    private var paperSection: some View {
+private struct OwlLunaPaperSection: View {
+    @Environment(LibraryStore.self) private var store
+    @AppStorage(SettingsKey.defaultTemplate) private var template: PaperTemplate = .narrowRuled
+    @AppStorage(SettingsKey.defaultPaperColor) private var color: PaperColor = .white
+    @AppStorage(SettingsKey.defaultPageSize) private var size: PageSize = .letter
+    @AppStorage(SettingsKey.defaultPaper) private var ownPaper = ""
+    @State private var ownPaperName: String?
+
+    var body: some View {
         SettingsSection("New Notebooks") {
             SettingsChoiceRow(title: "Template", value: ownPaperName ?? template.displayName,
                               selection: Binding(get: { template }, set: { template = $0; ownPaper = "" })) {
@@ -293,10 +309,18 @@ struct OwlLunaSettingsView: View {
             }
         }
     }
+}
 
-    private var journalSection: some View {
+private struct OwlLunaJournalSection: View {
+    @Environment(LibraryStore.self) private var store
+    @AppStorage(SettingsKey.dailyJournalID) private var journalID = ""
+    @AppStorage(SettingsKey.showsOnThisDay) private var showsOnThisDay = true
+    @AppStorage(SettingsKey.journalAgenda) private var printsAgenda = false
+    @State private var agendaMessage: String?
+
+    var body: some View {
         let journal = journalID.isEmpty ? nil : store.dailyJournal
-        return SettingsSection("Daily Journal", note: Device.isMac
+        SettingsSection("Daily Journal", note: Device.isMac
             ? "Right-click a notebook, then choose Use as Daily Journal. Press ⌘T in the library to open today's page. With Print Today's Events on, each new day's page starts with that day's events from your calendar, as text you can move or delete. They are read on this Mac."
             : "Touch and hold a notebook, then choose Use as Daily Journal. Press ⌘T in the library to open today's page. With Print Today's Events on, each new day's page starts with that day's events from your calendar, as text you can move or delete. They are read on this iPad.") {
             SettingsValueRow(title: "Journal", value: journal?.title ?? String(localized: "None"))
@@ -311,7 +335,25 @@ struct OwlLunaSettingsView: View {
         .notice("Calendar", message: $agendaMessage)
     }
 
-    private var historySection: some View {
+    private func setPrintsAgenda(_ on: Bool) {
+        printsAgenda = on
+        guard on else { return }
+        Task {
+            do {
+                _ = try await Agenda.calendar.events(on: .now, calendar: .current)
+            } catch {
+                printsAgenda = false
+                agendaMessage = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct OwlLunaHistorySection: View {
+    @Environment(WritingActivity.self) private var activity
+    @State private var confirmingHistoryClear = false
+
+    var body: some View {
         SettingsSection("Writing History", note: "OwlLuna keeps a list of the days you wrote and which pages, and the days you studied flashcards and how many. It is not synced, but it is part of every backup you make.") {
             Toggle("Keep Writing History", isOn: Bindable(activity).isEnabled).settingsRow()
             SettingsActionRow(title: "Clear Writing History…", systemImage: "trash", role: .destructive) { confirmingHistoryClear = true }
@@ -323,8 +365,13 @@ struct OwlLunaSettingsView: View {
                 }
         }
     }
+}
 
-    private var searchSection: some View {
+private struct OwlLunaSearchSection: View {
+    @Environment(AppModel.self) private var app: AppModel?
+    @AppStorage(SettingsKey.spotlight) private var showsInSpotlight = true
+
+    var body: some View {
         SettingsSection("Search", note: Device.isMac
             ? "Notebooks can be found with Spotlight by their title or by the words in them. That index is kept by macOS on this Mac. Locked notebooks are never in it."
             : "Notebooks can be found from the Home Screen by their title or by the words in them. That index is kept by iPadOS on this iPad. Locked notebooks are never in it.") {
@@ -336,9 +383,13 @@ struct OwlLunaSettingsView: View {
                 }
         }
     }
+}
 
-    @ViewBuilder
-    private var syncSection: some View {
+private struct OwlLunaSyncSection: View {
+    @Environment(LibraryStore.self) private var store
+    @Environment(AppModel.self) private var app: AppModel?
+
+    var body: some View {
         if let sync = app?.sync {
             SettingsSection("iCloud", note: Device.isMac
                 ? "Each notebook is copied whole to your private iCloud storage and from there to your other devices, with your folders, smart shelves, stickers and pens. A notebook open here is sent a few seconds after you stop writing, and one open on another device then shows the newer version, unless it has changes of its own. If one was changed on two devices before they could sync, the newer version is kept and the older is saved beside it as a conflicted copy. Writing history is not synced. Turning sync off leaves the copy in iCloud. To remove it, turn sync off on every device, then delete OwlLuna's data in System Settings › your name › iCloud."
@@ -346,58 +397,85 @@ struct OwlLunaSettingsView: View {
                 Toggle("Sync with iCloud", isOn: Bindable(sync).isEnabled)
                     .accessibilityIdentifier("settings.sync.toggle")
                     .settingsRow()
-                if case .unavailable(let reason) = sync.availability {
-                    Text(reason).syncStatusRow("settings.sync.unavailable")
-                } else if sync.question == .accountChanged {
-                    Text(SyncQuestion.accountChangedMessage).syncStatusRow("settings.sync.account")
-                    SettingsActionRow(title: "Sync with This Account", systemImage: "arrow.triangle.2.circlepath") {
-                        Task { await sync.answer(true) }
-                    }
-                    .accessibilityIdentifier("settings.sync.account.allow")
-                    SettingsActionRow(title: "Turn Off Sync", systemImage: "icloud.slash") {
-                        Task { await sync.answer(false) }
-                    }
-                    .accessibilityIdentifier("settings.sync.account.refuse")
-                } else if sync.isEnabled {
-                    SettingsActionRow(title: "Sync Now", systemImage: "arrow.triangle.2.circlepath", isBusy: sync.isSyncing) {
-                        Task { await sync.syncNow() }
-                    }
-                    .disabled(sync.isSyncing)
-                    .accessibilityIdentifier("settings.sync.now")
-                    if sync.isSyncing, let progress = sync.progress, progress.total > 1 {
-                        SyncTicks(title: Text("Syncing \(min(progress.done + 1, progress.total)) of \(progress.total) notebooks"), progress: progress)
-                            .accessibilityIdentifier("settings.sync.progress")
-                            .settingsRow()
-                    }
-                    if let count = sync.uploadCount {
-                        SyncTicks(title: Text("Uploading \(min(count.done + 1, count.total)) of \(count.total) notebooks to iCloud"), progress: count)
-                            .accessibilityIdentifier("settings.sync.uploading")
-                            .settingsRow()
-                    }
-                    if let date = sync.lastSynced {
-                        let when = SyncCenter.formatted(date)
-                        // What a pass did is shown once one has finished since launch, and not beside an error.
-                        if let status = sync.status, sync.lastError == nil {
-                            Text("\(status). Last synced \(when).").syncStatusRow("settings.sync.status")
-                        } else {
-                            Text("Last synced \(when).").syncStatusRow("settings.sync.last")
-                        }
-                    }
-                    if let error = sync.lastError {
-                        Text(error).syncStatusRow("settings.sync.error", color: .tomato)
-                    }
-                    if let problem = sync.uploads.problem {
-                        Text(problem.message).syncStatusRow("settings.sync.uploads", color: .tomato)
-                    }
-                    ForEach(sync.lastReport?.failed ?? [], id: \.id) { failure in
-                        SyncFailureRow(failure: failure, title: store.record(failure.id)?.title)
-                    }
-                }
+                OwlLunaSyncStatusRows(sync: sync, store: store)
             }
         }
     }
+}
 
-    private var backupSection: some View {
+private struct OwlLunaSyncStatusRows: View {
+    let sync: SyncCenter
+    let store: LibraryStore
+
+    var body: some View {
+        if case .unavailable(let reason) = sync.availability {
+            Text(reason).syncStatusRow("settings.sync.unavailable")
+        } else if sync.question == .accountChanged {
+            Text(SyncQuestion.accountChangedMessage).syncStatusRow("settings.sync.account")
+            SettingsActionRow(title: "Sync with This Account", systemImage: "arrow.triangle.2.circlepath") {
+                Task { await sync.answer(true) }
+            }
+            .accessibilityIdentifier("settings.sync.account.allow")
+            SettingsActionRow(title: "Turn Off Sync", systemImage: "icloud.slash") {
+                Task { await sync.answer(false) }
+            }
+            .accessibilityIdentifier("settings.sync.account.refuse")
+        } else if sync.isEnabled {
+            SettingsActionRow(title: "Sync Now", systemImage: "arrow.triangle.2.circlepath", isBusy: sync.isSyncing) {
+                Task { await sync.syncNow() }
+            }
+            .disabled(sync.isSyncing)
+            .accessibilityIdentifier("settings.sync.now")
+            if sync.isSyncing, let progress = sync.progress, progress.total > 1 {
+                SyncTicks(title: Text("Syncing \(min(progress.done + 1, progress.total)) of \(progress.total) notebooks"), progress: progress)
+                    .accessibilityIdentifier("settings.sync.progress")
+                    .settingsRow()
+            }
+            if let count = sync.uploadCount {
+                SyncTicks(title: Text("Uploading \(min(count.done + 1, count.total)) of \(count.total) notebooks to iCloud"), progress: count)
+                    .accessibilityIdentifier("settings.sync.uploading")
+                    .settingsRow()
+            }
+            if let date = sync.lastSynced {
+                let when = SyncCenter.formatted(date)
+                if let status = sync.status, sync.lastError == nil {
+                    Text("\(status). Last synced \(when).").syncStatusRow("settings.sync.status")
+                } else {
+                    Text("Last synced \(when).").syncStatusRow("settings.sync.last")
+                }
+            }
+            if let error = sync.lastError {
+                Text(error).syncStatusRow("settings.sync.error", color: .tomato)
+            }
+            if let problem = sync.uploads.problem {
+                Text(problem.message).syncStatusRow("settings.sync.uploads", color: .tomato)
+            }
+            ForEach(sync.lastReport?.failed ?? [], id: \.id) { failure in
+                SyncFailureRow(failure: failure, title: store.record(failure.id)?.title)
+            }
+        }
+    }
+}
+
+private struct OwlLunaBackupSection: View {
+    @Environment(LibraryStore.self) private var store
+    @Environment(WritingActivity.self) private var activity
+    @State private var backupWork: BackupWork?
+    @State private var backupProgress: LibraryBackup.Progress?
+    @State private var backingUp: Task<Void, Never>?
+    @State private var lastBackup: URL?
+    @State private var sharedBackup: SharedFile?
+    @State private var choosingBackup = false
+    @State private var backupMessage: String?
+
+    private enum BackupWork { case backingUp, restoring }
+
+    private struct SharedFile: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    var body: some View {
         SettingsSection("Backup", note: "A backup is one file holding your whole library: every notebook, locked or recently deleted ones included, with your folders, smart shelves, stickers and writing history. It is not encrypted, so keep it somewhere you trust. Restoring adds what is missing and never replaces a notebook: one that differs from the backup comes back beside yours as a copy.") {
             SettingsActionRow(title: "Back Up Library…", systemImage: "externaldrive", isBusy: backupWork == .backingUp && backupTicks == nil, action: backUp)
                 .accessibilityIdentifier("settings.backup.create")
@@ -416,49 +494,17 @@ struct OwlLunaSettingsView: View {
             }
         }
         .disabled(backupWork != nil)
-    }
-
-    private var aboutSection: some View {
-        SettingsSection("About") {
-            Colophon(author: author)
-            SettingsLinkRow(title: "Privacy Policy", systemImage: "hand.raised",
-                            destination: website.appending(path: "privacy", directoryHint: .isDirectory))
-                .accessibilityIdentifier("settings.about.privacy")
-            SettingsLinkRow(title: "Support", systemImage: "lifepreserver",
-                            destination: website.appending(path: "support", directoryHint: .isDirectory))
-                .accessibilityIdentifier("settings.about.support")
-            SettingsLinkRow(title: "Source Code on GitHub", systemImage: "chevron.left.forwardslash.chevron.right", destination: repository)
-            SettingsLinkRow(title: "Report a Problem or Request a Feature", systemImage: "exclamationmark.bubble",
-                            destination: repository.appendingPathComponent("issues"))
-            SettingsLinkRow(title: "MIT License", systemImage: "doc.text", destination: repository.appendingPathComponent("blob/main/LICENSE"))
-            NavigationLink {
-                AcknowledgementsView()
-            } label: {
-                HStack(spacing: Space.x3) {
-                    Label("Acknowledgements", systemImage: "text.book.closed")
-                    Spacer(minLength: 0)
-                    SettingsRowGlyph(systemName: "chevron.forward")
-                }
-            }
-            .buttonStyle(.settingsRow)
+        .sheet(item: $sharedBackup) { file in ShareSheet(items: [file.url]).presentationCornerRadius(Radius.sheet).appModels() }
+        .onDisappear {
+            backingUp?.cancel()
+            if let lastBackup { ExportFolder.discard([lastBackup]) }
         }
-    }
-
-    /// Turning it on asks for the calendar there and then, so a new day's page never has to.
-    private func setPrintsAgenda(_ on: Bool) {
-        printsAgenda = on
-        guard on else { return }
-        Task {
-            do {
-                _ = try await Agenda.calendar.events(on: .now, calendar: .current)
-            } catch {
-                printsAgenda = false
-                agendaMessage = error.localizedDescription
-            }
+        .fileImporter(isPresented: $choosingBackup, allowedContentTypes: LibraryBackup.importContentTypes) { result in
+            if case .success(let url) = result { restore(url) }
         }
+        .notice("Backup", message: $backupMessage)
     }
 
-    /// The words and ticks for a backup or a restore under way, once it is known to hold several notebooks.
     private var backupTicks: (title: Text, progress: SyncProgress)? {
         guard backupWork != nil, let progress = backupProgress, progress.total > 1 else { return nil }
         let count = min(progress.done + 1, progress.total), whole = SyncProgress(done: progress.total, total: progress.total)
@@ -470,7 +516,6 @@ struct OwlLunaSettingsView: View {
         }
     }
 
-    /// Takes each report to the screen, in the order they were made.
     private var showingProgress: LibraryBackup.Report {
         let shown = $backupProgress
         return { step in DispatchQueue.main.async { shown.wrappedValue = step } }
@@ -520,6 +565,38 @@ struct OwlLunaSettingsView: View {
             } catch {
                 backupMessage = error.localizedDescription
             }
+        }
+    }
+}
+
+private struct OwlLunaAboutSection: View {
+    private let repository = URL(string: "https://github.com/owaisazmal/OwlLuna")!
+    private let author = URL(string: "https://github.com/owaisazmal")!
+    private let website = URL(string: "https://owaisazmal.github.io/OwlLuna")!
+
+    var body: some View {
+        SettingsSection("About") {
+            Colophon(author: author)
+            SettingsLinkRow(title: "Privacy Policy", systemImage: "hand.raised",
+                            destination: website.appending(path: "privacy", directoryHint: .isDirectory))
+                .accessibilityIdentifier("settings.about.privacy")
+            SettingsLinkRow(title: "Support", systemImage: "lifepreserver",
+                            destination: website.appending(path: "support", directoryHint: .isDirectory))
+                .accessibilityIdentifier("settings.about.support")
+            SettingsLinkRow(title: "Source Code on GitHub", systemImage: "chevron.left.forwardslash.chevron.right", destination: repository)
+            SettingsLinkRow(title: "Report a Problem or Request a Feature", systemImage: "exclamationmark.bubble",
+                            destination: repository.appendingPathComponent("issues"))
+            SettingsLinkRow(title: "MIT License", systemImage: "doc.text", destination: repository.appendingPathComponent("blob/main/LICENSE"))
+            NavigationLink {
+                AcknowledgementsView()
+            } label: {
+                HStack(spacing: Space.x3) {
+                    Label("Acknowledgements", systemImage: "text.book.closed")
+                    Spacer(minLength: 0)
+                    SettingsRowGlyph(systemName: "chevron.forward")
+                }
+            }
+            .buttonStyle(.settingsRow)
         }
     }
 }

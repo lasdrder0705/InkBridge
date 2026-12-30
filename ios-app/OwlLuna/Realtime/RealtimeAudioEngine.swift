@@ -2058,7 +2058,7 @@ final class RealtimeVoiceAuditionPlayer: NSObject, AudioSessionUser {
         let isError: Bool
     }
 
-    static let sampleText = "你好，在三角形 ABC 中，已知 f(x) 等于 2x 加 3。"
+    static let sampleText = "你好，在三角形 ABC 中，已知 f(x) 等于 2x 加 3F，求点 F 到线段 AB 的距离。"
 
     /// 供「设置 → 离线语音」页共享的 NeuTTS 试听播放器单例。
     static let localSettingsShared = RealtimeVoiceAuditionPlayer()

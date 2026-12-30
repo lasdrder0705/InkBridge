@@ -1679,7 +1679,7 @@ struct LessonProjectedPhotoBoard: View {
                 LessonPhotoQuestionColumn(snapshot: snapshot, questionTextImage: questionTextImage, onExternalDisplay: true) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
-                            ForEach(snapshot.revealedLines, id: \.stepID) { line in
+                            ForEach(snapshot.revealedLines.filter { !$0.visibleText.isEmpty }, id: \.stepID) { line in
                                 HStack(alignment: .top, spacing: 10) {
                                     Text("\(line.stepIndex + 1)").font(IBFont.body.monospacedDigit())
                                         .foregroundStyle(palette.focus)
@@ -2170,6 +2170,7 @@ struct LessonDiagramSurface: View {
                     .position(x: layout.boardFrame.midX, y: layout.boardFrame.midY)
                 }
                 let palette = LessonBoardCanvasPalette(isBlackboardDark: theme == .blackboardDark)
+                let displayed = LessonVectorBoardGeometry.arrangingCoordinates(in: snapshot)
                 if layout.separate && snapshot.visibleObjects.contains(where: { $0.origin == .problem }) {
                     // 独立示意图区出现时，备图老师的只读条件仍跟着左上方的原题，不能一起移到新画板上。
                     LessonBoardVectorCanvasView(snapshot: vectors(onPhoto: true), canvasTheme: theme,
@@ -2177,11 +2178,11 @@ struct LessonDiagramSurface: View {
                     LessonBoardVectorCanvasView(snapshot: vectors(onPhoto: false), canvasTheme: theme,
                                                 boardFrame: layout.boardFrame).allowsHitTesting(false)
                 } else {
-                    LessonBoardVectorCanvasView(snapshot: snapshot, canvasTheme: theme, boardFrame: layout.boardFrame)
+                    LessonBoardVectorCanvasView(snapshot: displayed, canvasTheme: theme, boardFrame: layout.boardFrame)
                         .allowsHitTesting(false)
                 }
                 LessonBoardSyncVisualCanvasView(
-                    snapshot: snapshot, palette: palette, boardFrame: layout.boardFrame,
+                    snapshot: displayed, palette: palette, boardFrame: layout.boardFrame,
                     photoLayer: layout.separate ? false : nil
                 ).allowsHitTesting(false)
                 if layout.separate {
@@ -2319,6 +2320,7 @@ private struct LessonBoardSyncVisualCanvasView: View {
     let palette: LessonBoardCanvasPalette
     var boardFrame: CGRect?
     var photoLayer: Bool?
+    @State private var badgeLayout = LessonVectorBadgeLayoutCache()
 
     var body: some View {
         let visuals = snapshot.activeSyncVisuals.filter { visual in
@@ -2374,22 +2376,53 @@ private struct LessonBoardSyncVisualCanvasView: View {
                 }
 
                 if !badges.isEmpty {
-                    var placement = LessonVectorBadgePlacement(
-                        snapshot: snapshot, canvasSize: size, scale: s, origin: CGPoint(x: ox, y: oy)
-                    )
+                    let hasEllipse = snapshot.visibleObjects.contains { $0.kind == .ring && $0.visibleFraction > 0 }
+                    var requests: [LessonVectorBadgeRequest] = []
+                    var symbols: [(LessonActiveSyncVisual, GraphicsContext.ResolvedSymbol, CGFloat)] = []
                     for badge in badges {
-                        guard let p = badge.points.first, let label = context.resolveSymbol(id: badge.id),
+                        guard let label = context.resolveSymbol(id: badge.id),
                               label.size.width > 0, label.size.height > 0 else { continue }
-                        let anchor = pt(p)
                         let factor = min(1, max(1, size.width - 16) / label.size.width,
                                         max(1, size.height - 16) / label.size.height)
-                        let tag = placement.place(
+                        let points = badge.points.filter(\.isFinite).map(pt)
+                        requests.append(.init(
+                            id: badge.id,
                             size: CGSize(width: label.size.width * factor, height: label.size.height * factor),
-                            by: anchor
-                        )
+                            points: points,
+                            isArea: badge.contentText?.hasPrefix("S=") == true,
+                            measurement: hasEllipse ? LessonAxisMeasurement(target: badge.targetText, points: points) : nil
+                        ))
+                        symbols.append((badge, label, factor))
+                    }
+                    let frames = badgeLayout.resolve(
+                        requests, snapshot: snapshot, canvasSize: size, scale: s, origin: CGPoint(x: ox, y: oy)
+                    )
+                    for (request, symbol) in zip(requests, symbols) {
+                        let (badge, label, factor) = symbol
+                        guard let frame = frames[badge.id] else { continue }
                         var layer = context
                         layer.opacity = badge.opacity * min(1, badge.progress * 2)
-                        layer.translateBy(x: tag.midX, y: tag.midY)
+                        let ink = badge.colorRole == .highlighter ? palette.strategy : palette.color(for: badge.colorRole)
+                        if let measurement = request.measurement {
+                            var scaleLine = Path()
+                            scaleLine.move(to: measurement.start)
+                            scaleLine.addLine(to: measurement.end)
+                            let n = measurement.normal
+                            for p in [measurement.start, measurement.end] {
+                                scaleLine.move(to: CGPoint(x: p.x - 3 * n.x, y: p.y - 3 * n.y))
+                                scaleLine.addLine(to: CGPoint(x: p.x + 3 * n.x, y: p.y + 3 * n.y))
+                            }
+                            layer.stroke(scaleLine, with: .color(ink.opacity(0.82)),
+                                         style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
+                        }
+                        if let end = frame.leaderEnd {
+                            var guide = Path()
+                            guide.move(to: frame.anchor)
+                            guide.addLine(to: end)
+                            layer.stroke(guide, with: .color(ink.opacity(0.78)),
+                                         style: StrokeStyle(lineWidth: 1.3, lineCap: .round, dash: [2, 3]))
+                        }
+                        layer.translateBy(x: frame.box.midX, y: frame.box.midY)
                         layer.scaleBy(x: factor, y: factor)
                         layer.draw(label, at: .zero, anchor: .center)
                     }
@@ -2435,7 +2468,7 @@ private struct LessonBoardSyncVisualCanvasView: View {
                     if let label = badge.contentText?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
                         let ink = badge.colorRole == .highlighter ? palette.strategy : palette.color(for: badge.colorRole)
                         let scale = (boardFrame?.width ?? 550) / 550
-                        LessonMathRichLineView(text: label, baseInkColor: ink, fontSize: min(18, max(12, 14.5 * scale)))
+                        LessonMathRichLineView(text: label, baseInkColor: ink, fontSize: min(18, max(13.5, 15.5 * scale)))
                             .equatable()
                             .fixedSize()
                             .padding(.horizontal, 4)
@@ -2541,11 +2574,17 @@ private struct LessonBoardSyncVisualCanvasView: View {
                 drawPointerTap(v, in: &context, s: s, pt: pt, rect: rect)
                 return
             }
-            let points = LessonVectorBoardGeometry.highlightedPoints(v.points, progress: v.progress)
-            guard points.count >= 2 else { return }
-            let mapped = points.map { pt(LessonPoint(x: $0.x, y: $0.y)) }
-            var path = Path()
-            path.addLines(mapped)
+            let path: Path
+            if let ellipse = LessonVectorBoardGeometry.targetEllipse(v, in: snapshot.visibleObjects) {
+                let full = Path(ellipseIn: rect(ellipse))
+                path = v.progress >= 1 ? full : full.trimmedPath(from: 0, to: v.progress)
+            } else {
+                let points = LessonVectorBoardGeometry.highlightedPoints(v.points, progress: v.progress)
+                guard points.count >= 2 else { return }
+                path = Path { line in
+                    line.addLines(points.map { pt(LessonPoint(x: $0.x, y: $0.y)) })
+                }
+            }
             let warm = v.colorRole == .highlighter || v.colorRole == .default
             let ink = warm ? Color(red: 0.95, green: 0.47, blue: 0.04) : palette.color(for: v.colorRole)
             let wash = warm ? palette.highlighter : ink.opacity(0.24)
@@ -2553,7 +2592,7 @@ private struct LessonBoardSyncVisualCanvasView: View {
                            style: StrokeStyle(lineWidth: min(19, max(8, 13 * s)), lineCap: .round, lineJoin: .round))
             context.stroke(path, with: .color(ink.opacity(0.90 * v.opacity)),
                            style: StrokeStyle(lineWidth: min(4, max(2, 2.8 * s)), lineCap: .round, lineJoin: .round))
-            if let tip = mapped.last, v.progress < 1 || v.ephemeral {
+            if let tip = path.currentPoint, v.progress < 1 || v.ephemeral {
                 drawSoftLaserHead(at: tip, color: ink, opacity: v.opacity, scale: s, in: &context)
             }
             return
@@ -2984,22 +3023,73 @@ private struct LessonBoardSyncVisualCanvasView: View {
 
 // MARK: - 3. 四区之三 & 之四：右侧固定演算区（zone_derivation）+ 右下常驻公式停靠区（zone_formula_dock）
 
-private struct LessonBoardRightColumnView: View {
-    private struct DerivationDisplayItem: Identifiable {
-        let id: String
-        let stepIndex: Int
-        let text: String
-        let highlightRanges: [LessonLineHighlightRange]
-        let colorRole: LessonSemanticColorRole
-        let isMilestone: Bool
-        let stageLabel: String?
-    }
+struct LessonDerivationRow: Identifiable {
+    let id: String
+    let stepIndex: Int
+    let text: String
+    let highlightRanges: [LessonLineHighlightRange]
+    let colorRole: LessonSemanticColorRole
+    let isMilestone: Bool
+    let stageLabel: String?
 
+    /// 每轮都从第 1 步开始。快照与计划交接时，序号相同并不代表同一步或同一段书写。
+    static func rows(in plan: LessonPlan, currentStepIndex: Int, snapshot: LessonPresentationSnapshot) -> [Self] {
+        guard plan.lessonID == snapshot.lessonID, !plan.steps.isEmpty else { return [] }
+        var lines: [Int: LessonRevealedBoardLine] = [:]
+        for line in snapshot.revealedLines where plan.steps.indices.contains(line.stepIndex) {
+            if plan.steps[line.stepIndex].stepID == line.stepID { lines[line.stepIndex] = line }
+        }
+        let visuals = snapshot.activeSyncVisuals.filter { visual in
+            guard visual.zone == .zoneDerivation, visual.opacity > 0.02,
+                  visual.op == .writeFormulaTokens || visual.op == .commitMilestone,
+                  plan.steps.indices.contains(visual.stepIndex), visual.stepIndex <= currentStepIndex else { return false }
+            return plan.steps[visual.stepIndex].syncActions.contains {
+                $0.id == visual.id && $0.zone == visual.zone && $0.op == visual.op
+            }
+        }
+        let grouped = Dictionary(grouping: visuals, by: \.stepIndex)
+        return plan.steps.indices.compactMap { index in
+            let line = lines[index]
+            let actions = grouped[index] ?? []
+            guard line != nil || !actions.isEmpty else { return nil }
+            let step = plan.steps[index]
+            let milestone = actions.last { $0.op == .commitMilestone }
+            let writing = actions.last { $0.op == .writeFormulaTokens }
+            var text = line?.visibleText ?? ""
+            if let writing, !writing.tokens.isEmpty {
+                let shown = LessonMathTextFormatter.revealedTokenText(
+                    writing.tokens, count: writing.revealedTokenCount, sourceLine: step.line
+                )
+                if !shown.isEmpty { text = shown }
+            } else if text.isEmpty, let visual = milestone ?? actions.last {
+                text = visual.contentText ?? visual.targetText ?? ""
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let isMilestone = milestone != nil || step.syncMode == .milestoneCommit || step.stage == .conclude
+            let title = step.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = step.stage?.displayTitle ?? (isMilestone ? "阶段结论" : nil)
+            return Self(
+                id: step.stepID,
+                stepIndex: index,
+                text: text,
+                highlightRanges: step.line.hasPrefix(text) ? (line?.highlightRanges ?? []) : [],
+                colorRole: milestone?.colorRole ?? writing?.colorRole ?? (isMilestone ? .derivation : .default),
+                isMilestone: isMilestone,
+                stageLabel: title?.isEmpty == false && title != trimmed ? title : fallback
+            )
+        }
+    }
+}
+
+private struct LessonBoardRightColumnView: View {
     @Bindable var controller: LessonSessionController
     let palette: LessonBoardCanvasPalette
 
     var body: some View {
-        let displayItems = buildDerivationItems()
+        let displayItems = LessonDerivationRow.rows(
+            in: controller.state.plan, currentStepIndex: controller.state.currentStepIndex, snapshot: controller.currentSnapshot
+        )
         let dockItems = resolvedFormulaDockItems
         let streamingDraft = controller.liveStreamingDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let isStreamingNext = controller.isStreamingNextBeat
@@ -3289,95 +3379,6 @@ private struct LessonBoardRightColumnView: View {
         )
     }
 
-    /// 严格构造当前活跃轮次（`0 ..< state.plan.steps.count`）的一一对应板书项，绝不混入旧轮编号导致 `9 / 9` 下方错位灰显。
-    private func buildDerivationItems() -> [DerivationDisplayItem] {
-        let totalSteps = controller.state.plan.steps.count
-        guard totalSteps > 0 else { return [] }
-        let maxVisibleStepIndex = min(totalSteps - 1, max(0, controller.state.currentStepIndex))
-
-        let revealed = controller.currentSnapshot.revealedLines.filter {
-            $0.stepIndex >= 0 && $0.stepIndex < totalSteps
-        }
-        let syncDerivation = controller.currentSnapshot.activeSyncVisuals.filter {
-            $0.zone == .zoneDerivation
-                && $0.opacity > 0.02
-                && ($0.op == .writeFormulaTokens || $0.op == .commitMilestone)
-                && $0.stepIndex >= 0
-                && $0.stepIndex <= maxVisibleStepIndex
-        }
-
-        let groupedSync = Dictionary(grouping: syncDerivation, by: \.stepIndex)
-        var itemsByStepIndex: [Int: DerivationDisplayItem] = [:]
-
-        for line in revealed {
-            let matchingVisuals = groupedSync[line.stepIndex] ?? []
-            let milestoneVisual = matchingVisuals.last(where: { $0.op == .commitMilestone })
-            let tokenVisual = matchingVisuals.last(where: { $0.op == .writeFormulaTokens })
-
-            let displayedText: String
-            if let tv = tokenVisual, !tv.tokens.isEmpty {
-                let count = min(tv.tokens.count, max(0, tv.revealedTokenCount))
-                let joined = LessonMathTextFormatter.revealedTokenText(
-                    tv.tokens, count: count, sourceLine: controller.state.plan.steps[line.stepIndex].line
-                )
-                displayedText = joined.isEmpty ? line.visibleText : joined
-            } else if let mv = milestoneVisual, let txt = mv.contentText, !txt.isEmpty, line.visibleText.isEmpty {
-                displayedText = txt
-            } else {
-                displayedText = line.visibleText
-            }
-
-            guard !displayedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-
-            let stepObj = controller.state.plan.steps[line.stepIndex]
-            let isMilestone = milestoneVisual != nil || stepObj.syncMode == .milestoneCommit || stepObj.stage == .conclude
-            let colorRole = milestoneVisual?.colorRole ?? tokenVisual?.colorRole ?? (isMilestone ? .derivation : .default)
-
-            itemsByStepIndex[line.stepIndex] = DerivationDisplayItem(
-                id: line.stepID,
-                stepIndex: line.stepIndex,
-                text: displayedText,
-                highlightRanges: stepObj.line.hasPrefix(displayedText) ? line.highlightRanges : [],
-                colorRole: colorRole,
-                isMilestone: isMilestone,
-                stageLabel: stageOrTitleLabel(step: stepObj, visibleText: displayedText, isMilestone: isMilestone)
-            )
-        }
-
-        // 仅补入当前轮有效 stepIndex 内、尚未在 revealedLines 呈现的纯 Sync-Beat 公式流（每步严格合并为一条，不产生额外编号）
-        for (stepIndex, visuals) in groupedSync where itemsByStepIndex[stepIndex] == nil {
-            let milestoneVisual = visuals.last(where: { $0.op == .commitMilestone })
-            let tokenVisual = visuals.last(where: { $0.op == .writeFormulaTokens })
-            let text: String
-            if let tv = tokenVisual, !tv.tokens.isEmpty {
-                let count = min(tv.tokens.count, max(0, tv.revealedTokenCount))
-                text = LessonMathTextFormatter.revealedTokenText(
-                    tv.tokens, count: count, sourceLine: controller.state.plan.steps[stepIndex].line
-                )
-            } else if let mv = milestoneVisual {
-                text = mv.contentText ?? mv.targetText ?? ""
-            } else {
-                text = visuals.last?.contentText ?? visuals.last?.targetText ?? ""
-            }
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let stepObj = controller.state.plan.steps[stepIndex]
-            let isMilestone = milestoneVisual != nil || stepObj.syncMode == .milestoneCommit || stepObj.stage == .conclude
-            let colorRole = milestoneVisual?.colorRole ?? tokenVisual?.colorRole ?? (isMilestone ? .derivation : .default)
-
-            itemsByStepIndex[stepIndex] = DerivationDisplayItem(
-                id: "sync-step-\(stepIndex)-\(stepObj.stepID)",
-                stepIndex: stepIndex,
-                text: text,
-                highlightRanges: [],
-                colorRole: colorRole,
-                isMilestone: isMilestone,
-                stageLabel: stageOrTitleLabel(step: stepObj, visibleText: text, isMilestone: isMilestone)
-            )
-        }
-
-        return itemsByStepIndex.values.sorted { $0.stepIndex < $1.stepIndex }
-    }
-
     private var resolvedFormulaDockItems: [String] {
         var items = controller.formulaDockItems
         let syncDock = controller.currentSnapshot.activeSyncVisuals
@@ -3392,7 +3393,7 @@ private struct LessonBoardRightColumnView: View {
         return items
     }
 
-    private func semanticInkColor(for item: DerivationDisplayItem, isActive: Bool) -> Color {
+    private func semanticInkColor(for item: LessonDerivationRow, isActive: Bool) -> Color {
         switch item.colorRole {
         case .default:
             return isActive ? palette.defaultInk : palette.defaultInk.opacity(0.86)
@@ -3405,18 +3406,6 @@ private struct LessonBoardRightColumnView: View {
         case .highlighter:
             return palette.defaultInk
         }
-    }
-
-    private func stageOrTitleLabel(step: LessonStep?, visibleText: String, isMilestone: Bool) -> String? {
-        if let raw = step?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty,
-           raw != visibleText.trimmingCharacters(in: .whitespacesAndNewlines) {
-            return raw
-        }
-        if let stage = step?.stage {
-            return stage.displayTitle
-        }
-        return isMilestone ? "阶段结论" : nil
     }
 }
 
@@ -3614,13 +3603,14 @@ public struct LessonCanvasOverlayView: View {
                 || controller.currentSnapshot.activeLassoOverlay != nil
                 || controller.currentSnapshot.laserCursorPoint != nil
             ) {
+                let displayed = LessonVectorBoardGeometry.arrangingCoordinates(in: controller.currentSnapshot)
                 ZStack {
                     LessonBoardVectorCanvasView(
-                        snapshot: controller.currentSnapshot,
+                        snapshot: displayed,
                         canvasTheme: controller.canvasTheme
                     )
                     LessonBoardSyncVisualCanvasView(
-                        snapshot: controller.currentSnapshot,
+                        snapshot: displayed,
                         palette: LessonBoardCanvasPalette(isBlackboardDark: controller.canvasTheme == .blackboardDark)
                     )
                 }
@@ -3690,7 +3680,11 @@ public struct LessonBoardVectorCanvasView: View {
                 let dash: [CGFloat] = obj.style.dashed ? [8 * s, 6 * s] : []
                 let style = StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round, dash: dash)
 
-                if obj.kind == .text, let p = obj.geometry.points.first, let text = obj.geometry.text {
+                if vectorBoard, let ellipse = LessonVectorBoardGeometry.completedEllipse(obj) {
+                    let bounds = CGRect(x: ox + ellipse.x * s, y: oy + ellipse.y * s,
+                                        width: ellipse.width * s, height: ellipse.height * s)
+                    context.stroke(Path(ellipseIn: bounds), with: .color(color), style: style)
+                } else if obj.kind == .text, let p = obj.geometry.points.first, let text = obj.geometry.text {
                     if redrawing, snapshot.visibleVertexLabels.contains(where: {
                         LessonSafetyValidator.canonicalPointName($0.name) == LessonSafetyValidator.canonicalPointName(text) &&
                             $0.vertex.distance(to: p) < 42
@@ -3985,6 +3979,43 @@ private struct LessonBoardPKCanvasRepresentable: UIViewRepresentable {
     }
 }
 
+/// 旧记录缺少标题时会直接截取题干前 24 个字符，截断的位置可能落在分式中。
+/// 仅整理列表预览，保留历史文件中的完整题面及播放文本。
+struct LessonHistoryPreview {
+    let title: String
+    let summary: String
+
+    init(title: String, summary: String, source: LessonSourceKind) {
+        let raw = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let derived = String(summary.prefix(24)).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.title = raw.isEmpty || raw == derived
+            ? (source == .photoAttachment ? "拍题讲解" : "AI 讲题")
+            : Self.preview(raw, budget: 30)
+        self.summary = Self.preview(summary.trimmingCharacters(in: .whitespacesAndNewlines), budget: 68)
+    }
+
+    /// 长题只在普通文字中间或完整分式之间省略，横线、上下标与分母作为整体保留。
+    private static func preview(_ source: String, budget: Int) -> String {
+        guard source.count > budget else { return source }
+        var result = ""
+        var left = budget
+        for part in LessonMathTextFormatter.tokenizeLine(source) {
+            switch part {
+            case .text(let plain):
+                guard plain.text.count <= left else { return result + plain.text.prefix(left) + "…" }
+                result += plain.text
+                left -= plain.text.count
+            case .fraction(let top, let bottom):
+                let width = max(top.text.count, bottom.text.count) + 2
+                guard width <= left else { return result + "…" }
+                result += "\\frac{\(top.text)}{\(bottom.text)}"
+                left -= width
+            }
+        }
+        return result
+    }
+}
+
 public struct LessonHistoryDrawerSheet: View {
     public var controller: LessonSessionController
     public var onDismiss: () -> Void
@@ -4004,25 +4035,28 @@ public struct LessonHistoryDrawerSheet: View {
                         .foregroundStyle(IBColor.textSecondary)
                 } else {
                     ForEach(store.entries) { entry in
+                        let preview = LessonHistoryPreview(title: entry.title, summary: entry.summary, source: entry.sourceKind)
                         Button {
                             controller.restoreFromHistory(recordID: entry.id)
                             onDismiss()
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(entry.title)
-                                        .font(IBFont.subheadSemibold)
-                                        .foregroundStyle(IBColor.textPrimary)
-                                    Spacer()
+                                HStack(alignment: .top) {
+                                    LessonMathRichLineView(text: preview.title, fontSize: 16)
+                                        .equatable()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     Text(entry.updatedAt, style: .relative)
                                         .font(IBFont.caption2)
                                         .foregroundStyle(IBColor.textTertiary)
+                                        .fixedSize()
                                 }
-                                if !entry.summary.isEmpty {
-                                    Text(LessonMathTextFormatter.formatPlainMath(entry.summary))
-                                        .font(IBFont.caption)
-                                        .foregroundStyle(IBColor.textSecondary)
-                                        .lineLimit(2)
+                                if !preview.summary.isEmpty {
+                                    LessonMathRichLineView(
+                                        text: preview.summary, isActiveStep: false, baseInkColor: IBColor.textSecondary,
+                                        fontSize: 14, wrapProse: true
+                                    )
+                                    .equatable()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 HStack(spacing: 8) {
                                     Text("已讲 \(entry.completedStepCount)/\(max(entry.stepCount, entry.completedStepCount)) 步")

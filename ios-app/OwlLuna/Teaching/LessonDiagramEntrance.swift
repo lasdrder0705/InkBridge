@@ -48,6 +48,15 @@ struct LessonDiagramEntrance {
     func frame(at elapsed: Double) -> LessonPresentationSnapshot {
         guard duration > 0, elapsed < duration else { return final }
         var frame = final
+        // 题面条件依附在边角上，在题图轮廓到位后再显现，不能先悬空飘在白板上。
+        let revealStart = duration * 0.86
+        frame.activeSyncVisuals = frame.activeSyncVisuals.compactMap { visual in
+            guard visual.zone == .zoneVisual && visual.op == .badgeTag else { return visual }
+            guard elapsed > revealStart else { return nil }
+            var visible = visual
+            visible.opacity *= (elapsed - revealStart) / max(0.001, duration - revealStart)
+            return visible
+        }
         frame.visibleVertexLabels = zip(final.visibleVertexLabels, labelTimes).compactMap { label, time in
             elapsed >= time ? label : nil
         }

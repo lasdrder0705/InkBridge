@@ -494,4 +494,88 @@ final class UnifiedAIServiceStoreTests: XCTestCase {
         let bedrockList = try client.buildListModelsURLRequest(configuration: bedrockConfig, apiKey: "aws-key")
         XCTAssertEqual(bedrockList.url?.absoluteString, "https://bedrock-runtime.us-east-1.amazonaws.com/foundation-models")
     }
+
+    // MARK: - 9. hasAPIKey 进程内缓存：避免设置页重绘高频触发同步 Keychain XPC，且锁屏报错不误缓存
+
+    func testHasAPIKeyCachesPresenceAndAvoidsRepeatedKeychainIPC() throws {
+        final class CountingKeychainSpy: AIKeychainStoring, @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [String: String] = [:]
+            var loadCount = 0
+            var shouldThrowLocked = false
+
+            func saveAPIKey(_ apiKey: String, for account: String) throws {
+                lock.withLock {
+                    if apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        storage.removeValue(forKey: account)
+                    } else {
+                        storage[account] = apiKey
+                    }
+                }
+            }
+
+            func loadAPIKey(for account: String) throws -> String? {
+                try lock.withLock {
+                    loadCount += 1
+                    if shouldThrowLocked { throw SimulatedKeychainLockError.deviceLocked }
+                    return storage[account]
+                }
+            }
+
+            func deleteAPIKey(for account: String) throws {
+                lock.withLock { _ = storage.removeValue(forKey: account) }
+            }
+        }
+
+        let sandbox = try makeSandbox()
+        let spy = CountingKeychainSpy()
+        let store = UnifiedAIServiceStore(
+            storageURL: sandbox.unifiedStorageURL,
+            unifiedKeychain: spy
+        )
+
+        let profile = AIServiceProfile(
+            name: "OpenAI",
+            provider: .openai,
+            baseURL: "https://api.openai.com/v1",
+            auth: .bearer,
+            defaultModel: "gpt-4o"
+        )
+        try store.upsertProfile(profile, apiKey: nil)
+
+        // 1) 首次查询命中 1 次 Keychain，后续 20 次渲染重绘零额外 Keychain IPC
+        XCTAssertFalse(store.hasAPIKey(for: profile.id))
+        let readsAfterFirst = spy.loadCount
+        XCTAssertEqual(readsAfterFirst, 1)
+        for _ in 0..<20 {
+            XCTAssertFalse(store.hasAPIKey(for: profile.id))
+        }
+        XCTAssertEqual(spy.loadCount, 1, "连续重绘查询 hasAPIKey 不应重复触发 Keychain IPC")
+
+        // 2) saveAPIKey / deleteAPIKey / upsertProfile 立即同步更新缓存，不触发额外读 IPC
+        try store.saveAPIKey("sk-cached-123", for: profile.id)
+        XCTAssertTrue(store.hasAPIKey(for: profile.id))
+        XCTAssertEqual(spy.loadCount, 1)
+
+        try store.deleteAPIKey(for: profile.id)
+        XCTAssertFalse(store.hasAPIKey(for: profile.id))
+        XCTAssertEqual(spy.loadCount, 1)
+
+        try store.upsertProfile(profile, apiKey: "sk-upserted-456")
+        XCTAssertTrue(store.hasAPIKey(for: profile.id))
+        XCTAssertEqual(spy.loadCount, 1)
+
+        // 3) 锁屏抛错时绝不写死 false 缓存；解锁后首次查询自动恢复 true
+        store.invalidateAPIKeyPresenceCache(for: profile.id)
+        spy.shouldThrowLocked = true
+        XCTAssertFalse(store.hasAPIKey(for: profile.id))
+        XCTAssertEqual(spy.loadCount, 2)
+
+        spy.shouldThrowLocked = false
+        XCTAssertTrue(store.hasAPIKey(for: profile.id))
+        XCTAssertEqual(spy.loadCount, 3)
+        // 恢复成功后继续走缓存
+        XCTAssertTrue(store.hasAPIKey(for: profile.id))
+        XCTAssertEqual(spy.loadCount, 3)
+    }
 }
