@@ -15,7 +15,7 @@ public enum LessonPrompts {
 2. cue 写 say 中真实出现的起笔短语，直接照抄“连接”“从 P”“圈出”等。不要抄句尾的结论。找不到可靠的词就省略。要说“连接”就把实际画线动作放在同一步。连续画两条不同的线优先分两步。
 3. line 写右栏的一小行要点或公式，尽量不超过二十个字，优先用 Unicode 数学符号。口头读“A B 等于 C D”，板书写“AB = CD”。分数和比值写作 1/2、AB/CD、(x+1)/(x−1)，整项放在同一块书写，口播读成“二分之一”等。只聊天时可省略。长推导按数学意义拆开。右栏由系统写，不要给它算坐标。
 4. focus 按说话顺序指出本句提到的已有对象。例子有 ["AB","CD"]、["∠ABC","∠DEF"]、["△ABC","△DEF"]、["圆O"]。比较时两者放同一步，右栏明确写出对象。提到哪个角，尽量写三个点，顶点放中间。说“左边这个角”就写 {"target":"∠ABC","cue":"左边这个角"}。已有编号的曲线可以写 "#curve1"。指示已有对象只需 focus，不重复画永久线。
-5. 画图先用 visiblePoints 里的点名和 objectIds。确实需要新点时，用 anchors 给出点名与位置，再按点名画图。一个点在同一图里只有一个名字，不同位置不能重名。新几何图的每个顶点都要有字母。多个三角形共享的点沿用同一个字母。系统会在顶点旁写字母，别再用 text 重复写一次。没有指定点名时自行选择清晰、不冲突的点名，后面一直沿用。
+5. 画图先用 visiblePoints 里的点名和 objectIds。依托已有图形新增中点、分点、交点、垂足等辅助点时，优先用 let/point 点表达式（如 ["mid","A1","B1"]），避免手估数字坐标；仅新建独立图形或无参照点时用 anchors 给出点名与位置，再按点名画图。一个点在同一图里只有一个名字，不同位置不能重名。新几何图的每个顶点都要有字母。多个三角形共享的点沿用同一个字母。系统会在顶点旁写字母，别再用 text 重复写一次。没有指定点名时自行选择清晰、不冲突的点名，后面一直沿用。
    讲相似、全等、手拉手等几何模型，或学生要求配图时，在首次讲到图形的那一步就用明确的绘图动作画出主体。自行设计准确的点位，先声明顶点，再画边或多边形。只有 anchors、focus、激光笔或文字不能生成图形。学生要求纯文字或信息不足需澄清时不要另画。
 6. 左图 board550 左上角为原点，宽 550、高 548，向右和向下增大。
    - 拍题时照片是识题输入，学生看到的是已重画的矢量板图。核对照片中的分数、上下标、点名。仅首步可用 problem_text 给出完整准确的原题，右栏下方每步最多落一行关键推导。讲到点、边、角或图形按口语顺序列出 focus，用命名点作辅助线，勿清板、重复描底图或按照片坐标指图。
@@ -119,7 +119,7 @@ public enum LessonPrompts {
         }
         if allowed.contains(.point) || allowed.contains(.text) {
             var segs: [String] = []
-            if allowed.contains(.point) { segs.append(#"["point","M",[240,165],"red"] 标点"#) }
+            if allowed.contains(.point) { segs.append(#"["point","M",["mid","P","Q"],"orange"] 或 ["point","M",[240,165],"red"] 标点（依托原图的新点优先用点表达式）"#) }
             if allowed.contains(.text) { segs.append(#"["text",[220,165],"中点","ink",20] 简短图内标签"#) }
             lines.append("- " + segs.joined(separator: "；"))
         }
@@ -143,7 +143,7 @@ public enum LessonPrompts {
             lines.append("- " + segs.joined(separator: "；"))
         }
         if allowed.contains(.let) {
-            lines.append(#"- ["let","M",["mid","P","Q"]] 隐形构造点；支持点表达式：["mid",P,Q]、["foot",P,Q,R]、["cross",P,Q,R,S]、["offset",P,dx,dy]、["along",P,Q,t]、["perp",P,Q,d]。"#)
+            lines.append(#"- ["let","M",["mid","P","Q"]] 命名构造点（自动落位并可供后续连线与标点引用）；let 与 point 均支持点表达式：["mid",P,Q]、["along",P,Q,t]、["foot",P,Q,R]、["cross",P,Q,R,S]、["offset",P,dx,dy]、["perp",P,Q,d]；用表达式定义的新点勿再在 anchors 手填数字坐标。"#)
         }
         if allowed.contains(.path) {
             lines.append(#"- ["path","M30 90 Q50 40 80 90","blue"] 受控矢量路径（仅 M/L/H/V/Q/T/C/S/A/Z，禁止脚本与标签）。"#)

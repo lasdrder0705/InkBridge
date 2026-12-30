@@ -685,7 +685,8 @@ final class ConflictFreeInkCommitter {
         // CanvasRest.whenAtRest 只保留最后一个回调，不能覆盖页面已有的重绘任务。
         // 等待期间批次仍可供后续作图读取，也可以被取消。加载后重新检查页面和触笔状态。
         let canvas = pageStack.canvas(forPage: pageIndex)
-        let busy = canvas.map { $0.isInUse || $0.canvasRest.isTouched || $0.canvasRest.isWaiting } ?? false
+        let busy = pageStack.isUserActivelyWritingWithUnifiedPen
+            || (canvas.map { $0.isInUse || $0.canvasRest.isTouched || $0.canvasRest.isWaiting } ?? false)
         guard !busy, let latest = session.document.loadedInk(targetPageID) else {
             let token = first.stagingID
             Task { @MainActor [weak self, weak session, weak pageStack] in
@@ -753,10 +754,16 @@ final class ConflictFreeInkCommitter {
             pkStrokes = Self.convertToPKStrokes(
                 synthesized,
                 pointTransform: { delegate.convertHTMLViewportPointToContent($0) },
-                widthScale: widthScale
+                widthScale: widthScale,
+                encoding: .directUnifiedRenderer
             )
         } else {
-            pkStrokes = Self.convertToPKStrokes(synthesized, pointTransform: { $0 }, widthScale: 1.0)
+            pkStrokes = Self.convertToPKStrokes(
+                synthesized,
+                pointTransform: { $0 },
+                widthScale: 1.0,
+                encoding: .directUnifiedRenderer
+            )
         }
 
         plotInk.register(pkStrokes, plot: plot, captions: captions)
@@ -1328,7 +1335,8 @@ final class ConflictFreeInkCommitter {
         _ synthesized: [SynthesizedStroke],
         pointTransform: (CGPoint) -> CGPoint,
         widthScale: CGFloat,
-        forceLightInkOnDarkPaper: Bool = false
+        forceLightInkOnDarkPaper: Bool = false,
+        encoding: StrokePointEncoding = .nativePencilKit
     ) -> [PKStroke] {
         let nowMs = Int64((Date().timeIntervalSinceReferenceDate * 1000.0).rounded())
         let seedMs = max(nowMs, lastAICreationSeedMs + 1)
@@ -1360,13 +1368,20 @@ final class ConflictFreeInkCommitter {
             let controlPoints: [PKStrokePoint] = stroke.points.map { pt in
                 let mappedLocation = pointTransform(pt.location)
                 let scaledSize: CGSize
-                switch inkType {
-                case .monoline, .fountainPen:
-                    // 合成笔迹和动画记录可见线宽。先按纸面比例换算，再补上笔尖自身的固定边距。
-                    // 直接缩放笔尖会让细笔画在放大时宽度变为零，落盘后分数线和坐标轴就消失了。
-                    scaledSize = InkRestyle.pointSize(for: inkType,
-                        drawing: max(0.6, pt.size.width) * widthScale, opacity: pt.opacity)
-                default:
+                switch encoding {
+                case .nativePencilKit:
+                    switch inkType {
+                    case .monoline, .fountainPen:
+                        // 合成笔迹和动画记录可见线宽。先按纸面比例换算，再补上笔尖自身的固定边距。
+                        // 直接缩放笔尖会让细笔画在放大时宽度变为零，落盘后分数线和坐标轴就消失了。
+                        scaledSize = InkRestyle.pointSize(for: inkType,
+                            drawing: max(0.6, pt.size.width) * widthScale, opacity: pt.opacity)
+                    default:
+                        scaledSize = CGSize(width: max(0.6, pt.size.width * widthScale),
+                                            height: max(0.6, pt.size.height * widthScale))
+                    }
+                case .directUnifiedRenderer:
+                    // HTML 端 UnifiedInkRenderer 直接以 PKStrokePoint.size 为可见直径，严禁叠加 PencilKit +2pt 边距。
                     scaledSize = CGSize(width: max(0.6, pt.size.width * widthScale),
                                         height: max(0.6, pt.size.height * widthScale))
                 }

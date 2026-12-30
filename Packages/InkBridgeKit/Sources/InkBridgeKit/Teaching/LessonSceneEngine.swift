@@ -949,8 +949,12 @@ public enum VertexLabelAllocator {
         mergeTolerance: Double = defaultMergeTolerance
     ) -> [String: LessonPoint] {
         var workingPoints = knownPoints
+        var knownCanons = Set(workingPoints.keys.map(LessonSafetyValidator.canonicalPointName))
         for anchor in step.anchors {
-            workingPoints[anchor.name] = anchor.point
+            let canon = LessonSafetyValidator.canonicalPointName(anchor.name)
+            if knownCanons.insert(canon).inserted {
+                workingPoints[anchor.name] = anchor.point
+            }
         }
 
         // 已命名顶点表（仅记录合法顶点字母）
@@ -981,17 +985,27 @@ public enum VertexLabelAllocator {
             case .define(let name, let expr):
                 if case .success(let pt) = LessonPointEvaluator.evaluate(expr, points: workingPoints) {
                     workingPoints[name] = pt
-                    used.insert(LessonSafetyValidator.canonicalPointName(name))
-                    if isVertexName(name) && !places.contains(where: { $0.name == name }) {
-                        places.append((name, pt))
+                    let canon = LessonSafetyValidator.canonicalPointName(name)
+                    used.insert(canon)
+                    if isVertexName(name) {
+                        if let i = places.firstIndex(where: { LessonSafetyValidator.canonicalPointName($0.name) == canon }) {
+                            places[i] = (places[i].name, pt)
+                        } else {
+                            places.append((name, pt))
+                        }
                     }
                 }
             case .point(let name, let expr, _, _, _):
                 if case .success(let pt) = LessonPointEvaluator.evaluate(expr, points: workingPoints) {
                     workingPoints[name] = pt
-                    used.insert(LessonSafetyValidator.canonicalPointName(name))
-                    if isVertexName(name) && !places.contains(where: { $0.name == name }) {
-                        places.append((name, pt))
+                    let canon = LessonSafetyValidator.canonicalPointName(name)
+                    used.insert(canon)
+                    if isVertexName(name) {
+                        if let i = places.firstIndex(where: { LessonSafetyValidator.canonicalPointName($0.name) == canon }) {
+                            places[i] = (places[i].name, pt)
+                        } else {
+                            places.append((name, pt))
+                        }
                     }
                 }
             case .text(let expr, let text, _, _):
@@ -2133,6 +2147,9 @@ public enum LessonReducer {
 
             // 在候选中校验权限与依赖：结合前面已排队但尚未播完步骤的点位与对象（绝不提前泄露到公开 visiblePoints/objects）
             var projected = projectedQueuedScene(for: state)
+            LessonStepNormalizer.stripAnchorsShadowedBySymbolicConstructions(
+                in: &step, protectedCanons: state.readOnlyPointNames
+            )
             let diagram = state.source.photoLayout == .vectorBoard && (!step.say.isEmpty || !step.line.isEmpty)
             if diagram {
                 if !step.ops.isEmpty {
@@ -2167,7 +2184,7 @@ public enum LessonReducer {
 
             // 预分配稳定顶点名（结合前序排队点位避免跨步重名，但不提前暴露到公开 visiblePoints，待笔尖抵达再显露！）
             let known = step.ops.contains { $0.op.kind == .clearAI } ? state.originalPoints : projected.visiblePoints
-            _ = VertexLabelAllocator.assignVertices(
+            let resolvedKnown = VertexLabelAllocator.assignVertices(
                 for: &step,
                 knownPoints: known,
                 isPhotoBase: state.source.hasExistingPhotoLabels,
@@ -2178,7 +2195,7 @@ public enum LessonReducer {
                 guard action.zone == .zoneVisual, action.resolvedPoints.isEmpty, let target = action.target else { continue }
                 let resolved = LessonSymbolicTargetResolver.resolve(
                     target: target, op: action.op, zone: action.zone, actionIndex: idx,
-                    anchors: step.anchors, knownPoints: known, sourceImagePosition: state.source.sourceImagePosition
+                    anchors: step.anchors, knownPoints: resolvedKnown, sourceImagePosition: state.source.sourceImagePosition
                 )
                 step.syncActions[idx].resolvedPoints = resolved.points
                 step.syncActions[idx].resolvedRect = resolved.rect
@@ -2633,10 +2650,15 @@ public enum LessonReducer {
             if let visuals = state.stepBaseSyncVisuals { state.persistentSyncVisuals = visuals }
         }
 
-        for anchor in step.anchors where state.visiblePoints[anchor.name] == nil {
+        let constructedCanons = LessonStepNormalizer.symbolicallyDefinedPointCanons(in: step)
+        var visibleCanons = Set(state.visiblePoints.keys.map(LessonSafetyValidator.canonicalPointName))
+        for anchor in step.anchors {
+            let canon = LessonSafetyValidator.canonicalPointName(anchor.name)
+            guard !visibleCanons.contains(canon), !constructedCanons.contains(canon) else { continue }
             // 新图顶点仅在有动作开始落笔（或无动作步）时公开；若该步有动作且全部为 0 则不提前泄漏
             if !step.hasVisibleDrawingAction || opProgresses.contains(where: { $0 > 0 }) {
                 state.visiblePoints[anchor.name] = anchor.point
+                visibleCanons.insert(canon)
             }
         }
 
@@ -2701,8 +2723,12 @@ public enum LessonReducer {
                     state.formulaDockItems.removeAll()
                     state.objectGroups.removeAll()
                     state.activeLassoOverlay = nil
-                    for anchor in step.anchors where state.visiblePoints[anchor.name] == nil {
+                    var resetCanons = Set(state.visiblePoints.keys.map(LessonSafetyValidator.canonicalPointName))
+                    for anchor in step.anchors {
+                        let canon = LessonSafetyValidator.canonicalPointName(anchor.name)
+                        guard !resetCanons.contains(canon), !constructedCanons.contains(canon) else { continue }
                         state.visiblePoints[anchor.name] = anchor.point
+                        resetCanons.insert(canon)
                     }
                     if state.stepBaseObjects != nil {
                         state.stepBaseObjects = state.objects
@@ -2799,7 +2825,14 @@ public enum LessonReducer {
             }
 
             var evalPoints = state.visiblePoints
-            for anchor in step.anchors { evalPoints[anchor.name] = anchor.point }
+            var currentCanons = Set(evalPoints.keys.map(LessonSafetyValidator.canonicalPointName))
+            for anchor in step.anchors {
+                let canon = LessonSafetyValidator.canonicalPointName(anchor.name)
+                if !currentCanons.contains(canon) && !constructedCanons.contains(canon) {
+                    evalPoints[anchor.name] = anchor.point
+                    currentCanons.insert(canon)
+                }
+            }
 
             let assignedNames: [String?] = (idx < step.assignedVertices.count ? step.assignedVertices[idx] : nil) ?? []
             guard let evaluated = evaluateObject(

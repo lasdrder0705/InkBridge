@@ -144,6 +144,7 @@ extension LessonPhotoBoard {
         var step = solution
         let fixed = state.readOnlyPointNames
         step.anchors.removeAll { fixed.contains(LessonSafetyValidator.canonicalPointName($0.name)) }
+        LessonStepNormalizer.stripAnchorsShadowedBySymbolicConstructions(in: &step, protectedCanons: fixed)
         if step.anchors.count != solution.anchors.count || state.source.photoLayout == .vectorBoard {
             // 流式解码可能已经用解题路临时给出的同名点算过圈点与连线。入队时按底图重新解算。
             for i in step.syncActions.indices where step.syncActions[i].zone == .zoneVisual

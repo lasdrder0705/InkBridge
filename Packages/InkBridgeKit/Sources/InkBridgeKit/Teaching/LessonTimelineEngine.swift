@@ -205,21 +205,128 @@ public enum LessonSpeechNormalizer {
                 }
             }
 
-            // 5. 连续大写几何点名（如 `AB` / `ABC` / `PQR` 拆成带空格的 `A B` 防引擎吞并成英文单词）
-            if ch.isASCII && ch.isUppercase {
-                var j = i
-                while j < chars.count && chars[j].isASCII && chars[j].isUppercase { j += 1 }
-                let runLen = j - i
-                let followedByLower = j < chars.count && chars[j].isASCII && chars[j].isLowercase
-                if runLen >= 2 && runLen <= 4 && !followedByLower {
-                    for idx in i..<j {
-                        let letter = String(chars[idx])
-                        let piece = (idx + 1 < j) ? "\(letter) " : letter
-                        emit(piece, rawStartChar: idx, rawEndChar: idx + 1)
-                    }
-                    i = j
+            // 4.5 保护十六进制颜色码（如 `#FAF6E9` / `#121619`），避免拆成几何点字母与下标数字
+            if ch == "#" {
+                var hexEnd = i + 1
+                while hexEnd < chars.count && chars[hexEnd].isHexDigit { hexEnd += 1 }
+                let hexLen = hexEnd - (i + 1)
+                let afterHexIsWord = hexEnd < chars.count && chars[hexEnd].isASCII && (chars[hexEnd].isLetter || chars[hexEnd].isNumber)
+                if (hexLen == 6 || hexLen == 8) && !afterHexIsWord {
+                    emit(String(chars[i..<hexEnd]), rawStartChar: i, rawEndChar: hexEnd)
+                    i = hexEnd
                     continue
                 }
+            }
+
+            // 5. 几何点名与字母+数字编号（如 `AB`/`ABC`/`B2`/`A1`/`x1`/`P2`/`A₁B₁`/`BCC₁B₁`）：
+            //    拆为空格分隔防系统语音吞并或快读粘连，同时保护 URL、多字母英文词与固定编码词（如 MP3/iPhone15/v2.1）。
+            if ch.isASCII && ch.isLetter {
+                let subDigitMap: [Character: String] = [
+                    "₀": "零", "₁": "一", "₂": "二", "₃": "三", "₄": "四",
+                    "₅": "五", "₆": "六", "₇": "七", "₈": "八", "₉": "九"
+                ]
+                let asciiDigitMap: [Character: String] = [
+                    "0": "零", "1": "一", "2": "二", "3": "三", "4": "四",
+                    "5": "五", "6": "六", "7": "七", "8": "八", "9": "九"
+                ]
+                let protectedAlphaNum: Set<String> = [
+                    "mp3", "mp4", "k12", "h5", "ps5", "ps4", "utf8", "h264", "h265",
+                    "b2b", "c2c", "o2o", "http2", "http3", "webgl2", "covid19", "gpt4", "gpt5"
+                ]
+
+                var wordEnd = i
+                while wordEnd < chars.count && chars[wordEnd].isASCII && chars[wordEnd].isLetter {
+                    wordEnd += 1
+                }
+                let word = String(chars[i..<wordEnd])
+                let lowerWord = word.lowercased()
+
+                // 跳过完整 URL
+                if (lowerWord == "http" || lowerWord == "https"),
+                   wordEnd + 2 < chars.count,
+                   chars[wordEnd] == ":", chars[wordEnd + 1] == "/", chars[wordEnd + 2] == "/" {
+                    var urlEnd = wordEnd + 3
+                    while urlEnd < chars.count && !chars[urlEnd].isWhitespace && !"，。、；！？".contains(chars[urlEnd]) {
+                        urlEnd += 1
+                    }
+                    emit(String(chars[i..<urlEnd]), rawStartChar: i, rawEndChar: urlEnd)
+                    i = urlEnd
+                    continue
+                }
+
+                // 检查单字母或全大写几何点名是否紧跟下标或 1~2 位 ASCII 数字编号
+                let isSingleLetter = (word.count == 1)
+                let isUpperGeoRun = (word.count >= 2 && word.count <= 6 && word.allSatisfy { $0.isUppercase })
+                if isSingleLetter || isUpperGeoRun {
+                    // 检查固定字母数字专词（如 `MP3`/`K12`/`A4纸`/`v2.1`）
+                    if wordEnd < chars.count && chars[wordEnd].isASCII && chars[wordEnd].isNumber {
+                        var anEnd = wordEnd
+                        while anEnd < chars.count && chars[anEnd].isASCII && (chars[anEnd].isLetter || chars[anEnd].isNumber) {
+                            anEnd += 1
+                        }
+                        let lowerToken = String(chars[i..<anEnd]).lowercased()
+                        let isA4Paper = (lowerToken == "a4" && anEnd < chars.count && "纸印".contains(chars[anEnd]))
+                        let isVersion = isSingleLetter && (ch == "v" || ch == "V")
+                            && anEnd + 1 < chars.count && chars[anEnd] == "." && chars[anEnd + 1].isASCII && chars[anEnd + 1].isNumber
+                        if protectedAlphaNum.contains(lowerToken) || isA4Paper || isVersion {
+                            emit(String(chars[i..<anEnd]), rawStartChar: i, rawEndChar: anEnd)
+                            i = anEnd
+                            continue
+                        }
+                    }
+
+                    // 计算紧跟下标 / ASCII 编号区间
+                    var decoEnd = wordEnd
+                    var spokenSuffix: String? = nil
+                    if decoEnd < chars.count, subDigitMap[chars[decoEnd]] != nil {
+                        var subText = ""
+                        while decoEnd < chars.count, let mapped = subDigitMap[chars[decoEnd]] {
+                            subText += mapped
+                            decoEnd += 1
+                        }
+                        spokenSuffix = subText
+                    } else if decoEnd < chars.count && chars[decoEnd].isASCII && chars[decoEnd].isNumber {
+                        var numEnd = decoEnd
+                        while numEnd < chars.count && chars[numEnd].isASCII && chars[numEnd].isNumber {
+                            numEnd += 1
+                        }
+                        let dLen = numEnd - decoEnd
+                        let followedByDotNum = (numEnd + 1 < chars.count && chars[numEnd] == "." && chars[numEnd + 1].isASCII && chars[numEnd + 1].isNumber)
+                        let followedByURL = (numEnd < chars.count && (chars[numEnd] == ":" || chars[numEnd] == "@"))
+                        if dLen >= 1 && dLen <= 2 && !followedByDotNum && !followedByURL {
+                            if dLen == 1 {
+                                spokenSuffix = asciiDigitMap[chars[decoEnd]] ?? String(chars[decoEnd])
+                            } else {
+                                spokenSuffix = String(chars[decoEnd..<numEnd]).map { asciiDigitMap[$0] ?? String($0) }.joined()
+                            }
+                            decoEnd = numEnd
+                        }
+                    }
+
+                    if isUpperGeoRun || spokenSuffix != nil {
+                        let needsLeadSpace = !spoken.isEmpty && (spoken.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } ?? false)
+                        for idx in i..<wordEnd {
+                            let letter = String(chars[idx])
+                            let prefix = (idx == i && needsLeadSpace) ? " " : ""
+                            let suffix = (idx + 1 < wordEnd) ? " " : ""
+                            emit("\(prefix)\(letter)\(suffix)", rawStartChar: idx, rawEndChar: idx + 1)
+                        }
+                        if let spokenSuffix {
+                            let hasTrailingLetter = decoEnd < chars.count && chars[decoEnd].isASCII && chars[decoEnd].isLetter
+                            let tailSpace = hasTrailingLetter ? " " : ""
+                            emit(" \(spokenSuffix)\(tailSpace)", rawStartChar: wordEnd, rawEndChar: decoEnd)
+                        }
+                        i = decoEnd
+                        continue
+                    }
+                }
+            }
+
+            // 5.5 系统语音高发多音长度词自然语义展开（复用统一上下文护栏，仅无错字自然展开如“线长”→“线的长度”，保留精确 UTF-16 映射）
+            if ch != " ", let exp = NeuTTSPolyphoneLexicon.matchSystemSemanticExpansion(in: chars, at: i) {
+                emit(exp.replacement, rawStartChar: i, rawEndChar: i + exp.matchedLength)
+                i += exp.matchedLength
+                continue
             }
 
             // 6. 单字符数学与几何符号

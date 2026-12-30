@@ -815,6 +815,8 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
     var onPencilEvent: ((PencilCaptureEvent) -> Void)?
     /// 每次检测到 Apple Pencil 触控活动时上报时间戳（供 `SmartPalmRejectionRecognizer` 维护 350ms 防掌压窗口）。
     var onPencilActivity: ((CFTimeInterval) -> Void)?
+    /// Apple Pencil 触控落笔通知（仅 `.pencil` 触发，用于纸张端桶身橡皮接触记录与提示消隐）。
+    var onPencilDown: (() -> Void)?
     /// 画完停顿触发几何图形自动吸附（参数：当前笔尖采样点、本笔累计的全部真实采样点）。
     var onDrawAndHold: ((PencilSamplePoint, [PencilSamplePoint]) -> Void)?
     /// 空白处笔尖原地长按 0.6s（位移 < 5pt）触发上下文快捷菜单。
@@ -822,8 +824,25 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
     /// 询问外部当前位置是否允许触发空白处长按（例如落在大面积胶带/文本编辑态时可返回 false）。
     var shouldAllowBlankLongPress: ((CGPoint) -> Bool)?
 
-    /// 是否允许捕获 Apple Pencil（例如某些弹窗打开时可临时暂停）。
+    /// 是否允许捕获触控（例如某些弹窗打开时可临时暂停）。
     var isCaptureEnabled: Bool = true
+    /// 是否允许单指直接书写（默认 `false`，HTML 课件画布严格只接 Apple Pencil、手指 100% 透传给 WKWebView；
+    /// 纸张/PDF 画布在 `effectivePolicy == .anyInput` 时开启，双指捏合/滚动自动放弃让行）。
+    var allowsFingerInput: Bool = false {
+        didSet {
+            guard oldValue != allowsFingerInput else { return }
+            if allowsFingerInput {
+                allowedTouchTypes = [
+                    NSNumber(value: UITouch.TouchType.pencil.rawValue),
+                    NSNumber(value: UITouch.TouchType.direct.rawValue)
+                ]
+                requiresExclusiveTouchType = false
+            } else {
+                allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+                requiresExclusiveTouchType = true
+            }
+        }
+    }
     /// 是否启用严格墨水压电接触门控（仅 `.pen`/`.highlighter` 启用；橡皮/套索/激光/胶带/文本关闭，0ms 即触即响应）。
     var usesStrictInkForceGating: Bool = true {
         didSet {
@@ -850,6 +869,17 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
     // MARK: 内部状态
 
     private var trackedTouch: UITouch?
+    private var trackedTouchBeganAt: CFTimeInterval = 0
+    /// 是否已向宿主派发过尚未收尾的 `.began`（用于在 UIKit 异常直接调 `reset()` 时补发 `.cancelled`，杜绝死锁）。
+    private var hasDispatchedActiveStroke: Bool = false
+    /// `.anyInput` 单指直触消歧缓冲（55ms / 6pt）：等待确认并非异步双指滚屏/捏合或轻点交互后才进入 `.began` 并无损冲刷起笔点；
+    /// Apple Pencil 恒为 0ms 零延迟直通，绝不进入此缓冲。
+    private var pendingDirectTouch: UITouch?
+    private var pendingDirectSamples: [PencilSamplePoint] = []
+    private var pendingDirectStartLocation: CGPoint = .zero
+    private var directDisambiguationTimer: Timer?
+    var directTouchDisambiguationDelay: TimeInterval = 0.055
+    var directTouchMovementThreshold: CGFloat = 6.0
     private var contactFilter = PencilContactFilter()
     private var accumulatedSamples: [PencilSamplePoint] = []
     private var strokeStartLocation: CGPoint = .zero
@@ -880,20 +910,83 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
             state = .failed
             return
         }
-        guard let pencilTouch = touches.first(where: { $0.type == .pencil }) else {
-            if trackedTouch == nil { state = .failed }
-            return
-        }
-        // 拒绝非笔触点干扰当前识别器
-        for other in touches where other !== pencilTouch {
-            ignore(other, for: event)
-        }
-        guard trackedTouch == nil else {
-            ignore(pencilTouch, for: event)
+
+        // 若单指直触尚处于 55ms 消歧缓冲期：
+        // - 落入 Apple Pencil -> 立即丢弃手指缓冲，优先接管 Apple Pencil；
+        // - 落入第二根手指 -> 确认为异步双指滚屏/捏合，零事件静默失败让行给 UIScrollView（不闪预览、不清选区、不通知 AI）。
+        if let pendingFinger = pendingDirectTouch {
+            if let pencilTouch = touches.first(where: { $0.type == .pencil }) {
+                clearPendingDirectTouch()
+                beginTrackingImmediateTouch(pencilTouch, allTouches: touches, event: event)
+                return
+            }
+            if touches.contains(where: { $0 !== pendingFinger && $0.type == .direct }) {
+                clearPendingDirectTouch()
+                state = .failed
+                return
+            }
+            for other in touches where other !== pendingFinger {
+                ignore(other, for: event)
+            }
             return
         }
 
-        trackedTouch = pencilTouch
+        // 若当前已跟踪单指触控，而第二根手指很快落下（双指滚屏/捏合缩放），立即取消单指笔画让行给 UIScrollView
+        if let active = trackedTouch {
+            if active.type == .direct,
+               touches.contains(where: { $0 !== active && $0.type == .direct }) {
+                let elapsed = CACurrentMediaTime() - trackedTouchBeganAt
+                if elapsed < 0.20 || maxDisplacementFromStart < 24.0 {
+                    cancelForLayerChange()
+                    return
+                }
+            }
+            for other in touches where other !== active {
+                ignore(other, for: event)
+            }
+            return
+        }
+
+        // 始终优先捕获 Apple Pencil（0ms 直通）；仅在 allowsFingerInput == true 时回退接受单指直触（双指/掌压立即放行）
+        if let pencilTouch = touches.first(where: { $0.type == .pencil }) {
+            beginTrackingImmediateTouch(pencilTouch, allTouches: touches, event: event)
+            return
+        }
+
+        guard allowsFingerInput else {
+            state = .failed
+            return
+        }
+        let directTouches = touches.filter { $0.type == .direct }
+        let totalDirectInEvent = (event.allTouches ?? touches).filter {
+            $0.type == .direct && $0.phase != .ended && $0.phase != .cancelled
+        }.count
+        guard directTouches.count == 1,
+              totalDirectInEvent == 1,
+              let finger = directTouches.first,
+              finger.majorRadius <= 26.0 else {
+            state = .failed
+            return
+        }
+        for other in touches where other !== finger {
+            ignore(other, for: event)
+        }
+
+        // 单指直触进入短暂消歧缓冲（保持 state == .possible，不破坏选区/双击/异步双指滚屏）
+        let coalesced = extractSamples(from: event.coalescedTouches(for: finger) ?? [finger], isPredicted: false)
+        pendingDirectTouch = finger
+        pendingDirectSamples = coalesced
+        pendingDirectStartLocation = coalesced.first?.location ?? finger.preciseLocation(in: view)
+        scheduleDirectDisambiguationTimer()
+    }
+
+    private func beginTrackingImmediateTouch(_ activeTouch: UITouch, allTouches: Set<UITouch>, event: UIEvent) {
+        for other in allTouches where other !== activeTouch {
+            ignore(other, for: event)
+        }
+
+        trackedTouch = activeTouch
+        trackedTouchBeganAt = CACurrentMediaTime()
         didTriggerDrawHold = false
         didTriggerBlankLongPress = false
         maxDisplacementFromStart = 0
@@ -901,25 +994,105 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
         lastSampleLocation = nil
         accumulatedSamples.removeAll(keepingCapacity: true)
 
-        // 即使尚在 pendingContact，也立即上报活动防掌压，并令 UIKit 识别器进入 .began 吞噬触控绝不泄给 WKWebView
-        recordPencilActivity()
+        if activeTouch.type == .pencil {
+            recordPencilActivity()
+        }
         state = .began
+        // 硬守卫：若 delegate.gestureRecognizerShouldBegin(self) 返回 false，UIKit 会立即将 state 置为 .failed；
+        // 此时严禁向 contactFilter 与下游派发 .began，防止无 .ended/.cancelled 回调造成状态永久卡死。
+        guard state == .began else {
+            cleanupTouchState(preserveDeferredDot: false)
+            return
+        }
+        if activeTouch.type == .pencil {
+            onPencilDown?()
+        }
 
-        let coalesced = extractSamples(from: event.coalescedTouches(for: pencilTouch) ?? [pencilTouch], isPredicted: false)
+        let coalesced = extractSamples(from: event.coalescedTouches(for: activeTouch) ?? [activeTouch], isPredicted: false)
         let actions = contactFilter.processBegan(coalesced: coalesced)
         handleFilterActions(actions)
     }
 
+    @discardableResult
+    private func promotePendingDirectTouchToActive() -> Bool {
+        guard let finger = pendingDirectTouch else { return false }
+        let buffered = pendingDirectSamples
+        clearPendingDirectTouch()
+        guard isCaptureEnabled else {
+            state = .failed
+            return false
+        }
+
+        trackedTouch = finger
+        trackedTouchBeganAt = CACurrentMediaTime()
+        didTriggerDrawHold = false
+        didTriggerBlankLongPress = false
+        maxDisplacementFromStart = 0
+        cumulativeArcLength = 0
+        lastSampleLocation = nil
+        accumulatedSamples.removeAll(keepingCapacity: true)
+
+        state = .began
+        guard state == .began else {
+            cleanupTouchState(preserveDeferredDot: false)
+            return false
+        }
+
+        guard !buffered.isEmpty else { return true }
+        let actions = contactFilter.processBegan(coalesced: buffered)
+        handleFilterActions(actions)
+        return true
+    }
+
+    private func scheduleDirectDisambiguationTimer() {
+        directDisambiguationTimer?.invalidate()
+        let delay = max(directTouchDisambiguationDelay, 0.015)
+        directDisambiguationTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingDirectTouch != nil else { return }
+                self.directDisambiguationTimer = nil
+                _ = self.promotePendingDirectTouchToActive()
+            }
+        }
+    }
+
+    private func clearPendingDirectTouch() {
+        directDisambiguationTimer?.invalidate()
+        directDisambiguationTimer = nil
+        pendingDirectTouch = nil
+        pendingDirectSamples.removeAll(keepingCapacity: true)
+        pendingDirectStartLocation = .zero
+    }
+
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let pencilTouch = trackedTouch, touches.contains(pencilTouch) else { return }
-        recordPencilActivity()
+        if let pendingFinger = pendingDirectTouch, touches.contains(pendingFinger) {
+            if pendingFinger.majorRadius > 26.0 {
+                clearPendingDirectTouch()
+                state = .failed
+                return
+            }
+            let coalesced = extractSamples(from: event.coalescedTouches(for: pendingFinger) ?? [pendingFinger], isPredicted: false)
+            pendingDirectSamples.append(contentsOf: coalesced)
+            let movedDist = coalesced.reduce(CGFloat(0)) { currentMax, sample in
+                max(currentMax, hypot(sample.location.x - pendingDirectStartLocation.x, sample.location.y - pendingDirectStartLocation.y))
+            }
+            if movedDist >= directTouchMovementThreshold {
+                _ = promotePendingDirectTouchToActive()
+            }
+            return
+        }
+
+        guard let activeTouch = trackedTouch, touches.contains(activeTouch) else { return }
+        if activeTouch.type == .pencil {
+            recordPencilActivity()
+        }
 
         if didTriggerBlankLongPress {
             return
         }
 
-        let coalesced = extractSamples(from: event.coalescedTouches(for: pencilTouch) ?? [pencilTouch], isPredicted: false)
-        let predicted = extractSamples(from: event.predictedTouches(for: pencilTouch) ?? [], isPredicted: true)
+        let coalesced = extractSamples(from: event.coalescedTouches(for: activeTouch) ?? [activeTouch], isPredicted: false)
+        let predicted = extractSamples(from: event.predictedTouches(for: activeTouch) ?? [], isPredicted: true)
         state = .changed
 
         let actions = contactFilter.processMoved(coalesced: coalesced, predicted: predicted)
@@ -941,12 +1114,26 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let pencilTouch = trackedTouch, touches.contains(pencilTouch) else { return }
-        recordPencilActivity()
+        if let pendingFinger = pendingDirectTouch, touches.contains(pendingFinger) {
+            let coalesced = extractSamples(from: event.coalescedTouches(for: pendingFinger) ?? [pendingFinger], isPredicted: false)
+            pendingDirectSamples.append(contentsOf: coalesced)
+            guard promotePendingDirectTouchToActive() else { return }
+            cancelStrokeTimers()
+            let endActions = contactFilter.processEnded(coalesced: [])
+            cleanupTouchState(preserveDeferredDot: true)
+            state = .ended
+            handleFilterActions(endActions)
+            return
+        }
+
+        guard let activeTouch = trackedTouch, touches.contains(activeTouch) else { return }
+        if activeTouch.type == .pencil {
+            recordPencilActivity()
+        }
         cancelStrokeTimers()
 
         let wasLongPress = didTriggerBlankLongPress
-        let coalesced = extractSamples(from: event.coalescedTouches(for: pencilTouch) ?? [pencilTouch], isPredicted: false)
+        let coalesced = extractSamples(from: event.coalescedTouches(for: activeTouch) ?? [activeTouch], isPredicted: false)
         let actions = contactFilter.processEnded(coalesced: coalesced)
 
         cleanupTouchState(preserveDeferredDot: true)
@@ -959,11 +1146,19 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard let pencilTouch = trackedTouch, touches.contains(pencilTouch) else { return }
-        recordPencilActivity()
+        if let pendingFinger = pendingDirectTouch, touches.contains(pendingFinger) {
+            clearPendingDirectTouch()
+            state = .failed
+            return
+        }
+
+        guard let activeTouch = trackedTouch, touches.contains(activeTouch) else { return }
+        if activeTouch.type == .pencil {
+            recordPencilActivity()
+        }
         cancelStrokeTimers()
 
-        let fallback = PencilSamplePoint.from(touch: pencilTouch, in: view, isPredicted: false)
+        let fallback = PencilSamplePoint.from(touch: activeTouch, in: view, isPredicted: false)
         let actions = contactFilter.processCancelled(fallbackSample: fallback)
         cleanupTouchState(preserveDeferredDot: true)
         state = .cancelled
@@ -974,18 +1169,71 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
     override func reset() {
         super.reset()
         cancelStrokeTimers()
+        clearPendingDirectTouch()
+        if hasDispatchedActiveStroke {
+            // 兜底闭环：若 UIKit 在未走 touchesEnded/touchesCancelled 的异常路径直接 reset()，强制向宿主派发 .cancelled 防止状态死锁
+            let fallback = accumulatedSamples.last ?? PencilSamplePoint(
+                location: strokeStartLocation,
+                timestamp: CACurrentMediaTime(),
+                normalizedForce: 0,
+                rawForce: 0,
+                maximumPossibleForce: 0,
+                altitudeAngle: .pi / 2,
+                azimuthAngle: 0,
+                azimuthUnitVector: .zero,
+                rollAngle: 0,
+                isPredicted: false
+            )
+            hasDispatchedActiveStroke = false
+            cleanupTouchState(preserveDeferredDot: false)
+            onPencilEvent?(PencilCaptureEvent(
+                phase: .cancelled,
+                coalescedSamples: [],
+                predictedSamples: [],
+                primarySample: fallback
+            ))
+            return
+        }
         // 注意：UIKit 在 .ended 后立刻调 reset()，此处必须保留 24ms 极速小数点延迟确认槽！
         cleanupTouchState(preserveDeferredDot: true)
     }
 
-    /// 翻页后，旧页未完成的笔画和仍在等待压感确认的点都不能提交到新图层。
+    /// 翻页/滚动/切模式后，旧页未完成的笔画、直触消歧缓冲与仍在等待压感确认的点都不能提交到画布。
     func cancelForLayerChange() {
-        guard trackedTouch != nil || contactFilter.hasActiveDeferredDot else { return }
+        let hadPendingDirect = (pendingDirectTouch != nil)
+        clearPendingDirectTouch()
+        if hadPendingDirect && trackedTouch == nil && !hasDispatchedActiveStroke && !contactFilter.hasActiveDeferredDot {
+            if state == .possible { state = .failed }
+            return
+        }
+        guard trackedTouch != nil || hasDispatchedActiveStroke || contactFilter.hasActiveDeferredDot else { return }
         cancelStrokeTimers()
-        let actions = contactFilter.processCancelled(fallbackSample: accumulatedSamples.last)
+        let fallback = accumulatedSamples.last ?? PencilSamplePoint(
+            location: strokeStartLocation,
+            timestamp: CACurrentMediaTime(),
+            normalizedForce: 0,
+            rawForce: 0,
+            maximumPossibleForce: 0,
+            altitudeAngle: .pi / 2,
+            azimuthAngle: 0,
+            azimuthUnitVector: .zero,
+            rollAngle: 0,
+            isPredicted: false
+        )
+        let hadDispatched = hasDispatchedActiveStroke
+        let actions = contactFilter.processCancelled(fallbackSample: fallback)
         cleanupTouchState(preserveDeferredDot: false)
         if state == .began || state == .changed { state = .cancelled }
         handleFilterActions(actions)
+        if hadDispatched && hasDispatchedActiveStroke {
+            hasDispatchedActiveStroke = false
+            onPencilEvent?(PencilCaptureEvent(
+                phase: .cancelled,
+                coalescedSamples: [],
+                predictedSamples: [],
+                primarySample: fallback
+            ))
+        }
     }
 
     // MARK: 门控动作执行
@@ -1012,6 +1260,7 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
         switch event.phase {
         case .began:
             isPencilTouching = true
+            hasDispatchedActiveStroke = true
             accumulatedSamples.removeAll(keepingCapacity: true)
             maxDisplacementFromStart = 0
             cumulativeArcLength = 0
@@ -1069,11 +1318,13 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
 
         case .ended:
             isPencilTouching = false
+            hasDispatchedActiveStroke = false
             cancelStrokeTimers()
             onPencilEvent?(event)
 
         case .cancelled:
             isPencilTouching = false
+            hasDispatchedActiveStroke = false
             cancelStrokeTimers()
             onPencilEvent?(event)
         }
@@ -1131,6 +1382,7 @@ final class PencilCaptureGestureRecognizer: UIGestureRecognizer {
         cancelDrawHoldTimer()
         // 通知外部取消刚刚开始的小墨点预览
         if let sample = accumulatedSamples.last {
+            hasDispatchedActiveStroke = false
             onPencilEvent?(PencilCaptureEvent(
                 phase: .cancelled,
                 coalescedSamples: [],

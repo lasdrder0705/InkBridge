@@ -362,7 +362,11 @@ struct ClassicPaperEditorView: View {
                 handlePaperQuickActionNotification(note)
             }
             .onReceive(NotificationCenter.default.publisher(for: .inkBridgePencilSettingsChanged)) { _ in
-                if activeTool.isWritingTool { pushWritingStyleToToolbox() }
+                if activeTool.isWritingTool {
+                    pushWritingStyleToToolbox()
+                } else {
+                    session.canvas?.setWritingStyle(writingStyle)
+                }
             }
             .onChange(of: toolbox.choice) { _, choice in
                 // 双击或轻捏触发的切换也要反映到工具栏，防止界面仍在编辑另一件工具。
@@ -2618,6 +2622,8 @@ struct ClassicPaperEditorView: View {
                 preset.width = targetWidth
             }
         }
+        // 在更新 toolbox 之后同步完整 IBWritingStyleState（含真实笔刷类型、压感开关、不透明度与虚实线）至纸张/PDF 统一画笔引擎
+        session.canvas?.setWritingStyle(writingStyle)
     }
 
     private func addCurrentBrushToFavorites() {

@@ -28,6 +28,7 @@ protocol EditorCanvasControlling: AnyObject {
     func setLaserModeActive(_ active: Bool)
     func setLaserStyle(_ settings: LaserSettings)
     func setActiveDashStyle(_ style: StrokeDashStyle)
+    func setWritingStyle(_ style: IBWritingStyleState)
     func setPaperInteractiveToolMode(_ mode: PaperInteractiveToolMode)
     func setTapeToolConfiguration(style: TapeStyle, bandWidth: CGFloat)
     func setStickyNoteToolStyle(_ style: StickyNotePaperStyle)

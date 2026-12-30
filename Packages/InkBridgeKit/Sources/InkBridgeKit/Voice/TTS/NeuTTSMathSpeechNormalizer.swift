@@ -15,12 +15,31 @@ public struct NeuTTSLetterUnit: Equatable, Hashable, Sendable {
     }
 }
 
+/// 单个紧随字母后的编号/下标中文数字（`0`..`9`）及其在原文中的精确 UTF-16 区间。
+public struct NeuTTSDigitUnit: Equatable, Hashable, Sendable {
+    /// ASCII 单数字字符（`0`..`9`），用于零延迟检索同音色 0~9 稳态中文数字库。
+    public let digit: Character
+    /// 中文单字读法（`零`..`九`）。
+    public let spokenChinese: String
+    /// 原文 UTF-16 范围（`NSRange`），供词级时间戳精确回映至原文。
+    public let rawUTF16Range: NSRange
+
+    public init(digit: Character, spokenChinese: String, rawUTF16Range: NSRange) {
+        self.digit = digit
+        self.spokenChinese = spokenChinese
+        self.rawUTF16Range = rawUTF16Range
+    }
+}
+
 /// 面向 NeuTTS 同音色双语伴侣分段合成的结构化语音片段。
 public enum NeuTTSSpeechSegment: Equatable, Hashable, Sendable {
     /// 中文正文与数学口语片段（交由中文参考音色 `zh` 模式合成），保留原文 UTF-16 范围及子段可逆映射。
     case chinese(spoken: String, rawUTF16Range: NSRange, mappingSegments: [LessonTextMappingSegment])
     /// 一个或多个标准英文字母（交由同音色英文伴侣 26 字母零延迟库 0ms 取样拼接）；`trailingPauseMs` 为尾随柔和停顿。
     case englishLetters(letters: [NeuTTSLetterUnit], trailingPauseMs: Int)
+    /// 紧随英文字母后的编号/下标单数字序列（如 `B2`/`A₁`/`x1`/`P2` 中的数字），
+    /// 交由同音色 0~9 稳态中文数字库 0ms 取样拼接；`leadingPauseMs` / `trailingPauseMs` 为前后清晰气口停顿。
+    case chineseDigits(digits: [NeuTTSDigitUnit], leadingPauseMs: Int, trailingPauseMs: Int)
     /// 常见多字母英文专词或英文短语（如 `iPad`/`Swift`/`Python`/`API`，交由同音色英文伴侣 `.mtv` `en` 模式动态合成）。
     case englishPhrase(phrase: String, rawUTF16Range: NSRange, trailingPauseMs: Int)
 }
@@ -113,6 +132,22 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
         "₅": "五", "₆": "六", "₇": "七", "₈": "八", "₉": "九"
     ]
 
+    private static let subscriptToASCIIDigit: [Character: Character] = [
+        "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4",
+        "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9"
+    ]
+
+    private static let asciiDigitToChinese: [Character: String] = [
+        "0": "零", "1": "一", "2": "二", "3": "三", "4": "四",
+        "5": "五", "6": "六", "7": "七", "8": "八", "9": "九"
+    ]
+
+    /// 常见不应拆成“字母+几何下标”的固定字母数字专词/编码（小写索引）。
+    private static let preservedAlphanumericPhrases: Set<String> = [
+        "mp3", "mp4", "k12", "h5", "ps5", "ps4", "utf8", "h264", "h265",
+        "b2b", "c2c", "o2o", "http2", "http3", "webgl2", "covid19", "gpt4", "gpt5"
+    ]
+
     private static let superscriptDigits: [Character: String] = [
         "⁰": "零", "¹": "一", "²": "二", "³": "三", "⁴": "四",
         "⁵": "五", "⁶": "六", "⁷": "七", "⁸": "八", "⁹": "九"
@@ -189,12 +224,11 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
         _ rawText: String,
         target: TargetEngine = .neuTTSChinese
     ) -> NormalizedLessonSpeech {
-        _ = target
         guard !rawText.isEmpty else {
             return NormalizedLessonSpeech(rawText: "", spokenText: "", segments: [])
         }
         let atoms = parseAtoms(rawText)
-        return buildNormalizedLessonSpeech(rawText: rawText, atoms: atoms)
+        return buildNormalizedLessonSpeech(rawText: rawText, atoms: atoms, target: target)
     }
 
     // MARK: - 内部统一词法解析（Atom 流：同时驱动 NormalizedLessonSpeech 与 [NeuTTSSpeechSegment]）
@@ -202,6 +236,7 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
     private enum ParsedAtom {
         case chinese(text: String, rawStartUTF16: Int, rawEndUTF16: Int)
         case letter(upper: Character, display: Character, rawStartUTF16: Int, rawEndUTF16: Int)
+        case subscriptDigit(digit: Character, chinese: String, fromUnicodeSubscript: Bool, rawStartUTF16: Int, rawEndUTF16: Int)
         case englishPhrase(word: String, rawStartUTF16: Int, rawEndUTF16: Int)
         case pauseBoundary(ms: Int, rawStartUTF16: Int, rawEndUTF16: Int)
     }
@@ -259,6 +294,20 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
             let upper = Character(String(ch).uppercased())
             let (rStart, rEnd) = resolvedRaw(rawStartChar, rawEndChar)
             atoms.append(.letter(upper: upper, display: ch, rawStartUTF16: rStart, rawEndUTF16: rEnd))
+        }
+
+        func emitSubscriptDigit(_ asciiDigit: Character, fromUnicodeSubscript: Bool, rawStartChar: Int, rawEndChar: Int) {
+            let chinese = asciiDigitToChinese[asciiDigit] ?? String(asciiDigit)
+            let (rStart, rEnd) = resolvedRaw(rawStartChar, rawEndChar)
+            atoms.append(
+                .subscriptDigit(
+                    digit: asciiDigit,
+                    chinese: chinese,
+                    fromUnicodeSubscript: fromUnicodeSubscript,
+                    rawStartUTF16: rStart,
+                    rawEndUTF16: rEnd
+                )
+            )
         }
 
         func emitPhrase(_ word: String, rawStartChar: Int, rawEndChar: Int) {
@@ -364,8 +413,9 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
             return false
         }
 
-        /// 解析紧随单字母后的撇号（`'`/`′`）与下标（`₁`/`_1`/`_{n+1}`），直接发射对应中文或子段 Atom。
-        func emitPrimeAndSubscript(from startIdx: Int) -> Int {
+        /// 解析紧随单字母后的撇号（`'`/`′`）与下标（`₁`/`_1`/`_{n+1}` 以及紧贴的 `1~2` 位 ASCII 数字如 `B2`/`A1`/`x1`/`P2`），
+        /// 直接发射对应中文或 `.subscriptDigit` Atom。
+        func emitPrimeAndSubscript(from startIdx: Int, allowAttachedASCIIDigits: Bool = true) -> Int {
             var k = startIdx
 
             // 1) 撇号
@@ -383,15 +433,24 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                 emitChinese("\(chineseInteger(primeCount))撇", rawStartChar: primeStart, rawEndChar: k)
             }
 
-            // 2) Unicode 下标数字：`₀..₉`
+            // 2) Unicode 下标数字：`₀..₉`（单位数直接走稳态中文数字库，两位数如 `₁₂` 自然读“十二”）
             let subStart = k
-            var subDigits = ""
-            while k < endBound, let d = subscriptDigits[chars[k]] {
-                subDigits += d
+            var subASCII: [Character] = []
+            while k < endBound, let asciiD = subscriptToASCIIDigit[chars[k]] {
+                subASCII.append(asciiD)
                 k += 1
             }
-            if !subDigits.isEmpty {
-                emitChinese(subDigits, rawStartChar: subStart, rawEndChar: k)
+            if !subASCII.isEmpty {
+                if subASCII.count == 1 {
+                    emitSubscriptDigit(subASCII[0], fromUnicodeSubscript: true, rawStartChar: subStart, rawEndChar: k)
+                } else if subASCII.count == 2, subASCII[0] != "0", let num = Int(String(subASCII)) {
+                    emitPause(60, rawStartChar: subStart, rawEndChar: subStart)
+                    emitChinese(chineseInteger(num), rawStartChar: subStart, rawEndChar: k)
+                } else {
+                    for (offset, asciiD) in subASCII.enumerated() {
+                        emitSubscriptDigit(asciiD, fromUnicodeSubscript: true, rawStartChar: subStart + offset, rawEndChar: subStart + offset + 1)
+                    }
+                }
                 return k
             }
 
@@ -400,25 +459,36 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                 if let group = parseBraceGroup(from: k + 1) {
                     let inner = trimmedSubrange(group.innerRange)
                     if !inner.isEmpty {
-                        parseRange(
-                            chars: chars,
-                            range: inner,
-                            rawUTF16Offsets: rawUTF16Offsets,
-                            overrideRawRange: overrideRawRange,
-                            into: &atoms
-                        )
+                        let innerStr = String(chars[inner])
+                        if innerStr.count == 1, let only = innerStr.first, only.isASCII && only.isNumber {
+                            emitSubscriptDigit(only, fromUnicodeSubscript: false, rawStartChar: k, rawEndChar: group.endIndex)
+                        } else {
+                            emitPause(60, rawStartChar: k, rawEndChar: k + 1)
+                            parseRange(
+                                chars: chars,
+                                range: inner,
+                                rawUTF16Offsets: rawUTF16Offsets,
+                                overrideRawRange: overrideRawRange,
+                                into: &atoms
+                            )
+                        }
                     }
                     return group.endIndex
                 } else {
                     let subCh = chars[k + 1]
                     if subCh.isASCII && subCh.isNumber {
                         var m = k + 1
-                        var digits = ""
+                        var digits: [Character] = []
                         while m < endBound && chars[m].isASCII && chars[m].isNumber {
                             digits.append(chars[m])
                             m += 1
                         }
-                        emitChinese(chineseDigitsOrNumber(digits), rawStartChar: k, rawEndChar: m)
+                        if digits.count == 1 {
+                            emitSubscriptDigit(digits[0], fromUnicodeSubscript: false, rawStartChar: k, rawEndChar: m)
+                        } else {
+                            emitPause(60, rawStartChar: k, rawEndChar: k + 1)
+                            emitChinese(chineseDigitsOrNumber(String(digits)), rawStartChar: k, rawEndChar: m)
+                        }
                         return m
                     } else if subCh.isASCII && subCh.isLetter {
                         emitLetter(subCh, rawStartChar: k, rawEndChar: k + 2)
@@ -426,6 +496,32 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                     }
                 }
             }
+
+            // 4) 紧随字母后的纯 ASCII 编号/下标数字（如 `B2`/`A1`/`B1`/`C1`/`x1`/`P2`/`B2C2`/`BCC1B1`/`x1y1`）
+            if allowAttachedASCIIDigits, k < endBound, chars[k].isASCII && chars[k].isNumber {
+                var m = k
+                while m < endBound && chars[m].isASCII && chars[m].isNumber {
+                    m += 1
+                }
+                let digitCount = m - k
+                // 仅认 1~2 位编号；排除小数版本号（如 `v2.1`）、URL/路径/邮箱信号（`:` `/` `@`）与日期（`-` 后跟数字）
+                let followedByVersionDot = (m + 1 < endBound && chars[m] == "." && chars[m + 1].isASCII && chars[m + 1].isNumber)
+                let followedByURLMarker = (m < endBound && (chars[m] == ":" || chars[m] == "@"))
+                if digitCount >= 1 && digitCount <= 2 && !followedByVersionDot && !followedByURLMarker {
+                    if digitCount == 1 {
+                        emitSubscriptDigit(chars[k], fromUnicodeSubscript: false, rawStartChar: k, rawEndChar: m)
+                    } else if chars[k] == "0" {
+                        emitSubscriptDigit(chars[k], fromUnicodeSubscript: false, rawStartChar: k, rawEndChar: k + 1)
+                        emitSubscriptDigit(chars[k + 1], fromUnicodeSubscript: false, rawStartChar: k + 1, rawEndChar: m)
+                    } else {
+                        let digitsStr = String(chars[k..<m])
+                        emitPause(60, rawStartChar: k, rawEndChar: k)
+                        emitChinese(chineseDigitsOrNumber(digitsStr), rawStartChar: k, rawEndChar: m)
+                    }
+                    return m
+                }
+            }
+
             return k
         }
 
@@ -502,12 +598,24 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                 i += 1
                 continue
             }
-            if (i == startBound || chars[i - 1] == "\n") && ch == "#" {
-                var j = i
-                while j < endBound && chars[j] == "#" { j += 1 }
-                if j < endBound && chars[j] == " " {
-                    i = j + 1
+            if ch == "#" {
+                // 保护十六进制颜色码（如 `#FAF6E9` / `#121619`），绝不拆成几何点字母
+                var hexEnd = i + 1
+                while hexEnd < endBound, chars[hexEnd].isHexDigit { hexEnd += 1 }
+                let hexLen = hexEnd - (i + 1)
+                let afterHexIsWord = hexEnd < endBound && chars[hexEnd].isASCII && (chars[hexEnd].isLetter || chars[hexEnd].isNumber)
+                if (hexLen == 6 || hexLen == 8) && !afterHexIsWord {
+                    emitChinese(String(chars[i..<hexEnd]), rawStartChar: i, rawEndChar: hexEnd)
+                    i = hexEnd
                     continue
+                }
+                if i == startBound || chars[i - 1] == "\n" {
+                    var j = i
+                    while j < endBound && chars[j] == "#" { j += 1 }
+                    if j < endBound && chars[j] == " " {
+                        i = j + 1
+                        continue
+                    }
                 }
             }
 
@@ -845,7 +953,7 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                 continue
             }
 
-            // 10. ASCII 字母（函数词、函数调用 `f(x)`/`f'(x)`/`P(x, y)`、几何顶点串 `AB`/`ABC`、独立单字母、英文专词）
+            // 10. ASCII 字母（URL、固定编码词、函数词、函数调用 `f(x)`/`f'(x)`/`P(x, y)`、几何顶点串 `AB`/`ABC`、独立单字母、英文专词）
             if ch.isASCII && ch.isLetter {
                 var wordEnd = i
                 while wordEnd < endBound && chars[wordEnd].isASCII && chars[wordEnd].isLetter {
@@ -854,10 +962,72 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                 let rawWord = String(chars[i..<wordEnd])
                 let lowerWord = rawWord.lowercased()
 
-                // (1) 数学函数词白名单（sin/cos/tan/log/ln/lim 等）
+                // (0a) 完整 URL 保护（`http://...` / `https://...`），避免拆成几何点与编号
+                if (lowerWord == "http" || lowerWord == "https"),
+                   wordEnd + 2 < endBound,
+                   chars[wordEnd] == ":", chars[wordEnd + 1] == "/", chars[wordEnd + 2] == "/" {
+                    var urlEnd = wordEnd + 3
+                    while urlEnd < endBound {
+                        let c = chars[urlEnd]
+                        if c.isWhitespace || "，。、；！？（）()《》「」『』".contains(c) { break }
+                        urlEnd += 1
+                    }
+                    emitPhrase(String(chars[i..<urlEnd]), rawStartChar: i, rawEndChar: urlEnd)
+                    i = urlEnd
+                    continue
+                }
+
+                // (0b) 数学函数词白名单优先拦截（防止 `sin2x`/`cos2x`/`sin30°`/`tan45°`/`ln2`/`lg10`/`log2(8)` 被英文专词分支误劫持）
                 if let funcSpoken = mathFunctionWords[lowerWord] {
+                    // 特例：带数字底数的对数 `log2(8)` / `log₁₀(x)` / `log_2(8)` → “以<底数>为底<真数>的对数”，避免“28”粘连误读
+                    if lowerWord == "log" {
+                        var baseEnd = wordEnd
+                        var baseDigits = ""
+                        if baseEnd < endBound && chars[baseEnd] == "_" {
+                            var m = baseEnd + 1
+                            while m < endBound && chars[m].isASCII && chars[m].isNumber {
+                                baseDigits.append(chars[m])
+                                m += 1
+                            }
+                            if !baseDigits.isEmpty { baseEnd = m }
+                        } else if baseEnd < endBound, subscriptToASCIIDigit[chars[baseEnd]] != nil {
+                            var m = baseEnd
+                            while m < endBound, let d = subscriptToASCIIDigit[chars[m]] {
+                                baseDigits.append(d)
+                                m += 1
+                            }
+                            baseEnd = m
+                        } else if baseEnd < endBound && chars[baseEnd].isASCII && chars[baseEnd].isNumber {
+                            var m = baseEnd
+                            while m < endBound && chars[m].isASCII && chars[m].isNumber {
+                                baseDigits.append(chars[m])
+                                m += 1
+                            }
+                            baseEnd = m
+                        }
+                        if !baseDigits.isEmpty && baseDigits.count <= 2 && baseEnd < endBound,
+                           let argGroup = parseParenGroup(from: baseEnd),
+                           (argGroup.innerRange.upperBound - argGroup.innerRange.lowerBound) <= 24 {
+                            let innerTrim = trimmedSubrange(argGroup.innerRange)
+                            if !innerTrim.isEmpty {
+                                let spanOverride = overrideRawRange ?? (rawUTF16Offsets[i], rawUTF16Offsets[argGroup.endIndex])
+                                emitChinese("以\(chineseDigitsOrNumber(baseDigits))为底", rawStartChar: i, rawEndChar: baseEnd)
+                                parseRange(
+                                    chars: chars,
+                                    range: innerTrim,
+                                    rawUTF16Offsets: rawUTF16Offsets,
+                                    overrideRawRange: spanOverride,
+                                    into: &atoms
+                                )
+                                emitChinese("的对数", rawStartChar: argGroup.endIndex - 1, rawEndChar: argGroup.endIndex)
+                                i = argGroup.endIndex
+                                continue
+                            }
+                        }
+                    }
+
                     emitChinese(funcSpoken, rawStartChar: i, rawEndChar: wordEnd)
-                    let afterFunc = emitPrimeAndSubscript(from: wordEnd)
+                    let afterFunc = emitPrimeAndSubscript(from: wordEnd, allowAttachedASCIIDigits: false)
                     if afterFunc < endBound,
                        let argGroup = parseParenGroup(from: afterFunc),
                        (argGroup.innerRange.upperBound - argGroup.innerRange.lowerBound) <= 24 {
@@ -879,7 +1049,37 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                     continue
                 }
 
-                // (2) 单字母：函数调用 `f(x)`/`f'(x)`/`P(x, y)`、简单代数分式 `c/a`、带下标/撇号几何点 `A₁`/`A'`、独立单字母
+                // (1) 常见固定字母数字专词/编码（如 `MP3`/`MP4`/`K12`/`H5`/`B2B`/`iPhone15`/`iPad2`/`HTTP2`/`A4纸`/`v2.1`）
+                if wordEnd < endBound && chars[wordEnd].isASCII && chars[wordEnd].isNumber {
+                    var alphaNumEnd = wordEnd
+                    while alphaNumEnd < endBound && chars[alphaNumEnd].isASCII && (chars[alphaNumEnd].isLetter || chars[alphaNumEnd].isNumber) {
+                        alphaNumEnd += 1
+                    }
+                    let token = String(chars[i..<alphaNumEnd])
+                    let lowerToken = token.lowercased()
+                    let isPreservedAlphaNum = preservedAlphanumericPhrases.contains(lowerToken)
+                        || (lowerToken == "a4" && alphaNumEnd < endBound && "纸印".contains(chars[alphaNumEnd]))
+                        || (rawWord.count >= 2 && preservedEnglishPhrases.contains(lowerWord))
+                        || (rawWord.count >= 2 && !rawWord.allSatisfy { $0.isUppercase })
+                    if isPreservedAlphaNum {
+                        emitPhrase(token, rawStartChar: i, rawEndChar: alphaNumEnd)
+                        i = alphaNumEnd
+                        continue
+                    }
+                    // 版本号 `v2.1` / `V1.3`：保持原样，不拆成数学下标
+                    if rawWord.count == 1 && (ch == "v" || ch == "V"),
+                       alphaNumEnd + 1 < endBound && chars[alphaNumEnd] == "." && chars[alphaNumEnd + 1].isASCII && chars[alphaNumEnd + 1].isNumber {
+                        var verEnd = alphaNumEnd
+                        while verEnd < endBound && (chars[verEnd].isASCII && (chars[verEnd].isNumber || chars[verEnd] == ".")) {
+                            verEnd += 1
+                        }
+                        emitPhrase(String(chars[i..<verEnd]), rawStartChar: i, rawEndChar: verEnd)
+                        i = verEnd
+                        continue
+                    }
+                }
+
+                // (2) 单字母：函数调用 `f(x)`/`f'(x)`/`P(x, y)`、简单代数分式 `c/a`、带下标/编号/撇号几何点 `A₁`/`B2`/`x1`/`A'`、独立单字母
                 if rawWord.count == 1 {
                     let letterIndex = i
                     let afterLetter = wordEnd
@@ -910,9 +1110,9 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                         }
                     }
 
-                    // 发射单字母与其紧随撇号/下标
+                    // 发射单字母与其紧随撇号/下标/编号（`B2`, `A1`, `x1`, `P2`, `A₁`）
                     emitLetter(ch, rawStartChar: letterIndex, rawEndChar: afterLetter)
-                    let afterDecor = emitPrimeAndSubscript(from: afterLetter)
+                    let afterDecor = emitPrimeAndSubscript(from: afterLetter, allowAttachedASCIIDigits: true)
 
                     // (2a) 函数调用括号：`f(x)`、`f'(x)`、`P(x, y)`
                     if afterDecor < endBound,
@@ -948,13 +1148,13 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                     continue
                 }
 
-                // (3) 全大写连续几何顶点串（`AB`, `ABC`, `AD`, `AM`, `ON`, `CD`, `ABCD`）：逐字母发射精确单字母 Atom
+                // (3) 全大写连续几何顶点串（`AB`, `ABC`, `AD`, `AM`, `ON`, `CD`, `ABCD`, `BCC1`）：逐字母发射精确单字母 Atom
                 let allUppercase = rawWord.allSatisfy { $0.isASCII && $0.isUppercase }
                 if allUppercase && shouldSpellUppercaseRun(rawWord, followedByLower: false) {
                     for idx in i..<wordEnd {
                         emitLetter(chars[idx], rawStartChar: idx, rawEndChar: idx + 1)
                     }
-                    i = emitPrimeAndSubscript(from: wordEnd)
+                    i = emitPrimeAndSubscript(from: wordEnd, allowAttachedASCIIDigits: true)
                     continue
                 }
 
@@ -988,12 +1188,19 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
 
     // MARK: - Atom 流 → NormalizedLessonSpeech（可逆 UTF-16 映射，零中文拟音）
 
-    private static func buildNormalizedLessonSpeech(rawText: String, atoms: [ParsedAtom]) -> NormalizedLessonSpeech {
+    private static func buildNormalizedLessonSpeech(
+        rawText: String,
+        atoms: [ParsedAtom],
+        target: TargetEngine
+    ) -> NormalizedLessonSpeech {
         var spoken = ""
         spoken.reserveCapacity(rawText.count * 2)
         var segments: [LessonTextMappingSegment] = []
         segments.reserveCapacity(atoms.count)
         var spokenUTF16 = 0
+
+        // 系统语音目标下，对连续中文片段做无错字的自然语义展开（如“线长”→“线的长度”），保持可逆映射
+        var pendingSystemChinese: [(text: String, rawStart: Int, rawEnd: Int)] = []
 
         func appendPiece(_ text: String, rawStart: Int, rawEnd: Int) {
             guard !text.isEmpty || rawEnd > rawStart else { return }
@@ -1011,35 +1218,131 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
             }
         }
 
+        func flushSystemChineseIfNeeded() {
+            guard !pendingSystemChinese.isEmpty else { return }
+            defer { pendingSystemChinese.removeAll(keepingCapacity: true) }
+
+            // 将累积中文 token 展开为字符级映射，仅对命中的自然语义展开词合并其自身原文区间，
+            // 其余全部汉字严格保留逐 token / 单字级 rawUTF16Range 精度，绝不整句塌缩！
+            struct CharOrigin {
+                let char: Character
+                let itemIndex: Int
+                let isItemStart: Bool
+                let rawStart: Int
+                let rawEnd: Int
+            }
+            var origins: [CharOrigin] = []
+            origins.reserveCapacity(pendingSystemChinese.count * 2)
+            for (itemIdx, item) in pendingSystemChinese.enumerated() {
+                let itemChars = Array(item.text)
+                for (offset, ch) in itemChars.enumerated() {
+                    origins.append(
+                        CharOrigin(
+                            char: ch,
+                            itemIndex: itemIdx,
+                            isItemStart: offset == 0,
+                            rawStart: item.rawStart,
+                            rawEnd: item.rawEnd
+                        )
+                    )
+                }
+            }
+            let flatChars = origins.map(\.char)
+            var idx = 0
+            while idx < origins.count {
+                if let match = NeuTTSPolyphoneLexicon.matchSystemSemanticExpansion(in: flatChars, at: idx) {
+                    let spanStart = origins[idx].rawStart
+                    let spanEnd = origins[idx + match.matchedLength - 1].rawEnd
+                    appendPiece(match.replacement, rawStart: spanStart, rawEnd: spanEnd)
+                    idx += match.matchedLength
+                    continue
+                }
+                let origin = origins[idx]
+                let item = pendingSystemChinese[origin.itemIndex]
+                // 若当前位置为原 item 起点且整个 item 内部不会触发任何展开，整块按原 item 映射发射
+                if origin.isItemStart {
+                    let itemLen = item.text.count
+                    var hasInternalMatch = false
+                    if itemLen > 1 {
+                        for k in 1..<itemLen {
+                            if NeuTTSPolyphoneLexicon.matchSystemSemanticExpansion(in: flatChars, at: idx + k) != nil {
+                                hasInternalMatch = true
+                                break
+                            }
+                        }
+                    }
+                    if !hasInternalMatch {
+                        appendPiece(item.text, rawStart: item.rawStart, rawEnd: item.rawEnd)
+                        idx += itemLen
+                        continue
+                    }
+                }
+                appendPiece(String(origin.char), rawStart: origin.rawStart, rawEnd: origin.rawEnd)
+                idx += 1
+            }
+        }
+
         func lastCharIsASCIIAlphaNum() -> Bool {
             guard let last = spoken.last else { return false }
             return last.isASCII && (last.isLetter || last.isNumber)
         }
 
+        var prevWasSubscriptDigit = false
+
         for atom in atoms {
             switch atom {
             case let .chinese(text, rStart, rEnd):
-                // 避免把多个连续换行逗号重叠
-                if text == "，" && (spoken.isEmpty || spoken.hasSuffix("，") || spoken.hasSuffix("。") || spoken.hasSuffix("！") || spoken.hasSuffix("？")) {
-                    continue
+                prevWasSubscriptDigit = false
+                if text == "，" {
+                    let currentTail = pendingSystemChinese.last?.text ?? spoken
+                    if currentTail.isEmpty || currentTail.hasSuffix("，") || currentTail.hasSuffix("。") || currentTail.hasSuffix("！") || currentTail.hasSuffix("？") {
+                        continue
+                    }
                 }
-                appendPiece(text, rawStart: rStart, rawEnd: rEnd)
+                if target == .systemVoice {
+                    pendingSystemChinese.append((text, rStart, rEnd))
+                } else {
+                    appendPiece(text, rawStart: rStart, rawEnd: rEnd)
+                }
 
             case let .letter(_, display, rStart, rEnd):
-                let piece = lastCharIsASCIIAlphaNum() ? " \(display)" : String(display)
+                flushSystemChineseIfNeeded()
+                let needsSpace = lastCharIsASCIIAlphaNum() || prevWasSubscriptDigit
+                let piece = needsSpace ? " \(display)" : String(display)
                 appendPiece(piece, rawStart: rStart, rawEnd: rEnd)
+                prevWasSubscriptDigit = false
+
+            case let .subscriptDigit(_, chinese, fromUnicodeSubscript, rStart, rEnd):
+                flushSystemChineseIfNeeded()
+                // 系统语音统一插入空格（如 `B 二`、`A 一 B 一`）防止苹果语音快读粘连；
+                // NeuTTS 展示/映射稿对 ASCII 编号 `B2`/`x1`/`P2` 插入空格（`B 二`），对 Unicode 下标保留 `A一 B一` 兼容既有契约
+                let needsSpace: Bool
+                if target == .systemVoice {
+                    needsSpace = !spoken.isEmpty && !spoken.hasSuffix(" ")
+                } else {
+                    needsSpace = !fromUnicodeSubscript && !spoken.isEmpty && !spoken.hasSuffix(" ")
+                }
+                let piece = needsSpace ? " \(chinese)" : chinese
+                appendPiece(piece, rawStart: rStart, rawEnd: rEnd)
+                prevWasSubscriptDigit = true
 
             case let .englishPhrase(word, rStart, rEnd):
-                let piece = lastCharIsASCIIAlphaNum() ? " \(word)" : word
+                flushSystemChineseIfNeeded()
+                let needsSpace = lastCharIsASCIIAlphaNum() || prevWasSubscriptDigit
+                let piece = needsSpace ? " \(word)" : word
                 appendPiece(piece, rawStart: rStart, rawEnd: rEnd)
+                prevWasSubscriptDigit = false
 
             case .pauseBoundary:
+                flushSystemChineseIfNeeded()
                 if !spoken.isEmpty && !spoken.hasSuffix(" ") {
                     spoken.append(" ")
                     spokenUTF16 += 1
                 }
+                prevWasSubscriptDigit = false
             }
         }
+        flushSystemChineseIfNeeded()
 
         return NormalizedLessonSpeech(rawText: rawText, spokenText: spoken, segments: segments)
     }
@@ -1048,6 +1351,12 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
 
     private static let softPausePuncts: Set<Character> = ["、", "，", ",", "：", ":"]
     private static let strongPausePuncts: Set<Character> = ["。", "！", "？", ".", "!", "?", "；", ";"]
+    /// 字母紧随数字下标/编号之间的清晰气口（如 `B` → `2`、`C` → `₁`、`x` → `1`）。
+    public static let letterToDigitPauseMs: Int = 60
+    /// 复合编号点组之间的节奏停顿（如 `A₁` → `B₁`、`B2` → `C2`、`C₁` → `B₁`）。
+    public static let indexedPointGroupPauseMs: Int = 75
+    /// 编号数字收尾衔接普通中文正文时的柔和微气口（如 `B2在直线上` 中的 `2` → `在`）。
+    public static let digitToChinesePauseMs: Int = 30
 
     private static func isSpeakableChineseScalar(_ ch: Character) -> Bool {
         if ch.isWhitespace { return false }
@@ -1074,6 +1383,10 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
         var pendingLetters: [NeuTTSLetterUnit] = []
         var pendingLettersPauseMs: Int = 0
 
+        var pendingDigits: [NeuTTSDigitUnit] = []
+        var pendingDigitsLeadPauseMs: Int = 0
+        var pendingDigitsTrailPauseMs: Int = 0
+
         var pendingPhraseWords: [String] = []
         var pendingPhraseRawStart: Int = 0
         var pendingPhraseRawEnd: Int = 0
@@ -1097,7 +1410,7 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                 pendingZhSpokenUTF16 = 0
             }
             guard !trimmed.isEmpty, trimmed.contains(where: { isSpeakableChineseScalar($0) }) else {
-                // 纯标点中文碎片：折算为上一英文段的柔和停顿，绝不送空文本给 NeuTTS
+                // 纯标点中文碎片：折算为上一英文/数字段的柔和停顿，绝不送空文本给 NeuTTS
                 let punctPause = trimmed.map { pauseDurationMs(forPunctuation: $0) }.max() ?? 0
                 if punctPause > 0 {
                     attachPauseToLastSegment(punctPause)
@@ -1137,6 +1450,20 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
             pendingLettersPauseMs = 0
         }
 
+        func flushDigits() {
+            guard !pendingDigits.isEmpty else { return }
+            result.append(
+                .chineseDigits(
+                    digits: pendingDigits,
+                    leadingPauseMs: pendingDigitsLeadPauseMs,
+                    trailingPauseMs: pendingDigitsTrailPauseMs
+                )
+            )
+            pendingDigits.removeAll(keepingCapacity: true)
+            pendingDigitsLeadPauseMs = 0
+            pendingDigitsTrailPauseMs = 0
+        }
+
         func flushPhrase() {
             guard !pendingPhraseWords.isEmpty else { return }
             let joined = pendingPhraseWords.joined(separator: " ")
@@ -1147,8 +1474,22 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
             pendingSpaceAfterPhrase = false
         }
 
+        func trailingPauseOfLastFlushedSegment() -> Int {
+            guard let last = result.last else { return 0 }
+            switch last {
+            case let .englishLetters(_, p): return p
+            case let .chineseDigits(_, _, p): return p
+            case let .englishPhrase(_, _, p): return p
+            case .chinese: return 0
+            }
+        }
+
         func attachPauseToLastSegment(_ ms: Int) {
             guard ms > 0 else { return }
+            if !pendingDigits.isEmpty {
+                pendingDigitsTrailPauseMs = max(pendingDigitsTrailPauseMs, ms)
+                return
+            }
             if !pendingLetters.isEmpty {
                 pendingLettersPauseMs = max(pendingLettersPauseMs, ms)
                 return
@@ -1161,6 +1502,8 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
             switch last {
             case let .englishLetters(letters, existing):
                 result.append(.englishLetters(letters: letters, trailingPauseMs: max(existing, ms)))
+            case let .chineseDigits(digits, lead, existing):
+                result.append(.chineseDigits(digits: digits, leadingPauseMs: lead, trailingPauseMs: max(existing, ms)))
             case let .englishPhrase(phrase, range, existing):
                 result.append(.englishPhrase(phrase: phrase, rawUTF16Range: range, trailingPauseMs: max(existing, ms)))
             case .chinese:
@@ -1173,6 +1516,11 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
             case let .letter(upper, _, rStart, rEnd):
                 flushChinese()
                 flushPhrase()
+                // 若前面刚结束带数字编号的点（如 `A₁` → `B₁`、`B2` → `C2`、`C₁` → `B₁`），注入点组边界气口
+                if !pendingDigits.isEmpty {
+                    pendingDigitsTrailPauseMs = max(pendingDigitsTrailPauseMs, indexedPointGroupPauseMs)
+                    flushDigits()
+                }
                 // 若前一组字母已经挂了停顿（例如 `A, B` 或 `点 F、点 H`），先封段再开新组
                 if pendingLettersPauseMs > 0 {
                     flushLetters()
@@ -1184,9 +1532,40 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                     )
                 )
 
+            case let .subscriptDigit(digit, chinese, _, rStart, rEnd):
+                flushChinese()
+                flushPhrase()
+                let cameDirectlyFromLetters = !pendingLetters.isEmpty
+                if cameDirectlyFromLetters {
+                    let existingTailPause = pendingLettersPauseMs
+                    flushLetters()
+                    // 若前序字母无更长标点停顿，则赋予 60ms 字母→数字清晰气口（不叠加已有停顿）
+                    if existingTailPause < letterToDigitPauseMs {
+                        pendingDigitsLeadPauseMs = max(pendingDigitsLeadPauseMs, letterToDigitPauseMs - existingTailPause)
+                    }
+                } else if pendingDigits.isEmpty, trailingPauseOfLastFlushedSegment() == 0 {
+                    if case .englishLetters = result.last {
+                        pendingDigitsLeadPauseMs = max(pendingDigitsLeadPauseMs, letterToDigitPauseMs)
+                    }
+                }
+                if pendingDigitsTrailPauseMs > 0 {
+                    flushDigits()
+                }
+                pendingDigits.append(
+                    NeuTTSDigitUnit(
+                        digit: digit,
+                        spokenChinese: chinese,
+                        rawUTF16Range: NSRange(location: rStart, length: max(0, rEnd - rStart))
+                    )
+                )
+
             case let .englishPhrase(word, rStart, rEnd):
                 flushChinese()
                 flushLetters()
+                if !pendingDigits.isEmpty {
+                    pendingDigitsTrailPauseMs = max(pendingDigitsTrailPauseMs, digitToChinesePauseMs)
+                    flushDigits()
+                }
                 if pendingPhrasePauseMs > 0 {
                     flushPhrase()
                 }
@@ -1207,7 +1586,10 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                 }
 
             case let .pauseBoundary(ms, _, _):
-                if !pendingLetters.isEmpty {
+                if !pendingDigits.isEmpty {
+                    pendingDigitsTrailPauseMs = max(pendingDigitsTrailPauseMs, ms)
+                    flushDigits()
+                } else if !pendingLetters.isEmpty {
                     pendingLettersPauseMs = max(pendingLettersPauseMs, ms)
                     flushLetters()
                 } else if !pendingPhraseWords.isEmpty {
@@ -1216,8 +1598,8 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                 }
 
             case let .chinese(text, rStart, rEnd):
-                // 1) 若正在累积英文单字母或英文专词，先吸收纯空白或紧随的顿号/逗号/句号停顿
-                if !pendingLetters.isEmpty || !pendingPhraseWords.isEmpty {
+                // 1) 若正在累积英文单字母、下标数字或英文专词，先吸收纯空白或紧随的顿号/逗号/句号停顿
+                if !pendingLetters.isEmpty || !pendingDigits.isEmpty || !pendingPhraseWords.isEmpty {
                     let isPureSpaces = text.allSatisfy { $0 == " " || $0 == "\t" }
                     if isPureSpaces {
                         if !pendingPhraseWords.isEmpty {
@@ -1225,7 +1607,7 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                         }
                         continue
                     }
-                    // 检查是否以停顿标点开头（如 `点 F、点 H` 中的 `、` 或 `加 3F，求点` 中的 `，`）
+                    // 检查是否以停顿标点开头（如 `点 F、点 H` 中的 `、`、`B2，...` 中的 `，` 或 `加 3F，求点` 中的 `，`）
                     var remaining = text
                     var consumedPause = 0
                     while let first = remaining.first {
@@ -1240,6 +1622,10 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                         }
                     }
                     if consumedPause > 0 {
+                        if !pendingDigits.isEmpty {
+                            pendingDigitsTrailPauseMs = max(pendingDigitsTrailPauseMs, consumedPause)
+                            flushDigits()
+                        }
                         if !pendingLetters.isEmpty {
                             pendingLettersPauseMs = max(pendingLettersPauseMs, consumedPause)
                             flushLetters()
@@ -1265,11 +1651,16 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
                         )
                         continue
                     }
+                    if !pendingDigits.isEmpty {
+                        // 下标数字直连中文正文（如 `B2在直线上` / `CC₁等于2`）时给予轻微收口气口防粘连
+                        pendingDigitsTrailPauseMs = max(pendingDigitsTrailPauseMs, digitToChinesePauseMs)
+                        flushDigits()
+                    }
                     flushLetters()
                     flushPhrase()
                 }
 
-                // 2) 常规中文累积（跳过开头裸停顿标点，如被上一段英文已吸收后的多余标点）
+                // 2) 常规中文累积（跳过开头裸停顿标点，如被上一段英文/数字已吸收后的多余标点）
                 if pendingZhText.isEmpty {
                     let trimmedLead = text.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmedLead.isEmpty { continue }
@@ -1297,6 +1688,7 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
 
         flushChinese()
         flushLetters()
+        flushDigits()
         flushPhrase()
 
         return result

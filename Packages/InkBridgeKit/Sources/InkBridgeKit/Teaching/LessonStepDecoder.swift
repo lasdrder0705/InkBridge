@@ -379,9 +379,26 @@ public enum LessonSafetyValidator {
             && point.y >= 0 && point.y <= LessonProtocolLimits.boardHeight
     }
 
-    /// 归一化点名（全半角、下划线、撇号统一）。
+    /// 将常见 LaTeX 下标点名（如 `A_{1}`、`B_{12}`）规整为标准合法点名（如 `A1`、`B12`），不放宽非法标识符校验。
+    public static func normalizedPointIdentifier(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("{") else { return trimmed }
+        if let m = trimmed.wholeMatch(of: #/^([A-Z])_\{([0-9]{1,2})\}(['′″]{0,2})$/#) {
+            return String(m.1) + String(m.2) + String(m.3)
+        }
+        return trimmed
+    }
+
+    /// 归一化点名（全半角、LaTeX 花括号下标、下划线、撇号统一）。
     public static func canonicalPointName(_ raw: String) -> String {
-        raw.precomposedStringWithCompatibilityMapping
+        let unwrapped: String
+        if raw.contains("{") {
+            unwrapped = raw.replacingOccurrences(of: #"([A-Z])_\{([0-9]{1,2})\}"#, with: "$1$2", options: .regularExpression)
+        } else {
+            unwrapped = raw
+        }
+        return unwrapped
+            .precomposedStringWithCompatibilityMapping
             .replacingOccurrences(of: "_", with: "")
             .replacingOccurrences(of: "’", with: "'")
             .replacingOccurrences(of: "′", with: "'")
@@ -998,8 +1015,9 @@ public enum LessonStepNormalizer {
             }
             for (nameOpt, posVal) in pairs {
                 guard anchors.count < LessonProtocolLimits.maxAnchorCount else { break }
-                guard let name = nameOpt,
-                      LessonSafetyValidator.isValidIdentifier(name, maxLength: 24),
+                guard let rawName = nameOpt else { continue }
+                let name = LessonSafetyValidator.normalizedPointIdentifier(rawName)
+                guard LessonSafetyValidator.isValidIdentifier(name, maxLength: 24),
                       let pt = extractBoardPoint(posVal) else {
                     continue
                 }
@@ -1225,7 +1243,7 @@ public enum LessonStepNormalizer {
             return .rejected(cycleError)
         }
 
-        let step = LessonStep(
+        var step = LessonStep(
             say: say,
             line: line,
             title: title,
@@ -1248,7 +1266,66 @@ public enum LessonStepNormalizer {
             canvasTheme: canvasTheme,
             formulaDockText: formulaDockText
         )
+        stripAnchorsShadowedBySymbolicConstructions(in: &step)
         return .validated(step)
+    }
+
+    /// 判断某点表达式是否为依托其他命名点的相对几何构造（如 `mid`/`foot`/`cross`/`along`/`perp`/`offset`），而非绝对坐标或自引用。
+    static func isSymbolicConstruction(of pointName: String, expr: LessonPointExpr) -> Bool {
+        if case .coordinate = expr { return false }
+        let refs = expr.referencedNames.map(LessonSafetyValidator.canonicalPointName)
+        guard !refs.isEmpty else { return false }
+        let selfCanon = LessonSafetyValidator.canonicalPointName(pointName)
+        return !refs.contains(selfCanon)
+    }
+
+    /// 收集本步中首次出现即以相对几何表达式（非绝对坐标、非自引用）定义的点名集合。
+    static func symbolicallyDefinedPointCanons(in step: LessonStep) -> Set<String> {
+        var referencedBeforeDefine = Set<String>()
+        var constructed = Set<String>()
+        for item in step.ops {
+            switch item.op {
+            case .define(let name, let expr), .point(let name, let expr, _, _, _):
+                let canon = LessonSafetyValidator.canonicalPointName(name)
+                let refs = expr.referencedNames.map(LessonSafetyValidator.canonicalPointName)
+                if isSymbolicConstruction(of: name, expr: expr) && !referencedBeforeDefine.contains(canon) {
+                    constructed.insert(canon)
+                }
+                referencedBeforeDefine.formUnion(refs)
+            case .line(let a, let b, _, _), .arrow(let a, let b, _, _):
+                referencedBeforeDefine.formUnion((a.referencedNames + b.referencedNames).map(LessonSafetyValidator.canonicalPointName))
+            case .poly(let pts, _, _), .chain(let pts, _, _):
+                referencedBeforeDefine.formUnion(pts.flatMap(\.referencedNames).map(LessonSafetyValidator.canonicalPointName))
+            case .circle(let c, let r, _, _):
+                referencedBeforeDefine.formUnion(c.referencedNames.map(LessonSafetyValidator.canonicalPointName))
+                if case .through(let p) = r {
+                    referencedBeforeDefine.formUnion(p.referencedNames.map(LessonSafetyValidator.canonicalPointName))
+                }
+            case .arc(let c, _, _, _, _, _), .ring(let c, _, _, _, _), .rect(let c, _, _, _, _), .text(let c, _, _, _):
+                referencedBeforeDefine.formUnion(c.referencedNames.map(LessonSafetyValidator.canonicalPointName))
+            case .rightAngle(let p, let v, let q, _, _):
+                referencedBeforeDefine.formUnion((p.referencedNames + v.referencedNames + q.referencedNames).map(LessonSafetyValidator.canonicalPointName))
+            case .rotate(_, _, let c, _, _), .scale(_, _, let c, _, _):
+                referencedBeforeDefine.formUnion(c.referencedNames.map(LessonSafetyValidator.canonicalPointName))
+            default:
+                break
+            }
+        }
+        return constructed
+    }
+
+    /// 若同一步对同一非只读点既给了手估 `anchors` 坐标，又用相对点表达式（`let`/`point`）精确构造，剥离冗余锚点避免覆盖或校验冲突。
+    @discardableResult
+    static func stripAnchorsShadowedBySymbolicConstructions(
+        in step: inout LessonStep,
+        protectedCanons: Set<String> = []
+    ) -> Bool {
+        guard !step.anchors.isEmpty, !step.ops.isEmpty else { return false }
+        let shadowed = symbolicallyDefinedPointCanons(in: step).subtracting(protectedCanons)
+        guard !shadowed.isEmpty else { return false }
+        let before = step.anchors.count
+        step.anchors.removeAll { shadowed.contains(LessonSafetyValidator.canonicalPointName($0.name)) }
+        return step.anchors.count != before
     }
 
     /// 结合当前场景校验步骤权限、只读保护、点存在性与依赖有效性（不污染当前画面）。
@@ -1269,6 +1346,9 @@ public enum LessonStepNormalizer {
         }
 
         var workingPoints = knownPoints
+        let knownCanonNames = Set(knownPoints.keys.map(LessonSafetyValidator.canonicalPointName))
+        let symbolicCanons = symbolicallyDefinedPointCanons(in: step)
+        var stepOnlyAnchorCanons = Set<String>()
         var workingObjects = existingObjects
         var receipts: [ActionReceipt] = []
 
@@ -1285,6 +1365,9 @@ public enum LessonStepNormalizer {
                 }
             } else {
                 workingPoints[anchor.name] = anchor.point
+                if !knownCanonNames.contains(canon) && !readOnlyPointNames.contains(canon) {
+                    stepOnlyAnchorCanons.insert(canon)
+                }
             }
         }
 
@@ -1321,13 +1404,17 @@ public enum LessonStepNormalizer {
                 case .success(let pt):
                     if let existing = workingPoints.first(where: { LessonSafetyValidator.canonicalPointName($0.key) == canon })?.value,
                        existing.distance(to: pt) > 1.0 {
-                        return .failure(LessonStepRejection(
-                            errorCode: .readOnlyObject,
-                            detail: "点 \(name) 已存在，禁止更改其坐标",
-                            failedField: "point.\(name)"
-                        ))
+                        // 仅当本步新声明的临时锚点尚未被前置图元引用，且首次出现即为相对几何构造时，以构造表达式为准
+                        if !(stepOnlyAnchorCanons.contains(canon) && symbolicCanons.contains(canon) && isSymbolicConstruction(of: name, expr: expr)) {
+                            return .failure(LessonStepRejection(
+                                errorCode: .readOnlyObject,
+                                detail: "点 \(name) 已存在，禁止更改其坐标",
+                                failedField: "point.\(name)"
+                            ))
+                        }
                     }
                     workingPoints[name] = pt
+                    stepOnlyAnchorCanons.remove(canon)
                 case .failure(let err):
                     return .failure(LessonStepRejection(errorCode: err.code, detail: err.detail, failedField: "point.\(name)"))
                 }
@@ -1554,9 +1641,10 @@ public enum LessonStepNormalizer {
         guard let raw else {
             return .failure(LessonStepRejection(errorCode: .invalidGeometry, detail: "缺少点参数", failedField: "pointExpr"))
         }
-        if let name = raw as? String {
+        if let rawName = raw as? String {
+            let name = LessonSafetyValidator.normalizedPointIdentifier(rawName)
             guard LessonSafetyValidator.isValidIdentifier(name) else {
-                return .failure(LessonStepRejection(errorCode: .invalidGeometry, detail: "点名非法：\(name)", failedField: "pointExpr"))
+                return .failure(LessonStepRejection(errorCode: .invalidGeometry, detail: "点名非法：\(rawName)", failedField: "pointExpr"))
             }
             return .success(.named(name))
         }
@@ -1851,7 +1939,11 @@ public enum LessonStepNormalizer {
 
         switch opKind {
         case .let:
-            guard arr.count == 3, let name = arr[1] as? String, LessonSafetyValidator.isValidIdentifier(name) else {
+            guard arr.count == 3, let rawName = arr[1] as? String else {
+                return .failure(LessonStepRejection(errorCode: .invalidGeometry, detail: "let 参数无效或点名非法", failedField: "let"))
+            }
+            let name = LessonSafetyValidator.normalizedPointIdentifier(rawName)
+            guard LessonSafetyValidator.isValidIdentifier(name) else {
                 return .failure(LessonStepRejection(errorCode: .invalidGeometry, detail: "let 参数无效或点名非法", failedField: "let"))
             }
             return parsePointExpr(arr[2]).map { expr in
@@ -1860,8 +1952,11 @@ public enum LessonStepNormalizer {
 
         case .point:
             guard (3...6).contains(arr.count),
-                  let name = arr[1] as? String,
-                  LessonSafetyValidator.isValidIdentifier(name) else {
+                  let rawName = arr[1] as? String else {
+                return .failure(LessonStepRejection(errorCode: .invalidGeometry, detail: "point 缺少合法点名或位置", failedField: "point"))
+            }
+            let name = LessonSafetyValidator.normalizedPointIdentifier(rawName)
+            guard LessonSafetyValidator.isValidIdentifier(name) else {
                 return .failure(LessonStepRejection(errorCode: .invalidGeometry, detail: "point 缺少合法点名或位置", failedField: "point"))
             }
             let colorRes = parseColorAndDash(arr.count > 3 ? arr[3] : nil, nil)

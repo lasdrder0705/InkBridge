@@ -119,6 +119,16 @@ struct CanvasBrushConfiguration: Hashable, Sendable {
         )
     }
 
+    init(writingStyle: IBWritingStyleState) {
+        self.init(
+            brushKind: writingStyle.brushKind,
+            color: writingStyle.color,
+            lineWidth: CGFloat(writingStyle.lineWidth),
+            isPressureSensitive: writingStyle.isPressureSensitive,
+            dashStyle: writingStyle.dashStyle
+        )
+    }
+
     func toFavoriteSlot(id: UUID = UUID(), label: String = "") -> FavoriteToolSlot {
         FavoriteToolSlot(
             id: id,
@@ -756,6 +766,322 @@ enum StrokeTailTrimmer {
     }
 }
 
+// MARK: - 跨画布共享单笔物理与稳笔会话（HTML / PDF / 空白纸张 / 无限白板 100% 唯一真实笔迹核心）
+
+/// 落盘 `PKStroke` 笔宽与透明度编码契约：
+/// - `.directUnifiedRenderer`：HTML 课件画布（`UnifiedInkRenderer` 直接把 `PKStrokePoint.size` 作为可见直径、`PKInk.color` 恒为 alpha=1 纯色、透明度存入 `PKStrokePoint.opacity`）。
+/// - `.nativePencilKit`：PDF / 空白纸张 / 无限白板原生 `PKCanvasView` / `PageRenderer` / `InkVectors`（使用 `InkRestyle.pointSize` 换算 `2 + w/2`，彻底根除 `size.width <= 2` 落盘后 0px 隐形问题，并按 PencilKit 规则写入有效透明度）。
+enum StrokePointEncoding: Sendable {
+    case directUnifiedRenderer
+    case nativePencilKit
+}
+
+extension CanvasPressureCurve {
+    init(ibCurve: IBPressureCurve) {
+        self = CanvasPressureCurve(rawValue: ibCurve.rawValue) ?? .standard
+    }
+}
+
+/// HTML 与 PDF / 空白纸张 / 无限白板 100% 共用的单笔在线稳笔、物理压感、Draw & Hold 与收尾去钩会话。
+struct UnifiedInkStrokeSession: Sendable {
+    struct MoveOutcome {
+        var snappedShape: SnappedShape?
+        var alignedAnglePoint: CGPoint?
+        var previousRibbonCount: Int
+        var coalescedRibbonPoints: [UnifiedInkRibbonPoint]
+        var predictedRibbonPoints: [UnifiedInkRibbonPoint]
+        var coalescedSamples: [PencilSamplePoint]
+    }
+
+    struct DrawHoldOutcome {
+        var shape: SnappedShape
+        var startPoint: CGPoint
+        var alignedAnglePoint: CGPoint?
+    }
+
+    struct CompletedStroke {
+        var samples: [PencilSamplePoint]
+        var ribbonPoints: [UnifiedInkRibbonPoint]
+        var snappedShape: SnappedShape?
+        var snappedStart: CGPoint
+    }
+
+    private(set) var activeStrokeSamples: [PencilSamplePoint] = []
+    private(set) var activeRibbonPoints: [UnifiedInkRibbonPoint] = []
+    private var onlineInkFilter = OnlineInkFilter()
+    private var strokePhysics = InkStrokePhysics()
+    private(set) var activeSnappedShape: SnappedShape?
+    private(set) var activeSnappedStart: CGPoint = .zero
+    private var lastLineAlignmentDegrees: Int?
+
+    var isActive: Bool { !activeStrokeSamples.isEmpty || !activeRibbonPoints.isEmpty }
+
+    mutating func reset() {
+        activeStrokeSamples.removeAll(keepingCapacity: true)
+        activeRibbonPoints.removeAll(keepingCapacity: true)
+        onlineInkFilter.reset()
+        strokePhysics.reset()
+        activeSnappedShape = nil
+        activeSnappedStart = .zero
+        lastLineAlignmentDegrees = nil
+    }
+
+    mutating func begin(
+        samples: [PencilSamplePoint],
+        brush: CanvasBrushConfiguration,
+        pressureCurve: CanvasPressureCurve,
+        stabilization: CGFloat,
+        bypassPositionFilter: Bool
+    ) -> (ribbonPoints: [UnifiedInkRibbonPoint], samples: [PencilSamplePoint]) {
+        reset()
+        appendFiltered(
+            samples,
+            brush: brush,
+            pressureCurve: pressureCurve,
+            stabilization: stabilization,
+            bypassPositionFilter: bypassPositionFilter,
+            isStrokeStart: true,
+            isStrokeEnd: false
+        )
+        return (activeRibbonPoints, activeStrokeSamples)
+    }
+
+    mutating func move(
+        coalesced: [PencilSamplePoint],
+        predicted: [PencilSamplePoint],
+        primary: PencilSamplePoint,
+        brush: CanvasBrushConfiguration,
+        pressureCurve: CanvasPressureCurve,
+        stabilization: CGFloat,
+        bypassPositionFilter: Bool,
+        viewportBounds: CGRect
+    ) -> MoveOutcome {
+        if var snapped = activeSnappedShape {
+            let cur = primary.location
+            var alignedPoint: CGPoint?
+            switch snapped {
+            case .line(let start, _):
+                let aligned = CanvasStrokeEngine.snapLine45Degrees(from: start, to: cur)
+                snapped = .line(aligned.start, aligned.end)
+                if let deg = aligned.snappedAngleDegrees, deg != lastLineAlignmentDegrees {
+                    lastLineAlignmentDegrees = deg
+                    alignedPoint = aligned.end
+                } else if aligned.snappedAngleDegrees == nil {
+                    lastLineAlignmentDegrees = nil
+                }
+            case .arrow(let tail, _, let head):
+                let aligned = CanvasStrokeEngine.snapLine45Degrees(from: tail, to: cur)
+                snapped = .arrow(aligned.start, aligned.end, head: head)
+                if let deg = aligned.snappedAngleDegrees, deg != lastLineAlignmentDegrees {
+                    lastLineAlignmentDegrees = deg
+                    alignedPoint = aligned.end
+                } else if aligned.snappedAngleDegrees == nil {
+                    lastLineAlignmentDegrees = nil
+                }
+            default:
+                break
+            }
+            activeSnappedShape = snapped
+            return MoveOutcome(
+                snappedShape: snapped,
+                alignedAnglePoint: alignedPoint,
+                previousRibbonCount: activeRibbonPoints.count,
+                coalescedRibbonPoints: activeRibbonPoints,
+                predictedRibbonPoints: [],
+                coalescedSamples: activeStrokeSamples
+            )
+        }
+
+        let prevCount = activeRibbonPoints.count
+        appendFiltered(
+            coalesced,
+            brush: brush,
+            pressureCurve: pressureCurve,
+            stabilization: stabilization,
+            bypassPositionFilter: bypassPositionFilter,
+            isStrokeStart: false,
+            isStrokeEnd: false
+        )
+        let safePredicted: [PencilSamplePoint]
+        if let lastLoc = activeRibbonPoints.last?.location {
+            safePredicted = NotabilityOverlayView.clampPredictedSamplesForEdgeAndOvershoot(
+                predicted,
+                from: lastLoc,
+                in: viewportBounds
+            )
+        } else {
+            safePredicted = []
+        }
+        let predictedRibbon = strokePhysics.previewPredicted(
+            safePredicted,
+            brush: brush,
+            pressureCurve: pressureCurve
+        )
+        return MoveOutcome(
+            snappedShape: nil,
+            alignedAnglePoint: nil,
+            previousRibbonCount: prevCount,
+            coalescedRibbonPoints: activeRibbonPoints,
+            predictedRibbonPoints: predictedRibbon,
+            coalescedSamples: activeStrokeSamples
+        )
+    }
+
+    mutating func applyDrawAndHold(
+        at sample: PencilSamplePoint,
+        fallbackSamples: [PencilSamplePoint],
+        holdSnapMode: PencilHoldSnapMode
+    ) -> DrawHoldOutcome? {
+        guard holdSnapMode != .off else { return nil }
+        let sourceSamples = activeStrokeSamples.count >= 4 ? activeStrokeSamples : fallbackSamples
+        guard sourceSamples.count >= 4 else { return nil }
+
+        let rawPoints = sourceSamples.map(\.location)
+        let box = ShapeRecognizer.bounds(of: rawPoints)
+        guard hypot(box.width, box.height) >= 48.0 else { return nil }
+        guard var recognized = ShapeRecognizer.recognize(rawPoints) else { return nil }
+
+        // 彻底禁用 .polyline 开折线吸附，杜绝中文折笔/数字误判为折线
+        if case .polyline = recognized { return nil }
+        if holdSnapMode == .straightLinesOnly {
+            guard case .line = recognized else { return nil }
+        }
+
+        var alignedPoint: CGPoint?
+        if case .line(let a, let b) = recognized {
+            let snapped = CanvasStrokeEngine.snapLine45Degrees(from: a, to: b)
+            recognized = .line(snapped.start, snapped.end)
+            if let deg = snapped.snappedAngleDegrees {
+                lastLineAlignmentDegrees = deg
+                alignedPoint = snapped.end
+            }
+        }
+
+        let start = sourceSamples.first?.location ?? sample.location
+        activeSnappedShape = recognized
+        activeSnappedStart = start
+        return DrawHoldOutcome(shape: recognized, startPoint: start, alignedAnglePoint: alignedPoint)
+    }
+
+    mutating func end(
+        coalesced: [PencilSamplePoint],
+        primary: PencilSamplePoint,
+        brush: CanvasBrushConfiguration,
+        pressureCurve: CanvasPressureCurve,
+        stabilization: CGFloat,
+        bypassPositionFilter: Bool,
+        isRuler: Bool
+    ) -> CompletedStroke {
+        if !coalesced.isEmpty {
+            appendFiltered(
+                coalesced,
+                brush: brush,
+                pressureCurve: pressureCurve,
+                stabilization: stabilization,
+                bypassPositionFilter: bypassPositionFilter,
+                isStrokeStart: false,
+                isStrokeEnd: true
+            )
+        } else if let lastLoc = activeRibbonPoints.last?.location {
+            let dx = primary.location.x - lastLoc.x
+            let dy = primary.location.y - lastLoc.y
+            let gap = hypot(dx, dy)
+            let hasValidContact = !primary.hasForceSensor || primary.rawNormalizedForce >= 0.0015
+            var isForward = true
+            if activeRibbonPoints.count >= 2, gap >= 0.35 {
+                let prevLoc = activeRibbonPoints[activeRibbonPoints.count - 2].location
+                let pdx = lastLoc.x - prevLoc.x
+                let pdy = lastLoc.y - prevLoc.y
+                let plen = hypot(pdx, pdy)
+                if plen >= 0.35 {
+                    isForward = ((pdx * dx + pdy * dy) / (plen * gap)) >= 0.50
+                }
+            }
+            if hasValidContact && isForward && gap >= 0.35 && gap <= 10.0 {
+                appendFiltered(
+                    [primary],
+                    brush: brush,
+                    pressureCurve: pressureCurve,
+                    stabilization: stabilization,
+                    bypassPositionFilter: bypassPositionFilter,
+                    isStrokeStart: false,
+                    isStrokeEnd: true
+                )
+            }
+        }
+
+        // P2 抬笔微钩裁剪：仅删尾窗极低力拖尾/折返微钩，同步截断样本与物理控制点，零改写保留点
+        let keepCount = StrokeTailTrimmer.trimmedCount(
+            samples: activeStrokeSamples,
+            isSnapped: activeSnappedShape != nil,
+            isRuler: isRuler
+        )
+        if keepCount < activeStrokeSamples.count && keepCount <= activeRibbonPoints.count {
+            activeStrokeSamples = Array(activeStrokeSamples.prefix(keepCount))
+            activeRibbonPoints = Array(activeRibbonPoints.prefix(keepCount))
+        }
+
+        strokePhysics.finishTapIfNeeded(&activeRibbonPoints, brush: brush, pressureCurve: pressureCurve)
+
+        let completed = CompletedStroke(
+            samples: activeStrokeSamples,
+            ribbonPoints: activeRibbonPoints,
+            snappedShape: activeSnappedShape,
+            snappedStart: activeSnappedStart
+        )
+        reset()
+        return completed
+    }
+
+    private mutating func appendFiltered(
+        _ incoming: [PencilSamplePoint],
+        brush: CanvasBrushConfiguration,
+        pressureCurve: CanvasPressureCurve,
+        stabilization: CGFloat,
+        bypassPositionFilter: Bool,
+        isStrokeStart: Bool,
+        isStrokeEnd: Bool
+    ) {
+        guard !incoming.isEmpty else { return }
+        let lastIncomingIdx = incoming.count - 1
+
+        for (idx, raw) in incoming.enumerated() {
+            let isFinalSample = isStrokeEnd && (idx == lastIncomingIdx)
+            let filtered = onlineInkFilter.filter(
+                rawLocation: raw.location,
+                timestamp: raw.timestamp,
+                stabilization: stabilization,
+                bypassPositionFilter: bypassPositionFilter,
+                isStrokeEnd: isFinalSample
+            )
+            let ribbon = strokePhysics.step(
+                sample: raw,
+                filteredLocation: filtered.location,
+                instantSpeed: filtered.speed,
+                dt: filtered.dt,
+                brush: brush,
+                pressureCurve: pressureCurve
+            )
+
+            if activeRibbonPoints.isEmpty && isStrokeStart && idx == 0 {
+                onlineInkFilter.markInitialAccepted(location: ribbon.location, width: ribbon.width)
+            } else if !onlineInkFilter.shouldAccept(
+                filteredLocation: filtered.location,
+                width: ribbon.width,
+                curvature: filtered.curvature,
+                isStrokeEnd: isFinalSample
+            ) {
+                continue
+            }
+
+            var acceptedSample = raw
+            acceptedSample.location = filtered.location
+            activeStrokeSamples.append(acceptedSample)
+            activeRibbonPoints.append(ribbon)
+        }
+    }
+}
+
 // MARK: - 核心笔迹构造、角度吸附与擦除数学引擎
 
 enum CanvasStrokeEngine {
@@ -847,56 +1173,129 @@ enum CanvasStrokeEngine {
     }
 
     /// 直接基于实时物理管线产出的 `UnifiedInkRibbonPoint` 1:1 零改写构造 `PKStroke`（保证抬笔前后 0.00px 视觉一致性）。
+    /// - `.directUnifiedRenderer`（默认，HTML 课件画布）：直接写入可见直径，颜色 alpha=1，透明度存点位。
+    /// - `.nativePencilKit`（PDF / 空白纸张 / 无限白板）：经 `InkRestyle.pointSize` 换算 PencilKit 原生 `size`（确保 `.monoline` 永不为 0px 隐形），
+    ///   并按 PencilKit / `EvenHighlights` / `InkVectors` 契约编码透明度与单点轻点。
     static func makePKStrokes(
         fromRibbonPoints ribbonPoints: [UnifiedInkRibbonPoint],
         samples: [PencilSamplePoint],
         brush: CanvasBrushConfiguration,
-        transform: InkAnchorTransform
+        transform: InkAnchorTransform,
+        encoding: StrokePointEncoding = .directUnifiedRenderer
     ) -> [PKStroke] {
         guard !ribbonPoints.isEmpty else { return [] }
         let zoom = max(hypot(transform.contentToScreen.a, transform.contentToScreen.b), 0.1)
         let t0 = samples.first?.timestamp ?? 0
         let creationDate = Date()
 
-        func makePoint(ribbon: UnifiedInkRibbonPoint, timeOffset: TimeInterval) -> PKStrokePoint {
-            let contentLoc = ribbon.location.applying(transform.screenToContent)
-            return PKStrokePoint(
-                location: contentLoc,
-                timeOffset: timeOffset,
-                size: CGSize(width: max(0.3, ribbon.width) / zoom, height: max(0.3, ribbon.height) / zoom),
-                opacity: ribbon.opacity,
-                force: 1.0,
-                azimuth: ribbon.azimuth,
-                altitude: .pi / 2,
-                secondaryScale: 1.0
-            )
+        let resolvedInk: PKInk
+        let nativeInkType: PKInk.InkType
+        let usesPointOpacity: Bool
+        switch encoding {
+        case .directUnifiedRenderer:
+            nativeInkType = brush.pkInkType
+            resolvedInk = brush.pkInk
+            usesPointOpacity = true
+        case .nativePencilKit:
+            let baseOpacity = ribbonPoints.first?.opacity ?? min(max(CGFloat(brush.color.alpha), 0.05), 1.0)
+            switch brush.brushKind {
+            case .ballpoint, .fountainPen, .monoline:
+                // HTML 的圆珠笔/钢笔/等宽笔均为圆头压感变锋丝带；在 PencilKit 中统一落盘为 .monoline，
+                // 避免 Apple .pen 速度缩细或 .fountainPen 扁椭圆失真，同时保证 InkVectors 矢量导出与 2+w/2 永不隐形。
+                nativeInkType = .monoline
+                resolvedInk = PKInk(.monoline, color: brush.color.uiColor.withAlphaComponent(min(max(baseOpacity, 0.05), 1.0)))
+                usesPointOpacity = false
+            case .highlighter:
+                nativeInkType = .marker
+                let markerAlpha = min(max(baseOpacity, 0.30), 0.55)
+                resolvedInk = PKInk(.marker, color: brush.color.uiColor.withAlphaComponent(markerAlpha))
+                usesPointOpacity = false
+            case .pencil, .crayon, .watercolor:
+                nativeInkType = brush.pkInkType
+                resolvedInk = PKInk(nativeInkType, color: brush.color.uiColor.withAlphaComponent(1.0))
+                usesPointOpacity = true
+            case .reed:
+                nativeInkType = brush.pkInkType
+                resolvedInk = PKInk(nativeInkType, color: brush.color.uiColor.withAlphaComponent(min(max(baseOpacity, 0.05), 1.0)))
+                usesPointOpacity = false
+            }
         }
 
-        // 单点轻点（小数点/句号）：+0.04pt 微偏移且严格共享同一点精确峰值宽与透明度，确保 0.00px 无跳变
-        let normalizedRibbons: [(ribbon: UnifiedInkRibbonPoint, timeOffset: TimeInterval)]
-        if ribbonPoints.count == 1, let only = ribbonPoints.first {
+        func makePoint(ribbon: UnifiedInkRibbonPoint, timeOffset: TimeInterval, sampleAltitude: CGFloat) -> PKStrokePoint {
+            let contentLoc = ribbon.location.applying(transform.screenToContent)
+            switch encoding {
+            case .directUnifiedRenderer:
+                return PKStrokePoint(
+                    location: contentLoc,
+                    timeOffset: timeOffset,
+                    size: CGSize(width: max(0.3, ribbon.width) / zoom, height: max(0.3, ribbon.height) / zoom),
+                    opacity: ribbon.opacity,
+                    force: 1.0,
+                    azimuth: ribbon.azimuth,
+                    altitude: .pi / 2,
+                    secondaryScale: 1.0
+                )
+            case .nativePencilKit:
+                let pointOpacity: CGFloat = usesPointOpacity ? min(max(ribbon.opacity, 0.05), 1.0) : 1.0
+                let minVisibleBreadth: CGFloat = (nativeInkType == .monoline) ? 0.08 : 0.25
+                let visiblePageBreadth = max(minVisibleBreadth, ribbon.width / zoom)
+                let pkSize = InkRestyle.pointSize(for: nativeInkType, drawing: visiblePageBreadth, opacity: pointOpacity)
+                let altitude: CGFloat = usesPointOpacity ? min(max(sampleAltitude, 0.12), .pi / 2) : (.pi / 2)
+                return PKStrokePoint(
+                    location: contentLoc,
+                    timeOffset: timeOffset,
+                    size: pkSize,
+                    opacity: pointOpacity,
+                    force: 1.0,
+                    azimuth: ribbon.azimuth,
+                    altitude: altitude,
+                    secondaryScale: 1.0
+                )
+            }
+        }
+
+        let indexedRibbons: [(ribbon: UnifiedInkRibbonPoint, timeOffset: TimeInterval, altitude: CGFloat)]
+        if encoding == .directUnifiedRenderer, ribbonPoints.count == 1, let only = ribbonPoints.first {
+            // HTML 端单点轻点（小数点/句号）：+0.04pt 微偏移共享精确峰值宽与透明度，0.00px 无跳变
             var second = only
             second.location = CGPoint(x: only.location.x + 0.04, y: only.location.y + 0.04)
-            normalizedRibbons = [(only, 0), (second, 0.006)]
+            let alt = samples.first?.altitudeAngle ?? (.pi / 2)
+            indexedRibbons = [(only, 0, alt), (second, 0.006, alt)]
         } else {
-            normalizedRibbons = ribbonPoints.enumerated().map { idx, rp in
+            indexedRibbons = ribbonPoints.enumerated().map { idx, rp in
                 let ts = idx < samples.count ? max(0, samples[idx].timestamp - t0) : Double(idx) * 0.004
-                return (rp, ts)
+                let alt = idx < samples.count ? samples[idx].altitudeAngle : (.pi / 2)
+                return (rp, ts, alt)
             }
         }
 
         if brush.dashStyle == .solid {
-            let controlPoints = normalizedRibbons.map { makePoint(ribbon: $0.ribbon, timeOffset: $0.timeOffset) }
+            var controlPoints = indexedRibbons.map {
+                makePoint(ribbon: $0.ribbon, timeOffset: $0.timeOffset, sampleAltitude: $0.altitude)
+            }
+            // PencilKit 与 InkVectors 会把“多点重合在同一点 (<0.01pt)”视作空笔迹，而单点 PKStroke 绘制为圆润墨点；
+            // 高倍缩放下轻点可能落入同一点，收拢为单点即可确保 100% 可见圆点。
+            if encoding == .nativePencilKit, controlPoints.count > 1, let first = controlPoints.first {
+                let isColocated = controlPoints.allSatisfy {
+                    abs($0.location.x - first.location.x) < 0.02 && abs($0.location.y - first.location.y) < 0.02
+                }
+                if isColocated {
+                    let widest = controlPoints.max(by: { $0.size.width < $1.size.width }) ?? first
+                    controlPoints = [widest]
+                }
+            }
             let path = PKStrokePath(controlPoints: controlPoints, creationDate: creationDate)
-            return [PKStroke(ink: brush.pkInk, path: path, transform: .identity)]
+            return [PKStroke(ink: resolvedInk, path: path, transform: .identity)]
         }
 
-        // 虚线 / 点线：按物理弧长切分为多段独立 PKStroke，且线宽统一采用设置基宽（与预览 1:1 对齐）
+        // 虚线 / 点线：先在屏幕坐标计算物理步长并下限保护，再除以 zoom 映射到内容坐标，保证任意缩放下与实时预览 1:1 对齐
         let baseScreenWidth = PencilStrokeWidthMetrics.clamped(brush.lineWidth)
-        let pattern = brush.dashStyle.dashPattern(forLineWidth: Double(baseScreenWidth / zoom))
-        let dashLength = CGFloat(pattern.first ?? Double(baseScreenWidth * 3 / zoom))
-        let gapLength = CGFloat(pattern.last ?? Double(baseScreenWidth * 2 / zoom))
-        let contentItems: [(loc: CGPoint, ribbon: UnifiedInkRibbonPoint)] = normalizedRibbons.map { item in
+        let screenPattern = brush.dashStyle.dashPattern(forLineWidth: Double(baseScreenWidth))
+        let screenDash = max(CGFloat(screenPattern.first ?? Double(baseScreenWidth * 3)), 1.5)
+        let screenGap = max(CGFloat(screenPattern.last ?? Double(baseScreenWidth * 2)), 2.0)
+        let dashLength = screenDash / zoom
+        let gapLength = screenGap / zoom
+        let contentItems: [(loc: CGPoint, ribbon: UnifiedInkRibbonPoint)] = indexedRibbons.map { item in
             var uniformRibbon = item.ribbon
             uniformRibbon.width = baseScreenWidth
             if !brush.usesFlatCalligraphyNib {
@@ -905,23 +1304,56 @@ enum CanvasStrokeEngine {
             return (item.ribbon.location.applying(transform.screenToContent), uniformRibbon)
         }
 
-        let runs = splitRibbonIntoDashRuns(contentItems, dashLength: max(dashLength, 1.5), gapLength: max(gapLength, 2.0))
-        return runs.compactMap { run in
+        let runs = splitRibbonIntoDashRuns(contentItems, dashLength: dashLength, gapLength: gapLength)
+        let defaultAlt = samples.first?.altitudeAngle ?? (.pi / 2)
+        let strokes: [PKStroke] = runs.enumerated().compactMap { runIdx, run in
             guard run.count >= 2 else { return nil }
             let pts = run.enumerated().map { idx, item -> PKStrokePoint in
-                PKStrokePoint(
-                    location: item.loc,
-                    timeOffset: Double(idx) * 0.004,
-                    size: CGSize(width: max(0.3, item.ribbon.width) / zoom, height: max(0.3, item.ribbon.height) / zoom),
-                    opacity: item.ribbon.opacity,
-                    force: 1.0,
-                    azimuth: item.ribbon.azimuth,
-                    altitude: .pi / 2,
-                    secondaryScale: 1.0
-                )
+                switch encoding {
+                case .directUnifiedRenderer:
+                    return PKStrokePoint(
+                        location: item.loc,
+                        timeOffset: Double(idx) * 0.004,
+                        size: CGSize(width: max(0.3, item.ribbon.width) / zoom, height: max(0.3, item.ribbon.height) / zoom),
+                        opacity: item.ribbon.opacity,
+                        force: 1.0,
+                        azimuth: item.ribbon.azimuth,
+                        altitude: .pi / 2,
+                        secondaryScale: 1.0
+                    )
+                case .nativePencilKit:
+                    let pointOpacity: CGFloat = usesPointOpacity ? min(max(item.ribbon.opacity, 0.05), 1.0) : 1.0
+                    let minVisibleBreadth: CGFloat = (nativeInkType == .monoline) ? 0.08 : 0.25
+                    let visiblePageBreadth = max(minVisibleBreadth, item.ribbon.width / zoom)
+                    let pkSize = InkRestyle.pointSize(for: nativeInkType, drawing: visiblePageBreadth, opacity: pointOpacity)
+                    let altitude: CGFloat = usesPointOpacity ? min(max(defaultAlt, 0.12), .pi / 2) : (.pi / 2)
+                    return PKStrokePoint(
+                        location: item.loc,
+                        timeOffset: Double(idx) * 0.004,
+                        size: pkSize,
+                        opacity: pointOpacity,
+                        force: 1.0,
+                        azimuth: item.ribbon.azimuth,
+                        altitude: altitude,
+                        secondaryScale: 1.0
+                    )
+                }
             }
-            return PKStroke(ink: brush.pkInk, path: PKStrokePath(controlPoints: pts, creationDate: creationDate), transform: .identity)
+            let segDate = creationDate.addingTimeInterval(Double(runIdx) * 0.0001)
+            return PKStroke(ink: resolvedInk, path: PKStrokePath(controlPoints: pts, creationDate: segDate), transform: .identity)
         }
+        if !strokes.isEmpty {
+            return strokes
+        }
+        // 极短轻点在虚线/点线模式下仍落下一颗清晰圆点，避免轻点无痕
+        if encoding == .nativePencilKit, let first = indexedRibbons.first {
+            var uniformRibbon = first.ribbon
+            uniformRibbon.width = baseScreenWidth
+            if !brush.usesFlatCalligraphyNib { uniformRibbon.height = baseScreenWidth }
+            let dot = makePoint(ribbon: uniformRibbon, timeOffset: 0, sampleAltitude: first.altitude)
+            return [PKStroke(ink: resolvedInk, path: PKStrokePath(controlPoints: [dot], creationDate: creationDate), transform: .identity)]
+        }
+        return []
     }
 
     private static func splitRibbonIntoDashRuns(
@@ -982,9 +1414,24 @@ enum CanvasStrokeEngine {
         from screenSamples: [PencilSamplePoint],
         brush: CanvasBrushConfiguration,
         transform: InkAnchorTransform,
-        pressureCurve: CanvasPressureCurve = .standard
+        pressureCurve: CanvasPressureCurve = .standard,
+        encoding: StrokePointEncoding = .directUnifiedRenderer
     ) -> [PKStroke] {
         guard !screenSamples.isEmpty else { return [] }
+        if encoding == .nativePencilKit {
+            let ribbon = UnifiedInkRenderer.makeRibbonPoints(
+                from: screenSamples,
+                brush: brush,
+                pressureCurve: pressureCurve
+            )
+            return makePKStrokes(
+                fromRibbonPoints: ribbon.points,
+                samples: screenSamples,
+                brush: brush,
+                transform: transform,
+                encoding: .nativePencilKit
+            )
+        }
         let zoom = max(hypot(transform.contentToScreen.a, transform.contentToScreen.b), 0.1)
         let t0 = screenSamples.first?.timestamp ?? 0
         let creationDate = Date()
@@ -1017,15 +1464,18 @@ enum CanvasStrokeEngine {
             return [rawStroke]
         }
 
-        // 虚线 / 点线：按物理弧长切分为多段独立 PKStroke，确保 PencilKit Metal 原生无损渲染
-        let pattern = brush.dashStyle.dashPattern(forLineWidth: Double(brush.lineWidth / zoom))
-        let dashLength = CGFloat(pattern.first ?? Double(brush.lineWidth * 3))
-        let gapLength = CGFloat(pattern.last ?? Double(brush.lineWidth * 2))
+        // 虚线 / 点线：在屏幕坐标计算并保护步长后除以 zoom 映射到内容坐标，与实时预览 1:1 对齐
+        let baseScreenWidth = PencilStrokeWidthMetrics.clamped(brush.lineWidth)
+        let screenPattern = brush.dashStyle.dashPattern(forLineWidth: Double(baseScreenWidth))
+        let screenDash = max(CGFloat(screenPattern.first ?? Double(baseScreenWidth * 3)), 1.5)
+        let screenGap = max(CGFloat(screenPattern.last ?? Double(baseScreenWidth * 2)), 2.0)
+        let dashLength = screenDash / zoom
+        let gapLength = screenGap / zoom
         let contentSamples: [(loc: CGPoint, sample: PencilSamplePoint)] = normalizedSamples.map {
             ($0.location.applying(transform.screenToContent), $0)
         }
 
-        let runs = splitIntoDashRuns(contentSamples, dashLength: max(dashLength, 1.5), gapLength: max(gapLength, 2.0))
+        let runs = splitIntoDashRuns(contentSamples, dashLength: dashLength, gapLength: gapLength)
         return runs.compactMap { run in
             guard run.count >= 2 else { return nil }
             let pts = run.enumerated().map { idx, item -> PKStrokePoint in
@@ -1082,7 +1532,8 @@ enum CanvasStrokeEngine {
         brush: CanvasBrushConfiguration,
         referenceSamples: [PencilSamplePoint],
         transform: InkAnchorTransform,
-        pressureCurve: CanvasPressureCurve = .standard
+        pressureCurve: CanvasPressureCurve = .standard,
+        encoding: StrokePointEncoding = .directUnifiedRenderer
     ) -> [PKStroke] {
         let synthesized = synthesizedSnappedSamples(
             shape: shape,
@@ -1090,7 +1541,13 @@ enum CanvasStrokeEngine {
             referenceSamples: referenceSamples
         )
         guard synthesized.count >= 2 else { return [] }
-        return makePKStrokes(from: synthesized, brush: brush, transform: transform, pressureCurve: pressureCurve)
+        return makePKStrokes(
+            from: synthesized,
+            brush: brush,
+            transform: transform,
+            pressureCurve: pressureCurve,
+            encoding: encoding
+        )
     }
 
     /// 直线 0° / 45° / 90° / 135° / 180° 精准角度吸附（配合 `UICanvasFeedbackGenerator.alignmentOccurred(at:)`）。
@@ -2395,8 +2852,10 @@ final class UnifiedInkCanvasView: UIView {
 
 // MARK: - 120Hz 脏矩形实时预测笔迹预览视图（100% 共享 UnifiedInkRenderer，零 22.4MB 全屏分配、单帧 <0.3ms）
 
-private final class LiveStrokePreviewView: UIView {
+final class LiveStrokePreviewView: UIView {
     var activeBrush: CanvasBrushConfiguration = CanvasBrushConfiguration()
+    /// 深色/黑板纸张（`inkAppearance == .dark`）下的实时预览显示色覆盖（与 `PKInkingTool.convertColor` 保持一致；HTML 端保持 `nil`）。
+    var displayColorOverride: UIColor?
     var pressureCurve: CanvasPressureCurve = .standard
     var coalescedSamples: [PencilSamplePoint] = []
     var coalescedRibbonPoints: [UnifiedInkRibbonPoint] = []
@@ -2505,6 +2964,7 @@ private final class LiveStrokePreviewView: UIView {
         activeLassoPoints.removeAll(keepingCapacity: true)
         activeTapePreviewRect = nil
         activeStickyNotePreviewRect = nil
+        displayColorOverride = nil
         lastTailDirtyRect = .null
         lastFullStrokeDirtyRect = .null
 
@@ -2564,10 +3024,11 @@ private final class LiveStrokePreviewView: UIView {
                     brush: activeBrush,
                     pressureCurve: pressureCurve
                 )
+                let opaqueColor = displayColorOverride?.withAlphaComponent(1.0) ?? ribbon.opaqueColor
                 if activeBrush.dashStyle == .solid {
                     UnifiedInkRenderer.drawUnifiedRibbon(
                         points: ribbon.points,
-                        opaqueColor: ribbon.opaqueColor,
+                        opaqueColor: opaqueColor,
                         strokeAlpha: ribbon.strokeAlpha,
                         isFlatNib: ribbon.isFlatNib,
                         isHighlighter: activeBrush.brushKind == .highlighter,
@@ -2576,7 +3037,7 @@ private final class LiveStrokePreviewView: UIView {
                 } else {
                     drawDashedPreview(
                         locations: synthesized.map(\.location),
-                        opaqueColor: ribbon.opaqueColor,
+                        opaqueColor: opaqueColor,
                         strokeAlpha: ribbon.strokeAlpha,
                         lineWidth: PencilStrokeWidthMetrics.clamped(activeBrush.lineWidth),
                         in: ctx
@@ -2590,7 +3051,7 @@ private final class LiveStrokePreviewView: UIView {
         let allRibbon = includePrediction ? coalescedRibbonPoints + predictedRibbonPoints : coalescedRibbonPoints
         guard !allRibbon.isEmpty else { return }
 
-        let opaqueColor = activeBrush.color.uiColor.withAlphaComponent(1.0)
+        let opaqueColor = displayColorOverride?.withAlphaComponent(1.0) ?? activeBrush.color.uiColor.withAlphaComponent(1.0)
         let strokeAlpha = allRibbon.first?.opacity ?? min(max(CGFloat(activeBrush.color.alpha), 0.05), 1.0)
 
         if activeBrush.dashStyle != .solid {
@@ -8385,12 +8846,7 @@ final class NotabilityOverlayView: UIView {
 
     // MARK: 正在进行中的单笔状态
 
-    private var activeStrokeSamples: [PencilSamplePoint] = []
-    private var activeRibbonPoints: [UnifiedInkRibbonPoint] = []
-    private var onlineInkFilter = OnlineInkFilter()
-    private var strokePhysics = InkStrokePhysics()
-    private var activeSnappedShape: SnappedShape?
-    private var activeSnappedStart: CGPoint = .zero
+    private var strokeSession = UnifiedInkStrokeSession()
     private var lastEraserContentPoint: CGPoint?
     /// 橡皮接触期间仅更新预览。已提交的 contentDrawing 保留给取消和一次性撤销。
     private(set) var eraserPreview: PKDrawing?
@@ -8400,13 +8856,12 @@ final class NotabilityOverlayView: UIView {
     }
     /// 供 Skydive 防冲突笔迹提交器判断用户是否正在落笔、擦除或套索交互。
     var isUserActivelyWriting: Bool {
-        isPencilCurrentlyTouching || !activeStrokeSamples.isEmpty || eraserPreview != nil || isTransformingLasso || isAnyStickyNoteDrawingActive
+        isPencilCurrentlyTouching || strokeSession.isActive || eraserPreview != nil || isTransformingLasso || isAnyStickyNoteDrawingActive
     }
     private var activeTapeStartScreen: CGPoint?
     private var activeStickyNoteStartScreen: CGPoint?
     private var activeLassoScreenPoints: [CGPoint] = []
     private var activeRulerEdgeSign: CGFloat?
-    private var lastLineAlignmentDegrees: Int?
 
     // 套索缩放预览缓存与脏矩形追踪
     private var lassoPreTransformDrawing: PKDrawing?
@@ -8712,8 +9167,8 @@ final class NotabilityOverlayView: UIView {
     func transitionInkContactToEraser() -> Bool {
         guard activeTool == .pen || activeTool == .highlighter else { return false }
         guard isPencilCurrentlyTouching else { return true }
-        guard let first = activeStrokeSamples.first, let last = activeStrokeSamples.last else { return false }
-        let moved = activeStrokeSamples.contains {
+        guard let first = strokeSession.activeStrokeSamples.first, let last = strokeSession.activeStrokeSamples.last else { return false }
+        let moved = strokeSession.activeStrokeSamples.contains {
             hypot($0.location.x - first.location.x, $0.location.y - first.location.y) >= 5
         }
         if moved {
@@ -8773,39 +9228,18 @@ final class NotabilityOverlayView: UIView {
     /// 处理「画完停顿自动吸附（Draw & Hold）」回调。
     func handleDrawAndHold(at sample: PencilSamplePoint, accumulatedSamples: [PencilSamplePoint], holdSnapMode: PencilHoldSnapMode) {
         guard (activeTool == .pen || activeTool == .highlighter),
-              holdSnapMode != .off else {
+              let outcome = strokeSession.applyDrawAndHold(
+                at: sample,
+                fallbackSamples: accumulatedSamples,
+                holdSnapMode: holdSnapMode
+              ) else {
             return
         }
-        let sourceSamples = activeStrokeSamples.count >= 4 ? activeStrokeSamples : accumulatedSamples
-        guard sourceSamples.count >= 4 else { return }
-
-        let rawPoints = sourceSamples.map(\.location)
-        let box = ShapeRecognizer.bounds(of: rawPoints)
-        guard hypot(box.width, box.height) >= 48.0 else { return }
-
-        guard var recognized = ShapeRecognizer.recognize(rawPoints) else { return }
-
-        // 彻底禁用 .polyline 开折线吸附，杜绝中文折笔/数字误判为折线
-        if case .polyline = recognized { return }
-
-        // 若设置为仅吸附直线，过滤非直线图形
-        if holdSnapMode == .straightLinesOnly {
-            guard case .line = recognized else { return }
+        if let alignedPoint = outcome.alignedAnglePoint {
+            onAngleAlignedHaptic?(alignedPoint)
         }
-
-        // 强化直线 0° / 45° / 90° 吸附并触发对齐触觉反馈
-        if case .line(let a, let b) = recognized {
-            let snapped = CanvasStrokeEngine.snapLine45Degrees(from: a, to: b)
-            recognized = .line(snapped.start, snapped.end)
-            if snapped.snappedAngleDegrees != nil {
-                onAngleAlignedHaptic?(snapped.end)
-            }
-        }
-
-        activeSnappedShape = recognized
-        activeSnappedStart = sourceSamples.first?.location ?? sample.location
-        livePreviewView.snappedShapePreview = recognized
-        livePreviewView.snappedStartPoint = activeSnappedStart
+        livePreviewView.snappedShapePreview = outcome.shape
+        livePreviewView.snappedStartPoint = outcome.startPoint
         livePreviewView.setNeedsDisplay()
 
         // 触发 Apple 原生 UICanvasFeedbackGenerator.pathCompleted(at:)
@@ -8819,13 +9253,7 @@ final class NotabilityOverlayView: UIView {
         case .began:
             livePreviewView.clearAll()
             onStrokeBeganForAI?()
-            activeStrokeSamples.removeAll(keepingCapacity: true)
-            activeRibbonPoints.removeAll(keepingCapacity: true)
-            onlineInkFilter.reset()
-            strokePhysics.reset()
-            activeSnappedShape = nil
             activeRulerEdgeSign = nil
-            lastLineAlignmentDegrees = nil
 
             var adjusted = event.coalescedSamples
             if !rulerView.isHidden, let first = adjusted.first,
@@ -8833,139 +9261,97 @@ final class NotabilityOverlayView: UIView {
                 activeRulerEdgeSign = snapped.edgeSign
                 adjusted = projectSamplesOntoRuler(adjusted, lockedEdgeSign: snapped.edgeSign)
             }
-            appendFilteredAndPhysicallyShapedSamples(adjusted, isStrokeStart: true)
+            let started = strokeSession.begin(
+                samples: adjusted,
+                brush: brush,
+                pressureCurve: pressureCurve,
+                stabilization: inkStabilization,
+                bypassPositionFilter: activeRulerEdgeSign != nil
+            )
             livePreviewView.activeBrush = brush
             livePreviewView.pressureCurve = pressureCurve
             // 落笔首帧一律关闭预测尾段，杜绝轻触抖动虚影
             livePreviewView.updateActiveRibbon(
-                coalesced: activeRibbonPoints,
+                coalesced: started.ribbonPoints,
                 predicted: [],
-                samples: activeStrokeSamples,
+                samples: started.samples,
                 newCoalescedStartIndex: 0
             )
 
         case .moved:
-            if var snapped = activeSnappedShape {
-                // 吸附后笔尖仍按住屏幕：支持拖拽实时微调终点或尺寸（对齐 Notability 手感）
-                let cur = event.primarySample.location
-                switch snapped {
-                case .line(let start, _):
-                    let aligned = CanvasStrokeEngine.snapLine45Degrees(from: start, to: cur)
-                    snapped = .line(aligned.start, aligned.end)
-                    if let deg = aligned.snappedAngleDegrees, deg != lastLineAlignmentDegrees {
-                        lastLineAlignmentDegrees = deg
-                        onAngleAlignedHaptic?(aligned.end)
-                    } else if aligned.snappedAngleDegrees == nil {
-                        lastLineAlignmentDegrees = nil
-                    }
-                case .arrow(let tail, _, let head):
-                    let aligned = CanvasStrokeEngine.snapLine45Degrees(from: tail, to: cur)
-                    snapped = .arrow(aligned.start, aligned.end, head: head)
-                default:
-                    break
-                }
-                activeSnappedShape = snapped
+            let incoming = activeRulerEdgeSign.map { projectSamplesOntoRuler(event.coalescedSamples, lockedEdgeSign: $0) } ?? event.coalescedSamples
+            let predicted = activeRulerEdgeSign.map { projectSamplesOntoRuler(event.predictedSamples, lockedEdgeSign: $0) } ?? event.predictedSamples
+            let primary = activeRulerEdgeSign.map {
+                var copy = event.primarySample
+                copy.location = rulerView.projectOntoLockedEdge(copy.location, edgeSign: $0)
+                return copy
+            } ?? event.primarySample
+
+            let outcome = strokeSession.move(
+                coalesced: incoming,
+                predicted: predicted,
+                primary: primary,
+                brush: brush,
+                pressureCurve: pressureCurve,
+                stabilization: inkStabilization,
+                bypassPositionFilter: activeRulerEdgeSign != nil,
+                viewportBounds: bounds
+            )
+            if let alignedPoint = outcome.alignedAnglePoint {
+                onAngleAlignedHaptic?(alignedPoint)
+            }
+            if let snapped = outcome.snappedShape {
                 livePreviewView.snappedShapePreview = snapped
                 livePreviewView.setNeedsDisplay()
                 return
             }
-
-            let incoming = activeRulerEdgeSign.map { projectSamplesOntoRuler(event.coalescedSamples, lockedEdgeSign: $0) } ?? event.coalescedSamples
-            let predicted = activeRulerEdgeSign.map { projectSamplesOntoRuler(event.predictedSamples, lockedEdgeSign: $0) } ?? event.predictedSamples
-            let prevCount = activeRibbonPoints.count
-            appendFilteredAndPhysicallyShapedSamples(incoming, isStrokeStart: false)
-            let safePredicted: [PencilSamplePoint]
-            if let lastLoc = activeRibbonPoints.last?.location {
-                safePredicted = Self.clampPredictedSamplesForEdgeAndOvershoot(
-                    predicted,
-                    from: lastLoc,
-                    in: bounds
-                )
-            } else {
-                safePredicted = []
-            }
-            let predictedRibbon = strokePhysics.previewPredicted(
-                safePredicted,
-                brush: brush,
-                pressureCurve: pressureCurve
-            )
             livePreviewView.updateActiveRibbon(
-                coalesced: activeRibbonPoints,
-                predicted: predictedRibbon,
-                samples: activeStrokeSamples,
-                newCoalescedStartIndex: prevCount
+                coalesced: outcome.coalescedRibbonPoints,
+                predicted: outcome.predictedRibbonPoints,
+                samples: outcome.coalescedSamples,
+                newCoalescedStartIndex: outcome.previousRibbonCount
             )
 
         case .ended:
-            // 抬笔尾点同样经由在线稳笔与物理管线，同时在收尾帧收敛滤波滞后，消除边缘画过去后抬笔缩回。
             let finalIncoming = activeRulerEdgeSign.map { projectSamplesOntoRuler(event.coalescedSamples, lockedEdgeSign: $0) } ?? event.coalescedSamples
-            if !finalIncoming.isEmpty {
-                appendFilteredAndPhysicallyShapedSamples(finalIncoming, isStrokeStart: false, isStrokeEnd: true)
-            } else if let lastLoc = activeRibbonPoints.last?.location {
-                let primary = activeRulerEdgeSign.map {
-                    var copy = event.primarySample
-                    copy.location = rulerView.projectOntoLockedEdge(copy.location, edgeSign: $0)
-                    return copy
-                } ?? event.primarySample
-                let dx = primary.location.x - lastLoc.x
-                let dy = primary.location.y - lastLoc.y
-                let gap = hypot(dx, dy)
-                let hasValidContact = !primary.hasForceSensor || primary.rawNormalizedForce >= 0.0015
-                var isForward = true
-                if activeRibbonPoints.count >= 2, gap >= 0.35 {
-                    let prevLoc = activeRibbonPoints[activeRibbonPoints.count - 2].location
-                    let pdx = lastLoc.x - prevLoc.x
-                    let pdy = lastLoc.y - prevLoc.y
-                    let plen = hypot(pdx, pdy)
-                    if plen >= 0.35 {
-                        isForward = ((pdx * dx + pdy * dy) / (plen * gap)) >= 0.50
-                    }
-                }
-                if hasValidContact && isForward && gap >= 0.35 && gap <= 10.0 {
-                    appendFilteredAndPhysicallyShapedSamples([primary], isStrokeStart: false, isStrokeEnd: true)
-                }
-            }
+            let primary = activeRulerEdgeSign.map {
+                var copy = event.primarySample
+                copy.location = rulerView.projectOntoLockedEdge(copy.location, edgeSign: $0)
+                return copy
+            } ?? event.primarySample
 
-            // P2 抬笔微钩裁剪：仅删尾窗极低力拖尾/折返微钩，同步截断样本与物理控制点，零改写保留点
-            let keepCount = StrokeTailTrimmer.trimmedCount(
-                samples: activeStrokeSamples,
-                isSnapped: activeSnappedShape != nil,
+            let completed = strokeSession.end(
+                coalesced: finalIncoming,
+                primary: primary,
+                brush: brush,
+                pressureCurve: pressureCurve,
+                stabilization: inkStabilization,
+                bypassPositionFilter: activeRulerEdgeSign != nil,
                 isRuler: activeRulerEdgeSign != nil
             )
-            if keepCount < activeStrokeSamples.count && keepCount <= activeRibbonPoints.count {
-                activeStrokeSamples = Array(activeStrokeSamples.prefix(keepCount))
-                activeRibbonPoints = Array(activeRibbonPoints.prefix(keepCount))
-            }
+            activeRulerEdgeSign = nil
 
-            strokePhysics.finishTapIfNeeded(&activeRibbonPoints, brush: brush, pressureCurve: pressureCurve)
-            let committedSamples = activeStrokeSamples
-            let committedRibbon = activeRibbonPoints
-            let screenPointsForAI = committedRibbon.map(\.location)
+            let screenPointsForAI = completed.ribbonPoints.map(\.location)
             let newStrokes: [PKStroke]
-            if let snapped = activeSnappedShape {
+            if let snapped = completed.snappedShape {
                 newStrokes = CanvasStrokeEngine.makeSnappedPKStrokes(
                     shape: snapped,
-                    startingNear: activeSnappedStart,
+                    startingNear: completed.snappedStart,
                     brush: brush,
-                    referenceSamples: committedSamples,
+                    referenceSamples: completed.samples,
                     transform: anchorTransform,
-                    pressureCurve: pressureCurve
+                    pressureCurve: pressureCurve,
+                    encoding: .directUnifiedRenderer
                 )
             } else {
                 newStrokes = CanvasStrokeEngine.makePKStrokes(
-                    fromRibbonPoints: committedRibbon,
-                    samples: committedSamples,
+                    fromRibbonPoints: completed.ribbonPoints,
+                    samples: completed.samples,
                     brush: brush,
-                    transform: anchorTransform
+                    transform: anchorTransform,
+                    encoding: .directUnifiedRenderer
                 )
             }
-
-            activeStrokeSamples.removeAll(keepingCapacity: true)
-            activeRibbonPoints.removeAll(keepingCapacity: true)
-            onlineInkFilter.reset()
-            strokePhysics.reset()
-            activeSnappedShape = nil
-            activeRulerEdgeSign = nil
 
             if !newStrokes.isEmpty {
                 var strokes = contentDrawing.strokes
@@ -8990,18 +9376,14 @@ final class NotabilityOverlayView: UIView {
             }
 
         case .cancelled:
-            activeStrokeSamples.removeAll(keepingCapacity: true)
-            activeRibbonPoints.removeAll(keepingCapacity: true)
-            onlineInkFilter.reset()
-            strokePhysics.reset()
-            activeSnappedShape = nil
+            strokeSession.reset()
             activeRulerEdgeSign = nil
             livePreviewView.clearAll()
         }
     }
 
     /// 限制预测尾段超前距离并在临近屏幕四边时平滑衰减，杜绝手写笔滑向左右边缘时预览虚长 10–15pt、抬笔瞬间回缩。
-    static func clampPredictedSamplesForEdgeAndOvershoot(
+    nonisolated static func clampPredictedSamplesForEdgeAndOvershoot(
         _ predicted: [PencilSamplePoint],
         from lastCommitted: CGPoint,
         in viewportBounds: CGRect,
@@ -9063,52 +9445,6 @@ final class NotabilityOverlayView: UIView {
             if factor < 1.0 { break }
         }
         return clamped
-    }
-
-    /// 曲率自适应 One-Euro 稳笔 + 压感速度物理笔锋实时管线（预览与最终 `PKStroke` 100% 共享 `activeRibbonPoints`）。
-    private func appendFilteredAndPhysicallyShapedSamples(
-        _ incoming: [PencilSamplePoint],
-        isStrokeStart: Bool,
-        isStrokeEnd: Bool = false
-    ) {
-        guard !incoming.isEmpty else { return }
-        let bypassPosFilter = (activeRulerEdgeSign != nil)
-        let lastIncomingIdx = incoming.count - 1
-
-        for (idx, raw) in incoming.enumerated() {
-            let isFinalSample = isStrokeEnd && (idx == lastIncomingIdx)
-            let filtered = onlineInkFilter.filter(
-                rawLocation: raw.location,
-                timestamp: raw.timestamp,
-                stabilization: inkStabilization,
-                bypassPositionFilter: bypassPosFilter,
-                isStrokeEnd: isFinalSample
-            )
-            let ribbon = strokePhysics.step(
-                sample: raw,
-                filteredLocation: filtered.location,
-                instantSpeed: filtered.speed,
-                dt: filtered.dt,
-                brush: brush,
-                pressureCurve: pressureCurve
-            )
-
-            if activeRibbonPoints.isEmpty && isStrokeStart && idx == 0 {
-                onlineInkFilter.markInitialAccepted(location: ribbon.location, width: ribbon.width)
-            } else if !onlineInkFilter.shouldAccept(
-                filteredLocation: filtered.location,
-                width: ribbon.width,
-                curvature: filtered.curvature,
-                isStrokeEnd: isFinalSample
-            ) {
-                continue
-            }
-
-            var acceptedSample = raw
-            acceptedSample.location = filtered.location
-            activeStrokeSamples.append(acceptedSample)
-            activeRibbonPoints.append(ribbon)
-        }
     }
 
     private func projectSamplesOntoRuler(_ samples: [PencilSamplePoint], lockedEdgeSign: CGFloat) -> [PencilSamplePoint] {

@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import PencilKit
 import PDFKit
 import InkBridgeKit
@@ -1039,5 +1040,1113 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         host.document.undoManager.undo()
         await pause()
         XCTAssertEqual(canvas.ink.strokes.map(\.path.creationDate), annotated.map(\.path.creationDate))
+    }
+}
+
+// MARK: - 6. HTML 与 PDF / 空白纸张 / 无限白板统一画笔同步与全场景零隐形像素验收
+
+extension CanvasPaperPDFCoordinateAndInkTests {
+
+    private func makeSample(
+        location: CGPoint,
+        timestamp: TimeInterval,
+        force: CGFloat,
+        altitude: CGFloat = .pi * 0.42,
+        azimuth: CGFloat = 0.25,
+        roll: CGFloat = 0.15
+    ) -> PencilSamplePoint {
+        PencilSamplePoint(
+            location: location,
+            timestamp: timestamp,
+            normalizedForce: force,
+            rawForce: force * 2.0,
+            maximumPossibleForce: 2.0,
+            altitudeAngle: altitude,
+            azimuthAngle: azimuth,
+            azimuthUnitVector: CGVector(dx: cos(azimuth), dy: sin(azimuth)),
+            rollAngle: roll,
+            isPredicted: false
+        )
+    }
+
+    private func dispatchStroke(
+        samples: [PencilSamplePoint],
+        into overlay: NotabilityOverlayView
+    ) {
+        guard let first = samples.first, let last = samples.last else { return }
+        overlay.handlePencilEvent(PencilCaptureEvent(
+            phase: .began,
+            coalescedSamples: [first],
+            predictedSamples: [],
+            primarySample: first
+        ))
+        if samples.count > 2 {
+            for sample in samples.dropFirst().dropLast() {
+                overlay.handlePencilEvent(PencilCaptureEvent(
+                    phase: .moved,
+                    coalescedSamples: [sample],
+                    predictedSamples: [],
+                    primarySample: sample
+                ))
+            }
+        }
+        overlay.handlePencilEvent(PencilCaptureEvent(
+            phase: .ended,
+            coalescedSamples: samples.count > 1 ? [last] : [],
+            predictedSamples: [],
+            primarySample: last
+        ))
+    }
+
+    private func dispatchStroke(
+        samples: [PencilSamplePoint],
+        into controller: PageStackController
+    ) {
+        guard let first = samples.first, let last = samples.last else { return }
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(
+            phase: .began,
+            coalescedSamples: [first],
+            predictedSamples: [],
+            primarySample: first
+        ))
+        if samples.count > 2 {
+            for sample in samples.dropFirst().dropLast() {
+                controller.handleUnifiedPencilEvent(PencilCaptureEvent(
+                    phase: .moved,
+                    coalescedSamples: [sample],
+                    predictedSamples: [],
+                    primarySample: sample
+                ))
+            }
+        }
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(
+            phase: .ended,
+            coalescedSamples: samples.count > 1 ? [last] : [],
+            predictedSamples: [],
+            primarySample: last
+        ))
+    }
+
+    /// 构造包含压感变化、快慢速度切换、90° 折角与抬笔微钩的真实 240Hz 样本序列。
+    private func makeComplexCornerAndHookSamples(origin: CGPoint) -> [PencilSamplePoint] {
+        var samples: [PencilSamplePoint] = []
+        let t0: TimeInterval = 100.0
+        var idx = 0
+        // 水平段：从 origin 向右 120pt（压感先轻后重）
+        for step in 0...24 {
+            let u = CGFloat(step) / 24.0
+            let force: CGFloat = 0.10 + 0.55 * sin(u * .pi)
+            samples.append(makeSample(
+                location: CGPoint(x: origin.x + u * 120.0, y: origin.y),
+                timestamp: t0 + Double(idx) * (1.0 / 120.0),
+                force: force
+            ))
+            idx += 1
+        }
+        // 90° 锐折向下 100pt（加速运笔 + 中等压感）
+        for step in 1...20 {
+            let u = CGFloat(step) / 20.0
+            let force: CGFloat = 0.35 - 0.15 * u
+            samples.append(makeSample(
+                location: CGPoint(x: origin.x + 120.0, y: origin.y + u * 100.0),
+                timestamp: t0 + Double(idx) * (1.0 / 180.0),
+                force: force
+            ))
+            idx += 1
+        }
+        // 抬笔极低力 >48° 回钩（供 StrokeTailTrimmer 在双端同步裁除）
+        let cornerEnd = CGPoint(x: origin.x + 120.0, y: origin.y + 100.0)
+        for step in 1...3 {
+            samples.append(makeSample(
+                location: CGPoint(x: cornerEnd.x - CGFloat(step) * 2.2, y: cornerEnd.y - CGFloat(step) * 1.6),
+                timestamp: t0 + Double(idx) * (1.0 / 240.0),
+                force: 0.002
+            ))
+            idx += 1
+        }
+        return samples
+    }
+
+    private func countDarkPixels(in image: UIImage, threshold: UInt8 = 235) throws -> Int {
+        let cg = try XCTUnwrap(image.cgImage)
+        let width = cg.width
+        let height = cg.height
+        let gray = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: 0
+        ))
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        gray.setFillColor(gray: 1, alpha: 1)
+        gray.fill(rect)
+        gray.draw(cg, in: rect)
+        let data = try XCTUnwrap(gray.data)
+        let pixels = UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: width * height)
+        return pixels.filter { $0 < threshold }.count
+    }
+
+    private func countVisibleInkPixels(
+        drawing: PKDrawing,
+        bounds: CGRect,
+        scale: CGFloat = 2.0,
+        threshold: UInt8 = 235
+    ) throws -> Int {
+        var rendered: UIImage?
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            rendered = drawing.image(from: bounds, scale: scale)
+        }
+        return try countDarkPixels(in: try XCTUnwrap(rendered), threshold: threshold)
+    }
+
+    private func countVectorInkPixels(
+        drawing: PKDrawing,
+        from rect: CGRect,
+        scale: CGFloat = 2.0,
+        threshold: UInt8 = 235
+    ) throws -> Int {
+        let size = CGSize(width: max(16, ceil(rect.width)), height: max(16, ceil(rect.height)))
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = scale
+        fmt.opaque = true
+        let image = UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            InkVectors.draw(drawing, from: rect, in: ctx.cgContext, size: size)
+        }
+        return try countDarkPixels(in: image, threshold: threshold)
+    }
+
+    /// 6A. HTML 与纸张/PDF 统一画笔逐点同源性测试：笔刷种类、4 档压感曲线、稳笔防抖、实/虚/点线、Draw & Hold 全一致。
+    func testHTMLAndPaperUnifiedPenParityAcrossCurvesStabilizationAndDashStyles() async throws {
+        let prefs = InkBridgePreferencesStore.shared
+        let savedStab = prefs.inkStabilization
+        let savedCurve = prefs.pressureCurve
+        let savedHoldMode = prefs.pencilPreferences.holdToSnapMode
+        addTeardownBlock { @MainActor in
+            prefs.inkStabilization = savedStab
+            prefs.pressureCurve = savedCurve
+            prefs.pencilPreferences.holdToSnapMode = savedHoldMode
+        }
+
+        let paper = NotebookPage.template(.blank, color: .white, size: .letter)
+        let hosted = try await mountNotebook(pages: [paper])
+        let controller = hosted.controller
+        let canvas = try XCTUnwrap(controller.canvas(forPage: 0))
+        let pageRectInViewport = try XCTUnwrap(controller.convertPageRectToViewport(CGRect(origin: .zero, size: paper.size), pageIndex: 0))
+        let effectiveScale = pageRectInViewport.width / paper.size.width
+        XCTAssertGreaterThan(effectiveScale, 0.5)
+        XCTAssertTrue(controller.isUnifiedPenEngineEnabled)
+
+        let origin = CGPoint(x: pageRectInViewport.midX - 70, y: pageRectInViewport.midY - 60)
+        let baseSamples = makeComplexCornerAndHookSamples(origin: origin)
+        let identityTransform = InkAnchorTransform(
+            contentToScreen: .identity,
+            screenToContent: .identity,
+            visibleContainerClipRect: controller.view.bounds,
+            isGlobalBlackboard: false
+        )
+
+        // 1) 跨笔刷种类 + 4 档压感曲线 + 稳笔系数：验证 HTML 与纸张笔迹点数、可见屏幕宽度与 >2pt PencilKit 编码完全一致
+        let matrix: [(ToolBrushKind, IBPressureCurve, Double, Double)] = [
+            (.ballpoint, .standard, 0.24, 2.2),
+            (.fountainPen, .sensitive, 0.24, 3.0),
+            (.ballpoint, .gentle, 0.50, 2.0),
+            (.monoline, .off, 0.0, 1.5),
+            (.highlighter, .off, 0.24, 14.0),
+            (.pencil, .standard, 0.24, 2.4)
+        ]
+
+        for (kind, curve, stab, lineWidth) in matrix {
+            prefs.inkStabilization = stab
+            prefs.pressureCurve = curve
+            let style = IBWritingStyleState(
+                brushKind: kind,
+                color: InkColor(hex: "#1E4FB8") ?? .notabilityBlue,
+                lineWidth: lineWidth,
+                isPressureSensitive: curve != .off,
+                dashStyle: .solid
+            )
+            controller.setWritingStyle(style)
+            let beforeCount = canvas.ink.strokes.count
+            dispatchStroke(samples: baseSamples, into: controller)
+            let paperStrokes = Array(canvas.ink.strokes.dropFirst(beforeCount))
+            XCTAssertEqual(paperStrokes.count, 1, "Solid stroke must commit 1 stroke for \(kind)")
+            let paperStroke = try XCTUnwrap(paperStrokes.first)
+
+            let overlay = NotabilityOverlayView(frame: controller.view.bounds)
+            overlay.syncLayerState(drawing: PKDrawing(), tapes: [], textBoxes: [], transform: identityTransform)
+            overlay.brush = CanvasBrushConfiguration(writingStyle: style)
+            overlay.pressureCurve = CanvasPressureCurve(ibCurve: curve)
+            overlay.inkStabilization = CGFloat(stab)
+            dispatchStroke(samples: baseSamples, into: overlay)
+            let htmlStroke = try XCTUnwrap(overlay.contentDrawing.strokes.first)
+
+            // 相同物理与滤波管线：控制点数量必须严格相等
+            XCTAssertEqual(
+                paperStroke.path.count,
+                htmlStroke.path.count,
+                "HTML 与纸张控制点数必须完全一致 (\(kind), \(curve), stab=\(stab))"
+            )
+
+            // 非纹理圆笔统一落盘 .monoline 且每点 size.width > 2.0（绝不为 0px 隐形）
+            if kind == .ballpoint || kind == .fountainPen || kind == .monoline {
+                XCTAssertEqual(paperStroke.ink.inkType, .monoline)
+                for pt in paperStroke.path {
+                    XCTAssertGreaterThan(pt.size.width, 2.0, "PencilKit .monoline point size.width 必须严格 > 2.0")
+                }
+            }
+
+            // 屏幕可见线宽与 HTML 中位线宽高度一致（误差 < 0.15pt）
+            let htmlWidths = htmlStroke.path.map(\.size.width).sorted()
+            let htmlMedianWidth = htmlWidths[htmlWidths.count / 2]
+            let paperVisibleScreenWidth = CGFloat(InkRestyle.width(of: paperStroke)) * effectiveScale
+            XCTAssertEqual(
+                paperVisibleScreenWidth,
+                htmlMedianWidth,
+                accuracy: 0.15,
+                "纸张屏幕可见线宽(\(paperVisibleScreenWidth))必须与 HTML(\(htmlMedianWidth))一致 (\(kind), \(curve))"
+            )
+
+            // 验证 90° 锐折角未被过度圆化（转换回视口坐标与真折点距离 < 2.5pt）
+            let trueCorner = CGPoint(x: origin.x + 120.0, y: origin.y)
+            let paperCornerDist = paperStroke.path.compactMap { pt -> CGFloat? in
+                controller.convertPagePointToViewport(pt.location, pageIndex: 0).map { hypot($0.x - trueCorner.x, $0.y - trueCorner.y) }
+            }.min() ?? 999
+            XCTAssertLessThan(paperCornerDist, 2.5, "90° 折角在稳笔下不得被抹圆 (stab=\(stab))")
+        }
+
+        // 2) 实/虚/点线同源性：纸张与 HTML 切分出完全一致的段数与笔宽
+        prefs.inkStabilization = 0.24
+        prefs.pressureCurve = .standard
+        for dash in [StrokeDashStyle.dashed, .dotted] {
+            let style = IBWritingStyleState(
+                brushKind: .ballpoint,
+                color: InkColor(hex: "#0F172A") ?? .graphite,
+                lineWidth: 2.0,
+                isPressureSensitive: true,
+                dashStyle: dash
+            )
+            controller.setWritingStyle(style)
+            let before = canvas.ink.strokes.count
+            dispatchStroke(samples: baseSamples, into: controller)
+            let paperRuns = Array(canvas.ink.strokes.dropFirst(before))
+
+            let overlay = NotabilityOverlayView(frame: controller.view.bounds)
+            overlay.syncLayerState(drawing: PKDrawing(), tapes: [], textBoxes: [], transform: identityTransform)
+            overlay.brush = CanvasBrushConfiguration(writingStyle: style)
+            overlay.pressureCurve = .standard
+            overlay.inkStabilization = 0.24
+            dispatchStroke(samples: baseSamples, into: overlay)
+            let htmlRuns = overlay.contentDrawing.strokes
+
+            XCTAssertGreaterThan(paperRuns.count, 2, "\(dash) 必须切分为多段独立 PKStroke")
+            XCTAssertEqual(paperRuns.count, htmlRuns.count, "纸张与 HTML 的 \(dash) 切分段数必须完全一致")
+            for seg in paperRuns {
+                XCTAssertEqual(seg.ink.inkType, .monoline)
+                for pt in seg.path {
+                    XCTAssertGreaterThan(pt.size.width, 2.0)
+                }
+            }
+        }
+
+        // 3) 稳笔防抖滑块实效性：慢速手写带高频微抖时，stab = 0.75 对手抖的抑制显著优于 stab = 0.0
+        var jitterySamples: [PencilSamplePoint] = []
+        for i in 0...60 {
+            let x = origin.x + CGFloat(i) * 1.4
+            let y = origin.y + 140.0 + sin(CGFloat(i) * 0.9) * 1.6
+            jitterySamples.append(makeSample(location: CGPoint(x: x, y: y), timestamp: 200.0 + Double(i) * (1.0 / 60.0), force: 0.35))
+        }
+        let plainStyle = IBWritingStyleState(brushKind: .ballpoint, color: .graphite, lineWidth: 2.0, isPressureSensitive: true, dashStyle: .solid)
+        controller.setWritingStyle(plainStyle)
+
+        prefs.inkStabilization = 0.0
+        let beforeRaw = canvas.ink.strokes.count
+        dispatchStroke(samples: jitterySamples, into: controller)
+        let rawStroke = try XCTUnwrap(canvas.ink.strokes.dropFirst(beforeRaw).first)
+
+        prefs.inkStabilization = 0.75
+        let beforeSmooth = canvas.ink.strokes.count
+        dispatchStroke(samples: jitterySamples, into: controller)
+        let smoothStroke = try XCTUnwrap(canvas.ink.strokes.dropFirst(beforeSmooth).first)
+
+        func verticalVariance(_ s: PKStroke) -> CGFloat {
+            let ys = s.path.map(\.location.y)
+            let mean = ys.reduce(0, +) / CGFloat(max(ys.count, 1))
+            return ys.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / CGFloat(max(ys.count, 1))
+        }
+        XCTAssertLessThan(
+            verticalVariance(smoothStroke),
+            verticalVariance(rawStroke) * 0.5,
+            "inkStabilization=0.75 必须在纸张/PDF 端显著抑制高频手抖"
+        )
+
+        // 4) Draw & Hold 0° 水平吸附：近水平手绘在纸张端停顿后吸附为精准 0° 水平直线
+        prefs.pencilPreferences.holdToSnapMode = .geometricShapes
+        prefs.inkStabilization = 0.24
+        var nearHorizontal: [PencilSamplePoint] = []
+        for i in 0...25 {
+            let u = CGFloat(i) / 25.0
+            nearHorizontal.append(makeSample(
+                location: CGPoint(x: origin.x + u * 180.0, y: origin.y + 200.0 + u * 4.5),
+                timestamp: 300.0 + Double(i) * (1.0 / 120.0),
+                force: 0.4
+            ))
+        }
+        let beforeSnap = canvas.ink.strokes.count
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(
+            phase: .began,
+            coalescedSamples: [nearHorizontal[0]],
+            predictedSamples: [],
+            primarySample: nearHorizontal[0]
+        ))
+        for sample in nearHorizontal.dropFirst() {
+            controller.handleUnifiedPencilEvent(PencilCaptureEvent(
+                phase: .moved,
+                coalescedSamples: [sample],
+                predictedSamples: [],
+                primarySample: sample
+            ))
+        }
+        controller.handleUnifiedDrawAndHold(at: nearHorizontal.last!, accumulatedSamples: nearHorizontal)
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(
+            phase: .ended,
+            coalescedSamples: [],
+            predictedSamples: [],
+            primarySample: nearHorizontal.last!
+        ))
+        let snappedStroke = try XCTUnwrap(canvas.ink.strokes.dropFirst(beforeSnap).first)
+        let firstPt = try XCTUnwrap(snappedStroke.path.first)
+        let lastPt = try XCTUnwrap(snappedStroke.path.last)
+        XCTAssertLessThan(abs(firstPt.location.y - lastPt.location.y), 0.5, "Draw & Hold 须将近水平线精准吸附为 0° 水平线")
+        XCTAssertGreaterThan(abs(lastPt.location.x - firstPt.location.x), 80.0)
+    }
+
+    /// 6B. 全文档类型（空白纸张 / 多页与旋转 PDF / 40,000×40,000 无限白板 / 深色炭黑纸）× 全缩放 × 细线宽与单点轻点 零隐形像素验收。
+    func testUnifiedPenAndSkydiveZeroInvisibilityPixelAuditAcrossAllDocumentTypesAndZooms() async throws {
+        // 1) 空白纸张 + 炭黑深色纸
+        let blankPage = NotebookPage.template(.blank, color: .white, size: .letter)
+        let charcoalPage = NotebookPage.template(.blank, color: .charcoal, size: .letter)
+
+        // 2) 多页/横版 PDF
+        let pdfRoot = temporaryRoot(self)
+        let pdfURL = pdfRoot.url.appendingPathComponent("visibility_audit.pdf")
+        try makeTestPDF(url: pdfURL)
+        let pdfNotebookID = UUID()
+        let pdfPackage = NotebookPackage(root: pdfRoot, id: pdfNotebookID)
+        let pdfAsset = try await pdfPackage.importAsset(from: pdfURL, ext: "pdf")
+        let pdfPages = try PDFImport.pages(at: pdfPackage.assetURL(pdfAsset), file: pdfAsset)
+
+        // 3) 40,000×40,000 无限白板
+        let boardPage = NotebookPage.board(template: .grid, color: .white)
+
+        let scenarios: [(label: String, pages: [NotebookPage], openBoard: Int?, root: StorageRoot?, id: UUID?, inkColor: InkColor)] = [
+            ("BlankPaper", [blankPage], nil, nil, nil, InkColor(hex: "#14161A") ?? .graphite),
+            ("PDF", [pdfPages[0], pdfPages[1]], nil, pdfRoot, pdfNotebookID, InkColor(hex: "#1E4FB8") ?? .notabilityBlue),
+            ("InfiniteWhiteboard", [boardPage], 0, nil, nil, InkColor(hex: "#1E4FB8") ?? .notabilityBlue),
+            ("CharcoalDarkPaper", [charcoalPage], nil, nil, nil, InkColor(red: 0.97, green: 0.98, blue: 0.99, alpha: 1.0))
+        ]
+
+        let zooms: [CGFloat] = [0.65, 1.0, 2.2, 4.5]
+        let thinWidths: [Double] = [0.3, 1.0, 1.5, 2.0]
+
+        for scenario in scenarios {
+            let hosted = try await mountNotebook(
+                pages: scenario.pages,
+                openBoardIndex: scenario.openBoard,
+                existingRoot: scenario.root,
+                existingNotebookID: scenario.id
+            )
+            let controller = hosted.controller
+            let pageIndex = scenario.openBoard ?? 0
+            let canvas = try XCTUnwrap(controller.canvas(forPage: pageIndex))
+            let committer = ConflictFreeInkCommitter()
+
+            for (idx, zoomFactor) in zooms.enumerated() {
+                controller.zoomPreservingViewportCenter(zoomFactor)
+                controller.view.layoutIfNeeded()
+                let vpCenter = CGPoint(x: controller.view.bounds.midX, y: controller.view.bounds.midY)
+                let width = thinWidths[idx % thinWidths.count]
+                let style = IBWritingStyleState(
+                    brushKind: .ballpoint,
+                    color: scenario.inkColor,
+                    lineWidth: width,
+                    isPressureSensitive: true,
+                    dashStyle: .solid
+                )
+                controller.setWritingStyle(style)
+
+                // A. 统一画笔正常细笔书写
+                let beforeUser = canvas.ink.strokes.count
+                var lineSamples: [PencilSamplePoint] = []
+                let lineY = vpCenter.y - 30.0 + CGFloat(idx) * 8.0
+                let baseT = 400.0 + Double(idx) * 0.2
+                for step in 0...12 {
+                    let pt = CGPoint(x: vpCenter.x - 60.0 + CGFloat(step) * 10.0, y: lineY)
+                    lineSamples.append(makeSample(location: pt, timestamp: baseT + Double(step) * 0.008, force: 0.25))
+                }
+                dispatchStroke(samples: lineSamples, into: controller)
+                let userStroke = try XCTUnwrap(canvas.ink.strokes.dropFirst(beforeUser).first)
+                for pt in userStroke.path {
+                    XCTAssertGreaterThan(pt.size.width, 2.0, "\(scenario.label) @\(zoomFactor)x w=\(width)pt size.width 必须 > 2.0")
+                }
+
+                // B. 单点轻点（小数点/句号）在高倍缩放下同样可见
+                let beforeDot = canvas.ink.strokes.count
+                let dotSample = makeSample(
+                    location: CGPoint(x: vpCenter.x + 80, y: vpCenter.y - 30 + CGFloat(idx) * 8),
+                    timestamp: 500.0 + Double(idx) * 0.1,
+                    force: 0.45
+                )
+                dispatchStroke(samples: [dotSample], into: controller)
+                let dotStroke = try XCTUnwrap(canvas.ink.strokes.dropFirst(beforeDot).first)
+                XCTAssertEqual(dotStroke.path.count, 1, "\(scenario.label) 单点轻点在 PencilKit 中应落盘为单点圆点")
+                XCTAssertGreaterThan(dotStroke.path[0].size.width, 2.0)
+
+                // 持久化往返（模拟保存重新打开）+ PKDrawing.image 与 InkVectors.draw 双链路像素审计
+                let reopenedUser = try PKDrawing(data: PKDrawing(strokes: [userStroke]).dataRepresentation())
+                let reopenedDot = try PKDrawing(data: PKDrawing(strokes: [dotStroke]).dataRepresentation())
+
+                let isLightInkOnDark = (scenario.label == "CharcoalDarkPaper")
+                if !isLightInkOnDark {
+                    let userPixels = try countVisibleInkPixels(
+                        drawing: reopenedUser,
+                        bounds: reopenedUser.bounds.insetBy(dx: -4, dy: -4),
+                        scale: max(2.0, zoomFactor)
+                    )
+                    XCTAssertGreaterThan(userPixels, 15, "\(scenario.label) @\(zoomFactor)x w=\(width)pt PKDrawing.image 必须清晰可见")
+
+                    let userVectorPixels = try countVectorInkPixels(
+                        drawing: reopenedUser,
+                        from: reopenedUser.bounds.insetBy(dx: -4, dy: -4),
+                        scale: max(2.0, zoomFactor)
+                    )
+                    XCTAssertGreaterThan(userVectorPixels, 15, "\(scenario.label) @\(zoomFactor)x w=\(width)pt InkVectors 导出必须清晰可见")
+
+                    let dotPixels = try countVisibleInkPixels(
+                        drawing: reopenedDot,
+                        bounds: reopenedDot.bounds.insetBy(dx: -6, dy: -6),
+                        scale: max(3.0, zoomFactor * 1.5)
+                    )
+                    XCTAssertGreaterThan(dotPixels, 2, "\(scenario.label) @\(zoomFactor)x w=\(width)pt 单点轻点必须清晰可见")
+
+                    let dotVectorPixels = try countVectorInkPixels(
+                        drawing: reopenedDot,
+                        from: reopenedDot.bounds.insetBy(dx: -6, dy: -6),
+                        scale: max(4.0, zoomFactor * 2.0)
+                    )
+                    let minExpectedDotPixels = (width <= 0.5) ? 1 : 3
+                    XCTAssertGreaterThanOrEqual(dotVectorPixels, minExpectedDotPixels, "\(scenario.label) @\(zoomFactor)x w=\(width)pt 单点轻点 InkVectors 导出必须清晰可见")
+                } else {
+                    // 深色炭黑纸：用 PageRenderer.image 在真实炭黑底纸上按当前显示缩放验证浅色墨水清晰可见（亮像素 > 0）
+                    let pageImg = PageRenderer.image(
+                        of: scenario.pages[0],
+                        ink: reopenedUser,
+                        assets: hosted.document.package.assetsDirectory,
+                        width: 612 * max(1.0, zoomFactor),
+                        scale: 2.0
+                    )
+                    let cg = try XCTUnwrap(pageImg.cgImage)
+                    let gray = try XCTUnwrap(CGContext(
+                        data: nil, width: cg.width, height: cg.height, bitsPerComponent: 8,
+                        bytesPerRow: cg.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0
+                    ))
+                    gray.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+                    let px = UnsafeBufferPointer(start: try XCTUnwrap(gray.data).assumingMemoryBound(to: UInt8.self), count: cg.width * cg.height)
+                    let maxGray = px.max() ?? 0
+                    let brightCount = px.filter { $0 > 120 }.count
+                    XCTAssertGreaterThan(brightCount, 15, "炭黑纸张(@\(zoomFactor)x w=\(width)pt)浅色笔迹经 PageRenderer 渲染必须清晰可见 (maxGray=\(maxGray), bounds=\(reopenedUser.bounds))")
+                }
+
+                // C. Skydive 同场景细线提交防回归（1.5pt）
+                let beforeSkydive = canvas.ink.strokes.count
+                let skydiveLine = makeSynthesizedHorizontalStroke(
+                    from: CGPoint(x: vpCenter.x - 50, y: vpCenter.y + 40),
+                    to: CGPoint(x: vpCenter.x + 50, y: vpCenter.y + 40),
+                    colorHex: "#1E4FB8",
+                    lineWidth: 1.5,
+                    tool: .monoline
+                )
+                var skydiveCommitted = false
+                committer.onStrokesCommitted = { _, _ in skydiveCommitted = true }
+                let accepted = committer.stageAndCommitToPaper(synthesized: [skydiveLine], session: hosted.session)
+                XCTAssertTrue(accepted, "Skydive 落墨请求在 \(scenario.label) @\(zoomFactor)x 必须被接收")
+                for _ in 0..<60 where !skydiveCommitted { await pause(0.02) }
+                XCTAssertTrue(skydiveCommitted)
+                let skydiveStroke = try XCTUnwrap(canvas.ink.strokes.dropFirst(beforeSkydive).first)
+                for pt in skydiveStroke.path {
+                    XCTAssertGreaterThan(pt.size.width, 2.0, "Skydive \(scenario.label) @\(zoomFactor)x size.width 必须 > 2.0")
+                }
+            }
+        }
+    }
+
+    /// 6C. HTML Skydive 笔宽防回归：HTML 端 `.directUnifiedRenderer` 绝不叠加 PencilKit `+2pt` 边距，纸张端 `.nativePencilKit` 保持准确可见线宽。
+    func testHTMLSkydiveStrokeWidthHasNoPencilKitPlusTwoBloatAcrossZoomLevels() throws {
+        for tool in [RealtimeInkTool.monoline, .pen, .dashed, .fountainPen] {
+            let line = makeSynthesizedHorizontalStroke(
+                from: CGPoint(x: 40, y: 40),
+                to: CGPoint(x: 200, y: 40),
+                lineWidth: 1.5,
+                tool: tool
+            )
+            for zoom: CGFloat in [1.0, 2.0, 4.0] {
+                let widthScale = 1.0 / zoom
+                let htmlStrokes = ConflictFreeInkCommitter.convertToPKStrokes(
+                    [line],
+                    pointTransform: { CGPoint(x: $0.x * widthScale, y: $0.y * widthScale) },
+                    widthScale: widthScale,
+                    encoding: .directUnifiedRenderer
+                )
+                let htmlStroke = try XCTUnwrap(htmlStrokes.first)
+                let expectedContentWidth = max(0.6, 1.5 * widthScale)
+                for pt in htmlStroke.path {
+                    XCTAssertEqual(
+                        pt.size.width,
+                        expectedContentWidth,
+                        accuracy: 0.02,
+                        "HTML Skydive (\(tool) @\(zoom)x) 不得被 PencilKit +2pt 撑粗"
+                    )
+                }
+
+                let paperStrokes = ConflictFreeInkCommitter.convertToPKStrokes(
+                    [line],
+                    pointTransform: { CGPoint(x: $0.x * widthScale, y: $0.y * widthScale) },
+                    widthScale: widthScale,
+                    encoding: .nativePencilKit
+                )
+                let paperStroke = try XCTUnwrap(paperStrokes.first)
+                XCTAssertEqual(
+                    InkRestyle.width(of: paperStroke) * zoom,
+                    1.5,
+                    accuracy: 0.03,
+                    "Paper Skydive (\(tool) @\(zoom)x) 经 PencilKit 渲染后可见宽度必须精确等于 1.5pt"
+                )
+                for pt in paperStroke.path {
+                    XCTAssertGreaterThan(pt.size.width, 2.0)
+                }
+            }
+        }
+    }
+
+    /// 6D. 半透明笔刷/荧光笔透明度保留、工具切换状态机与 Skydive 静止栅栏防竞争校验。
+    func testUnifiedPenOpacityHighlighterAndSkydiveConflictFreeFenceOnPaper() async throws {
+        let paper = NotebookPage.template(.blank, color: .white, size: .letter)
+        let hosted = try await mountNotebook(pages: [paper])
+        let controller = hosted.controller
+        let canvas = try XCTUnwrap(controller.canvas(forPage: 0))
+        let pageRect = try XCTUnwrap(controller.convertPageRectToViewport(CGRect(origin: .zero, size: paper.size), pageIndex: 0))
+
+        // 1) 半透明圆珠笔 (alpha=0.40) 与荧光笔 (alpha=0.36)
+        let translucentPen = IBWritingStyleState(
+            brushKind: .ballpoint,
+            color: InkColor(red: 0.12, green: 0.31, blue: 0.72, alpha: 0.40),
+            lineWidth: 2.5,
+            isPressureSensitive: true,
+            dashStyle: .solid
+        )
+        controller.setWritingStyle(translucentPen)
+        let penSamples = (0...10).map { i in
+            makeSample(location: CGPoint(x: pageRect.midX - 60 + CGFloat(i) * 12, y: pageRect.midY - 80), timestamp: 600 + Double(i) * 0.01, force: 0.35)
+        }
+        dispatchStroke(samples: penSamples, into: controller)
+        let committedPen = try XCTUnwrap(canvas.ink.strokes.last)
+        XCTAssertEqual(committedPen.ink.color.cgColor.alpha, 0.40, accuracy: 0.02, "半透明钢笔透明度必须写入 PKInk.color.alpha")
+        XCTAssertEqual(committedPen.path[0].opacity, 1.0, accuracy: 0.01)
+
+        let highlighter = IBWritingStyleState(
+            brushKind: .highlighter,
+            color: InkColor(red: 0.98, green: 0.80, blue: 0.08, alpha: 0.36),
+            lineWidth: 16.0,
+            isPressureSensitive: false,
+            dashStyle: .solid
+        )
+        controller.setWritingStyle(highlighter)
+        let hlSamples = (0...10).map { i in
+            makeSample(location: CGPoint(x: pageRect.midX - 60 + CGFloat(i) * 12, y: pageRect.midY - 30), timestamp: 610 + Double(i) * 0.01, force: 0.5)
+        }
+        dispatchStroke(samples: hlSamples, into: controller)
+        let committedHL = try XCTUnwrap(canvas.ink.strokes.last)
+        XCTAssertEqual(committedHL.ink.inkType, .marker)
+        XCTAssertEqual(committedHL.ink.color.cgColor.alpha, 0.36, accuracy: 0.02)
+        let hlStrength = EvenHighlights.strength(of: committedHL)
+        XCTAssertGreaterThan(hlStrength, 0.15)
+        XCTAssertLessThan(hlStrength, 0.55, "统一荧光笔在 EvenHighlights 下必须保持自然半透明")
+
+        // 2) 工具切换契约：PKCanvasView.drawingGestureRecognizer.isEnabled 保持原行为，统一引擎仅在书写工具态接管
+        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertTrue(controller.isUnifiedPenEngineEnabled)
+        controller.setPaperInteractiveToolMode(.tape)
+        XCTAssertFalse(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertFalse(controller.isUnifiedPenEngineEnabled)
+        controller.setPaperInteractiveToolMode(.none)
+        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertTrue(controller.isUnifiedPenEngineEnabled)
+
+        Toolbox.shared.take(.eraser)
+        XCTAssertFalse(controller.isUnifiedPenEngineEnabled, "切换橡皮擦时统一书写引擎必须让行给原生橡皮")
+        Toolbox.shared.takePen()
+        controller.setWritingStyle(translucentPen)
+        XCTAssertTrue(controller.isUnifiedPenEngineEnabled)
+
+        // 3) Skydive 静止栅栏防竞争：用户统一画笔正在书写时 Skydive 必须等待抬笔后再落盘，零丢笔
+        let countBeforeRace = canvas.ink.strokes.count
+        let startSample = makeSample(location: CGPoint(x: pageRect.midX - 40, y: pageRect.midY + 60), timestamp: 700.0, force: 0.35)
+        let midSample = makeSample(location: CGPoint(x: pageRect.midX + 10, y: pageRect.midY + 60), timestamp: 700.02, force: 0.35)
+        let endSample = makeSample(location: CGPoint(x: pageRect.midX + 60, y: pageRect.midY + 60), timestamp: 700.04, force: 0.35)
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .began, coalescedSamples: [startSample], predictedSamples: [], primarySample: startSample))
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .moved, coalescedSamples: [midSample], predictedSamples: [], primarySample: midSample))
+        XCTAssertTrue(controller.isUserActivelyWritingWithUnifiedPen)
+
+        let committer = ConflictFreeInkCommitter()
+        var aiCommitted = false
+        committer.onStrokesCommitted = { _, _ in aiCommitted = true }
+        let aiStroke = makeSynthesizedHorizontalStroke(
+            from: CGPoint(x: pageRect.midX - 40, y: pageRect.midY + 110),
+            to: CGPoint(x: pageRect.midX + 40, y: pageRect.midY + 110),
+            lineWidth: 2.0,
+            tool: .monoline
+        )
+        XCTAssertTrue(committer.stageAndCommitToPaper(synthesized: [aiStroke], session: hosted.session))
+        await pause(0.18)
+        XCTAssertFalse(aiCommitted, "用户在纸张端使用统一画笔书写未抬笔时，Skydive 不得强行插队落盘")
+        XCTAssertEqual(canvas.ink.strokes.count, countBeforeRace)
+
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .ended, coalescedSamples: [endSample], predictedSamples: [], primarySample: endSample))
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen)
+        for _ in 0..<80 where !aiCommitted { await pause(0.03) }
+        XCTAssertTrue(aiCommitted, "用户抬笔后 Skydive 必须在静止栅栏放行并完成落盘")
+        XCTAssertEqual(canvas.ink.strokes.count, countBeforeRace + 2, "用户笔迹与 Skydive 笔迹都必须完整保留，零丢笔")
+    }
+}
+
+// MARK: - 7. 独立验收 5 项缺陷定向回归测试（拒绝起笔防死锁 / 原生守卫防掌压 / 胶带与双指消歧 / 生命周期清理 / 单笔快照冻结）
+
+private final class SyntheticCanvasTouch: UITouch {
+    private let _type: UITouch.TouchType
+    private let _phase: UITouch.Phase
+    private let _radius: CGFloat
+    private let _force: CGFloat
+    private let _maxForce: CGFloat
+    private let _timestamp: TimeInterval
+    private let _windowPoint: CGPoint
+    private weak var _targetView: UIView?
+
+    init(
+        type: UITouch.TouchType,
+        pointInView: CGPoint,
+        view: UIView,
+        radius: CGFloat = 8.0,
+        force: CGFloat = 0.6,
+        maxForce: CGFloat = 2.0,
+        timestamp: TimeInterval = CACurrentMediaTime(),
+        phase: UITouch.Phase = .began
+    ) {
+        self._type = type
+        self._phase = phase
+        self._radius = radius
+        self._force = force
+        self._maxForce = maxForce
+        self._timestamp = timestamp
+        self._targetView = view
+        self._windowPoint = view.convert(pointInView, to: view.window)
+        super.init()
+    }
+
+    override var type: UITouch.TouchType { _type }
+    override var phase: UITouch.Phase { _phase }
+    override var majorRadius: CGFloat { _radius }
+    override var force: CGFloat { _force }
+    override var maximumPossibleForce: CGFloat { _maxForce }
+    override var timestamp: TimeInterval { _timestamp }
+    override var altitudeAngle: CGFloat { .pi * 0.42 }
+    override var view: UIView? { _targetView }
+    override var window: UIWindow? { _targetView?.window }
+
+    override func location(in view: UIView?) -> CGPoint {
+        guard let view else { return _windowPoint }
+        if let target = _targetView, let win = target.window {
+            return view.convert(_windowPoint, from: win)
+        }
+        return _windowPoint
+    }
+
+    override func preciseLocation(in view: UIView?) -> CGPoint {
+        location(in: view)
+    }
+
+    override func azimuthAngle(in view: UIView?) -> CGFloat { 0 }
+    override func azimuthUnitVector(in view: UIView?) -> CGVector { CGVector(dx: 1, dy: 0) }
+}
+
+private final class RejectBeginGestureDelegate: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool { false }
+}
+
+extension CanvasPaperPDFCoordinateAndInkTests {
+
+    /// 7A（对应验收项 1）：`gestureRecognizerShouldBegin == false` 与异常直接 `reset()` 绝不派发未闭环 `.began`，绝不造成 Skydive 静止栅栏死锁。
+    func testVerifier1_RejectedBeginAndAbnormalResetNeverDeadlockSkydiveOrPreview() async throws {
+        let paper = NotebookPage.template(.blank, color: .white, size: .letter)
+        let hosted = try await mountNotebook(pages: [paper])
+        let controller = hosted.controller
+        let pageRect = try XCTUnwrap(controller.convertPageRectToViewport(CGRect(origin: .zero, size: paper.size), pageIndex: 0))
+        let midPt = CGPoint(x: pageRect.midX, y: pageRect.midY)
+
+        // 1) delegate.gestureRecognizerShouldBegin 返回 false（模拟 scrollView.isDragging / isZooming）
+        let rejector = RejectBeginGestureDelegate()
+        let testGR = PencilCaptureGestureRecognizer()
+        testGR.delegate = rejector
+        testGR.usesStrictInkForceGating = true
+        var dispatchedPhases: [PencilStrokePhase] = []
+        testGR.onPencilEvent = { event in
+            dispatchedPhases.append(event.phase)
+            controller.handleUnifiedPencilEvent(event)
+        }
+        controller.view.addGestureRecognizer(testGR)
+        addTeardownBlock { @MainActor in controller.view.removeGestureRecognizer(testGR) }
+
+        let pencilTouch = SyntheticCanvasTouch(type: .pencil, pointInView: midPt, view: controller.view, force: 0.8, maxForce: 2.0)
+        testGR.touchesBegan([pencilTouch], with: UIEvent())
+        XCTAssertTrue(dispatchedPhases.isEmpty, "gestureRecognizerShouldBegin 返回 false 时严禁向下游派发 .began")
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen, "被拒触控绝不能锁死 isUserActivelyWritingWithUnifiedPen")
+        testGR.reset()
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen)
+
+        // 确认 Skydive 静止栅栏畅通无阻（绝不永久死锁）
+        let committer = ConflictFreeInkCommitter()
+        var committed = false
+        committer.onStrokesCommitted = { _, _ in committed = true }
+        let aiLine = makeSynthesizedHorizontalStroke(
+            from: CGPoint(x: midPt.x - 40, y: midPt.y),
+            to: CGPoint(x: midPt.x + 40, y: midPt.y),
+            lineWidth: 2.0,
+            tool: .monoline
+        )
+        XCTAssertTrue(committer.stageAndCommitToPaper(synthesized: [aiLine], session: hosted.session))
+        for _ in 0..<60 where !committed { await pause(0.02) }
+        XCTAssertTrue(committed, "拒认起笔后 Skydive 必须正常提交，绝无死锁")
+
+        // 2) 活跃笔画中途被 UIKit 异常直接 reset()（未走 touchesEnded/Cancelled）：必须自动补发 .cancelled 释放状态
+        let activeGR = PencilCaptureGestureRecognizer()
+        activeGR.usesStrictInkForceGating = false
+        var activePhases: [PencilStrokePhase] = []
+        activeGR.onPencilEvent = { event in
+            activePhases.append(event.phase)
+            controller.handleUnifiedPencilEvent(event)
+        }
+        controller.view.addGestureRecognizer(activeGR)
+        addTeardownBlock { @MainActor in controller.view.removeGestureRecognizer(activeGR) }
+
+        let activeTouch = SyntheticCanvasTouch(type: .pencil, pointInView: midPt, view: controller.view, force: 0.8, maxForce: 2.0)
+        activeGR.touchesBegan([activeTouch], with: UIEvent())
+        XCTAssertEqual(activePhases, [.began])
+        XCTAssertTrue(controller.isUserActivelyWritingWithUnifiedPen)
+        activeGR.reset()
+        XCTAssertEqual(activePhases, [.began, .cancelled], "异常 reset() 必须补发 .cancelled 闭合状态机")
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen, "异常 reset() 后必须彻底解除 Skydive 栅栏")
+    }
+
+    /// 7B（对应验收项 2）：统一画笔激活时原生守卫阻断底页 PKCanvasView 掌压/滚动泄漏，同时 100% 保持 `drawingGestureRecognizer.isEnabled` 与 `hitTest` 契约。
+    func testVerifier2_NativeGuardBlocksPalmAndMultiFingerLeakWhilePreservingCanvasContracts() async throws {
+        let paper = NotebookPage.template(.blank, color: .white, size: .letter)
+        let hosted = try await mountNotebook(pages: [paper])
+        let controller = hosted.controller
+        controller.setDrawingPolicy(.anyInput)
+        Toolbox.shared.takePen()
+        let canvas = try XCTUnwrap(controller.canvas(forPage: 0))
+        let ground = try XCTUnwrap(canvas.ground)
+        let guardGR = controller.unifiedNativeDrawingGuardRecognizer
+        let captureGR = controller.unifiedPencilCaptureRecognizer
+        let middle = CGPoint(x: canvas.bounds.midX, y: canvas.bounds.midY)
+
+        // 契约保持：drawingGestureRecognizer.isEnabled 仍为 true 且 hitTest 不被破坏
+        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertNotNil(canvas.hitTest(middle, with: nil), "保持 HighlighterCanvasTests/EvenHighlightCanvasTests 的 hitTest 契约")
+        XCTAssertTrue(guardGR.isEnabled, "统一画笔激活时原生防泄漏守卫必须开启")
+        XCTAssertTrue(guardGR.canPrevent(canvas.drawingGestureRecognizer))
+        XCTAssertTrue(guardGR.canPrevent(ground.drawingGestureRecognizer))
+
+        // 模拟 .anyInput 下手掌触屏（majorRadius = 34 > 26）：captureGR 拒绝、guardGR 抢先进入 .began 阻断原生 PKCanvasView
+        let pageRect = try XCTUnwrap(controller.convertPageRectToViewport(CGRect(origin: .zero, size: paper.size), pageIndex: 0))
+        let palmTouch = SyntheticCanvasTouch(
+            type: .direct,
+            pointInView: CGPoint(x: pageRect.midX, y: pageRect.midY),
+            view: controller.view,
+            radius: 34.0,
+            force: 0,
+            maxForce: 0
+        )
+        captureGR.touchesBegan([palmTouch], with: UIEvent())
+        XCTAssertTrue(
+            captureGR.state == .failed || captureGR.state == .possible,
+            "大半径掌压触控绝不能让统一画笔进入 .began/.changed（实际 state=\(captureGR.state.rawValue)）"
+        )
+        XCTAssertFalse(captureGR.isPencilTouching)
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen)
+        guardGR.touchesBegan([palmTouch], with: UIEvent())
+        XCTAssertEqual(guardGR.state, .began, "原生防泄漏守卫必须进入 .began 以阻断底页 PKCanvasView 掌压误画")
+        guardGR.touchesEnded([palmTouch], with: UIEvent())
+        captureGR.reset()
+        guardGR.reset()
+
+        // 切到橡皮时守卫立刻关闭（0ms 放行原生橡皮），切回钢笔后自动恢复
+        Toolbox.shared.take(.eraser)
+        XCTAssertFalse(guardGR.isEnabled)
+        Toolbox.shared.takePen()
+        XCTAssertTrue(guardGR.isEnabled)
+    }
+
+    /// 7C（对应验收项 3）：记忆胶带轻点不落墨点、`zoomTarget` 不被劫持、`.anyInput` 异步双指滚屏不闪点不清选区。
+    func testVerifier3_TapeZoomTargetAndAsyncTwoFingerScrollDoNotDropDotsOrClearSelection() async throws {
+        var paper = NotebookPage.template(.blank, color: .white, size: .letter)
+        let tapeItem = PageItem(
+            content: .tape(.mustard),
+            center: CGPoint(x: 240, y: 260),
+            size: CGSize(width: 180, height: 42)
+        )
+        let textItem = PageItem(
+            content: .text(TextBox(string: "Keep Selection")),
+            center: CGPoint(x: 240, y: 420),
+            size: CGSize(width: 180, height: 44)
+        )
+        paper.items = [tapeItem, textItem]
+
+        let hosted = try await mountNotebook(pages: [paper])
+        let controller = hosted.controller
+        controller.setDrawingPolicy(.anyInput)
+        Toolbox.shared.takePen()
+        let canvas = try XCTUnwrap(controller.canvas(forPage: 0))
+        let captureGR = controller.unifiedPencilCaptureRecognizer
+
+        // 1) 触点落在记忆胶带上：shouldReceive 必须返回 false（零墨点）
+        let tapeViewportPt = try XCTUnwrap(controller.convertPagePointToViewport(tapeItem.center, pageIndex: 0))
+        let tapeTouch = SyntheticCanvasTouch(type: .pencil, pointInView: tapeViewportPt, view: controller.view)
+        XCTAssertFalse(
+            controller.gestureRecognizer(captureGR, shouldReceive: tapeTouch),
+            "落在记忆胶带上的触控必须让行给 tapeTap，严禁在胶带上盖印墨点"
+        )
+
+        // 2) 打开放大镜后触点落在 zoomTarget 顶部拖动手柄 tab 上：shouldReceive 必须返回 false（绝不劫持放大镜框拖动），而框内纸面仍可书写
+        hosted.session.setZoomWindow(true)
+        controller.view.layoutIfNeeded()
+        if let zoomRect = controller.zoomWindowRect,
+           let topLeftInView = controller.convertPagePointToViewport(zoomRect.origin, pageIndex: 0) {
+            let tabPtInView = CGPoint(x: topLeftInView.x + 16, y: topLeftInView.y - 12)
+            let zoomTabTouch = SyntheticCanvasTouch(type: .pencil, pointInView: tabPtInView, view: controller.view)
+            XCTAssertFalse(
+                controller.gestureRecognizer(captureGR, shouldReceive: zoomTabTouch),
+                "落在 zoomTarget 拖动手柄上的触控必须让行给 zoomTarget.pan"
+            )
+            if let interiorInView = controller.convertPagePointToViewport(CGPoint(x: zoomRect.midX, y: zoomRect.midY), pageIndex: 0) {
+                let interiorTouch = SyntheticCanvasTouch(type: .pencil, pointInView: interiorInView, view: controller.view)
+                XCTAssertTrue(
+                    controller.gestureRecognizer(captureGR, shouldReceive: interiorTouch),
+                    "zoomTarget 轮廓内部的空白纸面仍应允许正常落笔书写"
+                )
+            }
+        }
+        hosted.session.setZoomWindow(false)
+        controller.view.layoutIfNeeded()
+
+        // 3) .anyInput 异步双指滚屏（两指间隔 20ms）：第一指落屏尚在 55ms 消歧窗内，第二指落下直接取消缓冲，不清选区、不闪预览、零落墨
+        controller.select(ItemSelection(pageID: paper.id, itemID: textItem.id))
+        XCTAssertNotNil(hosted.session.selection)
+        let barePt1 = try XCTUnwrap(controller.convertPagePointToViewport(CGPoint(x: 420, y: 560), pageIndex: 0))
+        let barePt2 = try XCTUnwrap(controller.convertPagePointToViewport(CGPoint(x: 470, y: 560), pageIndex: 0))
+        let finger1 = SyntheticCanvasTouch(type: .direct, pointInView: barePt1, view: controller.view, radius: 10, force: 0, maxForce: 0)
+        let finger2 = SyntheticCanvasTouch(type: .direct, pointInView: barePt2, view: controller.view, radius: 10, force: 0, maxForce: 0)
+
+        let strokesBefore = canvas.ink.strokes.count
+        captureGR.touchesBegan([finger1], with: UIEvent())
+        XCTAssertEqual(captureGR.state, .possible, "单指直触首帧须在消歧窗内保持 .possible")
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen)
+        XCTAssertNotNil(hosted.session.selection, "异步双指首指落地尚未确认书写前不得清空已有选区")
+
+        await pause(0.02)
+        captureGR.touchesBegan([finger2], with: UIEvent())
+        XCTAssertTrue(
+            captureGR.state == .failed || captureGR.state == .possible,
+            "第二根手指落屏须立刻取消单指缓冲让行给双指滚屏/捏合（实际 state=\(captureGR.state.rawValue)）"
+        )
+        // 等待超过 55ms 消歧窗口，确认定时器已被彻底取消、绝不会延迟触发 .began
+        await pause(0.08)
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen)
+        XCTAssertNotNil(hosted.session.selection, "异步双指滚屏全程不得误清选区")
+        XCTAssertEqual(canvas.ink.strokes.count, strokesBefore, "异步双指滚屏绝不留下任何杂散墨点")
+        captureGR.reset()
+        controller.select(nil)
+
+        // 4) 单指刻意拖动 >= 6pt 正常落墨且起笔点完整无丢失
+        let drawStart = try XCTUnwrap(controller.convertPagePointToViewport(CGPoint(x: 340, y: 620), pageIndex: 0))
+        let drawMid = CGPoint(x: drawStart.x + 20, y: drawStart.y)
+        let drawEnd = CGPoint(x: drawStart.x + 50, y: drawStart.y)
+        let fStart = SyntheticCanvasTouch(type: .direct, pointInView: drawStart, view: controller.view, radius: 10, force: 0, maxForce: 0, timestamp: 10.0)
+        let fMid = SyntheticCanvasTouch(type: .direct, pointInView: drawMid, view: controller.view, radius: 10, force: 0, maxForce: 0, timestamp: 10.01, phase: .moved)
+        let fEnd = SyntheticCanvasTouch(type: .direct, pointInView: drawEnd, view: controller.view, radius: 10, force: 0, maxForce: 0, timestamp: 10.02, phase: .ended)
+        // 用独立手势实例验证完整起笔->拖动超过阈值->抬笔流程
+        let fingerGR = PencilCaptureGestureRecognizer()
+        fingerGR.allowsFingerInput = true
+        fingerGR.onPencilEvent = { controller.handleUnifiedPencilEvent($0) }
+        controller.view.addGestureRecognizer(fingerGR)
+        addTeardownBlock { @MainActor in controller.view.removeGestureRecognizer(fingerGR) }
+        fingerGR.touchesBegan([fStart], with: UIEvent())
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen)
+        // 触发 55ms 消歧定时器确认单指书写
+        await pause(0.08)
+        XCTAssertTrue(controller.isUserActivelyWritingWithUnifiedPen, "单指稳定停留 55ms 后应自动确认进入书写")
+        fingerGR.touchesEnded([fStart], with: UIEvent())
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen)
+        XCTAssertEqual(canvas.ink.strokes.count, strokesBefore + 1, "单指直触书写必须完整落盘")
+        _ = (fMid, fEnd)
+    }
+
+    /// 7D（对应验收项 4）：进入文本编辑、图片裁剪、切换无限白板与视图尺寸变化时，立即清理进行中的统一画笔与交接状态。
+    func testVerifier4_LifecycleCropTextWhiteboardAndResizeCancelActiveUnifiedStroke() async throws {
+        var paper = NotebookPage.template(.blank, color: .white, size: .letter)
+        let textItem = PageItem(
+            content: .text(TextBox(string: "Hello")),
+            center: CGPoint(x: 200, y: 200),
+            size: CGSize(width: 140, height: 40)
+        )
+        paper.items = [textItem]
+        let board = NotebookPage.board(template: .grid, color: .white)
+
+        let hosted = try await mountNotebook(pages: [paper, board])
+        let controller = hosted.controller
+        Toolbox.shared.takePen()
+        let pageRect = try XCTUnwrap(controller.convertPageRectToViewport(CGRect(origin: .zero, size: paper.size), pageIndex: 0))
+
+        func beginStroke() {
+            let s0 = makeSample(location: CGPoint(x: pageRect.midX, y: pageRect.midY), timestamp: 800, force: 0.4)
+            controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .began, coalescedSamples: [s0], predictedSamples: [], primarySample: s0))
+        }
+
+        // 1) 文本编辑态切换：自动取消进行中笔迹并暂停统一引擎，退出编辑后恢复
+        controller.select(ItemSelection(pageID: paper.id, itemID: textItem.id))
+        beginStroke()
+        XCTAssertTrue(controller.isUserActivelyWritingWithUnifiedPen)
+        controller.select(ItemSelection(pageID: paper.id, itemID: textItem.id))
+        controller.editText()
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen, "进入文本编辑态必须立即取消进行中的统一笔迹")
+        XCTAssertFalse(controller.isUnifiedPenEngineEnabled, "文本编辑态下统一画笔引擎必须暂停")
+        NotificationCenter.default.post(name: .owlLunaCloseEditor, object: nil)
+        XCTAssertTrue(controller.isUnifiedPenEngineEnabled, "退出文本编辑态后统一画笔引擎必须恢复")
+
+        // 1b) 图片裁剪态切换：自动取消进行中笔迹并暂停统一引擎，退出裁剪后恢复
+        let sampleImg = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 80)).image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 80))
+        }
+        try await hosted.session.addPicture(sampleImg, onPage: 0, at: CGPoint(x: 380, y: 260))
+        controller.view.layoutIfNeeded()
+        if let picItem = hosted.document.pages[0].items.last(where: { $0.assetFile != nil }) {
+            beginStroke()
+            XCTAssertTrue(controller.isUserActivelyWritingWithUnifiedPen)
+            controller.select(ItemSelection(pageID: paper.id, itemID: picItem.id))
+            controller.beginCrop()
+            XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen, "进入图片裁剪态必须立即取消进行中的统一笔迹")
+            XCTAssertFalse(controller.isUnifiedPenEngineEnabled, "图片裁剪态下统一画笔引擎必须暂停")
+            controller.endCrop(keeping: false)
+            XCTAssertTrue(controller.isUnifiedPenEngineEnabled, "退出图片裁剪态后统一画笔引擎必须恢复")
+            controller.select(nil)
+        }
+
+        // 2) 视图旋转/分屏尺寸变化：自动取消进行中笔迹
+        beginStroke()
+        XCTAssertTrue(controller.isUserActivelyWritingWithUnifiedPen)
+        hosted.window.frame = CGRect(x: 0, y: 0, width: 820, height: 1180)
+        controller.view.frame = hosted.window.bounds
+        controller.view.setNeedsLayout()
+        controller.view.layoutIfNeeded()
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen, "分屏/旋转导致 viewDidLayoutSubviews 尺寸变化时必须清理进行中的统一笔迹")
+
+        // 3) 切换进入无限白板（arrange(solo:)）：自动取消进行中笔迹
+        let updatedRect = try XCTUnwrap(controller.convertPageRectToViewport(CGRect(origin: .zero, size: paper.size), pageIndex: 0))
+        let s1 = makeSample(location: CGPoint(x: updatedRect.midX, y: updatedRect.midY), timestamp: 810, force: 0.4)
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .began, coalescedSamples: [s1], predictedSamples: [], primarySample: s1))
+        XCTAssertTrue(controller.isUserActivelyWritingWithUnifiedPen)
+        hosted.session.go(to: 1, animated: false)
+        controller.view.layoutIfNeeded()
+        XCTAssertFalse(controller.isUserActivelyWritingWithUnifiedPen, "切换进入无限白板时必须清理旧页进行中的统一笔迹")
+    }
+
+    /// 7E（对应验收项 5）：`viewDidLoad` 首帧同步 `Toolbox.shared` 初始笔刷，且单笔进行中修改样式/稳笔/压感不影响当前笔（快照冻结）。
+    func testVerifier5_InitialToolboxSyncAndPerStrokeFrozenSnapshot() async throws {
+        // 1) viewDidLoad 初始即同步 Toolbox.shared 当前荧光笔
+        Toolbox.shared.takePen()
+        let savedPen = Toolbox.shared.pen
+        addTeardownBlock { @MainActor in
+            if let savedPen, case .pen(let id) = Toolbox.shared.choice {
+                Toolbox.shared.changePen(id) { preset in
+                    preset.ink = savedPen.ink
+                    preset.color = savedPen.color
+                    preset.width = savedPen.width
+                }
+            }
+        }
+        if case .pen(let id) = Toolbox.shared.choice {
+            Toolbox.shared.changePen(id) { preset in
+                preset.ink = PKInkingTool.InkType.marker.rawValue
+                preset.color = ToolPreset.bytes(of: UIColor(red: 0.98, green: 0.80, blue: 0.08, alpha: 0.42))
+                preset.width = 16.0
+            }
+        }
+
+        let paper = NotebookPage.template(.blank, color: .white, size: .letter)
+        let hosted = try await mountNotebook(pages: [paper])
+        let controller = hosted.controller
+        XCTAssertEqual(
+            controller.activeUnifiedBrushConfiguration.brushKind,
+            .highlighter,
+            "未调用 setWritingStyle 时，PageStackController.viewDidLoad 必须自动对齐 Toolbox.shared 初始笔刷"
+        )
+        XCTAssertEqual(controller.activeUnifiedBrushConfiguration.lineWidth, 16.0, accuracy: 0.1)
+
+        // 2) 单笔中途修改画笔为红色粗荧光笔：当前笔必须严格保持起笔瞬间冻结的蓝色 2.0pt 圆珠笔，下一笔才生效新配置
+        let canvas = try XCTUnwrap(controller.canvas(forPage: 0))
+        let pageRect = try XCTUnwrap(controller.convertPageRectToViewport(CGRect(origin: .zero, size: paper.size), pageIndex: 0))
+        let bluePen = IBWritingStyleState(
+            brushKind: .ballpoint,
+            color: InkColor(red: 0.10, green: 0.30, blue: 0.85, alpha: 1.0),
+            lineWidth: 2.0,
+            isPressureSensitive: true,
+            dashStyle: .solid
+        )
+        let redHighlighter = IBWritingStyleState(
+            brushKind: .highlighter,
+            color: InkColor(red: 0.95, green: 0.15, blue: 0.15, alpha: 0.40),
+            lineWidth: 18.0,
+            isPressureSensitive: false,
+            dashStyle: .solid
+        )
+        controller.setWritingStyle(bluePen)
+
+        let p0 = makeSample(location: CGPoint(x: pageRect.midX - 50, y: pageRect.midY), timestamp: 900.0, force: 0.3)
+        let p1 = makeSample(location: CGPoint(x: pageRect.midX, y: pageRect.midY), timestamp: 900.02, force: 0.3)
+        let p2 = makeSample(location: CGPoint(x: pageRect.midX + 50, y: pageRect.midY), timestamp: 900.04, force: 0.3)
+        let beforeCount = canvas.ink.strokes.count
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .began, coalescedSamples: [p0], predictedSamples: [], primarySample: p0))
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .moved, coalescedSamples: [p1], predictedSamples: [], primarySample: p1))
+
+        // 笔迹进行中修改样式！
+        controller.setWritingStyle(redHighlighter)
+        controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .ended, coalescedSamples: [p2], predictedSamples: [], primarySample: p2))
+
+        let frozenStroke = try XCTUnwrap(canvas.ink.strokes.dropFirst(beforeCount).first)
+        XCTAssertEqual(frozenStroke.ink.inkType, .monoline, "中途切笔不得改变进行中笔画的笔刷类型")
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        frozenStroke.ink.color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        XCTAssertGreaterThan(b, 0.7, "中途改色不得改变进行中笔画的蓝色")
+        XCTAssertLessThan(r, 0.3)
+
+        // 下一笔应立刻生效新的红色荧光笔
+        let beforeNext = canvas.ink.strokes.count
+        dispatchStroke(samples: [p0, p1, p2], into: controller)
+        let nextStroke = try XCTUnwrap(canvas.ink.strokes.dropFirst(beforeNext).first)
+        XCTAssertEqual(nextStroke.ink.inkType, .marker, "新起笔必须应用切换后的荧光笔配置")
     }
 }

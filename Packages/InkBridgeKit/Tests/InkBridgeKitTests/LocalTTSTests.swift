@@ -241,6 +241,224 @@ final class LocalTTSTests: XCTestCase {
         XCTAssertTrue(legacyChord.contains("AB的长度等于a分之2b的平方"), "不得破坏既有 |AB| 契约：\(legacyChord)")
     }
 
+    // MARK: 1.5 问题 2（字母+数字清晰气口与下标编号）与问题 3（多音字分层纠音）纯逻辑单测
+
+    func testLetterDigitIdentifiersEmitSteadyDigitSegmentsAndClearPausesWithoutFalsePositives() {
+        // 1) B2 / A1 / B₁ / x1 / P2：字母与紧随数字间必须挂 60ms 气口，并路由至 .chineseDigits 零延迟稳态库
+        for sample in ["如图点B2", "连接A1", "看B₁", "设x1", "动点P2"] {
+            let segs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(sample)
+            let digitSegs: [(String, Int, Int)] = segs.compactMap { seg in
+                if case let .chineseDigits(units, lead, trail) = seg {
+                    return (String(units.map(\.digit)), lead, trail)
+                }
+                return nil
+            }
+            XCTAssertEqual(digitSegs.count, 1, "样本 '\(sample)' 应路由出 1 个 .chineseDigits 段：\(segs)")
+            XCTAssertGreaterThanOrEqual(digitSegs[0].1, 55, "样本 '\(sample)' 字母→数字必须具备清晰气口：\(segs)")
+        }
+
+        // 2) 复合带编号几何点：A₁B₁ / B2C2 / BCC₁B₁ / CC₁=2 必须带点组边界停顿且不触发“一倍”系数误读
+        let a1b1Segs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS("线段A₁B₁和B2C2")
+        let a1b1DigitSegs: [(String, Int, Int)] = a1b1Segs.compactMap { seg in
+            if case let .chineseDigits(units, lead, trail) = seg {
+                return (String(units.map(\.digit)), lead, trail)
+            }
+            return nil
+        }
+        XCTAssertEqual(a1b1DigitSegs.map(\.0), ["1", "1", "2", "2"])
+        XCTAssertGreaterThanOrEqual(a1b1DigitSegs[0].2, 70, "A₁ 后紧跟 B₁ 必须挂点组边界停顿")
+        XCTAssertGreaterThanOrEqual(a1b1DigitSegs[2].2, 70, "B2 后紧跟 C2 必须挂点组边界停顿")
+
+        let bccSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS("面BCC₁B₁中CC₁=2")
+        let bccLetters: [String] = bccSegs.compactMap { seg in
+            if case let .englishLetters(units, _) = seg {
+                return String(units.map(\.uppercaseLetter))
+            }
+            return nil
+        }
+        XCTAssertEqual(bccLetters, ["BCC", "B", "CC"])
+
+        // 3) 回归：x1y1 / a1b2 / B2m 不得误入 7c 系数/单位分支
+        let x1y1 = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("比较x1y1和a1b2的大小")
+        XCTAssertFalse(x1y1.contains("倍"), "x1y1/a1b2 不得被误读成 '一倍 y'：\(x1y1)")
+        XCTAssertTrue(x1y1.contains("x 一 y 一"), "实测：\(x1y1)")
+        XCTAssertTrue(x1y1.contains("a 一 b 二"), "实测：\(x1y1)")
+
+        let b2m = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("长方形顶点B2m")
+        XCTAssertFalse(b2m.contains("米"), "B2m 中的 2m 不得误读成二米：\(b2m)")
+
+        // 4) 系统语音 & LessonSpeechNormalizer(.systemCompatible) 均须拆开 B2 / x1 / P2 / A₁B₁ / BCC₁B₁
+        let sysOut = NeuTTSMathSpeechNormalizer.normalizeForSystemVoice("如图，点B2、线段A₁B₁、BCC₁B₁、x1、P2、∠ACB，中线长为5。")
+        XCTAssertTrue(sysOut.contains("B 二"), "系统语音应拆开 B2：\(sysOut)")
+        XCTAssertTrue(sysOut.contains("A 一 B 一"), "系统语音应拆开 A₁B₁：\(sysOut)")
+        XCTAssertTrue(sysOut.contains("B C C 一 B 一"), "系统语音应拆开 BCC₁B₁：\(sysOut)")
+        XCTAssertTrue(sysOut.contains("x 一"), "系统语音应拆开 x1：\(sysOut)")
+        XCTAssertTrue(sysOut.contains("P 二"), "系统语音应拆开 P2：\(sysOut)")
+        XCTAssertTrue(sysOut.contains("角A C B") || sysOut.contains("角 A C B"), "实测：\(sysOut)")
+        XCTAssertTrue(sysOut.contains("中线长度"), "系统语音应对中线长做无错字语义展开：\(sysOut)")
+        XCTAssertFalse(sysOut.contains("常"), "系统语音严禁泄露 NeuTTS 同音替身字：\(sysOut)")
+
+        let compat = LessonSpeechNormalizer.normalizeForSpeech("如图，点B2与A₁B₁、BCC₁B₁、x1、P2，线长为5。", target: .systemCompatible)
+        XCTAssertTrue(compat.spokenText.contains("B 二"), "systemCompatible 应拆开 B2：\(compat.spokenText)")
+        XCTAssertTrue(compat.spokenText.contains("A 一 B 一"), "systemCompatible 应拆开 A₁B₁：\(compat.spokenText)")
+        XCTAssertTrue(compat.spokenText.contains("B C C 一 B 一"), "systemCompatible 应拆开 BCC₁B₁：\(compat.spokenText)")
+        XCTAssertTrue(compat.spokenText.contains("x 一"), "systemCompatible 应拆开 x1：\(compat.spokenText)")
+        XCTAssertTrue(compat.spokenText.contains("线的长度"), "systemCompatible 应对线长做自然展开：\(compat.spokenText)")
+        XCTAssertFalse(compat.spokenText.contains("常"), "systemCompatible 严禁泄露替身字：\(compat.spokenText)")
+
+        // 5) 防误伤保护：英文专词带数字、URL、版本号、十六进制色值、A4纸、已有逗号停顿不叠加
+        let safeInput = "在 iPhone15 和 iPad2 上播放 MP3，访问 https://example.com/v2/api 版本 v2.1.0 颜色 #FAF6E9 用 A4纸 打印，点 B，2 厘米。"
+        let safeSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(safeInput)
+        let safePhrases: [String] = safeSegs.compactMap { seg in
+            if case let .englishPhrase(w, _, _) = seg { return w }
+            return nil
+        }
+        XCTAssertTrue(safePhrases.contains("iPhone15"), "iPhone15 不应被拆成单字母+下标：\(safeSegs)")
+        XCTAssertTrue(safePhrases.contains("iPad2"), "iPad2 不应被拆成单字母+下标：\(safeSegs)")
+        XCTAssertTrue(safePhrases.contains("MP3"), "MP3 不应被拆成单字母+下标：\(safeSegs)")
+        XCTAssertTrue(safePhrases.contains("https://example.com/v2/api"), "URL 不应被拆分：\(safeSegs)")
+        XCTAssertTrue(safePhrases.contains("v2.1.0"), "版本号不应被拆成下标：\(safeSegs)")
+        XCTAssertTrue(safePhrases.contains("A4"), "A4纸 不应被拆成几何点：\(safeSegs)")
+        let hasSpuriousDigitSeg = safeSegs.contains { if case .chineseDigits = $0 { return true }; return false }
+        XCTAssertFalse(hasSpuriousDigitSeg, "逗号分隔的 '点 B，2 厘米' 与保护词不应触发 .chineseDigits：\(safeSegs)")
+
+        // .systemCompatible 同样必须完整保护十六进制色值（不拆成 #F A F 六 E 九）
+        let hexCompat = LessonSpeechNormalizer.normalizeForSpeech("背景颜色 #FAF6E9 与 #121619", target: .systemCompatible)
+        XCTAssertTrue(hexCompat.spokenText.contains("#FAF6E9"), "systemCompatible 应保护 #FAF6E9：\(hexCompat.spokenText)")
+        XCTAssertTrue(hexCompat.spokenText.contains("#121619"), "systemCompatible 应保护 #121619：\(hexCompat.spokenText)")
+
+        // 6) 回归：数学函数词紧跟数字不得被英文专词分支劫持（sin2x/cos2x/sin30°/cos60°/tan45°/ln2/lg10/log2(8)）
+        let trigRaw = "计算 sin2x + cos2x，以及 sin30°、cos60°、tan45°、ln2、lg10、log2(8)。"
+        let trigSpoken = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(trigRaw)
+        XCTAssertTrue(trigSpoken.contains("正弦二倍x") || trigSpoken.contains("正弦二倍 x"), "sin2x 应读正弦二倍x：\(trigSpoken)")
+        XCTAssertTrue(trigSpoken.contains("余弦二倍x") || trigSpoken.contains("余弦二倍 x"), "cos2x 应读余弦二倍x：\(trigSpoken)")
+        XCTAssertTrue(trigSpoken.contains("正弦30度"), "sin30° 应读正弦30度：\(trigSpoken)")
+        XCTAssertTrue(trigSpoken.contains("余弦60度"), "cos60° 应读余弦60度：\(trigSpoken)")
+        XCTAssertTrue(trigSpoken.contains("正切45度"), "tan45° 应读正切45度：\(trigSpoken)")
+        XCTAssertTrue(trigSpoken.contains("自然对数2"), "ln2 应读自然对数2：\(trigSpoken)")
+        XCTAssertTrue(trigSpoken.contains("常用对数10"), "lg10 应读常用对数10：\(trigSpoken)")
+        XCTAssertTrue(trigSpoken.contains("以二为底8的对数"), "log2(8) 应读以二为底8的对数：\(trigSpoken)")
+        let trigSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS(trigRaw)
+        let trigPhrases: [String] = trigSegs.compactMap { seg in
+            if case let .englishPhrase(w, _, _) = seg { return w }
+            return nil
+        }
+        XCTAssertTrue(trigPhrases.isEmpty, "数学函数词+数字绝不得被路由为 .englishPhrase：\(trigPhrases)")
+
+        // 7) 回归：.systemVoice 自然展开不得塌缩 rawUTF16Range，且必须护栏拦截“双曲线长轴/虚线长方形/直线长短/在线长按/斜边长于/线段长一点”
+        let sysRaw = "我们先看这段中线长为5，然后继续推导结论。"
+        let sysNorm = NeuTTSMathSpeechNormalizer.normalizeForLesson(sysRaw, target: .systemVoice)
+        XCTAssertTrue(sysNorm.spokenText.contains("中线长度为5"), "实测：\(sysNorm.spokenText)")
+        XCTAssertGreaterThan(sysNorm.segments.count, 10, ".systemVoice 必须保留逐字精细 rawUTF16Range 映射，不得整句塌缩：\(sysNorm.segments)")
+        let tailRange = (sysNorm.spokenText as NSString).range(of: "结论")
+        XCTAssertNotEqual(tailRange.location, NSNotFound)
+        let mappedTail = sysNorm.mapSpokenRangeToRaw(LessonUTF16Range(start: tailRange.location, end: tailRange.location + tailRange.length))
+        let rawTail = (sysRaw as NSString).substring(with: NSRange(location: mappedTail.start, length: max(0, mappedTail.end - mappedTail.start)))
+        XCTAssertEqual(rawTail, "结论", ".systemVoice 展开后尾字映射必须精准回映 '结论' 而非整句")
+
+        let noExpandSamples = [
+            "双曲线长轴很关键", "画一个虚线长方形", "比较直线长短",
+            "在屏幕上在线长按即可", "斜边长于直角边", "把这条线段长一点画出来"
+        ]
+        for sample in noExpandSamples {
+            let sysVoiceOut = NeuTTSMathSpeechNormalizer.normalizeForSystemVoice(sample)
+            let compatOut = LessonSpeechNormalizer.normalizeForSpeech(sample, target: .systemCompatible).spokenText
+            XCTAssertFalse(sysVoiceOut.contains("长度"), "不应在 '\(sample)' 中误展开长度：\(sysVoiceOut)")
+            XCTAssertFalse(compatOut.contains("长度"), "systemCompatible 不应在 '\(sample)' 中误展开长度：\(compatOut)")
+        }
+
+        // 化学式 H2O / CO2：清晰可读且不出现“二倍”
+        let chem = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("水是H2O，二氧化碳是CO2。")
+        XCTAssertFalse(chem.contains("倍"), "化学式不得出现'倍'：\(chem)")
+        XCTAssertTrue(chem.contains("H 二 O"), "H2O 应清晰读作 H 二 O：\(chem)")
+        XCTAssertTrue(chem.contains("C O 二"), "CO2 应清晰读作 C O 二：\(chem)")
+    }
+
+    func testNeuTTSPolyphoneLexiconByteLengthInvariantPositiveAndNegativeProtection() {
+        // 1) 正例：P0 + P1 确证误读词全部精准替换且 100% 保持 UTF-8 字节长与 UTF-16 码元长严格不变
+        let positiveCases: [(input: String, expected: String, precededByMath: Bool)] = [
+            ("如图中线长为5", "如图中线常维5", false),
+            ("线段长为6", "线段常维6", false),
+            ("底面边长为2，侧棱长为4", "底面边长维2，测棱常维4", false),
+            ("椭圆长轴长为10，长半轴为5", "椭圆常轴常维10，常半轴维5", false),
+            ("总长度是20，底边长等于4，斜边长等于5", "总常度是20，底边常等于4，斜边常等于5", false),
+            ("求弦长、模长和对角线长", "求弦常、模常和对角线常", false),
+            ("这条边最长，有多长，长宽高分别是3、4、5", "这条边最常，有多常，常宽高分别是3、4、5", false),
+            ("长为5", "常维5", true),
+            ("长5厘米", "常5厘米", true),
+            ("的长为5", "的常维5", true),
+            ("为5", "维5", true),
+            ("公差为2，方差为4，用平方差公式", "公插维2，方插维4，用平方插公式", false),
+            ("两数之差与电势差、温差、残差", "两数之插与电势插、温插、残插", false),
+            ("两数的差为3，等差中项和作差法", "两数的插维3，等插中项和作插法", false),
+            ("互为倒数，求它的倒数", "互为倒树，求它的倒树", false),
+            ("分数的分子与分母，水分子热运动", "分数的芬紫与分母，水芬紫热运动", false),
+            ("曲率半径和曲面", "区率半径和区面", false),
+            ("奇次幂、奇次项与奇数次", "基次幂、基次项与基数次", false),
+            ("累加法与累乘法", "磊加法与磊乘法", false),
+            ("方程有重解，计算重积分", "方程有崇解，计算崇积分", false),
+            ("第一行、行向量和初等行变换", "第一航、航向量和初等航变换", false),
+            ("每行的和与两行元素", "每航的和与两航元素", false),
+            ("行", "航", true),
+            ("两圆相切，函数处处连续", "两圆相苆，函数触处连续", false),
+            ("荷质比、初相、倒序相加、数一数、量一下、算得结果", "贺质比、初向、道序相加、暑一暑、良一下、算德结果", false)
+        ]
+
+        for item in positiveCases {
+            let out = NeuTTSPolyphoneLexicon.applyForNeuTTS(item.input, precededByMathSymbol: item.precededByMath)
+            XCTAssertEqual(out, item.expected, "多音字纠音不符合预期，输入：\(item.input)")
+            XCTAssertEqual(out.utf8.count, item.input.utf8.count, "必须严格保持 UTF-8 字节等长：\(item.input) -> \(out)")
+            XCTAssertEqual(out.utf16.count, item.input.utf16.count, "必须严格保持 UTF-16 码元等长：\(item.input) -> \(out)")
+        }
+
+        // 2) 负例保护：原本正确词、日常高频词与跨词边界绝不得被误改
+        let protectedCases: [String] = [
+            "植物生长、经济增长、孩子成长和长高了",
+            "班长、校长、家长、队长、列车长和年长的长辈",
+            "班长为同学讲解，家长为孩子辅导，校长为学生讲话",
+            "他的长相、植物的长势、你的长兄",
+            "他擅长数学，这是他的专长和特长，长期坚持",
+            "边长、弧长、周长、全长、延长线、伸长、长方形和长方体",
+            "重合、重叠、重复、重根、二重根、二重积分、重心和重力",
+            "奇数、奇函数、奇偶性、系数、坐标系、调和、单调递增、曲线",
+            "等差数列、标准差、误差、偏差、相差、差不多、很差、出差",
+            "班里的差生与他的差事",
+            "倒数第一、倒数第二、倒数计时、倒数三秒、倒数几个、倒数前两名",
+            "因为、为什么、为了、为何、作为、成为、称为、视为、分为、记为、互为",
+            "为方便计算，为证明平行，为学生讲解",
+            "积极分子、知识分子、不法分子、分子式、分子量、高分子",
+            "平行、并行、运行、进行、可行域、行列式",
+            "汽车每行驶100千米，每行走一步，太阳系各行星与两行星引力，第一行程和第三行星",
+            "符号相同相加，相同相乘，不同相交，相反相加，相反相成，正反相比，反倒相等",
+            "算得上、算得准、算得快、算得出来、算得了"
+        ]
+
+        for sample in protectedCases {
+            let out = NeuTTSPolyphoneLexicon.applyForNeuTTS(sample, precededByMathSymbol: false)
+            XCTAssertEqual(out, sample, "保护词/原本正确词被误改：\(sample) -> \(out)")
+        }
+
+        // 跨标点/跨英文专词不泄漏 precededByMathSymbol 验证（逗号/句号后的“为方便/为证明/行”不得误改）
+        let punctSegs = NeuTTSMathSpeechNormalizer.segmentForNeuTTS("已知点 A，为方便计算。线段 AB。为证明平行。看点 A。行，我们继续。用 iPad，为学生讲解。")
+        for seg in punctSegs {
+            if case let .englishLetters(_, pause) = seg {
+                XCTAssertGreaterThan(pause, 0, "标点后的字母段必须带有标点停顿，防止向下一中文段泄漏 precededByMathSymbol")
+            }
+        }
+        XCTAssertEqual(NeuTTSPolyphoneLexicon.applyForNeuTTS("为方便计算", precededByMathSymbol: false), "为方便计算")
+        XCTAssertEqual(NeuTTSPolyphoneLexicon.applyForNeuTTS("为证明平行", precededByMathSymbol: false), "为证明平行")
+        XCTAssertEqual(NeuTTSPolyphoneLexicon.applyForNeuTTS("行，我们继续", precededByMathSymbol: false), "行，我们继续")
+
+        // 3) 零污染守卫：normalizeForNeuTTS 对外 spokenText 绝不出现任何同音替身字
+        let spoken = NeuTTSMathSpeechNormalizer.normalizeForNeuTTS("如图，中线长为5，公差为2，两圆相切，分子分母互为倒数。")
+        XCTAssertTrue(spoken.contains("中线长为5"), "对外 spokenText 必须保持原汉字：\(spoken)")
+        XCTAssertTrue(spoken.contains("公差为2"), "对外 spokenText 必须保持原汉字：\(spoken)")
+        XCTAssertTrue(spoken.contains("相切"), "对外 spokenText 必须保持原汉字：\(spoken)")
+        for leaked in ["常", "插", "倒树", "芬紫", "苆", "维"] {
+            XCTAssertFalse(spoken.contains(leaked), "对外 spokenText 严禁泄露替身字 '\(leaked)'：\(spoken)")
+        }
+    }
+
     // MARK: 2. StreamingSpeechChunker ASCII / 数学表达式保护
 
     func testStreamingSpeechChunkerNeverSplitsMathExpressionsOrASCIIWords() {
@@ -893,7 +1111,123 @@ final class LocalTTSTests: XCTestCase {
             XCTAssertEqual(err, .cancelled)
         }
 
-        // 6) 卸载与内存警告后干净释放句柄与 26 字母库
+        // 6) 真实权重验收问题 2（B2/A₁B₁/BCC₁B₁/CC₁=2 清晰气口 + 0~9 稳态数字库）与问题 3（全词表真实拼音断言 + 音频闭环）
+        let polyphonePinyinChecks: [(raw: String, precededByMath: Bool, mustContain: [String], mustNotContain: [String])] = [
+            ("如图中线长为5", false, ["xian4 chang2 wei2 wu3"], ["zhang3", "wei4"]),
+            ("底面边长为2，侧棱长为4", false, ["bian1 chang2 wei2 er4", "ce4 leng2 chang2 wei2 si4"], ["zhai1", "zhang3"]),
+            ("线段长为6", false, ["xian4 duan4 chang2 wei2 liu4"], ["zhang3", "wei4"]),
+            ("椭圆长轴长为10，长半轴为5", false, ["chang2 zhou2 chang2 wei2 shi2", "chang2 ban4 zhou2 wei2 wu3"], ["zhang3"]),
+            ("总长度是20，底边长等于4，斜边长等于5", false, ["zong3 chang2 du4", "di3 bian1 chang2", "xie2 bian1 chang2"], ["zhang3"]),
+            ("求弦长、模长和对角线长", false, ["xian2 chang2", "mo2 chang2", "dui4 jiao3 xian4 chang2"], ["zhang3"]),
+            ("这条边最长，有多长，长宽高分别是3、4、5", false, ["zui4 chang2", "duo1 chang2", "chang2 kuan1 gao1"], ["zhang3"]),
+            ("长为5", true, ["chang2 wei2 wu3"], ["zhang3", "wei4"]),
+            ("公差为2，方差为4，平方差公式", false, ["gong1 cha1 wei2 er4", "fang1 cha1 wei2 si4", "ping2 fang1 cha1"], ["chai1", "cha4"]),
+            ("互为倒数，求它的倒数", false, ["hu4 wei2 dao4 shu4", "de dao4 shu4"], ["dao4 shu3"]),
+            ("倒数第一与倒数第二", false, ["dao4 shu3 di4 yi1", "dao4 shu3 di4 er4"], ["dao4 shu4"]),
+            ("分数的分子与分母，水分子热运动", false, ["fen1 zi3", "shui3 fen1 zi3"], ["fen4"]),
+            ("曲率半径和曲面", false, ["qu1 lv4", "qu1 mian4"], ["qu3"]),
+            ("奇次幂、奇次项与奇数次", false, ["ji1 ci4 mi4", "ji1 ci4 xiang4", "ji1 shu4 ci4"], ["qi2"]),
+            ("累加法与累乘法", false, ["lei3 jia1 fa3", "lei3 cheng2 fa3"], ["lei4"]),
+            ("方程有重解，计算重积分", false, ["chong2 jie3", "chong2 ji1 fen1"], ["zhong4"]),
+            ("第一行、行向量和初等行变换", false, ["di4 yi1 hang2", "hang2 xiang4 liang4", "hang2 bian4 huan4"], ["xing2"]),
+            ("两圆相切，函数处处连续", false, ["xiang1 qie1", "chu4 chu4"], ["qie4", "chu3"]),
+            ("荷质比、初相、倒序相加、数一数、量一下", false, ["he4 zhi4 bi3", "chu1 xiang4", "dao4 xu4", "shu3 yi1 shu3", "liang2 yi1 xia4"], ["he2", "dao3"]),
+            ("植物生长，班长擅长数学，因为差不多", false, ["sheng1 zhang3", "ban1 zhang3", "shan4 chang2", "yin1 wei4", "cha4 bu4 duo1"], []),
+            ("班长为同学讲解，汽车每行驶，相同相加，倒数三秒，算得上，相差", false, ["ban1 zhang3 wei4", "mei3 xing2 shi3", "xiang1 tong2 xiang1 jia1", "dao4 shu3 san1 miao3", "suan4 de shang4", "xiang1 cha4"], ["wei2", "hang2", "xiang4", "shu4", "de2"])
+        ]
+
+        for check in polyphonePinyinChecks {
+            let fed = NeuTTSPolyphoneLexicon.applyForNeuTTS(check.raw, precededByMathSymbol: check.precededByMath)
+            let pinyin = try XCTUnwrap(engine.normaliseForDiagnostics(fed, language: "zh"), "neutts_normalise 失败：\(check.raw)")
+            for token in check.mustContain {
+                XCTAssertTrue(pinyin.contains(token), "纠音后拼音应包含 '\(token)'；原文='\(check.raw)' 喂入='\(fed)' 实测='\(pinyin)'")
+            }
+            for bad in check.mustNotContain {
+                XCTAssertFalse(pinyin.contains(bad), "纠音后拼音不应再包含误读 '\(bad)'；原文='\(check.raw)' 喂入='\(fed)' 实测='\(pinyin)'")
+            }
+        }
+
+        // 7) 真实合成问题 2 & 3 综合句（三音色 lin/jun/wei 均校验 0~9 数字稳态库，并用 SenseVoice 闭环识别）
+        let p23Sentence = "如图，中线长为5，看点B2与线段A₁B₁、BCC₁B₁，且CC₁=2，公差为3，两圆相切。"
+        let (pcmP23, marksP23, rateP23) = try await engine.synthesizeCompletePCM24k(
+            text: p23Sentence,
+            voiceID: "neutts:lin",
+            language: "zh",
+            speechRate: 1.0
+        )
+        let durP23 = Double(pcmP23.count / MemoryLayout<Int16>.size) / Double(rateP23)
+        XCTAssertEqual(rateP23, 24_000)
+        XCTAssertGreaterThan(durP23, 4.5, "带清晰气口的综合句时长应充裕自然，实测 \(durP23)s")
+        XCTAssertGreaterThan(marksP23.count, 15)
+
+        var prevP23 = -0.001
+        for m in marksP23 {
+            XCTAssertGreaterThanOrEqual(m.startSeconds, prevP23 - 0.0001)
+            XCTAssertLessThanOrEqual(m.utf16End, p23Sentence.utf16.count)
+            prevP23 = m.startSeconds
+        }
+
+        // 验证 B2 的词标精确回映原文且 B 与 2 之间存在 ≥50ms 清晰气口（不再 18ms 叠粘成 388ms 一团）
+        let p23NS = p23Sentence as NSString
+        let b2Range = p23NS.range(of: "B2")
+        XCTAssertNotEqual(b2Range.location, NSNotFound)
+        let markB = marksP23.first { $0.utf16Location == b2Range.location && $0.utf16Length == 1 }
+        let mark2 = marksP23.first { $0.utf16Location == b2Range.location + 1 && $0.utf16Length == 1 }
+        XCTAssertNotNil(markB, "词标应包含 B2 中的字母 B")
+        XCTAssertNotNil(mark2, "词标应包含 B2 中的数字 2")
+        if let markB, let mark2, let bEnd = markB.endSeconds, let d2End = mark2.endSeconds {
+            let gapMs = (mark2.startSeconds - bEnd) * 1000.0
+            let b2TotalMs = (d2End - markB.startSeconds) * 1000.0
+            print(String(format: "[NeuTTS-Verify-B2] B=(%.3f..%.3f) 2=(%.3f..%.3f) gap=%.0fms total=%.0fms",
+                         markB.startSeconds, bEnd, mark2.startSeconds, d2End, gapMs, b2TotalMs))
+            XCTAssertGreaterThanOrEqual(gapMs, 45.0, "B 与 2 之间必须有清晰气口（≥45ms），实测 \(gapMs)ms")
+            XCTAssertGreaterThanOrEqual(b2TotalMs, 450.0, "B2 整组朗读时长应清晰从容（≥450ms），实测 \(b2TotalMs)ms")
+        }
+
+        let wavP23 = RealtimeWAVEncoder.encodePCM16ToWAV(pcm16Data: pcmP23, sampleRate: rateP23, channels: 1)
+        let p23URL = URL(fileURLWithPath: "/tmp/neutts-final-verify-p23.wav")
+        try wavP23.write(to: p23URL, options: .atomic)
+        print(String(format: "[NeuTTS-Verify-P23] duration=%.2fs wordMarks=%d wavBytes=%d", durP23, marksP23.count, wavP23.count))
+
+        // 验证另两个内置音色 jun / wei 均可稳定构建 0~9 中文数字库并合成 B2 与中线长
+        for altVoice in ["neutts:jun", "neutts:wei"] {
+            let (altPCM, altMarks, altRate) = try await engine.synthesizeCompletePCM24k(
+                text: "如图中线长为5，看点B2和A₁B₁。",
+                voiceID: altVoice,
+                language: "zh",
+                speechRate: 1.0
+            )
+            XCTAssertEqual(altRate, 24_000)
+            XCTAssertGreaterThan(altPCM.count, 48_000, "音色 \(altVoice) 合成音频过短")
+            XCTAssertGreaterThan(altMarks.count, 5)
+        }
+
+        // SenseVoice ASR 闭环验收问题 2 & 3 综合句
+        if LocalVoiceRuntimeSupport.isSherpaOnnxAvailable {
+            let svDirCandidates: [URL] = [
+                ProcessInfo.processInfo.environment["SENSEVOICE_TEST_MODEL_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) },
+                URL(fileURLWithPath: "/tmp/sensevoice-test-models", isDirectory: true)
+            ].compactMap { $0 }
+            if let svDir = svDirCandidates.first(where: {
+                FileManager.default.fileExists(atPath: $0.appendingPathComponent("model.int8.onnx").path)
+                    && FileManager.default.fileExists(atPath: $0.appendingPathComponent("tokens.txt").path)
+            }) {
+                let asr = SherpaSenseVoiceEngine(
+                    overrideModelDirectory: svDir,
+                    overrideVADModelURL: LocalVoiceBundledResources.sileroVADModelURL()
+                )
+                defer { Task { await asr.unload() } }
+                let rP23 = try await asr.transcribeAudioFile(at: p23URL, language: .auto, contextHints: [])
+                print("[NeuTTS->SenseVoice P23] \(rP23.text)")
+                let upperP23 = rP23.text.uppercased()
+                XCTAssertTrue(upperP23.contains("B"), "P23 闭环 ASR 应清晰识别字母 B：\(rP23.text)")
+                XCTAssertTrue(upperP23.contains("C"), "P23 闭环 ASR 应清晰识别字母 C：\(rP23.text)")
+                XCTAssertTrue(rP23.text.contains("长") || rP23.text.contains("常"), "P23 闭环 ASR 应识别出 chang 音节：\(rP23.text)")
+                XCTAssertFalse(rP23.text.contains("张") || rP23.text.contains("掌") || rP23.text.contains("涨"), "中线长绝不能被识别为 zhang 音：\(rP23.text)")
+            }
+        }
+
+        // 8) 卸载与内存警告后干净释放句柄、26 字母库与 0~9 中文数字库
         engine.handleMemoryWarning()
         await engine.unload()
     }

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import PencilKit
 import InkBridgeKit
 import os
@@ -111,6 +112,30 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     private var isLaserToolActive = false
     private var currentLaserSettings: LaserSettings = InkBridgePreferencesStore.shared.laserSettings
     private var activeDashStyle: StrokeDashStyle = .solid
+    // MARK: 与 HTML 课件编辑器同源的统一手写笔引擎状态（One-Euro 曲率自适应稳笔 + Notability 压感物理 + 120Hz 预览）
+    private struct UnifiedStrokeSnapshot {
+        var brush: CanvasBrushConfiguration
+        var pressureCurve: CanvasPressureCurve
+        var stabilization: CGFloat
+    }
+    private var activeWritingStyle: IBWritingStyleState = InkBridgePreferencesStore.shared.toolbarStyle(
+        .pen,
+        current: IBWritingStyleState()
+    )
+    private var unifiedStrokeSession = UnifiedInkStrokeSession()
+    private let unifiedPencilCapture = PencilCaptureGestureRecognizer()
+    private let unifiedNativeDrawingGuard = UnifiedPenNativeGuardRecognizer()
+    private let unifiedPreviewClipView = UIView()
+    private let unifiedPreviewView = LiveStrokePreviewView()
+    private var unifiedActiveTarget: (pageID: UUID, pageIndex: Int)?
+    private var activeUnifiedStrokeSnapshot: UnifiedStrokeSnapshot?
+    private var pendingUnifiedCircleSelect: (pageID: UUID, outline: [CGPoint], circle: PKStroke?, shapeName: String)?
+    private var pendingUnifiedHandoffPageID: UUID?
+    private var pendingUnifiedHandoffClear: DispatchWorkItem?
+    private var unifiedInkStabilization: CGFloat = CGFloat(InkBridgePreferencesStore.shared.inkStabilization)
+    private var unifiedPressureCurve: CanvasPressureCurve = CanvasPressureCurve(ibCurve: InkBridgePreferencesStore.shared.pressureCurve)
+    private var lastSyncedToolboxPenSignature: (ink: String, color: UInt32, width: Double)?
+    private var isUnifiedTouchDown = false
     private var paperInteractiveToolMode: PaperInteractiveToolMode = .none
     private var activeTapeColor: TapeColor = .mustard
     private var activeTapeBandWidth: CGFloat = TapeArt.defaultSize.height
@@ -328,12 +353,43 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         anchor.onResign = { [weak self] in DispatchQueue.main.async { self?.reclaimAnchor() } }
         anchor.frame = .zero
         view.addSubview(anchor)
+        unifiedPreviewClipView.frame = view.bounds
+        unifiedPreviewClipView.isUserInteractionEnabled = false
+        unifiedPreviewClipView.clipsToBounds = true
+        unifiedPreviewClipView.backgroundColor = .clear
+        unifiedPreviewClipView.isOpaque = false
+        view.addSubview(unifiedPreviewClipView)
+        unifiedPreviewView.frame = view.bounds
+        unifiedPreviewClipView.addSubview(unifiedPreviewView)
         laser.frame = view.bounds
         laser.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         laser.apply(settings: currentLaserSettings)
         view.addSubview(laser)
         hoverOverlayView.bounds = CGRect(x: 0, y: 0, width: PagePencilHoverOverlayView.canvasSize, height: PagePencilHoverOverlayView.canvasSize)
         view.addSubview(hoverOverlayView)
+        unifiedPencilCapture.delegate = self
+        unifiedPencilCapture.blankLongPressEnabled = false
+        unifiedPencilCapture.usesStrictInkForceGating = true
+        unifiedPencilCapture.onPencilEvent = { [weak self] event in
+            self?.handleUnifiedPencilEvent(event)
+        }
+        unifiedPencilCapture.onDrawAndHold = { [weak self] sample, accumulated in
+            self?.handleUnifiedDrawAndHold(at: sample, accumulatedSamples: accumulated)
+        }
+        unifiedPencilCapture.onPencilDown = { [weak self] in
+            self?.noteBarrelPencilContact()
+            FingerDrawHint.pencilTouched()
+            self?.session.pencilSeen()
+        }
+        view.addGestureRecognizer(unifiedPencilCapture)
+        unifiedNativeDrawingGuard.delegate = self
+        unifiedNativeDrawingGuard.shouldBlockNativeDrawing = { [weak self] in
+            self?.shouldUseUnifiedPenEngine == true
+        }
+        unifiedNativeDrawingGuard.shouldPreventRecognizer = { [weak self] other in
+            self?.isPageCanvasDrawingRecognizer(other) == true
+        }
+        view.addGestureRecognizer(unifiedNativeDrawingGuard)
         // iPadOS 上 UIHoverGestureRecognizer 不可设 allowedTouchTypes = [.pencil]，否则悬停事件可能无法触发
         pencilHoverRecognizer.delegate = self
         view.addGestureRecognizer(pencilHoverRecognizer)
@@ -398,6 +454,9 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         shapePan.delegate = self
         NotificationCenter.default.addObserver(self, selector: #selector(toolChanged), name: Toolbox.didChange, object: toolbox)
         setDrawingPolicy(session.drawingInput.policy)
+        syncWritingStyleFromToolboxIfDiverged()
+        syncUnifiedPreferencesFromStore()
+        syncUnifiedPencilCaptureState()
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (self: Self, _) in
             self.updatePageEdges()
             self.updateNight()
@@ -431,6 +490,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     @objc private func sceneWillDeactivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === viewIfLoaded?.window?.windowScene else { return }
+        cancelUnifiedStroke()
+        clearPendingUnifiedHandoffPreview()
         pencilBarrel.cancel()
     }
 
@@ -468,6 +529,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        cancelUnifiedStroke()
+        clearPendingUnifiedHandoffPreview()
         pencilBarrel.cancel()
         keepsAnchor = false
         endTextEditing()
@@ -499,6 +562,12 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let bounds = view.bounds
         guard bounds.width > 0, bounds.height > 0, bounds.size != lastBounds.size else { return }
         let isFirst = lastBounds == .zero
+        if !isFirst {
+            cancelUnifiedStroke()
+            clearPendingUnifiedHandoffPreview()
+        }
+        unifiedPreviewClipView.frame = bounds
+        unifiedPreviewView.frame = bounds
         let top = windowTop
         defer { lastTop = top }
         // The pages keep the reader's place once they are on screen. Presenting, a replay, an open whiteboard and a
@@ -1214,7 +1283,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     // MARK: Canvases
 
-    private func makeCanvas() -> PageCanvasView {
+    private func makeCanvas(requireUnifiedFail: Bool = true) -> PageCanvasView {
         let canvas = PageCanvasView()
         canvas.layGround()
         for canvas in canvas.both {
@@ -1231,6 +1300,10 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             canvas.clipsToBounds = true
             canvas.scrollsToTop = false
             canvas.maximumSupportedContentVersion = .latest
+            if requireUnifiedFail {
+                canvas.drawingGestureRecognizer.require(toFail: unifiedPencilCapture)
+                canvas.drawingGestureRecognizer.require(toFail: unifiedNativeDrawingGuard)
+            }
         }
         canvas.overrideUserInterfaceStyle = .light
         canvas.softHighlights = softHighlights
@@ -1308,6 +1381,12 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     }
 
     private func recycleCanvas(_ id: UUID) {
+        if unifiedActiveTarget?.pageID == id {
+            cancelUnifiedStroke()
+        }
+        if pendingUnifiedHandoffPageID == id {
+            clearPendingUnifiedHandoffPreview()
+        }
         guard let canvas = canvases.removeValue(forKey: id) else { return }
         if canvas.both.contains(where: \.isFirstResponder), !suppressAutoFirstResponder { anchor.becomeFirstResponder() }
         canvas.removeFromSuperview()
@@ -1856,6 +1935,9 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         guard let drawn = canvasView as? PageCanvasView else { return }
         let canvas = drawn.owner
         canvas.didFinishRendering(drawn)
+        if let pendingID = pendingUnifiedHandoffPageID, canvas.pageID == pendingID {
+            clearPendingUnifiedHandoffPreview()
+        }
         // The next try is put on once PencilKit is done with this callback: one put on from inside it is never reported drawn.
         if inkTrial?.rendering.remove(ObjectIdentifier(drawn)) != nil { DispatchQueue.main.async { [weak self] in self?.showTriedInk() } }
         // The first render after a drawing came while a landed stroke was drawn live can picture the strokes from before.
@@ -2485,12 +2567,15 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     func beginCrop() {
         guard cropView == nil, textView == nil, !isLocked, !document.isReadOnly, let (slot, item) = selectedItem(), item.assetFile != nil else { return }
+        cancelUnifiedStroke()
+        clearPendingUnifiedHandoffPreview()
         let view = ItemCropView(item: item, picture: slot.itemViews[item.id]?.shownPicture, assets: document.package.assetsDirectory, scale: bakedScale)
         view.onChange = { [weak self] crop in self?.session.crop = crop }
         slot.addSubview(view)
         slot.itemViews[item.id]?.isHidden = true
         selectionView?.isHidden = true
         cropView = view
+        syncUnifiedPencilCaptureState()
         session.crop = view.crop
         UIAccessibility.post(notification: .layoutChanged, argument: view.accessibilityElements?.first)
     }
@@ -2500,6 +2585,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         guard let cropView else { return }
         let slot = cropView.superview as? PageSlotView, item = cropView.item, crop = cropView.crop
         self.cropView = nil
+        syncUnifiedPencilCaptureState()
         cropView.removeFromSuperview()
         if session.crop != nil { session.crop = nil }
         slot?.itemViews[item.id]?.isHidden = false
@@ -2551,6 +2637,9 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === unifiedPencilCapture {
+            return shouldUseUnifiedPenEngine && !scrollView.isZooming && !scrollView.isDragging
+        }
         if gestureRecognizer === laserGesture { return !scrollView.isZooming && !scrollView.isDragging }
         if gestureRecognizer === interactiveTapePan {
             return paperInteractiveToolMode == .tape && !isLocked && !document.isReadOnly && !scrollView.isZooming
@@ -2685,6 +2774,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     }
 
     private func dropDot(onPage id: UUID) {
+        cancelUnifiedStroke()
         for canvas in canvases[id]?.both ?? [] where canvas.drawingGestureRecognizer.isEnabled {
             canvas.drawingGestureRecognizer.isEnabled = false
             canvas.drawingGestureRecognizer.isEnabled = true
@@ -2714,6 +2804,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     func editText() {
         guard textView == nil, !isLocked, !document.isReadOnly, let selection = session.selection,
               let (slot, item) = selectedItem(), let box = item.text else { return }
+        cancelUnifiedStroke()
+        clearPendingUnifiedHandoffPreview()
         let view = UITextView()
         view.backgroundColor = .clear
         view.textContainerInset = .zero
@@ -2729,6 +2821,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         view.addGestureRecognizer(checkTap)
         slot.addSubview(view)
         textView = view
+        syncUnifiedPencilCaptureState()
         typing = selection
         typed = box
         typedTicks = [(box.string, box.checked)]
@@ -2844,6 +2937,37 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         if isTouchInsideStickyNote(touch) && gestureRecognizer !== pencilHoverRecognizer && gestureRecognizer !== laserGesture {
             return false
         }
+        if gestureRecognizer === unifiedNativeDrawingGuard {
+            guard shouldUseUnifiedPenEngine else { return false }
+            if let zoomPanel, zoomPanel.point(inside: touch.location(in: zoomPanel), with: nil) { return false }
+            return true
+        }
+        if gestureRecognizer === unifiedPencilCapture {
+            guard shouldUseUnifiedPenEngine else { return false }
+            if let zoomPanel, zoomPanel.point(inside: touch.location(in: zoomPanel), with: nil) { return false }
+            if let zoomTarget, !zoomTarget.isHidden, zoomTarget.point(inside: touch.location(in: zoomTarget), with: nil) { return false }
+            if let selectionView, selectionView.point(inside: touch.location(in: selectionView), with: nil) { return false }
+            if let cropView, cropView.point(inside: touch.location(in: cropView), with: nil) { return false }
+            if textView != nil { return false }
+            let ptInScroll = touch.location(in: scrollView)
+            // 记忆胶带轻点切换掀开/盖回：绝不落墨点
+            if item(at: ptInScroll, tapeOnly: true) != nil { return false }
+            // .anyInput 模式下手指落在链接或待办复选框上时让行给点击交互
+            if touch.type == .direct, let hit = item(at: ptInScroll) {
+                if item(hit)?.link != nil || checklistLine(hit, at: ptInScroll) != nil {
+                    return false
+                }
+            }
+            if directlyEditingShape, !holdsInk, let overlay = inkLasso, bakedScale > 0 {
+                let ptInOverlay = touch.location(in: overlay)
+                let local = CGPoint(x: ptInOverlay.x / bakedScale, y: ptInOverlay.y / bakedScale)
+                if isOnInkSelection(local) || overlay.shapeTab(at: local) != nil || overlay.handle(at: local) != nil {
+                    return false
+                }
+            }
+            let ptInView = touch.location(in: view)
+            return unifiedTargetPage(forViewportPoint: ptInView) != nil
+        }
         if gestureRecognizer === lassoPan || gestureRecognizer === lassoDrag { return lassoTakes(touch, for: gestureRecognizer) }
         if gestureRecognizer === inkGrip || gestureRecognizer === lassoTap {
             // A touch on a handle is the handle's alone, and a tap there does nothing.
@@ -2940,6 +3064,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         // The outline was round the box as the editor held it, and a formula is typed taller or shorter than it is set.
         if let item = selectedItem()?.item { selectionView?.show(item) }
         if session.isEditingText { session.isEditingText = false }
+        syncUnifiedPencilCaptureState()
         updateInsets()
     }
 
@@ -3192,6 +3317,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     /// Lays out one whiteboard alone, or the stack of pages again. Whatever was on show is built afresh.
     private func arrange(solo id: UUID?) {
+        cancelUnifiedStroke()
+        clearPendingUnifiedHandoffPreview()
         resizeSettle?.cancel()
         resizeSettle = nil
         heldPlace = nil
@@ -3338,9 +3465,11 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         guard showing != isModalShowing else { return }
         isModalShowing = showing
         if showing {
+            cancelUnifiedStroke()
             pencilBarrel.cancel()
             session.dish = nil
         }
+        syncUnifiedPencilCaptureState()
         if !showing, !suppressAutoFirstResponder, textView == nil { anchor.becomeFirstResponder() }
     }
 
@@ -3355,6 +3484,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         for canvas in allCanvases + pool where canvas.drawingPolicy != effective { canvas.drawingPolicy = effective }
         syncAllStickyNoteTools()
         updateScrollTouches()
+        syncUnifiedPencilCaptureState()
     }
 
     private var drawingPolicy: PKCanvasViewDrawingPolicy = .default
@@ -3386,6 +3516,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         interactiveTapePan.allowedTouchTypes = activeDrawTouches
         let pencil = NSNumber(value: UITouch.TouchType.pencil.rawValue)
         laserGesture.allowedTouchTypes = fingersPoint ? Self.scrollTouchTypes + [pencil] : [pencil]
+        unifiedPencilCapture.allowsFingerInput = (effectivePolicy == .anyInput)
     }
 
     /// A finger dragged with a pen in hand: the first time, the editor says why nothing was drawn where only the Pencil
@@ -3762,11 +3893,15 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     /// The pages were locked or let go: each canvas takes writing again or stops, and the tray and touches follow.
     private func lockDidChange() {
-        if !canDraw { pencilBarrel.cancel() }
+        if !canDraw {
+            cancelUnifiedStroke()
+            pencilBarrel.cancel()
+        }
         for canvas in canvases.values where canvas.isLoaded { setDrawingEnabled(canHandwriteOnCanvas, canvas) }
         updateInteractiveToolOverlay()
         syncAllStickyNoteTools()
         toolTrayDidChange()
+        syncUnifiedPencilCaptureState()
         cancelEndPull()
         offerPageActions()
     }
@@ -4891,7 +5026,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         panel.onAction = { [weak self] in self?.zoomAction($0) }
         view.insertSubview(panel, belowSubview: laser)
         zoomPanel = panel
-        let canvas = makeCanvas()
+        let canvas = makeCanvas(requireUnifiedFail: false)
         canvas.lassoesItself = true
         syncTool(canvas)
         canvas.accessibilityIdentifier = "zoom.canvas"
@@ -5532,6 +5667,22 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     func setActiveDashStyle(_ style: StrokeDashStyle) {
         activeDashStyle = style
+        activeWritingStyle.dashStyle = style
+        if !isUnifiedTouchDown {
+            unifiedPreviewView.activeBrush = activeUnifiedBrushConfiguration
+        }
+    }
+
+    func setWritingStyle(_ style: IBWritingStyleState) {
+        activeWritingStyle = style
+        activeDashStyle = style.dashStyle
+        if case .pen = toolbox.choice, let pen = toolbox.pen {
+            lastSyncedToolboxPenSignature = (pen.ink, pen.color, pen.width)
+        }
+        if !isUnifiedTouchDown {
+            unifiedPreviewView.activeBrush = activeUnifiedBrushConfiguration
+        }
+        syncUnifiedPencilCaptureState()
     }
 
     func setPaperInteractiveToolMode(_ mode: PaperInteractiveToolMode) {
@@ -5541,6 +5692,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
         paperInteractiveToolMode = mode
         if mode != .none {
+            cancelUnifiedStroke()
             clearInkSelection()
             if session.selection != nil { select(nil) }
         }
@@ -5552,6 +5704,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
         syncAllStickyNoteTools()
         updateInteractiveToolOverlay()
+        syncUnifiedPencilCaptureState()
     }
 
     func setTapeToolConfiguration(style: TapeStyle, bandWidth: CGFloat) {
@@ -6482,6 +6635,20 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let pair = [gestureRecognizer, other]
         if lassoMoveOrigin != nil, pair.contains(where: { $0 === lassoHolder || $0 === heldScroll }),
            pair.contains(where: { $0 === scrollView.panGestureRecognizer || $0 === scrollView.pinchGestureRecognizer || $0 === heldScroll }) { return true }
+        if pair.contains(where: { $0 === unifiedNativeDrawingGuard }) {
+            let otherGR = (gestureRecognizer === unifiedNativeDrawingGuard) ? other : gestureRecognizer
+            return !isPageCanvasDrawingRecognizer(otherGR)
+        }
+        if pair.contains(where: { $0 === unifiedPencilCapture }) {
+            // 严禁与底页 PKCanvasView 书写手势并行（避免双笔重影）；允许与长按/悬停/双指滚动捏合协作（滚动捏合启动时立即取消单指笔画）
+            let otherGR = (gestureRecognizer === unifiedPencilCapture) ? other : gestureRecognizer
+            let doubleTap = fingerTaps.first { $0.tap == .doubleTap }?.recognizer
+            if otherGR === pencilHoverRecognizer || otherGR === itemHold || otherGR === itemTap || otherGR === doubleTap
+                || otherGR === scrollView.panGestureRecognizer || otherGR === scrollView.pinchGestureRecognizer {
+                return true
+            }
+            return false
+        }
         let doubleTap = fingerTaps.first { $0.tap == .doubleTap }?.recognizer
         return [pencilHoverRecognizer, laserGesture, itemTap, itemHold, strokeHold, tapeTap, checkTap, doubleTap].contains { $0 === gestureRecognizer || $0 === other }
     }
@@ -6499,11 +6666,16 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     /// Every canvas takes the tool in hand, the ones waiting to be reused as well.
     @objc private func toolChanged() {
+        syncWritingStyleFromToolboxIfDiverged()
         if directlyEditingShape { clearInkSelection() }
         for canvas in allCanvases + pool { syncTool(canvas) }
         syncAllStickyNoteTools()
         updateShapeOverlay()
         updateInkLasso()
+        syncUnifiedPencilCaptureState()
+        if !shouldUseUnifiedPenEngine {
+            cancelUnifiedStroke()
+        }
         if toolbox.typesHandwriting { InkText.warmUp() }
         // Handwriting still waiting when the pen is put down, or the helper turned off, is read there and then.
         if !unreadWriting.isEmpty, !(toolbox.typesHandwriting && PencilGestures.writes(toolbox.tool)) { typeUnreadWriting() }
@@ -6512,6 +6684,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     // MARK: UIPencilInteractionDelegate & 悬停预览（直连 InkBridgePreferencesStore.shared）
 
     @objc private func inkBridgePencilSettingsChanged() {
+        syncUnifiedPreferencesFromStore()
         if !InkBridgePreferencesStore.shared.pencilPreferences.enableHoverPreview {
             hoverOverlayView.clearHover()
         }
@@ -6519,7 +6692,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     @objc private func handlePencilHover(_ recognizer: UIHoverGestureRecognizer) {
         let prefs = InkBridgePreferencesStore.shared.pencilPreferences
-        guard prefs.enableHoverPreview, !isModalShowing, !canvases.values.contains(where: \.isInUse) else {
+        guard prefs.enableHoverPreview, !isModalShowing, !isUnifiedTouchDown, !canvases.values.contains(where: \.isInUse) else {
             hoverOverlayView.clearHover()
             return
         }
@@ -6537,14 +6710,29 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             }
             let tool = paperTool
             let isEraser = tool is PKEraserTool
-            let isFlatNib: Bool = {
-                guard let inkType = (tool as? PKInkingTool)?.inkType else { return false }
-                if inkType == .marker { return true }
-                if #available(iOS 26.0, *), inkType == .reed { return true }
-                return false
-            }()
-            let width = max(CGFloat(toolbox.pen?.width ?? 3.0) * max(effectiveScale, 0.75), 3.6)
-            let color = toolbox.pen?.uiColor ?? UIColor.systemBlue
+            let useUnified = shouldUseUnifiedPenEngine && !isEraser
+            let isFlatNib: Bool
+            let width: CGFloat
+            var color: UIColor
+            if useUnified {
+                let brush = activeUnifiedBrushConfiguration
+                isFlatNib = brush.usesFlatCalligraphyNib
+                width = max(brush.lineWidth, 3.6)
+                color = brush.color.uiColor.withAlphaComponent(1.0)
+                if let target = unifiedTargetPage(forViewportPoint: loc),
+                   pages[target.pageIndex].inkAppearance(night: night) == .dark {
+                    color = PKInkingTool.convertColor(color, from: .light, to: .dark)
+                }
+            } else {
+                isFlatNib = {
+                    guard let inkType = (tool as? PKInkingTool)?.inkType else { return false }
+                    if inkType == .marker { return true }
+                    if #available(iOS 26.0, *), inkType == .reed { return true }
+                    return false
+                }()
+                width = max(CGFloat(toolbox.pen?.width ?? 3.0) * max(effectiveScale, 0.75), 3.6)
+                color = toolbox.pen?.uiColor ?? UIColor.systemBlue
+            }
             hoverOverlayView.update(
                 location: loc,
                 zOffset: zOffset,
@@ -6606,12 +6794,14 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     private func setBarrelEraser(_ enabled: Bool, haptics: Bool) {
         guard session.isBarrelEraserActive != enabled else { return }
         session.isBarrelEraserActive = enabled
+        if enabled { cancelUnifiedStroke() }
         feedbackOnBarrelContact = enabled && haptics
         hoverOverlayView.clearHover()
         inkLasso?.isUserInteractionEnabled = !enabled
         shapeOverlay?.isUserInteractionEnabled = !enabled
         for canvas in allCanvases where !canvas.isInUse { syncTool(canvas) }
         syncAllStickyNoteTools()
+        syncUnifiedPencilCaptureState()
     }
 
     private var canPerformPencilAction: Bool {
@@ -6748,6 +6938,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        cancelUnifiedStroke()
+        clearPendingUnifiedHandoffPreview()
         pendingPage = nil
         noteEdges()
         beginEndPull()
@@ -6765,6 +6957,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     }
 
     func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        cancelUnifiedStroke()
+        clearPendingUnifiedHandoffPreview()
         isPinching = true
         pendingPage = nil
         cancelEndPull()
@@ -7119,6 +7313,666 @@ extension EditorCanvasControlling {
     func setPaperInteractiveToolMode(_ mode: PaperInteractiveToolMode) {}
     func setTapeToolConfiguration(style: TapeStyle, bandWidth: CGFloat) {}
     func setStickyNoteToolStyle(_ style: StickyNotePaperStyle) {}
+    func setWritingStyle(_ style: IBWritingStyleState) {}
+}
+
+// MARK: - 纸张 / PDF / 无限白板 统一 HTML 画笔引擎（与 NotabilityOverlayView 100% 同源物理 + PencilKit 零隐形落盘）
+
+extension PageStackController {
+
+    /// 供 Skydive 防冲突静止栅栏与自动化测试查询用户是否正在通过统一画笔引擎书写。
+    var isUserActivelyWritingWithUnifiedPen: Bool {
+        isUnifiedTouchDown || unifiedStrokeSession.isActive
+    }
+
+    /// 当前统一画笔引擎生效的完整笔刷配置（与 HTML 课件编辑器完全一致）。
+    var activeUnifiedBrushConfiguration: CanvasBrushConfiguration {
+        CanvasBrushConfiguration(writingStyle: activeWritingStyle)
+    }
+
+    /// 当前纸张/PDF/白板是否处于由统一 HTML 画笔引擎接管的正常书写态。
+    var isUnifiedPenEngineEnabled: Bool {
+        shouldUseUnifiedPenEngine
+    }
+
+    private var shouldUseUnifiedPenEngine: Bool {
+        guard canHandwriteOnCanvas,
+              !isModalShowing,
+              !session.isBarrelEraserActive,
+              !toolbox.isRulerActive,
+              toolbox.shape == nil,
+              textView == nil,
+              cropView == nil else {
+            return false
+        }
+        if case .pen = toolbox.choice {
+            return true
+        }
+        return false
+    }
+
+    private func syncUnifiedPreferencesFromStore() {
+        let store = InkBridgePreferencesStore.shared
+        unifiedInkStabilization = CGFloat(store.inkStabilization)
+        unifiedPressureCurve = CanvasPressureCurve(ibCurve: store.pressureCurve)
+        unifiedPreviewView.pressureCurve = unifiedPressureCurve
+        let pencilPrefs = store.pencilPreferences
+        unifiedPencilCapture.holdToSnapEnabled = (pencilPrefs.holdToSnapMode != .off)
+        unifiedPencilCapture.holdToSnapDuration = max(pencilPrefs.holdToSnapDelaySeconds, 0.70)
+    }
+
+    /// 暴露内部识别器给单元测试验证守卫与让行契约。
+    var unifiedPencilCaptureRecognizer: PencilCaptureGestureRecognizer { unifiedPencilCapture }
+    var unifiedNativeDrawingGuardRecognizer: UIGestureRecognizer { unifiedNativeDrawingGuard }
+
+    private func isPageCanvasDrawingRecognizer(_ recognizer: UIGestureRecognizer) -> Bool {
+        canvases.values.contains { pageCanvas in
+            pageCanvas.both.contains { $0.drawingGestureRecognizer === recognizer }
+        }
+    }
+
+    private func syncUnifiedPencilCaptureState() {
+        let enabled = shouldUseUnifiedPenEngine
+        unifiedPencilCapture.isCaptureEnabled = enabled
+        unifiedPencilCapture.isEnabled = enabled
+        unifiedPencilCapture.allowsFingerInput = (effectivePolicy == .anyInput)
+        unifiedNativeDrawingGuard.isEnabled = enabled
+    }
+
+    /// 当用户通过纸张端 InkDish / ToolTray / 轻捏切换等路径直接改写 `Toolbox.shared` 笔刷属性时，同步刷新 `activeWritingStyle`。
+    private func syncWritingStyleFromToolboxIfDiverged() {
+        guard case .pen = toolbox.choice, let pen = toolbox.pen else { return }
+        let sig = (ink: pen.ink, color: pen.color, width: pen.width)
+        if let last = lastSyncedToolboxPenSignature,
+           last.ink == sig.ink && last.color == sig.color && abs(last.width - sig.width) < 0.001 {
+            return
+        }
+        lastSyncedToolboxPenSignature = sig
+        activeWritingStyle.color = Self.inkColor(from: pen.uiColor)
+        activeWritingStyle.lineWidth = min(max(pen.width, 0.3), 36.0)
+        if let mappedKind = Self.brushKind(forToolboxInk: pen.ink, current: activeWritingStyle.brushKind) {
+            activeWritingStyle.brushKind = mappedKind
+        }
+        if !isUnifiedTouchDown {
+            unifiedPreviewView.activeBrush = activeUnifiedBrushConfiguration
+        }
+    }
+
+    private static func inkColor(from uiColor: UIColor) -> InkColor {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        if uiColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+            return InkColor(red: Double(r), green: Double(g), blue: Double(b), alpha: Double(a))
+        }
+        return .graphite
+    }
+
+    private static func brushKind(forToolboxInk rawInk: String, current: ToolBrushKind) -> ToolBrushKind? {
+        let pkType = PKInkingTool.InkType(rawValue: rawInk) ?? .pen
+        switch pkType {
+        case .pen:
+            return current == .ballpoint ? .ballpoint : .ballpoint
+        case .monoline:
+            // 当压感关闭时 ClassicPaperEditorView 会把 ballpoint/fountainPen/reed 映射到 .monoline，保留原笔刷语义
+            if current == .ballpoint || current == .fountainPen || current == .monoline || current == .reed {
+                return current
+            }
+            return .monoline
+        case .fountainPen:
+            return .fountainPen
+        case .pencil:
+            return .pencil
+        case .marker:
+            return .highlighter
+        case .watercolor:
+            return .watercolor
+        case .crayon:
+            return .crayon
+        default:
+            if #available(iOS 26.0, *), pkType == .reed {
+                return .reed
+            }
+            return nil
+        }
+    }
+
+    private func unifiedTargetPage(forViewportPoint point: CGPoint) -> (pageID: UUID, pageIndex: Int)? {
+        guard isViewLoaded, bakedScale > 0, !pages.isEmpty else { return nil }
+        let inContent = contentView.convert(point, from: view)
+        if let solo = layout.solo, pages.indices.contains(solo), layout.frames.indices.contains(solo) {
+            let page = pages[solo]
+            if layout.frames[solo].scaled(by: bakedScale).contains(inContent),
+               canvases[page.id]?.isLoaded == true {
+                return (page.id, solo)
+            }
+            return nil
+        }
+        for idx in pages.indices where layout.isLaidOut(idx, in: pages) && layout.frames.indices.contains(idx) {
+            let page = pages[idx]
+            if layout.frames[idx].scaled(by: bakedScale).contains(inContent),
+               canvases[page.id]?.isLoaded == true {
+                return (page.id, idx)
+            }
+        }
+        return nil
+    }
+
+    private func makeUnifiedAnchorTransform(forPageIndex pageIndex: Int) -> InkAnchorTransform? {
+        guard isViewLoaded, bakedScale > 0, pages.indices.contains(pageIndex),
+              layout.frames.indices.contains(pageIndex),
+              let origin = convertPagePointToViewport(.zero, pageIndex: pageIndex),
+              let axis = convertPagePointToViewport(CGPoint(x: 100, y: 0), pageIndex: pageIndex) else {
+            return nil
+        }
+        let scale = (axis.x - origin.x) / 100.0
+        guard scale.isFinite, scale > 0.01 else { return nil }
+        let contentToScreen = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: origin.x, ty: origin.y)
+        let pageRectInViewport = convertPageRectToViewport(
+            CGRect(origin: .zero, size: pages[pageIndex].size),
+            pageIndex: pageIndex
+        ) ?? view.bounds
+        return InkAnchorTransform(
+            contentToScreen: contentToScreen,
+            screenToContent: contentToScreen.inverted(),
+            visibleContainerClipRect: pageRectInViewport,
+            isGlobalBlackboard: pages[pageIndex].isBoard
+        )
+    }
+
+    private func updateUnifiedPreviewClip(forPageIndex pageIndex: Int) {
+        guard isViewLoaded, pages.indices.contains(pageIndex),
+              let pageViewport = convertPageRectToViewport(CGRect(origin: .zero, size: pages[pageIndex].size), pageIndex: pageIndex) else {
+            unifiedPreviewClipView.frame = view.bounds
+            unifiedPreviewView.frame = view.bounds
+            return
+        }
+        let clip = pageViewport.intersection(view.bounds)
+        let resolvedClip = (clip.isNull || clip.isEmpty) ? view.bounds : clip
+        unifiedPreviewClipView.frame = resolvedClip
+        unifiedPreviewView.frame = CGRect(
+            x: -resolvedClip.minX,
+            y: -resolvedClip.minY,
+            width: view.bounds.width,
+            height: view.bounds.height
+        )
+    }
+
+    private func clearPendingUnifiedHandoffPreview() {
+        pendingUnifiedHandoffClear?.cancel()
+        pendingUnifiedHandoffClear = nil
+        pendingUnifiedHandoffPageID = nil
+        guard !isUnifiedTouchDown else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        unifiedPreviewView.clearAll()
+        CATransaction.commit()
+    }
+
+    private func cancelUnifiedStroke() {
+        unifiedPencilCapture.cancelForLayerChange()
+        isUnifiedTouchDown = false
+        unifiedActiveTarget = nil
+        activeUnifiedStrokeSnapshot = nil
+        pendingUnifiedCircleSelect = nil
+        unifiedStrokeSession.reset()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        unifiedPreviewView.clearAll()
+        CATransaction.commit()
+    }
+
+    /// 统一画笔事件入口（由 `unifiedPencilCapture` 驱动，同时暴露给自动化测试以便与 `NotabilityOverlayView` 做同源样本比对）。
+    func handleUnifiedPencilEvent(_ event: PencilCaptureEvent) {
+        guard event.phase == .began || isUnifiedTouchDown else { return }
+
+        switch event.phase {
+        case .began:
+            let probePoint = event.coalescedSamples.first?.location ?? event.primarySample.location
+            guard shouldUseUnifiedPenEngine,
+                  let target = unifiedTargetPage(forViewportPoint: probePoint) else {
+                return
+            }
+
+            // 清除上一笔可能仍在等待 Metal 交接的预览层，进入新的一笔
+            pendingUnifiedHandoffClear?.cancel()
+            pendingUnifiedHandoffClear = nil
+            pendingUnifiedHandoffPageID = nil
+            unifiedPreviewView.clearAll()
+
+            // 在落笔瞬间冻结当笔参数快照，确保同一笔从落笔到抬笔/吸附全程参数一致
+            let snapshot = UnifiedStrokeSnapshot(
+                brush: activeUnifiedBrushConfiguration,
+                pressureCurve: unifiedPressureCurve,
+                stabilization: unifiedInkStabilization
+            )
+            let brush = snapshot.brush
+            let curve = snapshot.pressureCurve
+            let stabilization = snapshot.stabilization
+
+            isUnifiedTouchDown = true
+            unifiedActiveTarget = target
+            activeUnifiedStrokeSnapshot = snapshot
+            pendingUnifiedCircleSelect = nil
+
+            hoverOverlayView.hideForTouchDown()
+            BenchProbes.touchDown()
+            if directlyEditingShape { clearInkSelection() }
+            if session.selection != nil { select(nil) }
+            if inkSelection[target.pageID] != nil { setInkSelection([:]) }
+            if !unreadWriting.isEmpty { typingTimer?.cancel() }
+            session.onTouchDown?()
+            onCanvasTouchDown?()
+            if session.aiCoordinator.isAIEnabled {
+                session.aiCoordinator.notifyStrokeBegan()
+            }
+
+            updateUnifiedPreviewClip(forPageIndex: target.pageIndex)
+            let page = pages[target.pageIndex]
+            unifiedPreviewView.activeBrush = brush
+            unifiedPreviewView.pressureCurve = curve
+            if page.inkAppearance(night: night) == .dark {
+                unifiedPreviewView.displayColorOverride = PKInkingTool.convertColor(
+                    brush.color.uiColor.withAlphaComponent(1.0),
+                    from: .light,
+                    to: .dark
+                ).withAlphaComponent(1.0)
+            } else {
+                unifiedPreviewView.displayColorOverride = nil
+            }
+
+            let started = unifiedStrokeSession.begin(
+                samples: event.coalescedSamples,
+                brush: brush,
+                pressureCurve: curve,
+                stabilization: stabilization,
+                bypassPositionFilter: false
+            )
+            unifiedPreviewView.updateActiveRibbon(
+                coalesced: started.ribbonPoints,
+                predicted: [],
+                samples: started.samples,
+                newCoalescedStartIndex: 0
+            )
+
+        case .moved:
+            guard isUnifiedTouchDown, let snapshot = activeUnifiedStrokeSnapshot else { return }
+            let outcome = unifiedStrokeSession.move(
+                coalesced: event.coalescedSamples,
+                predicted: event.predictedSamples,
+                primary: event.primarySample,
+                brush: snapshot.brush,
+                pressureCurve: snapshot.pressureCurve,
+                stabilization: snapshot.stabilization,
+                bypassPositionFilter: false,
+                viewportBounds: view.bounds
+            )
+            if let alignedPoint = outcome.alignedAnglePoint,
+               InkBridgePreferencesStore.shared.pencilPreferences.enableHapticFeedback {
+                if #available(iOS 17.5, *) {
+                    UICanvasFeedbackGenerator(view: view).alignmentOccurred(at: alignedPoint)
+                } else {
+                    snapFeedback.selectionChanged()
+                }
+            }
+            if let snapped = outcome.snappedShape {
+                unifiedPreviewView.snappedShapePreview = snapped
+                unifiedPreviewView.setNeedsDisplay()
+                return
+            }
+            unifiedPreviewView.updateActiveRibbon(
+                coalesced: outcome.coalescedRibbonPoints,
+                predicted: outcome.predictedRibbonPoints,
+                samples: outcome.coalescedSamples,
+                newCoalescedStartIndex: outcome.previousRibbonCount
+            )
+
+        case .ended:
+            isUnifiedTouchDown = false
+            let snapshot = activeUnifiedStrokeSnapshot ?? UnifiedStrokeSnapshot(
+                brush: activeUnifiedBrushConfiguration,
+                pressureCurve: unifiedPressureCurve,
+                stabilization: unifiedInkStabilization
+            )
+            activeUnifiedStrokeSnapshot = nil
+            let brush = snapshot.brush
+            let curve = snapshot.pressureCurve
+            let stabilization = snapshot.stabilization
+            guard let target = unifiedActiveTarget,
+                  let transform = makeUnifiedAnchorTransform(forPageIndex: target.pageIndex),
+                  let canvas = canvases[target.pageID], canvas.isLoaded else {
+                unifiedActiveTarget = nil
+                pendingUnifiedCircleSelect = nil
+                unifiedStrokeSession.reset()
+                unifiedPreviewView.clearAll()
+                return
+            }
+            let pendingCircle = pendingUnifiedCircleSelect
+            unifiedActiveTarget = nil
+            pendingUnifiedCircleSelect = nil
+
+            let completed = unifiedStrokeSession.end(
+                coalesced: event.coalescedSamples,
+                primary: event.primarySample,
+                brush: brush,
+                pressureCurve: curve,
+                stabilization: stabilization,
+                bypassPositionFilter: false,
+                isRuler: false
+            )
+
+            // 清除预测尾段，准备无闪烁零跳变交接给原生 PKCanvasView
+            if let snapped = completed.snappedShape {
+                unifiedPreviewView.snappedShapePreview = snapped
+                unifiedPreviewView.snappedStartPoint = completed.snappedStart
+                unifiedPreviewView.setNeedsDisplay()
+            } else {
+                unifiedPreviewView.updateActiveRibbon(
+                    coalesced: completed.ribbonPoints,
+                    predicted: [],
+                    samples: completed.samples,
+                    newCoalescedStartIndex: max(0, completed.ribbonPoints.count - 1)
+                )
+            }
+
+            let newStrokes: [PKStroke]
+            if let snapped = completed.snappedShape {
+                newStrokes = CanvasStrokeEngine.makeSnappedPKStrokes(
+                    shape: snapped,
+                    startingNear: completed.snappedStart,
+                    brush: brush,
+                    referenceSamples: completed.samples,
+                    transform: transform,
+                    pressureCurve: curve,
+                    encoding: .nativePencilKit
+                )
+            } else {
+                newStrokes = CanvasStrokeEngine.makePKStrokes(
+                    fromRibbonPoints: completed.ribbonPoints,
+                    samples: completed.samples,
+                    brush: brush,
+                    transform: transform,
+                    encoding: .nativePencilKit
+                )
+            }
+
+            guard !newStrokes.isEmpty else {
+                unifiedPreviewView.clearAll()
+                return
+            }
+
+            let before = document.loadedInk(target.pageID) ?? PKDrawing()
+
+            // 1. 圈选停顿（Circle to Select）
+            if let circle = pendingCircle,
+               circle.pageID == target.pageID,
+               let drawn = newStrokes.first,
+               let frame = stackFrames[target.pageID] {
+                let withLoop = PKDrawing(strokes: before.strokes + [drawn])
+                document.undoManager.withInkUndoStep {
+                    _ = document.updateInk([target.pageID: withLoop], actionName: String(localized: "Handwriting"))
+                }
+                let stack = circle.outline.map { CGPoint(x: $0.x + frame.minX, y: $0.y + frame.minY) }
+                unifiedPreviewView.clearAll()
+                replaceLastStroke(drawn, with: nil, on: canvas, pageID: target.pageID, actionName: String(localized: "Circle to Select")) { [weak self] in
+                    guard let self else { return }
+                    let mode = self.session.mode
+                    self.session.selectInk(inside: stack)
+                    guard self.session.mode == .selecting else { return }
+                    self.registerSelection(inside: stack, from: mode)
+                    if let snappedCircle = circle.circle {
+                        self.heldLoop = (target.pageID, drawn.path.creationDate, snappedCircle, circle.shapeName)
+                    }
+                }
+                return
+            }
+
+            // 2. 涂抹擦除（Scribble to Erase）
+            if completed.snappedShape == nil,
+               newStrokes.count == 1,
+               brush.dashStyle == .solid,
+               !before.strokes.isEmpty,
+               PencilGestures.writes(paperTool),
+               PencilGestures.scribbleErases,
+               let drawn = newStrokes.first,
+               let erased = PencilGestures.erasing(drawn, from: before, ScribbleSensitivity.current.thresholds) {
+                unifiedPreviewView.clearAll()
+                document.undoManager.withInkUndoStep {
+                    _ = document.updateInk([target.pageID: erased.drawing], actionName: String(localized: "Scribble Erase"))
+                }
+                if InkBridgePreferencesStore.shared.pencilPreferences.enableHapticFeedback {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                AccessibilityNotification.Announcement(String(localized: "\(erased.count) strokes erased")).post()
+                if !unreadWriting.isEmpty { readWritingAfterARest() }
+                return
+            }
+
+            // 3. 原子提交至 NotebookDocument（单步撤销 + 同步 PageCanvasView / ZoomCanvas / 外接镜像 / 持久化）
+            let actionName: String
+            if completed.snappedShape != nil {
+                actionName = String(localized: "Straighten Shape")
+            } else if brush.brushKind == .highlighter {
+                actionName = "荧光标注"
+            } else {
+                actionName = "手写笔迹"
+            }
+
+            // 零闪烁交接栅栏：保留实时预览直到目标页 PKCanvasView 完成 Metal 渲染（或 120ms 兜底清理）
+            pendingUnifiedHandoffPageID = target.pageID
+            let fallbackClear = DispatchWorkItem { [weak self] in
+                self?.clearPendingUnifiedHandoffPreview()
+            }
+            pendingUnifiedHandoffClear = fallbackClear
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: fallbackClear)
+
+            let updatedDrawing = PKDrawing(strokes: before.strokes + newStrokes)
+            document.undoManager.withInkUndoStep {
+                _ = document.updateInk([target.pageID: updatedDrawing], actionName: actionName)
+            }
+            BenchProbes.strokeEnded(document.loadedInk(target.pageID)?.strokes.last, file: document.package.inkURL(target.pageID))
+
+            if isExternalMirroring || isPresenting {
+                mirrored = nil
+                mirrorPresentation()
+            }
+
+            // 4. 手写转文字（Handwriting to Text）
+            if toolbox.typesHandwriting, PencilGestures.writes(paperTool), completed.snappedShape == nil {
+                for s in newStrokes {
+                    unreadWriting[target.pageID, default: []].insert(s.path.creationDate)
+                }
+                readWritingAfterARest()
+            }
+
+            // 5. PDF 荧光笔文字行吸附（保持原生 PDF 文字行高亮体验）
+            if PDFText.snapsHighlighter,
+               brush.brushKind == .highlighter,
+               brush.dashStyle == .solid,
+               completed.snappedShape == nil,
+               newStrokes.count == 1,
+               let drawn = newStrokes.first,
+               pages.indices.contains(target.pageIndex),
+               case .pdf(let file, let pdfIndex) = pages[target.pageIndex].background {
+                let points = PencilGestures.points(of: drawn)
+                if PDFText.runsAlongALine(points) {
+                    let url = document.package.assetURL(file)
+                    let size = pages[target.pageIndex].size
+                    Task { [weak self, weak canvas] in
+                        guard let self else { return }
+                        let line = await self.pdfText.line(under: points, file: url, index: pdfIndex, pageSize: size)
+                        guard let canvas, let line else { return }
+                        self.replaceLastStroke(
+                            drawn,
+                            with: TextHighlight.stroke(over: line, ink: drawn.ink, replacing: drawn),
+                            on: canvas,
+                            pageID: target.pageID,
+                            actionName: String(localized: "Snap Highlighter"),
+                            announcement: String(localized: "Highlight laid over the text")
+                        )
+                    }
+                }
+            }
+
+            // 6. AI 助手逐笔接入
+            if session.aiCoordinator.isAIEnabled {
+                let screenPointsForAI = completed.ribbonPoints.map(\.location)
+                let committedColor = newStrokes.first?.ink.color ?? brush.color.uiColor
+                session.aiCoordinator.handleCompletedStroke(
+                    screenPoints: screenPointsForAI,
+                    viewportBounds: view.bounds,
+                    inkColor: committedColor
+                )
+            }
+
+        case .cancelled:
+            isUnifiedTouchDown = false
+            unifiedActiveTarget = nil
+            activeUnifiedStrokeSnapshot = nil
+            pendingUnifiedCircleSelect = nil
+            unifiedStrokeSession.reset()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            unifiedPreviewView.clearAll()
+            CATransaction.commit()
+        }
+    }
+
+    /// 处理纸张/PDF 统一画笔的「画完停顿自动吸附（Draw & Hold）」与「圈选停顿（Circle to Select）」。
+    func handleUnifiedDrawAndHold(at sample: PencilSamplePoint, accumulatedSamples: [PencilSamplePoint]) {
+        guard isUnifiedTouchDown,
+              let target = unifiedActiveTarget,
+              let snapshot = activeUnifiedStrokeSnapshot,
+              let transform = makeUnifiedAnchorTransform(forPageIndex: target.pageIndex) else {
+            return
+        }
+        let pencilPrefs = InkBridgePreferencesStore.shared.pencilPreferences
+        let brush = snapshot.brush
+
+        // 若启用了圈选停顿（Circle to Select）且闭环套住了页面已有笔迹，则优先生效圈选而非压扁为椭圆
+        if PencilGestures.circleSelects,
+           PencilGestures.writes(paperTool),
+           brush.dashStyle == .solid,
+           let before = document.loadedInk(target.pageID), !before.strokes.isEmpty {
+            let candidateStrokes = CanvasStrokeEngine.makePKStrokes(
+                fromRibbonPoints: unifiedStrokeSession.activeRibbonPoints,
+                samples: unifiedStrokeSession.activeStrokeSamples,
+                brush: brush,
+                transform: transform,
+                encoding: .nativePencilKit
+            )
+            if let candidate = candidateStrokes.first,
+               let outline = PencilGestures.outline(of: candidate, roundInkIn: before) {
+                let snapped = ShapeSnap.isEnabled ? ShapeSnap.snapped(candidate) : nil
+                if toolbox.typesHandwriting || !PencilGestures.keepsFigure(snapped?.shape) {
+                    let ellipseCircle: PKStroke? = {
+                        if let snapped, case .ellipse = snapped.shape { return snapped.stroke }
+                        return nil
+                    }()
+                    pendingUnifiedCircleSelect = (
+                        pageID: target.pageID,
+                        outline: outline,
+                        circle: ellipseCircle,
+                        shapeName: snapped?.shape.displayName ?? String(localized: "Circle")
+                    )
+                    if pencilPrefs.enableHapticFeedback {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                    return
+                }
+            }
+        }
+
+        // 手写转文字模式下不把笔迹吸附为图形
+        guard !toolbox.typesHandwriting else { return }
+
+        guard let outcome = unifiedStrokeSession.applyDrawAndHold(
+            at: sample,
+            fallbackSamples: accumulatedSamples,
+            holdSnapMode: pencilPrefs.holdToSnapMode
+        ) else {
+            return
+        }
+        if pencilPrefs.enableHapticFeedback {
+            if let aligned = outcome.alignedAnglePoint {
+                if #available(iOS 17.5, *) {
+                    UICanvasFeedbackGenerator(view: view).alignmentOccurred(at: aligned)
+                } else {
+                    snapFeedback.selectionChanged()
+                }
+            }
+            if #available(iOS 17.5, *) {
+                UICanvasFeedbackGenerator(view: view).pathCompleted(at: sample.location)
+            } else {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+        unifiedPreviewView.snappedShapePreview = outcome.shape
+        unifiedPreviewView.snappedStartPoint = outcome.startPoint
+        unifiedPreviewView.setNeedsDisplay()
+    }
+}
+
+/// 纸张/PDF 统一画笔模式下的底页原生 `PKCanvasView` 防泄漏守卫识别器：
+/// - 保持底页 `PKCanvasView.drawingGestureRecognizer.isEnabled == canHandwriteOnCanvas` 与 `hitTest` 契约完全不变；
+/// - 当统一画笔引擎激活时，对任意触控（含掌压、异步双指滚屏/捏合、滚动中误触、胶带/链接点按）进入 `.began`，
+///   配合 `canvas.drawingGestureRecognizer.require(toFail: unifiedNativeDrawingGuard)` 100% 阻断底页原生 PencilKit 误落墨，
+///   同时对 `scrollView`、胶带、条目、工具手势与 `unifiedPencilCapture` 保持零拦截并行。
+private final class UnifiedPenNativeGuardRecognizer: UIGestureRecognizer {
+    var shouldBlockNativeDrawing: () -> Bool = { false }
+    var shouldPreventRecognizer: (UIGestureRecognizer) -> Bool = { _ in false }
+    private var activeTouches: Set<UITouch> = []
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.pencil.rawValue),
+            NSNumber(value: UITouch.TouchType.direct.rawValue)
+        ]
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+        shouldPreventRecognizer(preventedGestureRecognizer)
+    }
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+        false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard shouldBlockNativeDrawing() else {
+            if activeTouches.isEmpty { state = .failed }
+            return
+        }
+        activeTouches.formUnion(touches)
+        state = (state == .possible) ? .began : .changed
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard !activeTouches.isEmpty else { return }
+        state = .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        activeTouches.subtract(touches)
+        if activeTouches.isEmpty {
+            state = (state == .began || state == .changed) ? .ended : .failed
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        activeTouches.subtract(touches)
+        if activeTouches.isEmpty {
+            state = (state == .began || state == .changed) ? .cancelled : .failed
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        activeTouches.removeAll()
+    }
 }
 
 extension PageStackController {
