@@ -45,6 +45,8 @@ struct TextBox: Sendable, Hashable {
     var highlight: Highlight?
     /// The lines of a checklist that are ticked, counted from 0. Kept while the box is another kind of list.
     var checked: Set<Int> = []
+    /// Only an opted-in box interprets undelimited math. The editor and search always use `string`.
+    var automaticMath = false
 }
 
 extension TextBox {
@@ -57,8 +59,7 @@ extension TextBox {
 
     var lines: [String] { (string as NSString).components(separatedBy: "\n") }
 
-    /// Whether any of the text is written between dollar signs, to be set as a formula.
-    var hasFormulas: Bool { MathRun.find(in: string as NSString).contains { !$0.isEscape } }
+    var hasFormulas: Bool { mathRuns(in: string).contains { !$0.isEscape } }
 
     /// A line with nothing written on it is passed over by a list: it has no bullet, dash, number or box.
     static func isItem(_ line: String) -> Bool {
@@ -397,6 +398,7 @@ struct PageItem: Sendable, Hashable, Identifiable {
         case ("text", _, _):
             guard let string = object["text"]?.stringValue else { content = .unknown; break }
             var box = TextBox(string: string)
+            box.automaticMath = object["automaticMath"]?.boolValue ?? false
             if let size = object["fs"]?.doubleValue, size.isFinite, size > 0 {
                 box.fontSize = min(max(CGFloat(size), TextBox.fontSizes.lowerBound), TextBox.fontSizes.upperBound)
             }
@@ -450,6 +452,7 @@ struct PageItem: Sendable, Hashable, Identifiable {
         case .text(let box):
             object["kind"] = .string("text")
             object["text"] = .string(box.string)
+            object["automaticMath"] = box.automaticMath ? .bool(true) : nil
             object["fs"] = .number(Double(box.fontSize))
             object["bold"] = .bool(box.isBold)
             object["color"] = Self.kept(box.tint, fallback: .ink, was: object["color"])

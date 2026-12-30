@@ -15,24 +15,48 @@ public enum NoteAIConversationKind: String, Codable, Hashable, Sendable {
 public struct NoteAIConversationAnchor: Codable, Hashable, Sendable {
     public let sceneKey: String?
     public let pageIndex: Int?
+    public let pageUUID: UUID?
+    public let layerKey: String?
 
-    public init(sceneKey: String? = nil, pageIndex: Int? = nil) {
+    public init(
+        sceneKey: String? = nil,
+        pageIndex: Int? = nil,
+        pageUUID: UUID? = nil,
+        layerKey: String? = nil
+    ) {
         self.sceneKey = sceneKey
         self.pageIndex = pageIndex
+        self.pageUUID = pageUUID
+        self.layerKey = layerKey
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sceneKey, pageIndex, pageUUID, layerKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sceneKey = try c.decodeIfPresent(String.self, forKey: .sceneKey)
+        pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex)
+        pageUUID = try c.decodeIfPresent(UUID.self, forKey: .pageUUID)
+        layerKey = try c.decodeIfPresent(String.self, forKey: .layerKey)
     }
 
     public var displayBadge: String? {
         if let pageIndex {
             return "第 \(pageIndex + 1) 页"
         }
-        if let sceneKey = sceneKey?.trimmingCharacters(in: .whitespacesAndNewlines), !sceneKey.isEmpty {
-            if sceneKey == HTMLCoursewareDocument.defaultSceneKey {
+        let rawScene = sceneKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLayer = layerKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveKey = (rawScene?.isEmpty == false) ? rawScene : rawLayer
+        if let effectiveKey, !effectiveKey.isEmpty {
+            if effectiveKey == HTMLCoursewareDocument.defaultSceneKey {
                 return "主课件页"
             }
-            if sceneKey == HTMLCoursewareDocument.globalBlackboardSceneKey {
+            if effectiveKey == HTMLCoursewareDocument.globalBlackboardSceneKey {
                 return "全局黑板"
             }
-            let cleaned = sceneKey
+            let cleaned = effectiveKey
                 .replacingOccurrences(of: "slide:", with: "幻灯片 ")
                 .replacingOccurrences(of: "draft:", with: "草稿 · ")
                 .replacingOccurrences(of: "modal:", with: "弹窗 · ")
@@ -64,6 +88,10 @@ public struct NoteAIConversationSummary: Codable, Hashable, Identifiable, Sendab
     public var snippet: String
     /// 供本地全文检索的压缩关键词索引（不展示在 UI 上）。
     public var searchableText: String
+    /// 关联的实时讲题检查点记录标识（存在时历史抽屉可直接触发「继续讲解」）。
+    public var latestLessonRecordID: UUID?
+    /// 最近一次讲题检查点摘要。
+    public var latestLessonCheckpointSummary: String?
 
     public init(
         id: UUID,
@@ -76,7 +104,9 @@ public struct NoteAIConversationSummary: Codable, Hashable, Identifiable, Sendab
         anchor: NoteAIConversationAnchor? = nil,
         turnCount: Int = 0,
         snippet: String = "",
-        searchableText: String = ""
+        searchableText: String = "",
+        latestLessonRecordID: UUID? = nil,
+        latestLessonCheckpointSummary: String? = nil
     ) {
         self.id = id
         self.noteID = noteID
@@ -89,6 +119,8 @@ public struct NoteAIConversationSummary: Codable, Hashable, Identifiable, Sendab
         self.turnCount = turnCount
         self.snippet = snippet
         self.searchableText = searchableText
+        self.latestLessonRecordID = latestLessonRecordID
+        self.latestLessonCheckpointSummary = latestLessonCheckpointSummary
     }
 
     public var displayTitle: String {
@@ -101,6 +133,7 @@ public struct NoteAIConversationSummary: Codable, Hashable, Identifiable, Sendab
 
     private enum CodingKeys: String, CodingKey {
         case id, noteID, title, customName, pinned, createdAt, updatedAt, anchor, turnCount, snippet, searchableText
+        case latestLessonRecordID, latestLessonCheckpointSummary
     }
 
     public init(from decoder: Decoder) throws {
@@ -116,6 +149,8 @@ public struct NoteAIConversationSummary: Codable, Hashable, Identifiable, Sendab
         turnCount = try c.decodeIfPresent(Int.self, forKey: .turnCount) ?? 0
         snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
         searchableText = try c.decodeIfPresent(String.self, forKey: .searchableText) ?? ""
+        latestLessonRecordID = try c.decodeIfPresent(UUID.self, forKey: .latestLessonRecordID)
+        latestLessonCheckpointSummary = try c.decodeIfPresent(String.self, forKey: .latestLessonCheckpointSummary)
     }
 }
 
@@ -136,6 +171,10 @@ public struct NoteAIConversationTurn: Codable, Hashable, Identifiable, Sendable 
     public var renderedPinHTML: String
     public var elapsedSeconds: Double?
     public var cardTheme: AIMathCardTheme
+    /// 关联的实时讲题持久化记录 ID（向后兼容旧 JSON，默认 `nil`）。
+    public var lessonRecordID: UUID?
+    /// 最近一次讲题检查点的公开摘要（向后兼容旧 JSON，默认 `nil`）。
+    public var lessonCheckpointSummary: String?
 
     public init(
         id: UUID = UUID(),
@@ -151,7 +190,9 @@ public struct NoteAIConversationTurn: Codable, Hashable, Identifiable, Sendable 
         renderedHTML: String,
         renderedPinHTML: String,
         elapsedSeconds: Double? = nil,
-        cardTheme: AIMathCardTheme = .light
+        cardTheme: AIMathCardTheme = .light,
+        lessonRecordID: UUID? = nil,
+        lessonCheckpointSummary: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -167,6 +208,8 @@ public struct NoteAIConversationTurn: Codable, Hashable, Identifiable, Sendable 
         self.renderedPinHTML = renderedPinHTML
         self.elapsedSeconds = elapsedSeconds
         self.cardTheme = cardTheme
+        self.lessonRecordID = lessonRecordID
+        self.lessonCheckpointSummary = lessonCheckpointSummary
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -174,6 +217,7 @@ public struct NoteAIConversationTurn: Codable, Hashable, Identifiable, Sendable 
         case captureRectInViewport, captureRectInContent
         case snapshotFileName, analysisResult, renderedHTML, renderedPinHTML
         case elapsedSeconds, cardTheme
+        case lessonRecordID, lessonCheckpointSummary
     }
 
     public init(from decoder: Decoder) throws {
@@ -192,6 +236,8 @@ public struct NoteAIConversationTurn: Codable, Hashable, Identifiable, Sendable 
         renderedPinHTML = try c.decodeIfPresent(String.self, forKey: .renderedPinHTML) ?? ""
         elapsedSeconds = try c.decodeIfPresent(Double.self, forKey: .elapsedSeconds)
         cardTheme = try c.decodeIfPresent(AIMathCardTheme.self, forKey: .cardTheme) ?? .light
+        lessonRecordID = try c.decodeIfPresent(UUID.self, forKey: .lessonRecordID)
+        lessonCheckpointSummary = try c.decodeIfPresent(String.self, forKey: .lessonCheckpointSummary)
     }
 }
 
@@ -280,6 +326,7 @@ public struct NoteAIConversationThread: Codable, Hashable, Identifiable, Sendabl
             }
             return ""
         }()
+        let latestLessonTurn = turns.last(where: { $0.lessonRecordID != nil })
         let searchableParts: [String] = turns.flatMap { turn in
             [
                 turn.question,
@@ -287,6 +334,7 @@ public struct NoteAIConversationThread: Codable, Hashable, Identifiable, Sendabl
                 turn.analysisResult.finalAnswerLatex,
                 turn.analysisResult.summary,
                 turn.analysisResult.plotSpec?.title ?? "",
+                turn.lessonCheckpointSummary ?? "",
                 turn.anchor?.displayBadge ?? ""
             ]
         }.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -305,7 +353,9 @@ public struct NoteAIConversationThread: Codable, Hashable, Identifiable, Sendabl
             anchor: latest?.anchor ?? anchor,
             turnCount: turns.count,
             snippet: String(rawSnippet.prefix(120)),
-            searchableText: searchable
+            searchableText: searchable,
+            latestLessonRecordID: latestLessonTurn?.lessonRecordID,
+            latestLessonCheckpointSummary: latestLessonTurn?.lessonCheckpointSummary
         )
     }
 }
@@ -594,6 +644,42 @@ final class NoteAIConversationStore: Sendable {
 
         _ = pruneScreenshotsIfNeeded(protectingFileName: savedRelativeFile)
         return (thread, summaries)
+    }
+
+    /// 将实时讲题检查点关联到指定对话线程/轮次（不伪造识别结果，不破坏既有分析字段）。
+    @discardableResult
+    func attachLessonCheckpoint(
+        recordID: UUID,
+        summary: String?,
+        toThreadID threadID: UUID,
+        turnID: UUID? = nil
+    ) throws -> [NoteAIConversationSummary] {
+        guard var thread = loadThread(id: threadID), !thread.turns.isEmpty else {
+            return loadIndex()
+        }
+        let targetIndex: Int = {
+            if let turnID, let idx = thread.turns.firstIndex(where: { $0.id == turnID }) {
+                return idx
+            }
+            return thread.turns.count - 1
+        }()
+        thread.turns[targetIndex].lessonRecordID = recordID
+        if let summary = summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            thread.turns[targetIndex].lessonCheckpointSummary = String(summary.prefix(200))
+        }
+        thread.updatedAt = Date()
+        try saveThread(thread)
+
+        var summaries = loadIndex()
+        let updatedSummary = thread.makeSummary()
+        if let idx = summaries.firstIndex(where: { $0.id == thread.id }) {
+            summaries[idx] = updatedSummary
+        } else {
+            summaries.insert(updatedSummary, at: 0)
+        }
+        summaries = Self.sortedSummaries(summaries)
+        try saveIndex(summaries)
+        return summaries
     }
 
     @discardableResult

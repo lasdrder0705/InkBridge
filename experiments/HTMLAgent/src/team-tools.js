@@ -14,7 +14,7 @@ export function installTeam({ tools, define, rules, harness, config, goal, signa
   rules.push(
     '可用 peers 查找团队成员（如 architect 架构总监、visual-critic 视觉验收官、qa-verifier 交互验收官），用 send 委派单人任务' +
     (readOnlyIDs.length > 1 ? '，或用 send_parallel 并行委派多位只读验收官同步审查' : '') +
-    '。子代理共享当前项目、最新画布草图与截图上下文，回复供主助手核对和返工。'
+    '。子代理共享当前项目与截图上下文；同一版本源码 1 轮验收无问题直接结束交付，严禁对未改动代码重复验收。'
   );
 
   tools.peers = define('peers', '列出可委派的团队角色及其是否只读。', {}, async () => {

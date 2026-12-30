@@ -169,7 +169,7 @@ test('已保存的旧轮数设置不再中断工具循环',async()=>{
 });
 test('子代理可继续超过旧的独立和共享步数，主代理仍能收尾',async()=>{
   const {normalizedHarness}=await import('../src/harness.js');
-  const calls=[['send',{to:'qa-verifier',message:'检查文件'}],...Array(30).fill(['inspect_project',{}]),null,['inspect_project',{}],null];
+  const calls=[['send',{to:'architect',message:'检查文件'}],...Array(30).fill(['inspect_project',{}]),null,['inspect_project',{}],null];
   const ids=[];
   const result=await runAgent({...request,config:{...request.config,maxSteps:4},
     harness:{...normalizedHarness(),peerSteps:2},transmit:loop(calls),

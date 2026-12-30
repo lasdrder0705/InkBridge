@@ -5,6 +5,88 @@
  */
 import { $, el, btn, icon } from '../ui.js';
 
+export const HTML_SORT_STORAGE_KEY = 'inkbridge.htmlProjects.sort.v1';
+export const HTML_SORT_OPTIONS = [
+  { id: 'recentModified', label: '最近修改', shortLabel: '排序' },
+  { id: 'recentActive', label: '最近对话活跃', shortLabel: '最近活跃' },
+  { id: 'nameAsc', label: '名称 A → Z', shortLabel: '名称 A→Z' },
+  { id: 'nameDesc', label: '名称 Z → A', shortLabel: '名称 Z→A' },
+  { id: 'chatCountDesc', label: '对话数量', shortLabel: '对话数量' }
+];
+
+const zhNaturalCollator = typeof Intl !== 'undefined' && typeof Intl.Collator === 'function'
+  ? new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' })
+  : null;
+
+function toTimestamp(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : 0;
+}
+
+function compareNaturalTitle(a, b) {
+  const ta = String(a?.title || '');
+  const tb = String(b?.title || '');
+  return zhNaturalCollator
+    ? zhNaturalCollator.compare(ta, tb)
+    : ta.localeCompare(tb, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+}
+
+export function normalizeHtmlSortMode(mode) {
+  return HTML_SORT_OPTIONS.some(opt => opt.id === mode) ? mode : 'recentModified';
+}
+
+function readStoredHtmlSortMode() {
+  try {
+    return normalizeHtmlSortMode(globalThis.localStorage?.getItem(HTML_SORT_STORAGE_KEY));
+  } catch {
+    return 'recentModified';
+  }
+}
+
+function writeStoredHtmlSortMode(mode) {
+  try {
+    globalThis.localStorage?.setItem(HTML_SORT_STORAGE_KEY, normalizeHtmlSortMode(mode));
+  } catch {}
+}
+
+export function sortHtmlFolderNodes(nodes, mode = 'recentModified') {
+  const activeMode = normalizeHtmlSortMode(mode);
+  const indexed = nodes.map((node, index) => ({ node, index }));
+  indexed.sort((a, b) => {
+    const na = a.node, nb = b.node;
+    let diff = 0;
+    switch (activeMode) {
+      case 'recentActive':
+        diff = Number(!!nb.hasRunning) - Number(!!na.hasRunning);
+        if (!diff) diff = (nb.latestChatAt || 0) - (na.latestChatAt || 0);
+        if (!diff) diff = (nb.modifiedAt || 0) - (na.modifiedAt || 0);
+        if (!diff) diff = compareNaturalTitle(na, nb);
+        break;
+      case 'nameAsc':
+        diff = compareNaturalTitle(na, nb);
+        if (!diff) diff = (nb.modifiedAt || 0) - (na.modifiedAt || 0);
+        break;
+      case 'nameDesc':
+        diff = compareNaturalTitle(nb, na);
+        if (!diff) diff = (nb.modifiedAt || 0) - (na.modifiedAt || 0);
+        break;
+      case 'chatCountDesc':
+        diff = (nb.chatCount || 0) - (na.chatCount || 0);
+        if (!diff) diff = (nb.latestChatAt || 0) - (na.latestChatAt || 0);
+        if (!diff) diff = (nb.modifiedAt || 0) - (na.modifiedAt || 0);
+        if (!diff) diff = compareNaturalTitle(na, nb);
+        break;
+      case 'recentModified':
+      default:
+        diff = (nb.modifiedAt || 0) - (na.modifiedAt || 0);
+        if (!diff) diff = (nb.latestChatAt || 0) - (na.latestChatAt || 0);
+        break;
+    }
+    return diff || (a.index - b.index);
+  });
+  return indexed.map(item => item.node);
+}
+
 function period(time) {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -54,6 +136,9 @@ export function sessionsDrawer({
   unsavedOwners = new Map()
 }) {
   let scope = 'all';
+  let htmlSortMode = readStoredHtmlSortMode();
+  let sortMenuOpen = false;
+  let sortWrapEl = null;
   let snapshot, entries = [], diskChats = [], folderData = null;
   let serial = 0, projectID, signature = '', loaded = false;
   const linkedMap = new Map();
@@ -203,6 +288,12 @@ export function sessionsDrawer({
       rawChats.sort((a, b) => Number(!!b.chat.pinned) - Number(!!a.chat.pinned) || (b.chat.updatedAt || 0) - (a.chat.updatedAt || 0));
       const hasRunning = rawChats.some(item => jobs.has(item.chat.id));
       const hasPending = owner ? (!!owner.pending || owner.buffer != null) : !!folder.hasPendingEdits;
+      const latestChatAt = rawChats.reduce((max, item) => {
+        const ts = toTimestamp(item.chat?.updatedAt);
+        return ts > max ? ts : max;
+      }, 0);
+      const modifiedAt = Math.max(toTimestamp(folder.updatedAt), toTimestamp(folder.noteModifiedAt));
+      const chatCount = rawChats.length > 0 ? rawChats.length : Math.max(0, Number(folder.chatCount) || 0);
       return {
         kind,
         key: folderKey,
@@ -218,6 +309,9 @@ export function sessionsDrawer({
         lockedByOtherWindow: !!folder.lockedByOtherWindow && !owner,
         hasRunning,
         hasPending,
+        modifiedAt,
+        latestChatAt,
+        chatCount,
         allChats: rawChats
       };
     }
@@ -226,7 +320,10 @@ export function sessionsDrawer({
       return !!(nbID && (isLinked(b) || b.notebookID === nbID));
     }
 
-    const htmlNodes = htmlFolders.map(f => normalizeFolderNode(f, 'shelfHTML'));
+    const htmlNodes = sortHtmlFolderNodes(
+      htmlFolders.map(f => normalizeFolderNode(f, 'shelfHTML')),
+      htmlSortMode
+    );
     const stagingNodes = stagingFolders.map(f => normalizeFolderNode(f, 'staging'));
 
     // Ensure any live non-linked owner (e.g. untouched blank draft or unsaved draft) appears under staging
@@ -248,12 +345,64 @@ export function sessionsDrawer({
 
     const content = document.createDocumentFragment();
     let totalRendered = 0;
+    sortWrapEl = null;
 
     function renderSection(headingText, nodes, sectionKind) {
       const section = el('section', 'folder-section');
       const head = el('div', 'folder-section-head');
       head.append(el('h3', '', headingText));
-      if (sectionKind === 'staging' && createDraft) {
+      if (sectionKind === 'html') {
+        const currentOption = HTML_SORT_OPTIONS.find(opt => opt.id === htmlSortMode) || HTML_SORT_OPTIONS[0];
+        const wrap = el('div', 'folder-sort-wrap' + (sortMenuOpen ? ' open' : ''));
+        const sortBtn = btn(
+          currentOption.shortLabel,
+          () => {
+            sortMenuOpen = !sortMenuOpen;
+            render(true);
+          },
+          'folder-section-action folder-sort-btn' + (htmlSortMode !== 'recentModified' ? ' custom' : ''),
+          'sort'
+        );
+        const caret = el('span', 'folder-sort-caret');
+        caret.append(icon('down'));
+        sortBtn.append(caret);
+        sortBtn.dataset.sortMode = htmlSortMode;
+        sortBtn.setAttribute('aria-haspopup', 'menu');
+        sortBtn.setAttribute('aria-expanded', String(sortMenuOpen));
+        sortBtn.setAttribute('aria-label', '排序方式：' + currentOption.label);
+        sortBtn.title = '排序方式：' + currentOption.label;
+        wrap.append(sortBtn);
+
+        if (sortMenuOpen) {
+          const menu = el('div', 'folder-sort-menu');
+          menu.setAttribute('role', 'menu');
+          menu.setAttribute('aria-label', 'HTML 项目排序方式');
+          for (const opt of HTML_SORT_OPTIONS) {
+            const selected = opt.id === htmlSortMode;
+            const optBtn = btn(
+              '',
+              () => {
+                htmlSortMode = opt.id;
+                writeStoredHtmlSortMode(htmlSortMode);
+                sortMenuOpen = false;
+                render(true);
+              },
+              'folder-sort-option' + (selected ? ' selected' : '')
+            );
+            optBtn.dataset.sortOption = opt.id;
+            optBtn.setAttribute('role', 'menuitemradio');
+            optBtn.setAttribute('aria-checked', String(selected));
+            optBtn.append(el('span', 'folder-sort-option-label', opt.label));
+            const mark = el('span', 'folder-sort-check');
+            if (selected) mark.append(icon('tick'));
+            optBtn.append(mark);
+            menu.append(optBtn);
+          }
+          wrap.append(menu);
+        }
+        sortWrapEl = wrap;
+        head.append(wrap);
+      } else if (sectionKind === 'staging' && createDraft) {
         const addBtn = btn('新建草稿', () => createDraft(), 'folder-section-action', 'plus');
         head.append(addBtn);
       }
@@ -469,9 +618,10 @@ export function sessionsDrawer({
     const key = JSON.stringify([
       useFolderTree, liveDigest, book.id, book.workspace.activeChat,
       Array.from(jobs.keys()), query, scope,
+      htmlSortMode, sortMenuOpen,
       ctx?.notebookID || '', [...expandedFolders],
       useFolderTree
-        ? [(folderData.htmlFolders || []).map(f => [f.notebookID, f.projectID, f.title, f.chatCount, f.hasPendingEdits, f.updatedAt]),
+        ? [(folderData.htmlFolders || []).map(f => [f.notebookID, f.projectID, f.title, f.chatCount, f.hasPendingEdits, f.updatedAt, f.noteModifiedAt]),
            (folderData.stagingFolders || []).map(f => [f.projectID, f.title, f.chatCount, f.hasPendingEdits, f.updatedAt])]
         : [diskChats.map(c => [c.id, c.projectID, c.name, c.updatedAt, !!c.pinned, !!c.archived, !!c.unread]),
            query ? entries.map(e => [e.id, e.name, !!e.linked]) : []]
@@ -532,8 +682,30 @@ export function sessionsDrawer({
   function reset() {
     search.value = '';
     scope = 'all';
+    sortMenuOpen = false;
     for (const b of filters) b.setAttribute('aria-pressed', String(b.dataset.scope === scope));
     refresh();
+  }
+
+  function setHtmlSortMode(mode) {
+    htmlSortMode = normalizeHtmlSortMode(mode);
+    writeStoredHtmlSortMode(htmlSortMode);
+    sortMenuOpen = false;
+    render(true);
+  }
+
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('pointerdown', e => {
+      if (!sortMenuOpen) return;
+      if (sortWrapEl && typeof sortWrapEl.contains === 'function' && sortWrapEl.contains(e.target)) return;
+      sortMenuOpen = false;
+      render(true);
+    });
+    document.addEventListener('keydown', e => {
+      if (!sortMenuOpen || e.key !== 'Escape') return;
+      sortMenuOpen = false;
+      render(true);
+    });
   }
 
   function update(book, jobs) {
@@ -556,5 +728,14 @@ export function sessionsDrawer({
   };
   search.oninput = refresh;
   search.onfocus = () => { reload().catch(() => {}); };
-  return { update, refresh, reset, reload, seedFolders, allFolders: () => [] };
+  return {
+    update,
+    refresh,
+    reset,
+    reload,
+    seedFolders,
+    getHtmlSortMode: () => htmlSortMode,
+    setHtmlSortMode,
+    allFolders: () => []
+  };
 }

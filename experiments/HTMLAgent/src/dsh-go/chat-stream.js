@@ -246,11 +246,12 @@ function merge(body,model){
           deltaObj.refusal!=null&&deltaObj.refusal!==''||
           (Array.isArray(deltaObj.tool_calls)&&deltaObj.tool_calls.length>0);
         const hasUsageOrFilter=object(chunk.usage)||part.content_filter_results!=null||chunk.prompt_filter_results!=null;
-        if(hasUsageOrFilter&&part.finish_reason==null&&part.message==null&&!hasLateOutput&&part.logprobs==null)continue;
+        const hasNewFinish=part.finish_reason!=null&&part.finish_reason!=='';
+        if(hasUsageOrFilter&&!hasNewFinish&&part.message==null&&!hasLateOutput&&part.logprobs==null)continue;
         invalid();
       }
       deltaInto(state,part.delta??part.message??{});
-      if(part.finish_reason!=null)state.finish_reason=part.finish_reason;
+      if(part.finish_reason!=null&&part.finish_reason!=='')state.finish_reason=part.finish_reason;
       choices.set(index,state);
     }
   };

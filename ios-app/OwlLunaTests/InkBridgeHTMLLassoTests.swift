@@ -1283,4 +1283,153 @@ final class InkBridgeHTMLLassoTests: XCTestCase {
         overlay.activeTool = .pen
         XCTAssertTrue(overlay.testLaserOverlayView.isHidden, "切换离开激光笔后激光层必须立即清空隐藏")
     }
+
+    /// 回归测试：Skydive 便签书写左留白像素审计、横向滚动锁零、缩放倍率内边距换算、HTML 分栏不削切首字以及视口左边界防裁切。
+    func testStickyNoteLeftMarginPixelsZeroClippingOnSplitPaneHTMLAndZoomedPaper() async throws {
+        // 1. 不同缩放倍率下的逻辑内边距与视觉留白守恒（0.5x 缩小、1.0x 默认、2.0x 横屏 A4 放大）
+        for displayScale in [CGFloat(0.5), 1.0, 2.0] {
+            let contentScale = 1.0 / displayScale
+            let noteLogicalW = max(StickyNoteAnnotation.minSize.width, 300.0 * contentScale)
+            let m = ConflictFreeInkCommitter.resolveStickyNoteLayoutMetrics(
+                fontSizePt: 21.0,
+                lineWidth: 2.0,
+                contentScale: contentScale,
+                noteLogicalWidth: noteLogicalW
+            )
+            let visualLeft = m.insetLeft * displayScale
+            let visualRight = m.insetRight * displayScale
+            XCTAssertGreaterThanOrEqual(visualLeft, 18.0 - 0.1, "scale=\(displayScale) 时屏幕左留白必须 >= 18pt，实际 \(visualLeft)")
+            XCTAssertGreaterThanOrEqual(visualRight, 16.0 - 0.1, "scale=\(displayScale) 时屏幕右留白必须 >= 16pt，实际 \(visualRight)")
+            XCTAssertGreaterThanOrEqual(m.insetLeft, 18.0, "逻辑左留白不得低于 18pt")
+        }
+
+        // 2. 真实 StickyNoteCardView 离屏 RGBA 像素审计：每行首字完整位于左安全留白右侧，左侧 4..<16pt 留白带零墨水，横向禁止滚动漂移
+        let cardRect = CGRect(x: 0, y: 0, width: 280, height: 240)
+        let synth = StrokeSynthesizer.synthesizeStickyNoteInk(
+            text: "解：由椭圆标准方程得\n第一步：a = 5, b = 4\n第二步：e = \\frac{3}{5}",
+            noteRect: CGRect(x: 0, y: 0, width: cardRect.width, height: cardRect.height - StickyNoteAnnotation.headerHeight),
+            headerHeight: 0,
+            fontSizePt: 21,
+            colorHex: "#1E4FB8"
+        )
+        let pkStrokes = ConflictFreeInkCommitter.convertToPKStrokes(synth.strokes, pointTransform: { $0 }, widthScale: 1.0)
+        let drawing = PKDrawing(strokes: pkStrokes)
+        let note = StickyNoteAnnotation(
+            rect: cardRect,
+            style: .warmButter,
+            title: "椭圆推导",
+            drawingData: drawing.dataRepresentation(),
+            author: .skydive
+        )
+        let card = StickyNoteCardView(annotation: note, scale: 1.0)
+        card.frame = cardRect
+        card.setNeedsLayout()
+        card.layoutIfNeeded()
+
+        XCTAssertEqual(
+            card.testBodyScrollView.contentSize.width,
+            card.testBodyContainerView.bounds.width,
+            accuracy: 0.5,
+            "便签内部滚动容器宽度必须严格锁定等于可视纸面宽，杜绝横向漂移吃掉首字"
+        )
+        XCTAssertEqual(card.testBodyScrollView.contentOffset.x, 0, accuracy: 0.1)
+
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 1.0
+        fmt.opaque = true
+        let image = UIGraphicsImageRenderer(bounds: card.bounds, format: fmt).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(card.bounds)
+            card.layer.render(in: ctx.cgContext)
+        }
+        let cgImage = try XCTUnwrap(image.cgImage)
+        let w = cgImage.width
+        let h = cgImage.height
+        let bytesPerRow = w * 4
+        var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
+        let bitmap = try XCTUnwrap(CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        bitmap.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let startY = Int(ceil(card.testHeaderBarView.frame.maxY)) + 4
+        let endY = max(startY, h - 32)
+        var leftGutterDark = 0
+        var firstCharBandDark = 0
+        for y in startY..<endY {
+            for x in 4..<min(56, w) {
+                let off = y * bytesPerRow + x * 4
+                let r = Int(pixels[off]), g = Int(pixels[off + 1]), b = Int(pixels[off + 2])
+                if r < 140 && g < 150 && (b >= r + 20 || (r < 90 && g < 90 && b < 90)) {
+                    if x < 16 { leftGutterDark += 1 }
+                    else if x >= 18 && x < 54 { firstCharBandDark += 1 }
+                }
+            }
+        }
+        XCTAssertEqual(leftGutterDark, 0, "便签左侧 4..<16pt 留白带不得被文字压边，实际像素=\(leftGutterDark)")
+        XCTAssertGreaterThan(firstCharBandDark, 40, "便签首字列（x=18..<54）必须清晰完整渲染出每行第一个字，实际像素=\(firstCharBandDark)")
+
+        // 3. HTML 双栏滚动容器防左削切：跨越右侧分栏左边缘 35pt 的便签不得被绑定到右栏 mask 切掉首字
+        let rightPane = HTMLBridgeScrollRegion(
+            containerId: "right-pane",
+            containerRect: CGRect(x: 380, y: 0, width: 644, height: 768),
+            scrollX: 0,
+            scrollY: 0
+        )
+        var scrollLayout = CoursewareScrollLayout(regions: [rightPane])
+        let overhangingID = UUID()
+        let overhangingRect = CGRect(x: 345, y: 180, width: 300, height: 240)
+        scrollLayout.registerItem(overhangingID, rect: overhangingRect)
+        XCTAssertNil(
+            scrollLayout.clip(for: overhangingID),
+            "左侧探出滚动分栏边界的便签绝不可被分栏 mask 裁切首列文字"
+        )
+
+        // 原本完整在分栏内的便签若被挪到跨左边界位置，reanchorItem 必须立即释放旧分栏裁切
+        let insideID = UUID()
+        scrollLayout.registerItem(insideID, rect: CGRect(x: 420, y: 180, width: 280, height: 220))
+        XCTAssertNotNil(scrollLayout.clip(for: insideID))
+        scrollLayout.reanchorItem(insideID, rect: CGRect(x: 345, y: 180, width: 280, height: 220))
+        XCTAssertNil(scrollLayout.clip(for: insideID), "移动越过分栏左边界后必须解除旧分栏遮罩")
+
+        // 4. HTML createStickyNote 传入偏左/出屏视口坐标时，必须自动向右钳制至安全左边界内，杜绝首字被视口裁掉
+        let html = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><body style=\"margin:0\"><main style=\"height:1200px\">Note</main></body>"
+        let root = temporaryRoot(self)
+        let store = CoursewareStore(rootURL: root.url)
+        let imported = try await store.importData(Data(html.utf8), filename: "sticky-left-clamp.html")
+        guard case .htmlCourseware(let item) = imported else { return XCTFail("Import failed") }
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let parent = UIViewController()
+        window.rootViewController = parent
+        window.makeKeyAndVisible()
+        parent.addChild(host)
+        host.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        parent.view.addSubview(host.view)
+        host.didMove(toParent: parent)
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed(); window.isHidden = true }
+
+        let overlay = try XCTUnwrap(find(NotabilityOverlayView.self, in: host.view))
+        _ = try XCTUnwrap(host.createStickyNote(
+            inViewportRect: CGRect(x: -24, y: 160, width: 280, height: 220),
+            title: "左边界钳制",
+            style: .warmButter,
+            author: .skydive,
+            initialLocalStrokes: pkStrokes,
+            autoExpandHeight: true
+        ))
+        let createdCard = try XCTUnwrap(find(StickyNoteCardView.self, in: overlay))
+        XCTAssertGreaterThanOrEqual(createdCard.frame.minX, 11.5, "便签左边缘必须完整落在安全视口内，严禁被左屏边裁切每行首字")
+    }
 }

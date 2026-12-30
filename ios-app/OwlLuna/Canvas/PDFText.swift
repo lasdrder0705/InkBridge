@@ -314,6 +314,17 @@ actor PDFTextReader {
     }
 
     /// Reads a page that is a picture of a page ahead of the first touch on it.
+    /// 只读取 PDF 的文字层。扫描版继续使用画面和激光定位，不在语音轮次里等待 OCR。
+    func textLandmarks(file: URL, index: Int, pageSize: CGSize) -> [(String, CGRect)] {
+        guard let page = page(file, index),
+              let selection = page.selection(for: page.bounds(for: .cropBox)) else { return [] }
+        let transform = NotebookFind.transform(of: page, to: pageSize)
+        return selection.selectionsByLine().compactMap { line in
+            guard let text = line.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            return (String(text.prefix(80)), line.bounds(for: page).applying(transform).standardized)
+        }
+    }
+
     func prepare(file: URL, index: Int) async {
         if let page = page(file, index) { _ = await picture(page, file: file, index: index) }
     }

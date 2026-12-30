@@ -12,6 +12,8 @@
 experiments/HTMLAgent/build/
 DerivedData/
 default.profraw
+*.profraw
+*.log
 *.dSYM.zip
 *.dSYM
 

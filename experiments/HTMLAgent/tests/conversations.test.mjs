@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {conversationMenu} from '../src/dsh-go/conversations.js';
-import {sessionsDrawer} from '../src/dsh-go/drawer.js';
+import {sessionsDrawer,sortHtmlFolderNodes,HTML_SORT_STORAGE_KEY} from '../src/dsh-go/drawer.js';
 import {fromHTML} from '../src/project.js';
 import {newBook,decodeBook,encodeBook} from '../src/revisions.js';
 import {attachWorkspace,currentBranch,currentChat,syncWorkspace,newChat,selectChat,deleteChat} from '../src/workspaces.js';
@@ -446,4 +446,200 @@ test('openShelfFolderBook 支持懒创建与外部更新原位 Git 同步（绝�
   const draft=fresh();
   updatePublishButton(ink,draft);
   assert.equal(publishBtn.textContent,'放入书架');
+});
+
+test('我的 HTML 项目支持 5 种排序模式、中文自然序、localStorage 持久化并与搜索/筛选/展开状态兼容',async t=>{
+  // 1) 纯函数排序：覆盖最近修改、最近对话活跃（运行中优先）、名称 A→Z / Z→A（中文 + 数字自然序）、对话数量
+  const sample=[
+    {key:'a',title:'第10课 动量守恒',modifiedAt:2000,latestChatAt:9000,chatCount:1,hasRunning:false},
+    {key:'b',title:'第2课 牛顿定律',modifiedAt:5000,latestChatAt:1000,chatCount:5,hasRunning:false},
+    {key:'c',title:'圆锥曲线',modifiedAt:3000,latestChatAt:4000,chatCount:3,hasRunning:true},
+    {key:'d',title:'电磁感应',modifiedAt:4000,latestChatAt:6000,chatCount:3,hasRunning:false}
+  ];
+  assert.deepEqual(sortHtmlFolderNodes(sample,'recentModified').map(n=>n.key),['b','d','c','a']);
+  assert.deepEqual(sortHtmlFolderNodes(sample,'recentActive').map(n=>n.key),['c','a','d','b']);
+  assert.deepEqual(sortHtmlFolderNodes(sample,'nameAsc').map(n=>n.title),['第2课 牛顿定律','第10课 动量守恒','电磁感应','圆锥曲线']);
+  assert.deepEqual(sortHtmlFolderNodes(sample,'nameDesc').map(n=>n.title),['圆锥曲线','电磁感应','第10课 动量守恒','第2课 牛顿定律']);
+  assert.deepEqual(sortHtmlFolderNodes(sample,'chatCountDesc').map(n=>n.key),['b','d','c','a']);
+
+  // 2) DOM 交互 + localStorage 持久化 + 搜索/筛选/展开兼容
+  function makeEl(tag,id=''){
+    const node={
+      tag,id,className:'',textContent:'',value:'',title:'',hidden:false,
+      dataset:{},children:[],options:[],
+      classList:{
+        set:new Set(),
+        add(...cs){for(const c of cs)this.set.add(c);node.className=[...this.set].join(' ')},
+        toggle(c,force){if(force===undefined)force=!this.set.has(c);if(force)this.set.add(c);else this.set.delete(c);node.className=[...this.set].join(' ');return force},
+        contains(c){return this.set.has(c)}
+      },
+      setAttribute(k,v){this[k]=v},
+      getAttribute(k){return this[k]},
+      append(...items){
+        for(const item of items){
+          if(item?.tag==='fragment')this.children.push(...item.children);
+          else if(typeof item==='string')this.children.push({tag:'#text',className:'',textContent:item,children:[]});
+          else if(item)this.children.push(item);
+        }
+      },
+      replaceChildren(...items){this.children=[];this.append(...items)},
+      addEventListener(name,fn){this[name]=fn},
+      contains(target){
+        if(target===this)return true;
+        return this.children.some(c=>typeof c.contains==='function'?c.contains(target):c===target);
+      },
+      querySelector(){return null},
+      get childElementCount(){return this.children.length}
+    };
+    return node;
+  }
+  const byId={
+    app:makeEl('div','app'),
+    'chat-filter':makeEl('input','chat-filter'),
+    'recent-chats':makeEl('div','recent-chats'),
+    'recent-projects':makeEl('div','recent-projects'),
+    sidebar:makeEl('aside','sidebar')
+  };
+  const filterAll=makeEl('button');filterAll.dataset.scope='all';
+  const filterRunning=makeEl('button');filterRunning.dataset.scope='running';
+  const docListeners={};
+  const storage=new Map();
+  const savedDoc=globalThis.document;
+  const savedStorage=globalThis.localStorage;
+  globalThis.localStorage={
+    getItem:k=>storage.has(k)?storage.get(k):null,
+    setItem:(k,v)=>storage.set(k,String(v)),
+    removeItem:k=>storage.delete(k)
+  };
+  globalThis.document={
+    getElementById:id=>byId[id],
+    querySelectorAll:sel=>sel==='.chat-filters button'?[filterAll,filterRunning]:[],
+    createElement:tag=>makeEl(tag),
+    createElementNS:(_,tag)=>makeEl(tag),
+    createDocumentFragment:()=>makeEl('fragment'),
+    addEventListener:(name,fn)=>{(docListeners[name]??=[]).push(fn)}
+  };
+  t.after(()=>{
+    if(savedDoc)globalThis.document=savedDoc;else delete globalThis.document;
+    if(savedStorage)globalThis.localStorage=savedStorage;else delete globalThis.localStorage;
+  });
+
+  const walk=(node,pred,out=[])=>{
+    if(pred(node))out.push(node);
+    for(const c of node.children||[])walk(c,pred,out);
+    return out;
+  };
+  const folderPayload={
+    htmlFolders:[
+      {
+        kind:'shelfHTML',notebookID:'nb-10',projectID:'p-10',materialized:true,
+        title:'第10课 力学复习',entryFileName:'第10课 力学复习.html',updatedAt:1000,
+        chatCount:1,chats:[{id:'c-10',name:'例题拆解',updatedAt:9000,pinned:false,archived:false,unread:false}]
+      },
+      {
+        kind:'shelfHTML',notebookID:'nb-2',projectID:'p-2',materialized:true,
+        title:'第2课 光学入门',entryFileName:'第2课 光学入门.html',updatedAt:5000,
+        chatCount:3,chats:[
+          {id:'c-2a',name:'折射实验',updatedAt:2000,pinned:false,archived:false,unread:false},
+          {id:'c-2b',name:'透镜成像',updatedAt:2500,pinned:false,archived:false,unread:false},
+          {id:'c-2c',name:'光路校验',updatedAt:3000,pinned:false,archived:false,unread:false}
+        ]
+      },
+      {
+        kind:'shelfHTML',notebookID:'nb-run',projectID:'p-run',materialized:true,
+        title:'电路动态实验',entryFileName:'电路动态实验.html',updatedAt:3000,
+        chatCount:2,chats:[
+          {id:'c-run',name:'欧姆定律交互',updatedAt:1500,pinned:false,archived:false,unread:false},
+          {id:'c-run2',name:'滑动变阻器',updatedAt:1200,pinned:false,archived:false,unread:false}
+        ]
+      }
+    ],
+    stagingFolders:[]
+  };
+
+  const book=fresh();
+  const runningJobs=new Map([['c-run',{id:'c-run'}]]);
+  const makeDrawer=()=>sessionsDrawer({
+    jump(){},manage(){},manageExternal(){},selectConversation(){},selectProject(){},
+    hasLibraryFolders:()=>true,
+    isLinked:()=>false,
+    noteContext:()=>null,
+    openShelfFolder(){},
+    newChatInFolder(){},
+    createDraft(){},
+    listWorkspaceFolders:async()=>folderPayload
+  });
+
+  const drawer=makeDrawer();
+  drawer.update(book,runningJobs);
+  await drawer.reload();
+
+  const htmlSection=()=>walk(byId['recent-chats'],n=>n.className.includes('folder-section'))[0];
+  const htmlTitles=()=>walk(htmlSection(),n=>n.className.includes('folder-title')).map(n=>n.textContent);
+  // 默认：最近修改降序
+  assert.deepEqual(htmlTitles(),['第2课 光学入门','电路动态实验','第10课 力学复习']);
+
+  // 手动展开「电路动态实验」后切换排序，展开状态必须保持不丢失
+  const runGroupBefore=walk(byId['recent-chats'],n=>n.dataset?.notebook==='nb-run'&&n.className.includes('folder-group'))[0];
+  const runToggle=walk(runGroupBefore,n=>n.className.includes('folder-chevron'))[0];
+  await runToggle.click();
+  assert.ok(walk(byId['recent-chats'],n=>n.dataset?.notebook==='nb-run'&&n.className.includes('folder-group'))[0].className.includes('open'));
+
+  // 点击标题栏右侧排序按钮弹出菜单
+  const sortBtn=walk(byId['recent-chats'],n=>n.className.includes('folder-sort-btn'))[0];
+  assert.ok(sortBtn,'我的 HTML 项目标题栏必须包含排序按钮');
+  assert.equal(sortBtn['aria-expanded'],'false');
+  await sortBtn.click();
+
+  const menu=walk(byId['recent-chats'],n=>n.className.includes('folder-sort-menu'))[0];
+  assert.ok(menu,'点击排序按钮后必须弹出排序菜单');
+  const options=walk(menu,n=>n.tag==='button'&&n.className.includes('folder-sort-option'));
+  assert.equal(options.length,5);
+  assert.equal(options[0].dataset.sortOption,'recentModified');
+  assert.equal(options[0]['aria-checked'],'true');
+
+  // 切换为「最近对话活跃」（运行中优先 -> 最新对话时间）
+  await options.find(o=>o.dataset.sortOption==='recentActive').click();
+  assert.equal(storage.get(HTML_SORT_STORAGE_KEY),'recentActive');
+  assert.deepEqual(htmlTitles(),['电路动态实验','第10课 力学复习','第2课 光学入门']);
+  assert.equal(walk(byId['recent-chats'],n=>n.className.includes('folder-sort-menu')).length,0);
+  // 展开状态在排序切换后仍保留
+  assert.ok(walk(byId['recent-chats'],n=>n.dataset?.notebook==='nb-run'&&n.className.includes('folder-group'))[0].className.includes('open'));
+
+  // 切换为「名称 A → Z」（中文自然序 + 数字 2 < 10）
+  await walk(byId['recent-chats'],n=>n.className.includes('folder-sort-btn'))[0].click();
+  await walk(byId['recent-chats'],n=>n.dataset?.sortOption==='nameAsc')[0].click();
+  assert.equal(storage.get(HTML_SORT_STORAGE_KEY),'nameAsc');
+  assert.deepEqual(htmlTitles(),['第2课 光学入门','第10课 力学复习','电路动态实验']);
+
+  // 切换为「对话数量」并验证重建 drawer 后从 localStorage 持久化恢复
+  await walk(byId['recent-chats'],n=>n.className.includes('folder-sort-btn'))[0].click();
+  await walk(byId['recent-chats'],n=>n.dataset?.sortOption==='chatCountDesc')[0].click();
+  assert.equal(storage.get(HTML_SORT_STORAGE_KEY),'chatCountDesc');
+  assert.deepEqual(htmlTitles(),['第2课 光学入门','电路动态实验','第10课 力学复习']);
+
+  const reopenedDrawer=makeDrawer();
+  reopenedDrawer.update(book,runningJobs);
+  await reopenedDrawer.reload();
+  assert.equal(reopenedDrawer.getHtmlSortMode(),'chatCountDesc');
+  assert.deepEqual(htmlTitles(),['第2课 光学入门','电路动态实验','第10课 力学复习']);
+
+  // 与搜索框兼容
+  byId['chat-filter'].value='力学';
+  byId['chat-filter'].oninput();
+  assert.deepEqual(htmlTitles(),['第10课 力学复习']);
+  byId['chat-filter'].value='';
+  byId['chat-filter'].oninput();
+
+  // 与顶部「运行中」筛选兼容
+  filterRunning.onclick();
+  assert.deepEqual(htmlTitles(),['电路动态实验']);
+  filterAll.onclick();
+  assert.deepEqual(htmlTitles(),['第2课 光学入门','电路动态实验','第10课 力学复习']);
+
+  // Escape 可关闭打开的排序菜单
+  await walk(byId['recent-chats'],n=>n.className.includes('folder-sort-btn'))[0].click();
+  assert.equal(walk(byId['recent-chats'],n=>n.className.includes('folder-sort-menu')).length,1);
+  for(const fn of docListeners.keydown||[])fn({key:'Escape'});
+  assert.equal(walk(byId['recent-chats'],n=>n.className.includes('folder-sort-menu')).length,0);
 });

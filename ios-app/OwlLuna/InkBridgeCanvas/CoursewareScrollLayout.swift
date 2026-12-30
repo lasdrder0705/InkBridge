@@ -204,22 +204,30 @@ struct CoursewareScrollLayout {
         return HTMLScrollAnchor(containerId: pane.containerId, origin: pane.contentOrigin)
     }
 
+    /// 校验悬浮注释/便签外框是否完整落入目标滚动分栏内（允许轻微贴边 `boundaryTolerance` 6pt），
+    /// 严禁把左右/上下伸出分栏边界的便签绑定到该分栏导致 `mask()` 静默削切首列文字。
+    private static func rectFitsWithinRegion(_ rect: CGRect, pane: HTMLBridgeScrollRegion) -> Bool {
+        let expanded = pane.containerRect.insetBy(dx: -boundaryTolerance, dy: -boundaryTolerance)
+        return expanded.contains(rect)
+    }
+
     private func anchor(for rect: CGRect) -> HTMLScrollAnchor? {
         let center = CGPoint(x: rect.midX, y: rect.midY)
         guard rect.width > 2 && rect.height > 2 else {
             guard let pane = region(at: center, tolerance: Self.boundaryTolerance) else { return nil }
             return HTMLScrollAnchor(containerId: pane.containerId, origin: pane.contentOrigin)
         }
-        let dx = rect.width * 0.35
-        let dy = rect.height * 0.35
         let samples = [
             center,
-            CGPoint(x: center.x - dx, y: center.y - dy),
-            CGPoint(x: center.x + dx, y: center.y - dy),
-            CGPoint(x: center.x - dx, y: center.y + dy),
-            CGPoint(x: center.x + dx, y: center.y + dy)
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.minX, y: rect.maxY),
+            CGPoint(x: rect.maxX, y: rect.maxY)
         ]
-        guard let pane = region(forPoints: samples, tieBreakerPoint: center) else { return nil }
+        guard let pane = region(forPoints: samples, tieBreakerPoint: center),
+              Self.rectFitsWithinRegion(rect, pane: pane) else {
+            return nil
+        }
         return HTMLScrollAnchor(containerId: pane.containerId, origin: pane.contentOrigin)
     }
 
@@ -373,6 +381,19 @@ struct CoursewareScrollLayout {
 
     mutating func registerItem(_ id: UUID, rect: CGRect) {
         if items[id] == nil { items[id] = anchor(for: rect) }
+    }
+
+    /// 便签/文本框拖动、缩放或自动增高后重算分栏锚点：若越出旧分栏边界则解除绑定归回文档空间，彻底杜绝残留分栏裁切。
+    mutating func reanchorItem(_ id: UUID, rect: CGRect) {
+        if let next = anchor(for: rect) {
+            items[id] = next
+        } else {
+            items.removeValue(forKey: id)
+        }
+    }
+
+    mutating func unregisterItem(_ id: UUID) {
+        items.removeValue(forKey: id)
     }
 
     func saved(drawing: PKDrawing, layer: HTMLSceneLayerState) -> [String: HTMLScrollAnchor] {

@@ -22,6 +22,9 @@ enum Whiteboard {
         if page.hasItems {
             for item in page.items where item.content != .unknown { bounds = bounds.union(item.boundingBox) }
         }
+        if page.hasStickyNotes {
+            for note in page.stickyNotes { bounds = bounds.union(note.rect) }
+        }
         return bounds.isNull || bounds.isEmpty ? nil : bounds
     }
 
@@ -47,6 +50,13 @@ enum Whiteboard {
             piece.items = page.items.map { item in
                 var moved = item
                 moved.center = CGPoint(x: item.center.x - rect.minX, y: item.center.y - rect.minY)
+                return moved
+            }
+        }
+        if page.hasStickyNotes {
+            piece.stickyNotes = page.stickyNotes.map { note in
+                var moved = note
+                moved.rect = note.rect.offsetBy(dx: -rect.minX, dy: -rect.minY)
                 return moved
             }
         }

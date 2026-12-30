@@ -1,4 +1,5 @@
 import InkBridgeKit
+import SwiftUI
 import QuartzCore
 import UIKit
 
@@ -151,12 +152,18 @@ final class ExternalDisplay {
     @ObservationIgnored private var isMirrorFrameInFlight = false
     @ObservationIgnored private var mirrorFramePending = false
 
+    // 纯净外屏讲题快照观测与防迟到帧代次控制
+    @ObservationIgnored private var isObservingLessonHub = false
+    @ObservationIgnored private var lessonProjectionEpoch: UInt64 = 0
+    @ObservationIgnored private var lastProjectedLessonFrame: (lessonID: UUID, revision: Int, updatedAt: Date)?
+
     private init() {
         let saved = UserDefaults.standard.string(forKey: Self.alignmentModeKey)
             .flatMap(ProjectionAlignmentMode.init(rawValue:))
         self.alignmentMode = saved ?? .fitToProjectorAspect
         installScreenObservers()
         refreshExternalConnectionState(postNotificationIfChanged: false)
+        startObservingLessonProjectionHub()
     }
 
     deinit {
@@ -264,17 +271,82 @@ final class ExternalDisplay {
             let previous = self.presenter
             stopLiveMirror(for: previous ?? presenter)
             self.presenter = presenter
+            clearLessonProjectionOverlay()
             stage?.clearPresentation()
             (previous as? ExternalDisplayOwner)?.didYieldExternalDisplay()
         }
         open()
+        syncLessonProjectionToStage()
     }
 
     func end(for presenter: AnyObject) {
         guard presenter === self.presenter else { return }
         stopLiveMirror(for: presenter)
+        clearLessonProjectionOverlay()
         self.presenter = nil
         close()
+    }
+
+    // MARK: - 实时 AI 讲题纯净外屏投影（严格隔离教师输入框、聊天记录、私密取材预览与未揭晓答案）
+
+    /// 换页、切场景、断开外屏或结束讲题时立即清空旧讲题层并递增代次丢弃一切迟到帧。
+    func clearLessonProjectionOverlay() {
+        lessonProjectionEpoch &+= 1
+        lastProjectedLessonFrame = nil
+        stage?.clearLessonPresentation(newEpoch: lessonProjectionEpoch)
+    }
+
+    private func startObservingLessonProjectionHub() {
+        guard !isObservingLessonHub else { return }
+        isObservingLessonHub = true
+        observeNextLessonProjectionChange()
+    }
+
+    private func observeNextLessonProjectionChange() {
+        withObservationTracking {
+            let hub = LessonExternalProjectionHub.shared
+            _ = hub.activeSnapshot
+            _ = hub.activeWindowID
+            _ = hub.showSubtitles
+            _ = hub.authorizedBackdropPNGData
+            _ = hub.authorizedBackdropRect
+            _ = hub.questionTextImage
+            _ = hub.updatedAt
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncLessonProjectionToStage()
+                self.observeNextLessonProjectionChange()
+            }
+        }
+    }
+
+    func syncLessonProjectionToStage() {
+        let hub = LessonExternalProjectionHub.shared
+        guard isShowing, let stage else {
+            lastProjectedLessonFrame = nil
+            return
+        }
+        guard let snapshot = hub.activeSnapshot else {
+            clearLessonProjectionOverlay()
+            return
+        }
+        let updatedAt = hub.updatedAt
+        if let last = lastProjectedLessonFrame,
+           last.lessonID == snapshot.lessonID,
+           updatedAt < last.updatedAt {
+            // 丢弃迟到帧
+            return
+        }
+        lastProjectedLessonFrame = (snapshot.lessonID, snapshot.sceneRevision, updatedAt)
+        stage.showLessonPresentation(
+            snapshot,
+            showSubtitles: hub.showSubtitles,
+            backdropPNGData: hub.authorizedBackdropPNGData,
+            backdropRect: hub.authorizedBackdropRect,
+            questionTextImage: hub.questionTextImage,
+            epoch: lessonProjectionEpoch
+        )
     }
 
     func show(_ image: UIImage, pageSize: CGSize, by presenter: AnyObject) {
@@ -485,10 +557,14 @@ final class ExternalDisplay {
         window.layoutIfNeeded()
         isShowing = true
         refreshDisplayMetrics()
+        syncLessonProjectionToStage()
         if notify { NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil) }
     }
 
     private func close(notify: Bool = true) {
+        lessonProjectionEpoch &+= 1
+        lastProjectedLessonFrame = nil
+        stage?.clearLessonPresentation(newEpoch: lessonProjectionEpoch)
         window?.isHidden = true
         if let scene = window?.windowScene, scene.session.role == .windowExternalDisplayNonInteractive {
             (scene.delegate as? ExternalDisplaySceneDelegate)?.window = nil
@@ -565,13 +641,15 @@ final class ExternalDisplaySceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-/// What the audience sees: the pure page/HTML courseware on black, aspect-aligned, and the laser.
+/// What the audience sees: the pure page/HTML courseware on black, aspect-aligned, pure public lesson layer, and the laser.
 final class PresentationStageController: UIViewController {
     private let pageView = UIImageView()
+    private let lessonOverlay = LessonExternalStageOverlayView()
     private let trail = LaserTrailView()
     private let projectedLaser = LaserTrailView()
     private var pageSize = CGSize.zero
     private var isPaper = false
+    private var activeLessonEpoch: UInt64 = 0
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
 
@@ -592,6 +670,11 @@ final class PresentationStageController: UIViewController {
         pageView.accessibilityIdentifier = "presentation.stage.page"
         view.addSubview(pageView)
 
+        lessonOverlay.frame = view.bounds
+        lessonOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        lessonOverlay.isHidden = true
+        view.addSubview(lessonOverlay)
+
         trail.frame = view.bounds
         trail.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(trail)
@@ -607,15 +690,54 @@ final class PresentationStageController: UIViewController {
         let scaleWeight = max(1, min(view.bounds.width, view.bounds.height) / 480)
         trail.weight = scaleWeight
         projectedLaser.weight = scaleWeight
+        lessonOverlay.frame = view.bounds
         place()
     }
 
     func clearPresentation() {
         pageView.image = nil
         pageSize = .zero
+        clearLessonPresentation(newEpoch: activeLessonEpoch &+ 1)
         trail.clear()
         projectedLaser.clear()
         viewport = CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    func showLessonPresentation(
+        _ snapshot: LessonPresentationSnapshot,
+        showSubtitles: Bool,
+        backdropPNGData: Data?,
+        backdropRect: LessonRect?,
+        questionTextImage: UIImage? = nil,
+        epoch: UInt64
+    ) {
+        guard epoch >= activeLessonEpoch else { return }
+        loadViewIfNeeded()
+        activeLessonEpoch = epoch
+        let hasPublicContent = !snapshot.visibleObjects.isEmpty
+            || questionTextImage != nil || (snapshot.photoLayout != nil && !snapshot.problemText.isEmpty)
+            || snapshot.activeSyncVisuals.contains { $0.zone == .zoneVisual && $0.opacity > 0.01 }
+            || !snapshot.activeHighlights.isEmpty
+            || !snapshot.visibleVertexLabels.isEmpty
+            || !snapshot.revealedLines.isEmpty
+            || (showSubtitles && !(snapshot.publicSubtitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+            || backdropPNGData != nil
+        guard hasPublicContent else {
+            lessonOverlay.clear()
+            return
+        }
+        lessonOverlay.update(
+            snapshot: snapshot,
+            showSubtitles: showSubtitles,
+            backdropPNGData: backdropPNGData,
+            backdropRect: backdropRect,
+            questionTextImage: questionTextImage
+        )
+    }
+
+    func clearLessonPresentation(newEpoch: UInt64) {
+        activeLessonEpoch = max(activeLessonEpoch, newEpoch)
+        lessonOverlay.clear()
     }
 
     func show(_ image: UIImage, pageSize: CGSize) {
@@ -703,6 +825,223 @@ final class PresentationStageController: UIViewController {
             projectedLaser.end()
         case .cleared:
             projectedLaser.clear()
+        }
+    }
+}
+
+// MARK: - 纯净学生屏讲题快照渲染层（严禁显示教师输入框、聊天记录、私密预览与未揭晓步骤）
+
+private final class LessonExternalStageOverlayView: UIView {
+    private var snapshot: LessonPresentationSnapshot?
+    private var showSubtitles: Bool = true
+    private var backdropImage: UIImage?
+    private var backdropDataHash: Int = 0
+    private var diagram: (UIView & UIContentView)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+        accessibilityIdentifier = "presentation.stage.lessonOverlay"
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(
+        snapshot: LessonPresentationSnapshot,
+        showSubtitles: Bool,
+        backdropPNGData: Data?,
+        backdropRect: LessonRect?,
+        questionTextImage: UIImage?
+    ) {
+        self.snapshot = snapshot
+        self.showSubtitles = showSubtitles
+        if let data = backdropPNGData {
+            let h = data.hashValue
+            if h != backdropDataHash {
+                backdropDataHash = h
+                backdropImage = UIImage(data: data)
+            }
+        } else {
+            backdropDataHash = 0
+            backdropImage = nil
+        }
+        // 复用答疑台的等比取景与图层，避免外屏只显示底图、漏掉同步圈点和辅助线。
+        let config = UIHostingConfiguration {
+            if snapshot.photoLayout != nil {
+                LessonProjectedPhotoBoard(
+                    snapshot: snapshot, backdrop: backdropImage, imageRect: backdropRect,
+                    questionTextImage: questionTextImage
+                )
+            } else {
+                LessonProjectedDiagram(snapshot: snapshot, backdrop: backdropImage, imageRect: backdropRect)
+            }
+        }.margins(.all, 0)
+        if let diagram {
+            diagram.configuration = config
+        } else {
+            let hosted = config.makeContentView()
+            hosted.isUserInteractionEnabled = false
+            hosted.backgroundColor = .clear
+            addSubview(hosted)
+            diagram = hosted
+        }
+        isHidden = false
+        setNeedsLayout()
+        setNeedsDisplay()
+    }
+
+    func clear() {
+        snapshot = nil
+        backdropImage = nil
+        backdropDataHash = 0
+        diagram?.removeFromSuperview()
+        diagram = nil
+        isHidden = true
+        setNeedsDisplay()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let snapshot { diagram?.frame = regions(for: snapshot).left }
+    }
+
+    private func regions(for snapshot: LessonPresentationSnapshot) -> (stage: CGRect, left: CGRect, right: CGRect?) {
+        // 拍题时由共用的 SwiftUI 双栏同时展示原题、图示和板书。
+        let hasLines = snapshot.photoLayout == nil && !snapshot.revealedLines.isEmpty
+        let stagePad: CGFloat = min(bounds.width, bounds.height) * 0.03
+        let stageRect = bounds.insetBy(dx: stagePad, dy: stagePad)
+
+        let subtitleReserve: CGFloat = (showSubtitles && !(snapshot.publicSubtitle?.isEmpty ?? true)) ? 68 : 16
+        let contentArea = CGRect(
+            x: stageRect.minX + 24,
+            y: stageRect.minY + 20,
+            width: max(80, stageRect.width - 48),
+            height: max(80, stageRect.height - 20 - subtitleReserve)
+        )
+
+        let leftArea: CGRect
+        let rightArea: CGRect?
+        if hasLines && contentArea.width >= 640 {
+            let leftW = contentArea.width * 0.52
+            leftArea = CGRect(x: contentArea.minX, y: contentArea.minY, width: leftW - 14, height: contentArea.height)
+            rightArea = CGRect(x: contentArea.minX + leftW + 14, y: contentArea.minY, width: contentArea.width - leftW - 14, height: contentArea.height)
+        } else if hasLines {
+            let topH = contentArea.height * 0.56
+            leftArea = CGRect(x: contentArea.minX, y: contentArea.minY, width: contentArea.width, height: topH - 10)
+            rightArea = CGRect(x: contentArea.minX, y: contentArea.minY + topH + 10, width: contentArea.width, height: contentArea.height - topH - 10)
+        } else {
+            leftArea = contentArea
+            rightArea = nil
+        }
+
+        return (stageRect, leftArea, rightArea)
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let snapshot, let cg = UIGraphicsGetCurrentContext(), bounds.width > 40, bounds.height > 40 else {
+            return
+        }
+        let (stageRect, leftArea, rightArea) = regions(for: snapshot)
+        // 若有板书或独立底图，铺设半透明纯净白板底纸确保对比度清晰（不带任何教师工具或聊天记录）
+        let cardPath = UIBezierPath(roundedRect: stageRect, cornerRadius: 18)
+        UIColor(red: 0.996, green: 0.992, blue: 0.980, alpha: 0.96).setFill()
+        cardPath.fill()
+
+        // 6. 右栏已公开揭示板书行（仅显示 visibleText，绝不泄漏未来步骤）
+        if let rightArea {
+            cg.setStrokeColor(UIColor(red: 0.85, green: 0.88, blue: 0.93, alpha: 1.0).cgColor)
+            cg.setLineWidth(1.2)
+            if rightArea.minX > leftArea.maxX {
+                cg.beginPath()
+                cg.move(to: CGPoint(x: rightArea.minX - 14, y: rightArea.minY + 8))
+                cg.addLine(to: CGPoint(x: rightArea.minX - 14, y: rightArea.maxY - 8))
+                cg.strokePath()
+            }
+
+            var cursorY = rightArea.minY + 6
+            if let title = snapshot.title, !title.isEmpty {
+                let titleFont = UIFont.systemFont(ofSize: min(28, max(18, rightArea.width * 0.055)), weight: .semibold)
+                let titleAttrs: [NSAttributedString.Key: Any] = [
+                    .font: titleFont,
+                    .foregroundColor: UIColor(red: 0.11, green: 0.16, blue: 0.25, alpha: 1.0)
+                ]
+                (title as NSString).draw(
+                    in: CGRect(x: rightArea.minX, y: cursorY, width: rightArea.width, height: titleFont.lineHeight + 8),
+                    withAttributes: titleAttrs
+                )
+                cursorY += titleFont.lineHeight + 18
+            }
+
+            let lineFont = UIFont.systemFont(ofSize: min(24, max(16, rightArea.width * 0.048)), weight: .medium)
+            let lineStep = max(lineFont.lineHeight + 24, min(68, (rightArea.maxY - cursorY) / 6.0))
+            for (idx, line) in snapshot.revealedLines.prefix(6).enumerated() where !line.visibleText.isEmpty {
+                let badgeRect = CGRect(x: rightArea.minX, y: cursorY + 3, width: 24, height: 24)
+                cg.setFillColor(UIColor(red: 0.91, green: 0.94, blue: 0.99, alpha: 1.0).cgColor)
+                cg.fillEllipse(in: badgeRect)
+                let numAttrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
+                    .foregroundColor: UIColor(red: 0.19, green: 0.37, blue: 0.91, alpha: 1.0)
+                ]
+                let num = "\(idx + 1)" as NSString
+                let numSz = num.size(withAttributes: numAttrs)
+                num.draw(at: CGPoint(x: badgeRect.midX - numSz.width * 0.5, y: badgeRect.midY - numSz.height * 0.5), withAttributes: numAttrs)
+
+                let attributed = NSMutableAttributedString(
+                    string: line.visibleText,
+                    attributes: [
+                        .font: lineFont,
+                        .foregroundColor: UIColor(red: 0.11, green: 0.16, blue: 0.25, alpha: 1.0)
+                    ]
+                )
+                let visibleUTF16Len = (line.visibleText as NSString).length
+                for range in line.highlightRanges {
+                    let start = max(0, min(range.range.start, visibleUTF16Len))
+                    let end = max(start, min(range.range.end, visibleUTF16Len))
+                    if end > start {
+                        let col = LessonSavePayloadBuilder.uiColor(hex: range.colorHex)
+                        attributed.addAttributes([
+                            .foregroundColor: col,
+                            .backgroundColor: col.withAlphaComponent(0.14)
+                        ], range: NSRange(location: start, length: end - start))
+                    }
+                }
+                attributed.draw(in: CGRect(x: rightArea.minX + 34, y: cursorY, width: max(60, rightArea.width - 34), height: lineStep - 6))
+                cursorY += lineStep
+            }
+        }
+
+        // 7. 公开字幕（受 showSubtitles 严格控制）
+        if showSubtitles, let subtitle = snapshot.publicSubtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !subtitle.isEmpty {
+            let subFont = UIFont.systemFont(ofSize: min(22, max(15, stageRect.width * 0.022)), weight: .medium)
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: subFont,
+                .foregroundColor: UIColor.white
+            ]
+            let maxSubW = stageRect.width * 0.78
+            let textBounds = (subtitle as NSString).boundingRect(
+                with: CGSize(width: maxSubW - 32, height: 52),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: subAttrs,
+                context: nil
+            )
+            let pillW = min(maxSubW, ceil(textBounds.width) + 34)
+            let pillH = min(54, ceil(textBounds.height) + 18)
+            let pillRect = CGRect(
+                x: stageRect.midX - pillW * 0.5,
+                y: stageRect.maxY - pillH - 12,
+                width: pillW,
+                height: pillH
+            )
+            let pillPath = UIBezierPath(roundedRect: pillRect, cornerRadius: pillH * 0.5)
+            UIColor(white: 0.08, alpha: 0.84).setFill()
+            pillPath.fill()
+            (subtitle as NSString).draw(
+                in: pillRect.insetBy(dx: 17, dy: 9),
+                withAttributes: subAttrs
+            )
         }
     }
 }

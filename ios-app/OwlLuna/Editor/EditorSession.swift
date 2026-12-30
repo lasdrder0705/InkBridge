@@ -2,6 +2,14 @@ import SwiftUI
 import PencilKit
 import InkBridgeKit
 
+/// 纸张 / PDF / 无限白板画布的交互式放置与遮挡绘制工具态（对齐 HTML 端胶带拖绘与点按放置交互）。
+enum PaperInteractiveToolMode: Equatable, Sendable {
+    case none
+    case tape
+    case text
+    case stickyNote
+}
+
 /// What the chrome needs from the page canvas, whatever its implementation.
 @MainActor
 protocol EditorCanvasControlling: AnyObject {
@@ -20,6 +28,9 @@ protocol EditorCanvasControlling: AnyObject {
     func setLaserModeActive(_ active: Bool)
     func setLaserStyle(_ settings: LaserSettings)
     func setActiveDashStyle(_ style: StrokeDashStyle)
+    func setPaperInteractiveToolMode(_ mode: PaperInteractiveToolMode)
+    func setTapeToolConfiguration(style: TapeStyle, bandWidth: CGFloat)
+    func setStickyNoteToolStyle(_ style: StickyNotePaperStyle)
     func capturePureCanvasSnapshot(viewportRect: CGRect, highlightPolygon: [CGPoint]?) -> Data?
     var canvasViewportBounds: CGRect { get }
     func visibleCenter(ofPage index: Int) -> CGPoint?
@@ -142,6 +153,12 @@ final class EditorSession {
     var ownsExternalProjection = false
     /// How many strokes the lasso has caught, with the tray's lasso in hand or while selecting ink.
     var inkSelectionCount = 0
+    /// 套索选中笔迹在 `pageStack.view` 视口坐标系中的实时包围盒（拖拽变换中或无选区时为 `nil`，驱动浮动套索操作条跟随选区）。
+    var inkSelectionViewportRect: CGRect?
+    /// 顶部悬浮工具栏占据高度（供 Skydive 安全书写边界与新建便签避让顶栏）。
+    var topFloatingChromeInset: CGFloat = 0
+    /// 点按式交互放置（如点按贴便签或创建文本框）完成回调，通知宿主工具栏平滑切回书写笔。
+    @ObservationIgnored var onInteractivePlacementCompleted: (() -> Void)?
     /// The colours and line widths of what the lasso has caught. The canvas keeps it; nil with nothing caught.
     var inkLook: InkLook?
     /// The card open on the page for ink, on what is caught or where bare paper was tapped. The canvas opens it.

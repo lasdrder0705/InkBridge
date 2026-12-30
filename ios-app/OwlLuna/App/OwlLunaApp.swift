@@ -1,11 +1,148 @@
 import SwiftUI
 import SwiftData
 import CoreSpotlight
+import QuartzCore
+import UIKit.UIGestureRecognizerSubclass
 import InkBridgeAuthoring
+
+/// 进程级与图层级 Metal Performance HUD 显式禁用器（100% 公开 Apple API）：
+/// 1. 进程启动最早阶段写入 `MTL_HUD_ENABLED=0` / `MTL_HUD_LOG_ENABLED=0` 并清理 `MetalHUDForceEnabled`；
+/// 2. 借助 Apple 公开的 `CAMetalLayer.developerHUDProperties = ["mode": "disabled", "logging": "disabled"]`，
+///    在窗口激活与首次触笔/触屏时静默关闭窗口内（含 Apple PencilKit `PKCanvasView` 内部）所有 `CAMetalLayer` 的系统性能 HUD，
+///    同时不影响普通画笔、缩放、手势或空闲能耗。
+private enum MetalPerformanceHUDSuppressor {
+    @MainActor private static let disabledHUDProperties: [AnyHashable: Any] = [
+        "mode": "disabled",
+        "logging": "disabled"
+    ]
+
+    nonisolated static func disableProcessFlags() {
+        setenv("MTL_HUD_ENABLED", "0", 1)
+        setenv("MTL_HUD_LOG_ENABLED", "0", 1)
+        UserDefaults.standard.removeObject(forKey: "MetalHUDForceEnabled")
+        UserDefaults.standard.set(false, forKey: "MetalHudEnabled")
+    }
+
+    @MainActor private static var installed = false
+    @MainActor private static var lastSweepAt: CFTimeInterval = 0
+    @MainActor private static var followUpWorkItem: DispatchWorkItem?
+    @MainActor private static var observers: [NSObjectProtocol] = []
+
+    @MainActor
+    static func install() {
+        disableProcessFlags()
+        guard !installed else {
+            sweepAllWindows(force: false)
+            return
+        }
+        installed = true
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            UIApplication.didBecomeActiveNotification,
+            UIScene.didActivateNotification,
+            UIWindow.didBecomeKeyNotification
+        ]
+        observers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in
+                    MetalPerformanceHUDSuppressor.sweepAllWindows(force: true)
+                }
+            }
+        }
+        sweepAllWindows(force: true)
+    }
+
+    @MainActor
+    static func sweepAllWindows(force: Bool) {
+        let now = CACurrentMediaTime()
+        guard force || (now - lastSweepAt) >= 0.4 else { return }
+        lastSweepAt = now
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                attachTouchObserverIfNeeded(to: window)
+                suppressMetalLayers(in: window.layer)
+            }
+        }
+    }
+
+    @MainActor
+    static func handleWindowTouch(in window: UIWindow?) {
+        let now = CACurrentMediaTime()
+        guard (now - lastSweepAt) >= 0.4 else { return }
+        lastSweepAt = now
+        if let window {
+            suppressMetalLayers(in: window.layer)
+        } else {
+            sweepAllWindows(force: true)
+        }
+        // PencilKit 的内部 CAMetalLayer 可能在首笔 touchesBegan 后的下一帧才挂入 sublayers，补扫一次确保即时生效。
+        followUpWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak window] in
+            Task { @MainActor in
+                if let window {
+                    MetalPerformanceHUDSuppressor.suppressMetalLayers(in: window.layer)
+                } else {
+                    MetalPerformanceHUDSuppressor.sweepAllWindows(force: true)
+                }
+            }
+        }
+        followUpWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
+
+    @MainActor
+    private static func attachTouchObserverIfNeeded(to window: UIWindow) {
+        if window.gestureRecognizers?.contains(where: { $0 is PassiveMetalHUDTouchObserver }) == true {
+            return
+        }
+        let observer = PassiveMetalHUDTouchObserver()
+        window.addGestureRecognizer(observer)
+    }
+
+    @MainActor
+    private static func suppressMetalLayers(in rootLayer: CALayer) {
+        var stack: [CALayer] = [rootLayer]
+        while let layer = stack.popLast() {
+            if let metalLayer = layer as? CAMetalLayer {
+                if (metalLayer.developerHUDProperties?["mode"] as? String) != "disabled" {
+                    metalLayer.developerHUDProperties = disabledHUDProperties
+                }
+            }
+            if let sublayers = layer.sublayers, !sublayers.isEmpty {
+                stack.append(contentsOf: sublayers)
+            }
+        }
+    }
+}
+
+/// 纯旁路触控感知器：在 `touchesBegan` 内立即置为 `.failed`，对 PencilKit、滚动与全部手势零延迟零抢占。
+private final class PassiveMetalHUDTouchObserver: UIGestureRecognizer {
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        requiresExclusiveTouchType = false
+        allowedTouchTypes = [
+            NSNumber(value: UITouch.TouchType.direct.rawValue),
+            NSNumber(value: UITouch.TouchType.pencil.rawValue)
+        ]
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        MetalPerformanceHUDSuppressor.handleWindowTouch(in: view as? UIWindow ?? view?.window)
+        state = .failed
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+}
 
 /// SwiftUI owns the iPad window lifecycle. External screens use the scene manifest or editor accessory.
 final class OwlLunaAppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        MetalPerformanceHUDSuppressor.install()
         AppearanceKeeper.shared.start()
         BenchProbes.start()
         CoursewareStore.shared.purgeAuthoringProjects = { try InkAuthoringViewController.removeProjects(for: $0) }
@@ -33,6 +170,10 @@ struct OwlLunaApp: App {
     #if DEBUG
     @State private var checkingAuthoring = ProcessInfo.processInfo.environment["INKBRIDGE_AUTHORING_LOCAL_CHECK"] == "1"
     #endif
+
+    init() {
+        MetalPerformanceHUDSuppressor.disableProcessFlags()
+    }
 
     var body: some Scene {
         WindowGroup {

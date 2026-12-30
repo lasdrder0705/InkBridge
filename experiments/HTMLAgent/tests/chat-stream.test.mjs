@@ -177,3 +177,14 @@ test('截断优先于工具参数校验，区分断流、过滤、服务错误�
   await assert.rejects(decode(stream(part({},'stop'),{choices:[],usage},{error:{message:'hidden'}})),e=>
     e.reason==='service'&&e.usage.outputTokens.total===8192&&e.usage.inputTokens.total===3500);
 });
+
+test('兼容中间分片和尾包用量携带空字符串 finish_reason',async()=>{
+  const a=part({reasoning_content:'思考'},'');
+  const b=part({tool_calls:[call(0,'{"html":"<html></html>"}','write_document','call-empty-fr')]},'tool_calls');
+  const usage={prompt_tokens:1200,completion_tokens:800};
+  const trailing={...part({},''),usage};
+  const packet=await decode(stream(a,b,trailing,'[DONE]'));
+  assert.equal(packet.choices[0].message.reasoning_content,'思考');
+  assert.equal(packet.choices[0].message.tool_calls[0].function.name,'write_document');
+  assert.deepEqual(packet.usage,usage);
+});

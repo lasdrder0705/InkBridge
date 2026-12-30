@@ -73,7 +73,7 @@ struct CoverView: View {
                     guard !Task.isCancelled else { return }
                 }
                 if request.spec.style == .firstPage, let file = request.firstPage,
-                   !FileManager.default.fileExists(atPath: file.path(percentEncoded: false)) {
+                   PageThumbnailer.needsCoverUpgrade(at: file) {
                     await prepareFirstPage?()
                 }
                 if let rendered = await CoverCache.shared.image(for: request, persist: persist) {

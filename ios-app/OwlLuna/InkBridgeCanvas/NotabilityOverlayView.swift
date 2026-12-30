@@ -1,5 +1,8 @@
 import CoreGraphics
+import CoreVideo
 import InkBridgeKit
+import IOSurface
+import Metal
 import PencilKit
 import QuartzCore
 import UIKit
@@ -2927,34 +2930,326 @@ private final class PencilHoverPreviewView: UIView {
     }
 }
 
-// MARK: - 激光笔渲染层（纯 GPU CAShapeLayer 硬件合成 + 增量路径 + 缓存径向光斑，120Hz 零 CPU 卷积零掉帧）
+// MARK: - 激光笔渲染层（纯 GPU Metal 连续高斯衰减 SDF 光带着色器 + O(1) 增量顶点缓冲，120Hz 零阶梯色带零掉帧）
+
+private struct LaserSegmentVertex {
+    var position: SIMD2<Float>
+    var segA: SIMD2<Float>
+    var segB: SIMD2<Float>
+    var outerRadius: Float
+    var pad: Float = 0
+}
+
+private struct LaserUniforms {
+    var viewportSize: SIMD2<Float>
+    var headPos: SIMD2<Float>
+    var beamColor: SIMD4<Float> // rgb + a(isVividRed: 1 or 0)
+    var params0: SIMD4<Float>   // (uniformStrength, showHalo, headActive, headOuterRadius)
+}
+
+/// 进程内共享的轻量 Metal 激光渲染管线（运行期仅编译一次极简 SDF + 连续高斯光晕着色器，零外部 .metallib 依赖）。
+@MainActor
+private final class LaserMetalPipelineCache {
+    static let shared = LaserMetalPipelineCache()
+
+    let device: MTLDevice?
+    let commandQueue: MTLCommandQueue?
+    let sdfPipeline: MTLRenderPipelineState?
+    let compositePipeline: MTLRenderPipelineState?
+    let linearSampler: MTLSamplerState?
+
+    var isAvailable: Bool {
+        device != nil && commandQueue != nil && sdfPipeline != nil && compositePipeline != nil && linearSampler != nil
+    }
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct LaserSegmentVertex {
+        float2 position;
+        float2 segA;
+        float2 segB;
+        float outerRadius;
+        float pad;
+    };
+
+    struct LaserUniforms {
+        float2 viewportSize;
+        float2 headPos;
+        float4 beamColor;
+        float4 params0;
+    };
+
+    struct SDFVarying {
+        float4 clipPos [[position]];
+        float2 fragPoint;
+        float2 segA;
+        float2 segB;
+        float outerRadius;
+    };
+
+    vertex SDFVarying laserSDFVertex(
+        const device LaserSegmentVertex* vertices [[buffer(0)]],
+        constant LaserUniforms& uniforms [[buffer(1)]],
+        uint vid [[vertex_id]]
+    ) {
+        LaserSegmentVertex v = vertices[vid];
+        float2 vp = max(uniforms.viewportSize, float2(1.0f, 1.0f));
+        float2 ndc = float2(
+            (v.position.x / vp.x) * 2.0f - 1.0f,
+            1.0f - (v.position.y / vp.y) * 2.0f
+        );
+        SDFVarying out;
+        out.clipPos = float4(ndc, 0.0f, 1.0f);
+        out.fragPoint = v.position;
+        out.segA = v.segA;
+        out.segB = v.segB;
+        out.outerRadius = v.outerRadius;
+        return out;
+    }
+
+    fragment float4 laserSDFFragment(SDFVarying in [[stage_in]]) {
+        float2 pa = in.fragPoint - in.segA;
+        float2 ba = in.segB - in.segA;
+        float baDot = dot(ba, ba);
+        float h = (baDot > 1e-5f) ? clamp(dot(pa, ba) / baDot, 0.0f, 1.0f) : 0.0f;
+        float dist = length(pa - ba * h);
+        float field = clamp(1.0f - dist / max(in.outerRadius, 0.5f), 0.0f, 1.0f);
+        return float4(field, 0.0f, 0.0f, 1.0f);
+    }
+
+    struct CompositeVarying {
+        float4 clipPos [[position]];
+        float2 uv;
+        float2 fragPoint;
+    };
+
+    vertex CompositeVarying laserCompositeVertex(
+        constant LaserUniforms& uniforms [[buffer(0)]],
+        uint vid [[vertex_id]]
+    ) {
+        float2 uv = float2(float((vid << 1) & 2), float(vid & 2));
+        CompositeVarying out;
+        out.uv = uv;
+        out.clipPos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+        out.fragPoint = uv * max(uniforms.viewportSize, float2(1.0f, 1.0f));
+        return out;
+    }
+
+    static inline float4 evalContinuousLaserGlow(
+        float field,
+        float strength,
+        float showHalo,
+        float3 baseColor,
+        float isVividRed
+    ) {
+        if (field <= 0.0004f || strength <= 0.001f) {
+            return float4(0.0f);
+        }
+        float r = clamp(1.0f - field, 0.0f, 1.0f);
+        float strengthAlpha = pow(clamp(strength, 0.0f, 1.0f), 1.08f);
+        float coreStrength = pow(clamp(strength, 0.0f, 1.0f), 1.45f);
+
+        if (showHalo > 0.5f) {
+            // C-infinity 连续双高斯光晕 + 白热亮核，外缘严格 smoothstep 收敛至 0，彻底消除离散分层阶梯感
+            float edgeWindow = smoothstep(1.0f, 0.78f, r);
+            float bodyWidth = (isVividRed > 0.5f) ? 0.31f : 0.27f;
+            float haloWidth = (isVividRed > 0.5f) ? 0.57f : 0.53f;
+            float gBody = 0.94f * exp(-pow(r / bodyWidth, 2.7f));
+            float gHalo = 0.64f * exp(-pow(r / haloWidth, 1.75f));
+            float radialAlpha = (gBody + gHalo - gBody * gHalo) * edgeWindow;
+            float alpha = clamp(radialAlpha * strengthAlpha, 0.0f, 1.0f);
+
+            float core = 0.96f * exp(-pow(r / 0.135f, 2.35f)) * smoothstep(0.32f, 0.04f, r) * coreStrength;
+            float3 rgb = mix(baseColor, float3(1.0f, 1.0f, 1.0f), clamp(core, 0.0f, 1.0f));
+            return float4(rgb * alpha, alpha);
+        } else {
+            float edgeAlpha = smoothstep(1.0f, 0.74f, r) * 0.94f;
+            float alpha = clamp(edgeAlpha * strengthAlpha, 0.0f, 1.0f);
+            float core = 0.92f * exp(-pow(r / 0.34f, 2.6f)) * smoothstep(0.58f, 0.15f, r) * coreStrength;
+            float3 rgb = mix(baseColor, float3(1.0f, 1.0f, 1.0f), clamp(core, 0.0f, 1.0f));
+            return float4(rgb * alpha, alpha);
+        }
+    }
+
+    fragment float4 laserCompositeFragment(
+        CompositeVarying in [[stage_in]],
+        constant LaserUniforms& uniforms [[buffer(0)]],
+        texture2d<float> fieldTex [[texture(0)]],
+        sampler fieldSampler [[sampler(0)]]
+    ) {
+        float strength = uniforms.params0.x;
+        float showHalo = uniforms.params0.y;
+        float headActive = uniforms.params0.z;
+        float headOuterRadius = uniforms.params0.w;
+        float3 baseColor = uniforms.beamColor.rgb;
+        float isVividRed = uniforms.beamColor.a;
+
+        float beamField = fieldTex.sample(fieldSampler, in.uv).r;
+        float headField = 0.0f;
+        if (headActive > 0.5f) {
+            float dHead = length(in.fragPoint - uniforms.headPos);
+            headField = clamp(1.0f - dHead / max(headOuterRadius, 0.5f), 0.0f, 1.0f);
+        }
+
+        if (headActive > 0.5f && strength >= 0.995f) {
+            // 落笔期间将光斑头与轨迹距离场无缝融合，消除头尾接缝
+            float merged = max(beamField, headField);
+            return evalContinuousLaserGlow(merged, 1.0f, showHalo, baseColor, isVividRed);
+        }
+
+        float4 beamCol = evalContinuousLaserGlow(beamField, strength, showHalo, baseColor, isVividRed);
+        if (headActive > 0.5f) {
+            float4 headCol = evalContinuousLaserGlow(headField, 1.0f, showHalo, baseColor, isVividRed);
+            return headCol + beamCol * (1.0f - headCol.a);
+        }
+        return beamCol;
+    }
+    """
+
+    private init() {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let queue = dev.makeCommandQueue(),
+              let library = try? dev.makeLibrary(source: Self.shaderSource, options: nil),
+              let sdfVert = library.makeFunction(name: "laserSDFVertex"),
+              let sdfFrag = library.makeFunction(name: "laserSDFFragment"),
+              let compVert = library.makeFunction(name: "laserCompositeVertex"),
+              let compFrag = library.makeFunction(name: "laserCompositeFragment") else {
+            self.device = nil
+            self.commandQueue = nil
+            self.sdfPipeline = nil
+            self.compositePipeline = nil
+            self.linearSampler = nil
+            return
+        }
+
+        let sdfDesc = MTLRenderPipelineDescriptor()
+        sdfDesc.vertexFunction = sdfVert
+        sdfDesc.fragmentFunction = sdfFrag
+        sdfDesc.colorAttachments[0].pixelFormat = .r16Float
+        sdfDesc.colorAttachments[0].isBlendingEnabled = true
+        sdfDesc.colorAttachments[0].rgbBlendOperation = .max
+        sdfDesc.colorAttachments[0].alphaBlendOperation = .max
+        sdfDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        sdfDesc.colorAttachments[0].destinationRGBBlendFactor = .one
+        sdfDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        sdfDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
+
+        let compDesc = MTLRenderPipelineDescriptor()
+        compDesc.vertexFunction = compVert
+        compDesc.fragmentFunction = compFrag
+        compDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        compDesc.colorAttachments[0].isBlendingEnabled = false
+
+        let samplerDesc = MTLSamplerDescriptor()
+        samplerDesc.minFilter = .linear
+        samplerDesc.magFilter = .linear
+        samplerDesc.sAddressMode = .clampToEdge
+        samplerDesc.tAddressMode = .clampToEdge
+
+        guard let sdfPSO = try? dev.makeRenderPipelineState(descriptor: sdfDesc),
+              let compPSO = try? dev.makeRenderPipelineState(descriptor: compDesc),
+              let sampler = dev.makeSamplerState(descriptor: samplerDesc) else {
+            self.device = nil
+            self.commandQueue = nil
+            self.sdfPipeline = nil
+            self.compositePipeline = nil
+            self.linearSampler = nil
+            return
+        }
+
+        self.device = dev
+        self.commandQueue = queue
+        self.sdfPipeline = sdfPSO
+        self.compositePipeline = compPSO
+        self.linearSampler = sampler
+    }
+}
+
+/// 当运行环境不支持 Metal 时的平滑柔光兜底视图（使用 `LaserBeamRenderer` 连续径向渐变与柔化光晕，绝不退回离散阶梯圈）。
+private final class CanvasLaserFallbackView: UIView {
+    var samples: [LaserBeamRenderer.BeamSample] = []
+    var head: CGPoint?
+    var settings: LaserSettings = LaserSettings(mode: .trail, color: .laserRed, dotDiameter: 14, trailFadeDurationSeconds: 1.5, showOuterHalo: true)
+    var uniformStrength: CGFloat = 1.0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        LaserBeamRenderer.draw(
+            samples: samples,
+            head: head,
+            mode: settings.mode,
+            color: settings.color.uiColor,
+            dotDiameter: CGFloat(min(max(settings.dotDiameter, 6), 36)),
+            showGlowHalo: settings.showOuterHalo,
+            trailFadeDuration: max(settings.trailFadeDurationSeconds, 0.3),
+            uniformStrength: uniformStrength,
+            in: ctx
+        )
+    }
+}
 
 private final class CanvasLaserOverlayView: UIView {
+    /// 零拷贝离屏 IOSurface 交换槽（绕开 CAMetalLayer.present，100% 杜绝 iPadOS 右上角 Metal Performance HUD 弹出，同时保持 Apple Silicon 120Hz 零拷贝渲染）。
+    private final class LaserSurfaceSlot {
+        let surface: IOSurfaceRef
+        let texture: MTLTexture
+        var inFlight: Bool = false
+
+        init(surface: IOSurfaceRef, texture: MTLTexture) {
+            self.surface = surface
+            self.texture = texture
+        }
+    }
+
     var settings: LaserSettings = LaserSettings(mode: .trail, color: .laserRed, dotDiameter: 14, trailFadeDurationSeconds: 1.5, showOuterHalo: true) {
         didSet {
             if settings != oldValue {
-                applyLayerStyles(rebuildHeadSpot: true)
+                handleSettingsChanged()
             }
         }
     }
 
-    private let beamGroupLayer = CALayer()
-    private let outerGlowLayer = CAShapeLayer()
-    private let midGlowLayer = CAShapeLayer()
-    private let beamBodyLayer = CAShapeLayer()
-    private let whiteCoreLayer = CAShapeLayer()
-    private let headSpotLayer = CALayer()
+    // 使用普通 CALayer 承载零拷贝 IOSurface，严禁创建 CAMetalLayer 或调用 present(drawable)
+    private let surfaceLayer = CALayer()
+    private var surfacePool: [LaserSurfaceSlot] = []
+    private var surfacePoolPixelSize: CGSize = .zero
+    private var presentedSlotIndex: Int?
+    private var renderGeneration: UInt64 = 0
+    private var frameSerial: UInt64 = 0
+    private var latestPresentedSerial: UInt64 = 0
+    private var fallbackView: CanvasLaserFallbackView?
+    private let pipelineCache = LaserMetalPipelineCache.shared
 
+    // O(1) 增量顶点缓冲（已提交笔段 + 实时尾部微段）
     private var samples: [LaserBeamRenderer.BeamSample] = []
-    private var committedPath = CGMutablePath()
     private var activeStrokePoints: [CGPoint] = []
     private var lastCommittedMidPoint: CGPoint?
+    private var committedVertices: [LaserSegmentVertex] = []
+    private var tailVertices: [LaserSegmentVertex] = []
+    private var uploadedCommittedVertexCount: Int = 0
+    private var vertexBuffer: MTLBuffer?
+    private var vertexBufferCapacity: Int = 0
+    private var fieldTexture: MTLTexture?
+    private var fieldTextureSize: CGSize = .zero
+
     private var head: CGPoint?
     private var isActivelyDrawing: Bool = false
     private var lastLiftTime: CFTimeInterval?
     private var currentUniformStrength: CGFloat = 1.0
+    private var needsRender: Bool = false
     private var displayLink: CADisplayLink?
-    private var lastStyleSignature: String = ""
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -2963,108 +3258,183 @@ private final class CanvasLaserOverlayView: UIView {
         isUserInteractionEnabled = false
         isHidden = true
 
-        beamGroupLayer.anchorPoint = .zero
-        beamGroupLayer.position = .zero
-        layer.addSublayer(beamGroupLayer)
-
-        for shapeLayer in [outerGlowLayer, midGlowLayer, beamBodyLayer, whiteCoreLayer] {
-            shapeLayer.fillColor = nil
-            shapeLayer.lineCap = .round
-            shapeLayer.lineJoin = .round
-            shapeLayer.actions = ["path": NSNull(), "lineWidth": NSNull(), "strokeColor": NSNull(), "opacity": NSNull(), "hidden": NSNull()]
-            beamGroupLayer.addSublayer(shapeLayer)
+        if pipelineCache.isAvailable {
+            surfaceLayer.isOpaque = false
+            surfaceLayer.backgroundColor = UIColor.clear.cgColor
+            surfaceLayer.contentsGravity = .resize
+            surfaceLayer.actions = [
+                "bounds": NSNull(),
+                "position": NSNull(),
+                "contents": NSNull(),
+                "contentsScale": NSNull(),
+                "hidden": NSNull()
+            ]
+            layer.addSublayer(surfaceLayer)
+        } else {
+            installFallbackViewIfNeeded()
         }
-
-        headSpotLayer.isHidden = true
-        headSpotLayer.contentsGravity = .resizeAspect
-        headSpotLayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(), "opacity": NSNull(), "contents": NSNull()]
-        layer.addSublayer(headSpotLayer)
-
-        applyLayerStyles(rebuildHeadSpot: true)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private func installFallbackViewIfNeeded() {
+        guard fallbackView == nil else { return }
+        let fb = CanvasLaserFallbackView(frame: bounds)
+        fb.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(fb)
+        fallbackView = fb
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateSurfaceLayerMetrics()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        updateSurfaceLayerMetrics()
+        if !isHidden && (!committedVertices.isEmpty || !tailVertices.isEmpty || head != nil) {
+            needsRender = true
+            renderFrameIfNeeded()
+        }
+    }
+
+    private func currentRenderScale() -> CGFloat {
+        min(max(window?.screen.scale ?? traitCollection.displayScale, 1.0), 2.0)
+    }
+
+    private func updateSurfaceLayerMetrics() {
+        guard pipelineCache.isAvailable else { return }
+        let scale = currentRenderScale()
         CATransaction.withoutActions {
-            beamGroupLayer.frame = bounds
-            for shapeLayer in [outerGlowLayer, midGlowLayer, beamBodyLayer, whiteCoreLayer] {
-                shapeLayer.frame = bounds
+            surfaceLayer.frame = bounds
+            surfaceLayer.contentsScale = scale
+        }
+    }
+
+    private func ensureSurfacePool(device: MTLDevice, pixelWidth: Int, pixelHeight: Int) -> Bool {
+        let targetW = max(1, pixelWidth)
+        let targetH = max(1, pixelHeight)
+        if !surfacePool.isEmpty,
+           Int(surfacePoolPixelSize.width) == targetW,
+           Int(surfacePoolPixelSize.height) == targetH {
+            return true
+        }
+
+        // 尺寸变化时先递增代次使旧在途帧失效，并重建 3 槽零拷贝 IOSurface 环形池
+        renderGeneration &+= 1
+        surfacePool.removeAll(keepingCapacity: true)
+        presentedSlotIndex = nil
+        CATransaction.withoutActions {
+            surfaceLayer.contents = nil
+        }
+
+        let bytesPerElement = 4
+        let align = 64
+        let bytesPerRow = ((targetW * bytesPerElement + align - 1) / align) * align
+        let allocSize = bytesPerRow * targetH
+        let props: [CFString: Any] = [
+            kIOSurfaceWidth: targetW,
+            kIOSurfaceHeight: targetH,
+            kIOSurfaceBytesPerElement: bytesPerElement,
+            kIOSurfaceBytesPerRow: bytesPerRow,
+            kIOSurfaceAllocSize: allocSize,
+            kIOSurfacePixelFormat: Int(kCVPixelFormatType_32BGRA)
+        ]
+
+        let texDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: targetW,
+            height: targetH,
+            mipmapped: false
+        )
+        texDesc.usage = [.renderTarget]
+        texDesc.storageMode = .shared
+
+        var created: [LaserSurfaceSlot] = []
+        created.reserveCapacity(3)
+        for _ in 0..<3 {
+            guard let surface = IOSurfaceCreate(props as CFDictionary),
+                  let texture = device.makeTexture(descriptor: texDesc, iosurface: surface, plane: 0) else {
+                surfacePoolPixelSize = .zero
+                return false
+            }
+            created.append(LaserSurfaceSlot(surface: surface, texture: texture))
+        }
+
+        surfacePool = created
+        surfacePoolPixelSize = CGSize(width: targetW, height: targetH)
+        return true
+    }
+
+    private func acquireAvailableSurfaceSlotIndex() -> Int? {
+        for idx in 0..<surfacePool.count {
+            if !surfacePool[idx].inFlight && idx != presentedSlotIndex {
+                return idx
             }
         }
+        return nil
     }
 
-    private static func resolvedBeamColor(from color: UIColor) -> UIColor {
-        let opaque = color.withAlphaComponent(1.0)
-        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0
-        if opaque.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: nil),
-           min(hue, 1 - hue) <= 0.03, saturation >= 0.6, brightness >= 0.6 {
-            return UIColor(hue: hue, saturation: max(saturation, 0.96), brightness: 1.0, alpha: 1.0)
-        }
-        return opaque
-    }
-
-    private func applyLayerStyles(rebuildHeadSpot: Bool) {
+    private var currentBeamOuterRadius: Float {
         let radius = max(CGFloat(settings.dotDiameter) * 0.5, 4.0)
         let baseBeamWidth = max(radius * 0.92, 4.8)
-        let beamColor = Self.resolvedBeamColor(from: settings.color.uiColor)
-        let halo = settings.showOuterHalo
-        let scale = max(window?.screen.scale ?? traitCollection.displayScale, 2.0)
-
-        CATransaction.withoutActions {
-            outerGlowLayer.isHidden = !halo
-            midGlowLayer.isHidden = !halo
-
-            outerGlowLayer.strokeColor = beamColor.withAlphaComponent(0.20).cgColor
-            outerGlowLayer.lineWidth = baseBeamWidth * 2.35
-
-            midGlowLayer.strokeColor = beamColor.withAlphaComponent(0.42).cgColor
-            midGlowLayer.lineWidth = baseBeamWidth * 1.52
-
-            beamBodyLayer.strokeColor = beamColor.withAlphaComponent(0.95).cgColor
-            beamBodyLayer.lineWidth = baseBeamWidth
-
-            whiteCoreLayer.strokeColor = UIColor.white.withAlphaComponent(0.94).cgColor
-            whiteCoreLayer.lineWidth = max(1.2, baseBeamWidth * 0.34)
-        }
-
-        let sig = "\(Int(round(settings.color.red * 255)))-\(Int(round(settings.color.green * 255)))-\(Int(round(settings.color.blue * 255)))-\(Int(round(radius * 10)))-\(halo)-\(Int(scale))"
-        if rebuildHeadSpot || sig != lastStyleSignature {
-            lastStyleSignature = sig
-            rebuildHeadSpotTexture(radius: radius, color: beamColor, halo: halo, scale: scale)
-        }
+        let outer = settings.showOuterHalo ? (baseBeamWidth * 1.52) : (baseBeamWidth * 0.56)
+        return Float(outer)
     }
 
-    private func rebuildHeadSpotTexture(radius: CGFloat, color: UIColor, halo: Bool, scale: CGFloat) {
-        let extent = ceil((halo ? radius * 2.4 : radius) + 2.0)
-        let side = max(16.0, extent * 2.0)
-        let fmt = UIGraphicsImageRendererFormat()
-        fmt.scale = scale
-        fmt.opaque = false
-        let img = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: fmt).image { renderCtx in
-            LaserBeamRenderer.drawSpot(
-                at: CGPoint(x: side * 0.5, y: side * 0.5),
-                radius: radius,
-                color: color,
-                alpha: 1.0,
-                halo: halo,
-                in: renderCtx.cgContext
-            )
+    private var currentHeadOuterRadius: Float {
+        let radius = max(CGFloat(settings.dotDiameter) * 0.5, 4.0)
+        let outer = settings.showOuterHalo ? (radius * 2.38) : (radius * 1.06)
+        return Float(outer)
+    }
+
+    private static func resolvedBeamColorComponents(from color: UIColor) -> SIMD4<Float> {
+        let opaque = color.withAlphaComponent(1.0)
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0
+        let isVividRed: Bool
+        let resolved: UIColor
+        if opaque.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: nil),
+           min(hue, 1 - hue) <= 0.03, saturation >= 0.6, brightness >= 0.6 {
+            isVividRed = true
+            resolved = UIColor(hue: hue, saturation: max(saturation, 0.96), brightness: 1.0, alpha: 1.0)
+        } else {
+            isVividRed = false
+            resolved = opaque
         }
-        CATransaction.withoutActions {
-            headSpotLayer.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-            headSpotLayer.contentsScale = scale
-            headSpotLayer.contents = img.cgImage
+        var r: CGFloat = 1, g: CGFloat = 0.23, b: CGFloat = 0.18, a: CGFloat = 1
+        if let srgb = CGColorSpace(name: CGColorSpace.sRGB),
+           let converted = resolved.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+           let comps = converted.components, converted.numberOfComponents >= 3 {
+            r = comps[0]; g = comps[1]; b = comps[2]
+        } else {
+            resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+        }
+        return SIMD4<Float>(Float(r), Float(g), Float(b), isVividRed ? 1.0 : 0.0)
+    }
+
+    private func handleSettingsChanged() {
+        if settings.mode == .dot {
+            samples.removeAll(keepingCapacity: true)
+            activeStrokePoints.removeAll(keepingCapacity: true)
+            lastCommittedMidPoint = nil
+            committedVertices.removeAll(keepingCapacity: true)
+            tailVertices.removeAll(keepingCapacity: true)
+            uploadedCommittedVertexCount = 0
+        } else if !samples.isEmpty {
+            rebuildVerticesFromAllSamples()
+        }
+        if !isHidden {
+            needsRender = true
+            renderFrameIfNeeded()
         }
     }
 
     func begin(at points: [CGPoint]) {
         guard let first = points.first else { return }
         let now = CACurrentMediaTime()
-        stopFadeLinkOnly()
         isHidden = false
-        applyLayerStyles(rebuildHeadSpot: false)
+        updateSurfaceLayerMetrics()
 
         head = points.last ?? first
         isActivelyDrawing = true
@@ -3079,13 +3449,20 @@ private final class CanvasLaserOverlayView: UIView {
                 appendIncrementalPoint(pt, now: now)
             }
             trimOverflowIfNeeded()
+            rebuildLiveTailVertices()
         } else {
             samples.removeAll(keepingCapacity: true)
-            committedPath = CGMutablePath()
             activeStrokePoints.removeAll(keepingCapacity: true)
             lastCommittedMidPoint = nil
+            committedVertices.removeAll(keepingCapacity: true)
+            tailVertices.removeAll(keepingCapacity: true)
+            uploadedCommittedVertexCount = 0
         }
-        syncGPULayers(opacity: 1.0)
+
+        needsRender = true
+        startDisplayLink()
+        // 落笔首帧同步提交，确保笔尖零帧延迟亮起
+        renderFrameIfNeeded()
     }
 
     func move(along points: [CGPoint]) {
@@ -3109,8 +3486,10 @@ private final class CanvasLaserOverlayView: UIView {
             if appendedAny {
                 trimOverflowIfNeeded()
             }
+            rebuildLiveTailVertices()
         }
-        syncGPULayers(opacity: 1.0)
+        needsRender = true
+        startDisplayLink()
     }
 
     func end(finalPoints: [CGPoint] = []) {
@@ -3119,7 +3498,7 @@ private final class CanvasLaserOverlayView: UIView {
             for pt in finalPoints where LaserBeamRenderer.shouldAppend(point: pt, after: activeStrokePoints.last, minDistance: 1.5) {
                 appendIncrementalPoint(pt, now: now)
             }
-            finalizeActiveStrokeIntoCommittedPath()
+            finalizeActiveStrokeIntoCommittedVertices()
             trimOverflowIfNeeded()
         }
         head = nil
@@ -3129,8 +3508,9 @@ private final class CanvasLaserOverlayView: UIView {
         } else {
             lastLiftTime = now
             currentUniformStrength = 1.0
-            syncGPULayers(opacity: 1.0)
-            startFadeLink()
+            needsRender = true
+            startDisplayLink()
+            renderFrameIfNeeded()
         }
     }
 
@@ -3139,17 +3519,28 @@ private final class CanvasLaserOverlayView: UIView {
         isActivelyDrawing = false
         lastLiftTime = nil
         currentUniformStrength = 1.0
+        needsRender = false
         samples.removeAll(keepingCapacity: true)
-        committedPath = CGMutablePath()
         activeStrokePoints.removeAll(keepingCapacity: true)
         lastCommittedMidPoint = nil
-        stopFadeLinkOnly()
+        committedVertices.removeAll(keepingCapacity: true)
+        tailVertices.removeAll(keepingCapacity: true)
+        uploadedCommittedVertexCount = 0
+        stopDisplayLink()
+        // 递增代次立即丢弃所有在途离屏帧，并释放距离场与 IOSurface 缓冲池，空闲态零 GPU 显存占用
+        renderGeneration &+= 1
+        presentedSlotIndex = nil
         CATransaction.withoutActions {
-            for shapeLayer in [outerGlowLayer, midGlowLayer, beamBodyLayer, whiteCoreLayer] {
-                shapeLayer.path = nil
-            }
-            headSpotLayer.isHidden = true
-            beamGroupLayer.opacity = 1.0
+            surfaceLayer.contents = nil
+        }
+        surfacePool.removeAll()
+        surfacePoolPixelSize = .zero
+        fieldTexture = nil
+        fieldTextureSize = .zero
+        if let fb = fallbackView {
+            fb.samples.removeAll()
+            fb.head = nil
+            fb.setNeedsDisplay()
         }
         isHidden = true
     }
@@ -3159,78 +3550,91 @@ private final class CanvasLaserOverlayView: UIView {
         if newWindow == nil { clear() }
     }
 
-    /// O(1) 增量追加当前笔段平滑曲线至持久化 `committedPath`，杜绝 240Hz 书写时全历史遍历重建路径。
+    // MARK: O(1) 增量胶囊顶点生成（平滑二次贝塞尔微段细分）
+
     private func appendIncrementalPoint(_ pt: CGPoint, now: CFTimeInterval) {
         samples.append(LaserBeamRenderer.BeamSample(point: pt, time: now, isStart: false))
         activeStrokePoints.append(pt)
         let n = activeStrokePoints.count
+        let outerR = currentBeamOuterRadius
         if n == 2 {
             let p0 = activeStrokePoints[0]
             let p1 = activeStrokePoints[1]
             let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
-            committedPath.move(to: p0)
-            committedPath.addLine(to: mid)
+            Self.appendCapsule(from: p0, to: mid, outerRadius: outerR, into: &committedVertices)
             lastCommittedMidPoint = mid
         } else if n >= 3 {
             let ctrl = activeStrokePoints[n - 2]
             let pCur = activeStrokePoints[n - 1]
+            let start = lastCommittedMidPoint ?? activeStrokePoints[0]
             let nextMid = CGPoint(x: (ctrl.x + pCur.x) * 0.5, y: (ctrl.y + pCur.y) * 0.5)
-            if lastCommittedMidPoint == nil {
-                committedPath.move(to: activeStrokePoints[0])
-            }
-            committedPath.addQuadCurve(to: nextMid, control: ctrl)
+            Self.appendQuadCurveCapsules(from: start, control: ctrl, to: nextMid, outerRadius: outerR, into: &committedVertices)
             lastCommittedMidPoint = nextMid
         }
     }
 
-    private func finalizeActiveStrokeIntoCommittedPath() {
+    private func rebuildLiveTailVertices() {
+        tailVertices.removeAll(keepingCapacity: true)
+        guard settings.mode == .trail, !activeStrokePoints.isEmpty else { return }
+        let outerR = currentBeamOuterRadius
+        if activeStrokePoints.count == 1 {
+            let p = activeStrokePoints[0]
+            Self.appendCapsule(from: p, to: p, outerRadius: outerR, into: &tailVertices)
+        } else if let last = activeStrokePoints.last {
+            let start = lastCommittedMidPoint ?? activeStrokePoints[0]
+            Self.appendCapsule(from: start, to: last, outerRadius: outerR, into: &tailVertices)
+        }
+    }
+
+    private func finalizeActiveStrokeIntoCommittedVertices() {
         let n = activeStrokePoints.count
+        let outerR = currentBeamOuterRadius
         if n == 1 {
             let p = activeStrokePoints[0]
-            committedPath.move(to: p)
-            committedPath.addLine(to: CGPoint(x: p.x + 0.01, y: p.y))
+            Self.appendCapsule(from: p, to: p, outerRadius: outerR, into: &committedVertices)
         } else if n >= 2, let last = activeStrokePoints.last {
-            if let mid = lastCommittedMidPoint {
-                committedPath.move(to: mid)
-            } else {
-                committedPath.move(to: activeStrokePoints[0])
-            }
-            committedPath.addLine(to: last)
+            let start = lastCommittedMidPoint ?? activeStrokePoints[0]
+            Self.appendCapsule(from: start, to: last, outerRadius: outerR, into: &committedVertices)
         }
         activeStrokePoints.removeAll(keepingCapacity: true)
         lastCommittedMidPoint = nil
+        tailVertices.removeAll(keepingCapacity: true)
     }
 
     private func trimOverflowIfNeeded() {
         guard samples.count > LaserBeamRenderer.maxActiveSamples else { return }
         LaserBeamRenderer.trimOverflow(in: &samples)
-        rebuildPathFromAllSamples()
+        rebuildVerticesFromAllSamples()
     }
 
-    private func rebuildPathFromAllSamples() {
-        let rebuilt = CGMutablePath()
+    private func rebuildVerticesFromAllSamples() {
+        committedVertices.removeAll(keepingCapacity: true)
+        tailVertices.removeAll(keepingCapacity: true)
+        uploadedCommittedVertexCount = 0
+        let outerR = currentBeamOuterRadius
+
         var stroke: [CGPoint] = []
         func flushStroke() {
             let n = stroke.count
             guard n > 0 else { return }
             if n == 1 {
-                rebuilt.move(to: stroke[0])
-                rebuilt.addLine(to: CGPoint(x: stroke[0].x + 0.01, y: stroke[0].y))
+                Self.appendCapsule(from: stroke[0], to: stroke[0], outerRadius: outerR, into: &committedVertices)
             } else if n == 2 {
-                rebuilt.move(to: stroke[0])
-                rebuilt.addLine(to: stroke[1])
+                Self.appendCapsule(from: stroke[0], to: stroke[1], outerRadius: outerR, into: &committedVertices)
             } else {
                 let firstMid = CGPoint(x: (stroke[0].x + stroke[1].x) * 0.5, y: (stroke[0].y + stroke[1].y) * 0.5)
-                rebuilt.move(to: stroke[0])
-                rebuilt.addLine(to: firstMid)
+                Self.appendCapsule(from: stroke[0], to: firstMid, outerRadius: outerR, into: &committedVertices)
+                var prevMid = firstMid
                 for i in 1..<(n - 1) {
                     let nextMid = CGPoint(x: (stroke[i].x + stroke[i + 1].x) * 0.5, y: (stroke[i].y + stroke[i + 1].y) * 0.5)
-                    rebuilt.addQuadCurve(to: nextMid, control: stroke[i])
+                    Self.appendQuadCurveCapsules(from: prevMid, control: stroke[i], to: nextMid, outerRadius: outerR, into: &committedVertices)
+                    prevMid = nextMid
                 }
-                rebuilt.addLine(to: stroke[n - 1])
+                Self.appendCapsule(from: prevMid, to: stroke[n - 1], outerRadius: outerR, into: &committedVertices)
             }
             stroke.removeAll(keepingCapacity: true)
         }
+
         for sample in samples {
             if sample.isStart && !stroke.isEmpty {
                 flushStroke()
@@ -3238,50 +3642,81 @@ private final class CanvasLaserOverlayView: UIView {
             stroke.append(sample.point)
         }
         flushStroke()
-        committedPath = rebuilt
         activeStrokePoints.removeAll(keepingCapacity: true)
         lastCommittedMidPoint = nil
     }
 
-    private func buildLiveDisplayPath() -> CGPath? {
-        guard settings.mode == .trail else { return nil }
-        if activeStrokePoints.isEmpty {
-            return committedPath.isEmpty ? nil : committedPath.copy()
-        }
-        let mutable = committedPath.mutableCopy() ?? CGMutablePath()
-        if activeStrokePoints.count == 1 {
-            let p = activeStrokePoints[0]
-            mutable.move(to: p)
-            mutable.addLine(to: CGPoint(x: p.x + 0.01, y: p.y))
-        } else if let last = activeStrokePoints.last {
-            if let mid = lastCommittedMidPoint {
-                mutable.move(to: mid)
-            } else {
-                mutable.move(to: activeStrokePoints[0])
-            }
-            mutable.addLine(to: last)
-        }
-        return mutable.isEmpty ? nil : mutable
-    }
-
-    private func syncGPULayers(opacity: CGFloat) {
-        let displayPath = buildLiveDisplayPath()
-        CATransaction.withoutActions {
-            beamGroupLayer.opacity = Float(opacity)
-            for shapeLayer in [outerGlowLayer, midGlowLayer, beamBodyLayer, whiteCoreLayer] {
-                shapeLayer.path = displayPath
-            }
-            if let head {
-                headSpotLayer.isHidden = false
-                headSpotLayer.position = head
-                headSpotLayer.opacity = 1.0
-            } else {
-                headSpotLayer.isHidden = true
-            }
+    private static func appendQuadCurveCapsules(
+        from p0: CGPoint,
+        control ctrl: CGPoint,
+        to p2: CGPoint,
+        outerRadius: Float,
+        into vertices: inout [LaserSegmentVertex]
+    ) {
+        let approxLen = hypot(ctrl.x - p0.x, ctrl.y - p0.y) + hypot(p2.x - ctrl.x, p2.y - ctrl.y)
+        let steps = min(max(Int(ceil(approxLen / 4.0)), 1), 8)
+        var prev = p0
+        for step in 1...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            let mt = 1.0 - t
+            let cur = CGPoint(
+                x: mt * mt * p0.x + 2.0 * mt * t * ctrl.x + t * t * p2.x,
+                y: mt * mt * p0.y + 2.0 * mt * t * ctrl.y + t * t * p2.y
+            )
+            appendCapsule(from: prev, to: cur, outerRadius: outerRadius, into: &vertices)
+            prev = cur
         }
     }
 
-    private func startFadeLink() {
+    private static func appendCapsule(
+        from a: CGPoint,
+        to b: CGPoint,
+        outerRadius: Float,
+        into vertices: inout [LaserSegmentVertex]
+    ) {
+        let ax = Float(a.x), ay = Float(a.y)
+        let bx = Float(b.x), by = Float(b.y)
+        let r = max(outerRadius, 1.0)
+        let dx = bx - ax
+        let dy = by - ay
+        let len = hypot(dx, dy)
+        let tx: Float
+        let ty: Float
+        if len > 1e-4 {
+            tx = dx / len
+            ty = dy / len
+        } else {
+            tx = 1.0
+            ty = 0.0
+        }
+        let nx = -ty
+        let ny = tx
+
+        // 沿切向和法向各外扩 r（覆盖圆头与完整高斯光晕边缘，外缘严格在 r 处平滑衰减为 0）
+        let pad = r + 1.0
+        let aExt = SIMD2<Float>(ax - tx * pad, ay - ty * pad)
+        let bExt = SIMD2<Float>(bx + tx * pad, by + ty * pad)
+        let nVec = SIMD2<Float>(nx * pad, ny * pad)
+
+        let p0 = aExt - nVec
+        let p1 = aExt + nVec
+        let p2 = bExt - nVec
+        let p3 = bExt + nVec
+
+        let sA = SIMD2<Float>(ax, ay)
+        let sB = SIMD2<Float>(bx, by)
+
+        vertices.append(LaserSegmentVertex(position: p0, segA: sA, segB: sB, outerRadius: r))
+        vertices.append(LaserSegmentVertex(position: p1, segA: sA, segB: sB, outerRadius: r))
+        vertices.append(LaserSegmentVertex(position: p2, segA: sA, segB: sB, outerRadius: r))
+        vertices.append(LaserSegmentVertex(position: p2, segA: sA, segB: sB, outerRadius: r))
+        vertices.append(LaserSegmentVertex(position: p1, segA: sA, segB: sB, outerRadius: r))
+        vertices.append(LaserSegmentVertex(position: p3, segA: sA, segB: sB, outerRadius: r))
+    }
+
+    // MARK: 120Hz ProMotion 显示循环与纯 GPU Metal 双通道渲染
+
+    private func startDisplayLink() {
         guard displayLink == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick))
         if #available(iOS 15.0, *) {
@@ -3291,32 +3726,220 @@ private final class CanvasLaserOverlayView: UIView {
         displayLink = link
     }
 
-    private func stopFadeLinkOnly() {
+    private func stopDisplayLink() {
         displayLink?.invalidate()
         displayLink = nil
     }
 
     @objc private func tick() {
-        if isActivelyDrawing || head != nil {
-            stopFadeLinkOnly()
-            return
-        }
-        let strength = LaserBeamRenderer.uniformGroupStrength(
-            isActivelyDrawing: false,
-            lastLiftTime: lastLiftTime,
-            trailFadeDuration: settings.trailFadeDurationSeconds,
-            now: CACurrentMediaTime()
-        )
-        if strength <= 0.001 || samples.isEmpty {
-            clear()
-            return
-        }
-        if abs(strength - currentUniformStrength) > 0.004 {
-            currentUniformStrength = strength
-            CATransaction.withoutActions {
-                beamGroupLayer.opacity = Float(strength)
+        if !isActivelyDrawing && head == nil {
+            let strength = LaserBeamRenderer.uniformGroupStrength(
+                isActivelyDrawing: false,
+                lastLiftTime: lastLiftTime,
+                trailFadeDuration: settings.trailFadeDurationSeconds,
+                now: CACurrentMediaTime()
+            )
+            if strength <= 0.001 || samples.isEmpty {
+                clear()
+                return
+            }
+            if abs(strength - currentUniformStrength) > 0.003 {
+                currentUniformStrength = strength
+                needsRender = true
             }
         }
+        renderFrameIfNeeded()
+    }
+
+    private func ensureFieldTexture(device: MTLDevice, widthPoints: CGFloat, heightPoints: CGFloat) -> MTLTexture? {
+        // 离屏 SDF 距离场采用 1x 逻辑点分辨率 + R16Float 浮点精度 + 硬件双线性采样，兼顾零色带精度与极低显存带宽
+        let texW = max(1, Int(ceil(widthPoints)))
+        let texH = max(1, Int(ceil(heightPoints)))
+        if let existing = fieldTexture,
+           Int(fieldTextureSize.width) == texW,
+           Int(fieldTextureSize.height) == texH {
+            return existing
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r16Float,
+            width: texW,
+            height: texH,
+            mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .private
+        let created = device.makeTexture(descriptor: desc)
+        fieldTexture = created
+        fieldTextureSize = CGSize(width: texW, height: texH)
+        return created
+    }
+
+    private func syncIncrementalVertexBuffer(device: MTLDevice) -> (buffer: MTLBuffer, count: Int)? {
+        let committedCount = committedVertices.count
+        let tailCount = tailVertices.count
+        let totalCount = committedCount + tailCount
+        guard totalCount > 0 else { return nil }
+
+        let stride = MemoryLayout<LaserSegmentVertex>.stride
+        if vertexBuffer == nil || totalCount > vertexBufferCapacity {
+            var newCap = max(vertexBufferCapacity, 1024)
+            while newCap < totalCount { newCap *= 2 }
+            guard let newBuf = device.makeBuffer(length: newCap * stride, options: .storageModeShared) else {
+                return nil
+            }
+            vertexBuffer = newBuf
+            vertexBufferCapacity = newCap
+            uploadedCommittedVertexCount = 0
+        }
+        guard let buf = vertexBuffer else { return nil }
+        let basePtr = buf.contents()
+
+        // O(1) 仅上传新增 committed 顶点段
+        if uploadedCommittedVertexCount > committedCount {
+            uploadedCommittedVertexCount = 0
+        }
+        let newCommitted = committedCount - uploadedCommittedVertexCount
+        if newCommitted > 0 {
+            let byteOffset = uploadedCommittedVertexCount * stride
+            committedVertices.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress else { return }
+                memcpy(basePtr.advanced(by: byteOffset), src.advanced(by: byteOffset), newCommitted * stride)
+            }
+            uploadedCommittedVertexCount = committedCount
+        }
+        if tailCount > 0 {
+            let tailOffset = committedCount * stride
+            tailVertices.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress else { return }
+                memcpy(basePtr.advanced(by: tailOffset), src, tailCount * stride)
+            }
+        }
+        return (buf, totalCount)
+    }
+
+    private func renderFrameIfNeeded() {
+        guard needsRender, !isHidden, bounds.width >= 2, bounds.height >= 2 else { return }
+
+        guard pipelineCache.isAvailable,
+              let device = pipelineCache.device,
+              let queue = pipelineCache.commandQueue,
+              let sdfPSO = pipelineCache.sdfPipeline,
+              let compPSO = pipelineCache.compositePipeline,
+              let sampler = pipelineCache.linearSampler else {
+            needsRender = false
+            installFallbackViewIfNeeded()
+            if let fb = fallbackView {
+                fb.samples = samples
+                fb.head = head
+                fb.settings = settings
+                fb.uniformStrength = currentUniformStrength
+                fb.setNeedsDisplay()
+            }
+            return
+        }
+
+        let scale = currentRenderScale()
+        let pixelW = max(1, Int((bounds.width * scale).rounded()))
+        let pixelH = max(1, Int((bounds.height * scale).rounded()))
+
+        guard let fieldTex = ensureFieldTexture(device: device, widthPoints: bounds.width, heightPoints: bounds.height),
+              ensureSurfacePool(device: device, pixelWidth: pixelW, pixelHeight: pixelH) else {
+            needsRender = false
+            installFallbackViewIfNeeded()
+            if let fb = fallbackView {
+                fb.samples = samples
+                fb.head = head
+                fb.settings = settings
+                fb.uniformStrength = currentUniformStrength
+                fb.setNeedsDisplay()
+            }
+            return
+        }
+
+        // 若所有非展示槽均在 GPU 渲染中，保留 needsRender 等待最快完成槽回调立即续绘，绝不阻塞主线程
+        guard let slotIndex = acquireAvailableSurfaceSlotIndex(),
+              let cmdBuf = queue.makeCommandBuffer() else {
+            return
+        }
+
+        needsRender = false
+        let slot = surfacePool[slotIndex]
+        slot.inFlight = true
+        let capturedGeneration = renderGeneration
+        frameSerial &+= 1
+        let capturedSerial = frameSerial
+
+        var uniforms = LaserUniforms(
+            viewportSize: SIMD2<Float>(Float(bounds.width), Float(bounds.height)),
+            headPos: head.map { SIMD2<Float>(Float($0.x), Float($0.y)) } ?? SIMD2<Float>(-9999, -9999),
+            beamColor: Self.resolvedBeamColorComponents(from: settings.color.uiColor),
+            params0: SIMD4<Float>(
+                Float(currentUniformStrength),
+                settings.showOuterHalo ? 1.0 : 0.0,
+                head != nil ? 1.0 : 0.0,
+                currentHeadOuterRadius
+            )
+        )
+
+        // Pass 1：离屏 R16Float Max-SDF 连续欧氏距离场（零拐角/自交亮斑，O(1) 增量顶点）
+        let sdfPassDesc = MTLRenderPassDescriptor()
+        sdfPassDesc.colorAttachments[0].texture = fieldTex
+        sdfPassDesc.colorAttachments[0].loadAction = .clear
+        sdfPassDesc.colorAttachments[0].storeAction = .store
+        sdfPassDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        if let sdfEncoder = cmdBuf.makeRenderCommandEncoder(descriptor: sdfPassDesc) {
+            if settings.mode == .trail, let (vBuf, vCount) = syncIncrementalVertexBuffer(device: device), vCount > 0 {
+                sdfEncoder.setRenderPipelineState(sdfPSO)
+                sdfEncoder.setVertexBuffer(vBuf, offset: 0, index: 0)
+                sdfEncoder.setVertexBytes(&uniforms, length: MemoryLayout<LaserUniforms>.stride, index: 1)
+                sdfEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vCount)
+            }
+            sdfEncoder.endEncoding()
+        }
+
+        // Pass 2：连续双高斯发光色带 + 实时径向光斑离屏合成至零拷贝 IOSurface 纹理（完全不调用 CAMetalLayer.present）
+        let compPassDesc = MTLRenderPassDescriptor()
+        compPassDesc.colorAttachments[0].texture = slot.texture
+        compPassDesc.colorAttachments[0].loadAction = .clear
+        compPassDesc.colorAttachments[0].storeAction = .store
+        compPassDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        if let compEncoder = cmdBuf.makeRenderCommandEncoder(descriptor: compPassDesc) {
+            compEncoder.setRenderPipelineState(compPSO)
+            compEncoder.setVertexBytes(&uniforms, length: MemoryLayout<LaserUniforms>.stride, index: 0)
+            compEncoder.setFragmentBytes(&uniforms, length: MemoryLayout<LaserUniforms>.stride, index: 0)
+            compEncoder.setFragmentTexture(fieldTex, index: 0)
+            compEncoder.setFragmentSamplerState(sampler, index: 0)
+            compEncoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            compEncoder.endEncoding()
+        }
+
+        cmdBuf.addCompletedHandler { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    guard capturedGeneration == self.renderGeneration,
+                          slotIndex < self.surfacePool.count else {
+                        return
+                    }
+                    self.surfacePool[slotIndex].inFlight = false
+                    guard !self.isHidden else { return }
+                    if capturedSerial > self.latestPresentedSerial {
+                        self.latestPresentedSerial = capturedSerial
+                        let surface = self.surfacePool[slotIndex].surface
+                        CATransaction.withoutActions {
+                            self.surfaceLayer.contents = surface
+                        }
+                        self.presentedSlotIndex = slotIndex
+                    }
+                    if self.needsRender {
+                        self.renderFrameIfNeeded()
+                    }
+                }
+            }
+        }
+        cmdBuf.commit()
     }
 }
 
@@ -4476,6 +5099,7 @@ final class PinnedAICardLayerView: UIView {
     var onCardBringToFront: ((UUID) -> Void)?
     var onCardDelete: ((UUID) -> Void)?
     var onCardParamValuesChanged: ((UUID, [String: Double]) -> Void)?
+    var onCardGeometryStateChanged: ((UUID, GeometryState) -> Void)?
 
     var scrollLayout = CoursewareScrollLayout()
     private var cardViews: [UUID: PinnedAICardOverlayView] = [:]
@@ -4540,6 +5164,9 @@ final class PinnedAICardLayerView: UIView {
                 }
                 view.onParamValuesChanged = { [weak self] id, values in
                     self?.onCardParamValuesChanged?(id, values)
+                }
+                view.onGeometryStateChanged = { [weak self] id, state in
+                    self?.onCardGeometryStateChanged?(id, state)
                 }
                 addSubview(view)
                 cardViews[card.id] = view
@@ -4608,6 +5235,7 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
     var onBringToFront: ((UUID) -> Void)?
     var onDelete: ((UUID) -> Void)?
     var onParamValuesChanged: ((UUID, [String: Double]) -> Void)?
+    var onGeometryStateChanged: ((UUID, GeometryState) -> Void)?
 
     private let headerBar = UIView()
     private let titleLabel = UILabel()
@@ -4627,11 +5255,18 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
     private let standaloneDeleteButton = UIButton(type: .system)
 
     private let webView: WKWebView
+    private let geometryFallbackImageView = UIImageView()
     private let resizeGrip = UIView()
     private var pinchGesture: UIPinchGestureRecognizer?
 
     private var loadedHTMLString: String = ""
     private var hasRegisteredScriptHandler: Bool = false
+    private var geometryInstanceID: String = ""
+    private var geometryLastInboundSeq: Int = 0
+    private var geometryConfirmedState: GeometryState?
+    private var geometryCurrentEvaluation: GeometryEvaluationResult?
+    private var geometryDraggableHandles: [GeometryDraggableHandle] = []
+    private var geometryRecoveryAttempts: Int = 0
     private var pinchBaseFrame: CGRect = .zero
     private var lastWebViewSize: CGSize = .zero
     private var isInteractionLocked: Bool = true
@@ -4655,8 +5290,17 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
         isStandaloneAsset && card.assetKind == "formulaBlock"
     }
 
+    private var isDynamicGeometryCard: Bool {
+        card.isDynamicGeometryCard
+    }
+
+    private var resolvedGeometrySpec: GeometrySpec? {
+        card.geometrySpec ?? card.plotSpec?.geometrySpec
+    }
+
     private var isInteractivePlotCard: Bool {
-        isStandaloneAsset && (card.assetKind == "functionPlot" || card.assetKind == "svgDiagram")
+        (isStandaloneAsset && (card.assetKind == "functionPlot" || card.assetKind == "svgDiagram"))
+            || isDynamicGeometryCard
     }
 
     private var hasInteractiveParameters: Bool {
@@ -4666,13 +5310,17 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
     init(card: PinnedAICard) {
         self.card = card
         let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
         let ucc = WKUserContentController()
         config.userContentController = ucc
         self.webView = WKWebView(frame: .zero, configuration: config)
         super.init(frame: .zero)
 
-        ucc.add(WeakAICardScriptMessageProxy(target: self), name: Self.jsBridgeHandlerName)
+        let proxy = WeakAICardScriptMessageProxy(target: self)
+        ucc.add(proxy, name: Self.jsBridgeHandlerName)
+        ucc.add(proxy, name: LessonGeometryBridgeCoordinator.sharedMessageHandlerName)
         hasRegisteredScriptHandler = true
+        syncGeometryEvaluationState(from: card)
 
         backgroundColor = .secondarySystemBackground
         layer.cornerRadius = 14
@@ -4733,6 +5381,13 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
         webView.layer.maskedCorners = [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
         webView.layer.masksToBounds = true
         addSubview(webView)
+
+        geometryFallbackImageView.contentMode = .scaleAspectFit
+        geometryFallbackImageView.isUserInteractionEnabled = false
+        geometryFallbackImageView.isHidden = true
+        geometryFallbackImageView.layer.cornerRadius = 12
+        geometryFallbackImageView.clipsToBounds = true
+        addSubview(geometryFallbackImageView)
 
         // 顶部全宽透明拖拽热区（置于 webView 之上、操作胶囊之下，保证顶部左侧标题/中间空白区与右侧胶囊均可自由拖移）
         standaloneTopDragStrip.backgroundColor = .clear
@@ -4853,7 +5508,7 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// 视图从画布移除前主动注销脚本消息通道并释放计时器与幕布，杜绝内存泄漏。
+    /// 视图从画布移除前主动注销脚本消息通道、释放 JSXGraph 画板并清理计时器与幕布，杜绝内存泄漏。
     func tearDown() {
         webResizeWorkItem?.cancel()
         webResizeWorkItem = nil
@@ -4862,10 +5517,40 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
         formulaFadeWorkItem?.cancel()
         formulaFadeWorkItem = nil
         dismissResizeCurtain()
+        if isDynamicGeometryCard {
+            webView.callAsyncJavaScript(
+                "if (typeof window.__inkBridgeGeometryDestroy === 'function') { window.__inkBridgeGeometryDestroy(); }",
+                arguments: [:],
+                in: nil,
+                in: .page
+            ) { _ in }
+        }
         if hasRegisteredScriptHandler {
             hasRegisteredScriptHandler = false
             webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.jsBridgeHandlerName)
+            webView.configuration.userContentController.removeScriptMessageHandler(forName: LessonGeometryBridgeCoordinator.sharedMessageHandlerName)
         }
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        // Apple Pencil 永远优先放行给墨页 PencilKit 手写（仅顶部控柄与右下角缩放柄可被显式操作）
+        if isDynamicGeometryCard,
+           let touches = event?.allTouches,
+           touches.contains(where: { $0.type == .pencil }) {
+            let onChromeOnly: Bool
+            if isStandaloneAsset {
+                onChromeOnly = (!standaloneTopDragStrip.isHidden && standaloneTopDragStrip.frame.contains(point))
+                    || (!standaloneActionPill.isHidden && standaloneActionPill.frame.insetBy(dx: -8, dy: -8).contains(point))
+                    || (!resizeGrip.isHidden && resizeGrip.frame.insetBy(dx: -14, dy: -14).contains(point))
+            } else {
+                onChromeOnly = (!headerBar.isHidden && headerBar.frame.contains(point))
+                    || (!resizeGrip.isHidden && resizeGrip.frame.insetBy(dx: -14, dy: -14).contains(point))
+            }
+            if !onChromeOnly {
+                return nil
+            }
+        }
+        return super.hitTest(point, with: event)
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -4889,8 +5574,8 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
         return true
     }
 
-    /// 判断卡片局部坐标是否位于交互控柄区（顶部栏 / 独立资产全宽顶部拖拽条与微缩胶囊 / 展开的调参抽屉 / 解锁交互图区 / 右下角缩放柄）；
-    /// 默认锁定态下图表/公式正文区域始终返回 `false`，以便 Apple Pencil 可直接在图表正上方圈画批注！
+    /// 判断卡片局部坐标是否位于交互控柄区（顶部栏 / 独立资产全宽顶部拖拽条与微缩胶囊 / 展开的调参抽屉 / 解锁交互图或可拖几何控制点 / 右下角缩放柄）；
+    /// 默认锁定态下图表/公式/几何正文区域始终返回 `false`，以便 Apple Pencil 可直接在图表正上方圈画批注！
     func isPointOnInteractiveChrome(_ localPoint: CGPoint) -> Bool {
         if isStandaloneAsset {
             if !standaloneTopDragStrip.isHidden && standaloneTopDragStrip.frame.contains(localPoint) {
@@ -4902,11 +5587,38 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
             if isParamDrawerOpen && !paramDrawerLocalRect.isEmpty && paramDrawerLocalRect.insetBy(dx: -6, dy: -6).contains(localPoint) {
                 return true
             }
-            if isInteractivePlotCard && !isInteractionLocked && bounds.contains(localPoint) {
+            if isDynamicGeometryCard && !isInteractionLocked {
+                if !geometryDraggableHandles.isEmpty {
+                    let inWeb = CGPoint(x: localPoint.x - webView.frame.minX, y: localPoint.y - webView.frame.minY)
+                    if LessonGeometryBridgeCoordinator.isPointOnDraggableHandle(
+                        inWeb,
+                        handles: geometryDraggableHandles,
+                        fallbackViewport: geometryCurrentEvaluation?.viewport,
+                        canvasSize: webView.bounds.size
+                    ) != nil {
+                        return true
+                    }
+                } else if bounds.contains(localPoint) {
+                    return true
+                }
+            } else if isInteractivePlotCard && !isInteractionLocked && bounds.contains(localPoint) {
                 return true
             }
-        } else if !headerBar.isHidden && headerBar.frame.contains(localPoint) {
-            return true
+        } else {
+            if !headerBar.isHidden && headerBar.frame.contains(localPoint) {
+                return true
+            }
+            if isDynamicGeometryCard && !isInteractionLocked && !geometryDraggableHandles.isEmpty {
+                let inWeb = CGPoint(x: localPoint.x - webView.frame.minX, y: localPoint.y - webView.frame.minY)
+                if LessonGeometryBridgeCoordinator.isPointOnDraggableHandle(
+                    inWeb,
+                    handles: geometryDraggableHandles,
+                    fallbackViewport: geometryCurrentEvaluation?.viewport,
+                    canvasSize: webView.bounds.size
+                ) != nil {
+                    return true
+                }
+            }
         }
         if !resizeGrip.isHidden && resizeGrip.frame.insetBy(dx: -14, dy: -14).contains(localPoint) {
             return true
@@ -4915,6 +5627,18 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
     }
 
     private func syncWebViewInteractivity() {
+        if isDynamicGeometryCard {
+            if !geometryFallbackImageView.isHidden {
+                webView.isUserInteractionEnabled = false
+                return
+            }
+            if isStandaloneAsset {
+                webView.isUserInteractionEnabled = !isInteractionLocked || isParamDrawerOpen
+            } else {
+                webView.isUserInteractionEnabled = true
+            }
+            return
+        }
         if !isStandaloneAsset {
             webView.isUserInteractionEnabled = true
             return
@@ -5033,6 +5757,7 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
 
     func update(card: PinnedAICard, frame: CGRect) {
         self.card = card
+        syncGeometryEvaluationState(from: card)
         if !isInteractiveResizing {
             self.frame = frame
         }
@@ -5111,7 +5836,11 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
             webView.transform = .identity
         }
         webView.frame = webTarget
+        geometryFallbackImageView.frame = webTarget
         resizeCurtainView?.frame = webTarget
+        if isDynamicGeometryCard && !geometryFallbackImageView.isHidden {
+            refreshStaticGeometryFallbackImage(in: webTarget.size)
+        }
 
         if !webView.isHidden && webView.bounds.size != lastWebViewSize && webView.bounds.width > 20 && webView.bounds.height > 20 {
             let hadPriorSize = lastWebViewSize != .zero
@@ -5188,14 +5917,18 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
 
         let w = Int(max(target.width.rounded(), 120))
         let h = Int(max(target.height.rounded(), 52))
-        let commitJS = """
-        if (typeof window.__inkBridgePlotCommitResize === 'function') {
-            window.__inkBridgePlotCommitResize(\(w), \(h));
+        if isDynamicGeometryCard {
+            sendGeometryResize(width: w, height: h)
         } else {
-            window.dispatchEvent(new Event('resize'));
+            let commitJS = """
+            if (typeof window.__inkBridgePlotCommitResize === 'function') {
+                window.__inkBridgePlotCommitResize(\(w), \(h));
+            } else {
+                window.dispatchEvent(new Event('resize'));
+            }
+            """
+            webView.evaluateJavaScript(commitJS, completionHandler: nil)
         }
-        """
-        webView.evaluateJavaScript(commitJS, completionHandler: nil)
 
         resizeCurtainFallbackWorkItem?.cancel()
         let fallback = DispatchWorkItem { [weak self] in
@@ -5218,34 +5951,83 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
             guard let self, !self.webView.isHidden, !self.isInteractiveResizing else { return }
             let w = Int(max(self.webView.bounds.width.rounded(), 120))
             let h = Int(max(self.webView.bounds.height.rounded(), 52))
-            let js = """
-            if (typeof window.__inkBridgePlotCommitResize === 'function') {
-                window.__inkBridgePlotCommitResize(\(w), \(h));
+            if self.isDynamicGeometryCard {
+                self.sendGeometryResize(width: w, height: h)
             } else {
-                window.dispatchEvent(new Event('resize'));
+                let js = """
+                if (typeof window.__inkBridgePlotCommitResize === 'function') {
+                    window.__inkBridgePlotCommitResize(\(w), \(h));
+                } else {
+                    window.dispatchEvent(new Event('resize'));
+                }
+                """
+                self.webView.evaluateJavaScript(js, completionHandler: nil)
             }
-            """
-            self.webView.evaluateJavaScript(js, completionHandler: nil)
         }
         webResizeWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45), execute: item)
     }
 
     private func loadOfflineHTMLIfNeeded(_ html: String) {
+        if isDynamicGeometryCard && !LessonGeometryBridgeCoordinator.hasBundledJSXGraphAssets() {
+            loadedHTMLString = html
+            showStaticGeometryFallback()
+            return
+        }
+        geometryFallbackImageView.isHidden = true
         guard html != loadedHTMLString else { return }
         loadedHTMLString = html
+        geometryInstanceID = ""
+        geometryLastInboundSeq = 0
         webView.loadHTMLString(html, baseURL: Bundle.main.resourceURL)
     }
 
     // MARK: WKNavigationDelegate & WKScriptMessageHandler
 
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        guard isDynamicGeometryCard else { return .allow }
+        guard let url = navigationAction.request.url else { return .cancel }
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "file" || scheme == "about" || scheme == "data" || scheme == "blob" {
+            return .allow
+        }
+        return .cancel
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard isDynamicGeometryCard else { return }
+        geometryRecoveryAttempts += 1
+        if geometryRecoveryAttempts > 2 {
+            showStaticGeometryFallback()
+            return
+        }
+        geometryInstanceID = ""
+        geometryLastInboundSeq = 0
+        if !loadedHTMLString.isEmpty {
+            webView.loadHTMLString(loadedHTMLString, baseURL: Bundle.main.resourceURL)
+        } else {
+            showStaticGeometryFallback()
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        // 页面加载完毕后同步锁定态与历史持久化参数值
-        let lockFlag = isInteractionLocked ? "true" : "false"
-        webView.evaluateJavaScript(
-            "window.__inkBridgePlotSetLocked && window.__inkBridgePlotSetLocked(\(lockFlag));",
-            completionHandler: nil
-        )
+        geometryRecoveryAttempts = 0
+        // 页面加载完毕后同步锁定态与历史持久化参数值/几何状态
+        if isDynamicGeometryCard {
+            sendGeometryLockState(isLocked: isInteractionLocked)
+            if let confirmed = geometryConfirmedState, let eval = geometryCurrentEvaluation {
+                sendGeometryRestore(state: confirmed, evaluation: eval)
+            }
+        } else {
+            let lockFlag = isInteractionLocked ? "true" : "false"
+            webView.evaluateJavaScript(
+                "window.__inkBridgePlotSetLocked && window.__inkBridgePlotSetLocked(\(lockFlag));",
+                completionHandler: nil
+            )
+        }
         if let savedParams = card.parameterValues, !savedParams.isEmpty,
            let data = try? JSONSerialization.data(withJSONObject: savedParams),
            let json = String(data: data, encoding: .utf8) {
@@ -5257,14 +6039,28 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == Self.jsBridgeHandlerName,
-              let dict = message.body as? [String: Any],
-              let action = dict["action"] as? String else {
+        guard message.webView === webView, message.frameInfo.isMainFrame else { return }
+
+        // 1. 动态二维几何桥接消息统一经 LessonGeometryCardBridge 共享校验
+        if message.name == LessonGeometryBridgeCoordinator.sharedMessageHandlerName {
+            handleGeometryScriptMessage(body: message.body)
             return
         }
 
+        guard message.name == Self.jsBridgeHandlerName,
+              let dict = message.body as? [String: Any] else {
+            return
+        }
+
+        if (dict["source"] as? String) == "InkBridgeGeometry" {
+            handleGeometryScriptMessage(body: dict)
+            return
+        }
+
+        guard let action = dict["action"] as? String else { return }
+
         switch action {
-        case "resizeSettled":
+        case "resizeSettled", "frameReady":
             dismissResizeCurtain()
 
         case "drawerLayoutChanged":
@@ -5307,6 +6103,211 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
         }
     }
 
+    // MARK: 动态二维几何共享桥接校验与参数化下发
+
+    private func syncGeometryEvaluationState(from card: PinnedAICard) {
+        guard let spec = card.geometrySpec ?? card.plotSpec?.geometrySpec else {
+            geometryConfirmedState = nil
+            geometryCurrentEvaluation = nil
+            geometryDraggableHandles = []
+            return
+        }
+        let targetState = card.geometryState ?? geometryConfirmedState ?? spec.makeInitialState()
+        if case .success(let eval) = GeometryEvaluator.evaluate(spec: spec, state: targetState) {
+            geometryConfirmedState = eval.state
+            geometryCurrentEvaluation = eval
+            geometryDraggableHandles = eval.draggableHandles
+        } else if case .success(let initialEval) = GeometryEvaluator.evaluateInitial(spec: spec) {
+            geometryConfirmedState = initialEval.state
+            geometryCurrentEvaluation = initialEval
+            geometryDraggableHandles = initialEval.draggableHandles
+        }
+    }
+
+    private func handleGeometryScriptMessage(body: Any) {
+        guard let spec = resolvedGeometrySpec else { return }
+        let rawDict: [String: Any]? = {
+            if let d = body as? [String: Any] { return d }
+            if let s = body as? String, let data = s.data(using: .utf8) {
+                return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            }
+            return nil
+        }()
+        let expectedCardID: String = {
+            if let incoming = rawDict?["cardID"] as? String, !incoming.isEmpty {
+                return incoming
+            }
+            return card.id.uuidString
+        }()
+        if geometryInstanceID.isEmpty,
+           let incomingInstance = rawDict?["instanceID"] as? String,
+           !incomingInstance.isEmpty {
+            geometryInstanceID = incomingInstance
+        }
+        let currentRevision = geometryConfirmedState?.revision ?? 0
+        guard let parsed = LessonGeometryBridgeCoordinator.parseAndValidateBridgeMessage(
+            body: body,
+            expectedCardID: expectedCardID,
+            expectedInstanceID: geometryInstanceID,
+            expectedSceneID: spec.sceneID,
+            currentRevision: currentRevision,
+            lastAcceptedSeq: geometryLastInboundSeq
+        ) else {
+            return
+        }
+        geometryLastInboundSeq = parsed.seq
+
+        switch parsed.type {
+        case .ready:
+            if parsed.payload?.sourceTag == "staticFallback" {
+                showStaticGeometryFallback()
+            }
+            if let handles = parsed.payload?.draggableHandles, !handles.isEmpty {
+                geometryDraggableHandles = handles
+            }
+
+        case .layoutChanged:
+            if let handles = parsed.payload?.draggableHandles {
+                geometryDraggableHandles = handles
+            }
+
+        case .frameReady:
+            dismissResizeCurtain()
+
+        case .geometryStateChanged:
+            guard let proposed = parsed.payload?.state,
+                  let baseEval = geometryCurrentEvaluation else { return }
+            let outcome = GeometryEvaluator.applyTransition(
+                spec: spec,
+                lastValidResult: baseEval,
+                proposedState: proposed,
+                commitRevision: true
+            )
+            if outcome.accepted {
+                geometryConfirmedState = outcome.committedState
+                geometryCurrentEvaluation = outcome.evaluation
+                geometryDraggableHandles = outcome.evaluation.draggableHandles
+                card.geometryState = outcome.committedState
+                onGeometryStateChanged?(card.id, outcome.committedState)
+            } else {
+                sendGeometryRollback(state: baseEval.state, evaluation: baseEval, gestureID: parsed.gestureID)
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func sendGeometryLockState(isLocked: Bool) {
+        guard let spec = resolvedGeometrySpec else { return }
+        let msg = GeometryBridgeMessage(
+            schemaVersion: GeometryBridgeMessage.currentSchemaVersion,
+            cardID: card.id.uuidString,
+            instanceID: geometryInstanceID,
+            sceneID: spec.sceneID,
+            baseRevision: geometryConfirmedState?.revision ?? 0,
+            type: .setLocked,
+            seq: geometryLastInboundSeq + 1,
+            payload: GeometryBridgePayload(isLocked: isLocked)
+        )
+        sendParameterizedGeometryMessage(msg, evaluation: nil)
+    }
+
+    private func sendGeometryResize(width: Int, height: Int) {
+        let js = """
+        if (typeof window.__inkBridgeGeometryCommitResize === 'function') {
+            window.__inkBridgeGeometryCommitResize(w, h);
+        } else if (typeof window.__inkBridgePlotCommitResize === 'function') {
+            window.__inkBridgePlotCommitResize(w, h);
+        } else {
+            window.dispatchEvent(new Event('resize'));
+        }
+        """
+        webView.callAsyncJavaScript(js, arguments: ["w": width, "h": height], in: nil, in: .page) { _ in }
+    }
+
+    private func sendGeometryRestore(state: GeometryState, evaluation: GeometryEvaluationResult) {
+        guard let spec = resolvedGeometrySpec else { return }
+        let msg = GeometryBridgeMessage(
+            schemaVersion: GeometryBridgeMessage.currentSchemaVersion,
+            cardID: card.id.uuidString,
+            instanceID: geometryInstanceID,
+            sceneID: spec.sceneID,
+            baseRevision: state.revision,
+            type: .restore,
+            seq: geometryLastInboundSeq + 1,
+            payload: GeometryBridgePayload(
+                state: state,
+                viewport: evaluation.viewport,
+                revision: state.revision,
+                sourceTag: "pinnedCardRestore"
+            )
+        )
+        sendParameterizedGeometryMessage(msg, evaluation: evaluation)
+    }
+
+    private func sendGeometryRollback(state: GeometryState, evaluation: GeometryEvaluationResult, gestureID: String?) {
+        guard let spec = resolvedGeometrySpec else { return }
+        let msg = GeometryBridgeMessage(
+            schemaVersion: GeometryBridgeMessage.currentSchemaVersion,
+            cardID: card.id.uuidString,
+            instanceID: geometryInstanceID,
+            sceneID: spec.sceneID,
+            baseRevision: state.revision,
+            type: .rollback,
+            seq: geometryLastInboundSeq + 1,
+            gestureID: gestureID,
+            payload: GeometryBridgePayload(
+                state: state,
+                viewport: evaluation.viewport,
+                revision: state.revision,
+                sourceTag: "pinnedCardRollback"
+            )
+        )
+        sendParameterizedGeometryMessage(msg, evaluation: evaluation)
+    }
+
+    private func sendParameterizedGeometryMessage(
+        _ message: GeometryBridgeMessage,
+        evaluation: GeometryEvaluationResult?
+    ) {
+        guard let msgData = try? JSONEncoder().encode(message),
+              var msgDict = (try? JSONSerialization.jsonObject(with: msgData)) as? [String: Any] else {
+            return
+        }
+        if let evaluation {
+            let snapshot = GeometryRuntimeTemplate.buildRenderSnapshot(from: evaluation)
+            if let snapData = try? JSONEncoder().encode(snapshot),
+               let snapObj = try? JSONSerialization.jsonObject(with: snapData) {
+                var payloadDict = (msgDict["payload"] as? [String: Any]) ?? [:]
+                payloadDict["snapshot"] = snapObj
+                msgDict["payload"] = payloadDict
+            }
+        }
+        let js = "return (typeof window.__inkBridgeGeometryReceive === 'function') ? window.__inkBridgeGeometryReceive(message) : false;"
+        webView.callAsyncJavaScript(js, arguments: ["message": msgDict], in: nil, in: .page) { _ in }
+    }
+
+    private func showStaticGeometryFallback() {
+        geometryFallbackImageView.isHidden = false
+        webView.isHidden = true
+        refreshStaticGeometryFallbackImage(in: targetWebViewFrame(for: bounds).size)
+        syncWebViewInteractivity()
+    }
+
+    private func refreshStaticGeometryFallbackImage(in size: CGSize) {
+        guard let spec = resolvedGeometrySpec,
+              let bridge = LessonGeometryBridgeCoordinator(
+                cardID: card.id.uuidString,
+                spec: spec,
+                initialState: geometryConfirmedState ?? card.geometryState
+              ) else {
+            return
+        }
+        let effective = CGSize(width: max(size.width, 180), height: max(size.height, 140))
+        geometryFallbackImageView.image = bridge.renderStaticFallbackImage(size: effective, theme: card.resolvedCardTheme)
+    }
+
     // MARK: 拖拽、双指缩放、右下角缩放与顶部胶囊交互动作
 
     private var minimumCardSize: (width: CGFloat, height: CGFloat, collapsedHeight: CGFloat) {
@@ -5347,11 +6348,15 @@ final class PinnedAICardOverlayView: UIView, UIGestureRecognizerDelegate, WKScri
         )
         standaloneLockButton.tintColor = isInteractionLocked ? .secondaryLabel : InkColor.notabilityBlue.uiColor
         syncWebViewInteractivity()
-        let flag = isInteractionLocked ? "true" : "false"
-        webView.evaluateJavaScript(
-            "window.__inkBridgePlotSetLocked && window.__inkBridgePlotSetLocked(\(flag));",
-            completionHandler: nil
-        )
+        if isDynamicGeometryCard {
+            sendGeometryLockState(isLocked: isInteractionLocked)
+        } else {
+            let flag = isInteractionLocked ? "true" : "false"
+            webView.evaluateJavaScript(
+                "window.__inkBridgePlotSetLocked && window.__inkBridgePlotSetLocked(\(flag));",
+                completionHandler: nil
+            )
+        }
     }
 
     @objc private func handleDrag(_ recognizer: UIPanGestureRecognizer) {
@@ -6181,6 +7186,12 @@ final class StickyNoteCardView: UIView, PKCanvasViewDelegate, UITextViewDelegate
     }
 
     // 仅供单元测试检查布局、渲染与手势契约（internal）
+    /// 正文原点包含顶栏高度和便签内部的实际滚动偏移。
+    func inkOrigin(in viewport: UIView) -> CGPoint? {
+        guard window != nil, window === viewport.window, !bodyContentView.bounds.isEmpty else { return nil }
+        return bodyContentView.convert(.zero, to: viewport)
+    }
+
     var testHeaderBarView: UIView { headerBar }
     var testPeeledStripView: UIView { peeledStripView }
     var testBodyContainerView: UIView { bodyContainerView }
@@ -6263,23 +7274,28 @@ final class StickyNoteCardView: UIView, PKCanvasViewDelegate, UITextViewDelegate
         // 写作纸面容器（先于顶栏添加，保证顶栏 z-order 稳压纸面之上且绝不向下侵入纸面）
         bodyContainerView.backgroundColor = .clear
         bodyContainerView.clipsToBounds = true
+        bodyContainerView.semanticContentAttribute = .forceLeftToRight
         expandedContainer.addSubview(bodyContainerView)
 
-        // 便签内部纵向滚动容器：超长推导自动启用手指内滚，右下角卷边折角永远留在视口内可见
+        // 便签内部纵向滚动容器：超长推导自动启用手指内滚，严禁意外横向偏移吃掉每行首字，右下角卷边折角永远留在视口内可见
         bodyScrollView.backgroundColor = .clear
         bodyScrollView.isOpaque = false
         bodyScrollView.showsVerticalScrollIndicator = true
         bodyScrollView.showsHorizontalScrollIndicator = false
         bodyScrollView.alwaysBounceVertical = false
+        bodyScrollView.alwaysBounceHorizontal = false
+        bodyScrollView.isDirectionalLockEnabled = true
         bodyScrollView.bounces = true
         bodyScrollView.delaysContentTouches = false
         bodyScrollView.contentInsetAdjustmentBehavior = .never
         bodyScrollView.isScrollEnabled = false
+        bodyScrollView.semanticContentAttribute = .forceLeftToRight
         bodyScrollView.panGestureRecognizer.allowedTouchTypes = Self.fingerScrollTouchTypes
         bodyContainerView.addSubview(bodyScrollView)
 
         bodyContentView.backgroundColor = .clear
         bodyContentView.isOpaque = false
+        bodyContentView.semanticContentAttribute = .forceLeftToRight
         bodyScrollView.addSubview(bodyContentView)
 
         typedTextView.backgroundColor = .clear
@@ -6825,14 +7841,14 @@ final class StickyNoteCardView: UIView, PKCanvasViewDelegate, UITextViewDelegate
         let visibleBodyLogicalH = bodyRect.height / uniformScale
         let inkBounds = currentDecodedDrawing.bounds
         let inkRequiredH: CGFloat = (!inkBounds.isNull && !inkBounds.isEmpty) ? (inkBounds.maxY + 36.0) : 0
-        let inkRequiredW: CGFloat = (!inkBounds.isNull && !inkBounds.isEmpty) ? (inkBounds.maxX + 16.0) : 0
-        let canvasLogicalW = max(writable.width, max(visibleBodyLogicalW, inkRequiredW))
+        let canvasLogicalW = max(writable.width, visibleBodyLogicalW)
         let canvasLogicalH = min(
             Self.maxScrollableContentLogicalHeight,
             max(visibleBodyLogicalH, max(writable.height, inkRequiredH))
         )
+        // 横向严格锁定等于 bodyRect.width，彻底杜绝垂直滚动期间意外横向漂移把每行首字推到左边界外
         let scaledContentSize = CGSize(
-            width: max(bodyRect.width, canvasLogicalW * uniformScale),
+            width: bodyRect.width,
             height: max(bodyRect.height, canvasLogicalH * uniformScale)
         )
 
@@ -6845,6 +7861,9 @@ final class StickyNoteCardView: UIView, PKCanvasViewDelegate, UITextViewDelegate
             if !shouldScrollInternally && bodyScrollView.contentOffset != .zero {
                 bodyScrollView.contentOffset = .zero
             }
+        }
+        if abs(bodyScrollView.contentOffset.x) > 0.1 {
+            bodyScrollView.contentOffset.x = 0
         }
         bodyContentView.frame = CGRect(origin: .zero, size: scaledContentSize)
         typedTextView.frame = isTypingMode ? bodyContainerView.bounds : bodyContentView.bounds
@@ -7357,6 +8376,8 @@ final class NotabilityOverlayView: UIView {
 
     private var tapeViews: [UUID: TapeStripView] = [:]
     private var textViews: [UUID: TextAnnotationItemView] = [:]
+    func stickyNoteCard(for id: UUID) -> StickyNoteCardView? { stickyNoteViews[id] }
+
     private var stickyNoteViews: [UUID: StickyNoteCardView] = [:]
     private var currentTapes: [TapeAnnotation] = []
     private var currentTextBoxes: [TextAnnotation] = []

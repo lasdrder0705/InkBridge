@@ -1,13 +1,23 @@
 import Foundation
 
-// Only user-visible strings go through the live channel. It cannot signal a
-// completed response, supply a tool argument or authorize a change.
+// Only user-visible strings and safe phase counters go through the live channel.
+// It cannot signal a completed response, supply a tool argument or authorize a change.
 struct ModelDisplayDelta: Sendable {
     var thought = ""
     var summary = false
     var text = ""
     var writing = false
-    var isEmpty: Bool { thought.isEmpty && text.isEmpty && !writing }
+    var thinkingBytes = 0
+    var toolName = ""
+    var toolArgsBytes = 0
+
+    var isEmpty: Bool {
+        thought.isEmpty && text.isEmpty && !writing && thinkingBytes == 0 && toolName.isEmpty && toolArgsBytes == 0
+    }
+
+    var hasVisualContent: Bool {
+        !thought.isEmpty || !text.isEmpty || writing
+    }
 
     mutating func append(_ other: ModelDisplayDelta) {
         if !other.thought.isEmpty {
@@ -16,6 +26,9 @@ struct ModelDisplayDelta: Sendable {
         }
         text.append(other.text)
         writing = writing || other.writing
+        thinkingBytes += other.thinkingBytes
+        if !other.toolName.isEmpty { toolName = other.toolName }
+        toolArgsBytes += other.toolArgsBytes
     }
 }
 
@@ -28,6 +41,8 @@ final class ModelDisplayRelay {
     private var observer: ModelDisplay?
     private var pending = ModelDisplayDelta()
     private var timer: Task<Void, Never>?
+    private var waitingForCounterCadence = false
+    private var lastCounterOnlyFlush: ContinuousClock.Instant?
     private var sequence = 0
 
     init(_ observer: @escaping ModelDisplay) { self.observer = observer }
@@ -37,16 +52,40 @@ final class ModelDisplayRelay {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.observer != nil else { return }
             self.pending.append(delta)
+            if self.pending.hasVisualContent, self.waitingForCounterCadence {
+                self.timer?.cancel()
+                self.timer = nil
+                self.waitingForCounterCadence = false
+            }
             if self.timer == nil { self.flush() }
         }
     }
 
     private func flush() {
         timer = nil
+        waitingForCounterCadence = false
         guard let observer, !pending.isEmpty else { return }
+        let visual = pending.hasVisualContent
+        if !visual, let last = lastCounterOnlyFlush {
+            let elapsed = last.duration(to: .now)
+            if elapsed < .milliseconds(150) {
+                let remaining = max(.milliseconds(16), .milliseconds(150) - elapsed)
+                waitingForCounterCadence = true
+                timer = Task { [weak self] in
+                    do { try await Task.sleep(for: remaining) } catch { return }
+                    self?.flush()
+                }
+                return
+            }
+        }
         sequence += 1
         observer(sequence, pending)
         pending = ModelDisplayDelta()
+        if visual {
+            lastCounterOnlyFlush = nil
+        } else {
+            lastCounterOnlyFlush = .now
+        }
         timer = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
             self?.flush()
@@ -59,6 +98,8 @@ final class ModelDisplayRelay {
         observer = nil
         timer?.cancel()
         timer = nil
+        waitingForCounterCadence = false
+        lastCounterOnlyFlush = nil
         pending = ModelDisplayDelta()
     }
 }
@@ -176,18 +217,26 @@ struct ModelCredentialCheck {
 }
 
 struct ModelStreamDisplay {
+    private static let writingTools: Set<String> = [
+        "write_document", "write_file", "replace_text", "edit_file",
+        "replace_in_files", "replace_lines", "create_scaffold"
+    ]
+
+    private let credential: ModelCredentialCheck
     private var thoughts: ModelTextFilter
     private var answers: ModelTextFilter
     private let showThoughts: Bool
     private let showAnswer: Bool
     private var channel: String?
     private var detailTypes = [Int: String]()
+    private var lastToolName = ""
     private var sentWriting = false
     private var stopped = false
     private(set) var rejected = false
     private var pending = ModelDisplayDelta()
 
     init(key: String, showThoughts: Bool, showAnswer: Bool) {
+        credential = ModelCredentialCheck(key: key)
         thoughts = ModelTextFilter(key: key)
         answers = ModelTextFilter(key: key)
         self.showThoughts = showThoughts
@@ -206,46 +255,67 @@ struct ModelStreamDisplay {
         // Some gateways mirror the same reasoning in two or three fields.
         // Choose one during generation. The full response resolves all blocks.
         channel = source
-        pending.summary = summary
-        pending.thought.append(try thoughts.take(piece))
+        let safe = try thoughts.take(piece)
+        pending.thinkingBytes += piece.utf8.count
+        if showThoughts {
+            pending.summary = summary
+            pending.thought.append(safe)
+        }
     }
 
-    private mutating func writer(_ value:Any?) {
-        guard !sentWriting, let name=value as? String,
-              ["write_document","write_file","replace_text","edit_file"].contains(name) else {return}
-        sentWriting=true
-        pending.writing=true
+    private static func safeToolName(_ value: Any?, credential: ModelCredentialCheck) -> String? {
+        guard let name = value as? String, !name.isEmpty, name.count <= 48,
+              name.utf8.allSatisfy({
+                  ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) ||
+                  ($0 >= 97 && $0 <= 122) || $0 == 95 || $0 == 45
+              }),
+              !credential.matches(name) else { return nil }
+        return name
     }
 
-    mutating func consume(text:Any?=nil, reasoning:Any?=nil, summary:Bool=false, tool:Any?=nil) {
-        guard !stopped, !rejected else {return}
+    private mutating func writer(_ value: Any?, argumentBytes: Int = 0) {
+        if argumentBytes > 0 {
+            pending.toolArgsBytes += argumentBytes
+        }
+        guard let name = Self.safeToolName(value, credential: credential) else { return }
+        if name != lastToolName {
+            lastToolName = name
+            pending.toolName = name
+        }
+        if !sentWriting && Self.writingTools.contains(name) {
+            sentWriting = true
+            pending.writing = true
+        }
+    }
+
+    mutating func consume(text: Any? = nil, reasoning: Any? = nil, summary: Bool = false,
+                          tool: Any? = nil, argumentBytes: Int = 0) {
+        guard !stopped, !rejected else { return }
         do {
-            if showThoughts {try thought(reasoning,source:"reasoning",summary:summary)}
-            if showAnswer, let piece=text as? String {pending.text.append(try answers.take(piece))}
-            writer(tool)
-        } catch {rejected=true}
+            try thought(reasoning, source: "reasoning", summary: summary)
+            if showAnswer, let piece = text as? String { pending.text.append(try answers.take(piece)) }
+            writer(tool, argumentBytes: argumentBytes)
+        } catch { rejected = true }
     }
 
     mutating func consume(_ delta: [String: Any]) {
         guard !stopped, !rejected else { return }
         do {
-            if showThoughts {
-                for (position, item) in (delta["reasoning_details"] as? [[String:Any]] ?? []).enumerated() {
-                    let index = item["index"] as? Int ?? position
-                    if let type = item["type"] as? String { detailTypes[index] = type }
-                    switch detailTypes[index] {
-                    case "reasoning.summary": try thought(item["summary"], source: "detail-summary", summary: true)
-                    case "reasoning.text": try thought(item["text"], source: "detail-text")
-                    default: break
-                    }
+            for (position, item) in (delta["reasoning_details"] as? [[String: Any]] ?? []).enumerated() {
+                let index = item["index"] as? Int ?? position
+                if let type = item["type"] as? String { detailTypes[index] = type }
+                switch detailTypes[index] {
+                case "reasoning.summary": try thought(item["summary"], source: "detail-summary", summary: true)
+                case "reasoning.text": try thought(item["text"], source: "detail-text")
+                default: break
                 }
-                try thought(delta["reasoning_content"], source: "reasoning_content")
-                try thought(delta["reasoning"], source: "reasoning")
             }
-            consume(text:delta["content"])
-            if !sentWriting, let calls = delta["tool_calls"] as? [[String:Any]] {
+            try thought(delta["reasoning_content"], source: "reasoning_content")
+            try thought(delta["reasoning"], source: "reasoning")
+            consume(text: delta["content"])
+            if let calls = delta["tool_calls"] as? [[String: Any]] {
                 for call in calls {
-                    writer((call["function"] as? [String:Any])?["name"])
+                    writer((call["function"] as? [String: Any])?["name"])
                 }
             }
         } catch {

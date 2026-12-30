@@ -9,8 +9,10 @@ public struct RealtimeNormPoint: Codable, Hashable, Sendable {
     public var y: Double
 
     public init(x: Double, y: Double) {
-        self.x = Self.normalize(x)
-        self.y = Self.normalize(y)
+        // 同一坐标对共用单位。千分尺上的 (1, 500) 应落在左边缘，而非最右端。
+        let scale = max(abs(x), abs(y)) > 1.0001 ? 1000.0 : 1.0
+        self.x = x.isFinite ? min(max(x / scale, 0), 1) : 0
+        self.y = y.isFinite ? min(max(y / scale, 0), 1) : 0
     }
 
     public static func normalize(_ value: Double) -> Double {
@@ -69,6 +71,9 @@ public struct RealtimeNormRect: Codable, Hashable, Sendable {
     }
 
     public static func from(rect: CGRect, in viewport: CGRect) -> RealtimeNormRect {
+        // 投影出的原图可能比整个视口更宽，先裁可见区域，避免把 1.5 倍宽度误判为千分尺。
+        let rect = rect.intersection(viewport)
+        guard !rect.isNull else { return RealtimeNormRect(x: 0, y: 0, width: 0, height: 0) }
         let w = max(viewport.width, 1)
         let h = max(viewport.height, 1)
         return RealtimeNormRect(
@@ -297,6 +302,68 @@ public enum HTMLViewportDOMCoordinateMapper {
     }
 }
 
+/// 纸张 / PDF / 无限白板（`PageStackController`）视口坐标 ↔ 页内 `PKDrawing` 点坐标同源映射器：
+/// `PageStack` 将每页 slot 缩放到 `layout.frames[pageIndex].scaled(by: bakedScale)`，且 `PageCanvasView` (`PKCanvasView`)
+/// 自身作为 `UIScrollView` 持有 `zoomScale = bakedScale` 与 `contentOffset = target.origin`（均处于 `bakedScale` 放大后的坐标系），
+/// 而 `PKDrawing` 内的 `PKStrokePoint.location` 严格存储在未缩放的页内点坐标系（`0...page.size`）。
+/// 若直接调用 `pageCanvas.convert(pt, from: pageStack.view)` 而未除以 `bakedScale`，会导致：
+/// - 无限白板（中心 `20_000, 20_000`，`bakedScale ≈ 2.2`）笔迹落到 `~44_000` 彻底飞出 `40_000×40_000` 白板视野；
+/// - 普通空白页与 PDF 页笔迹被放大 `bakedScale` 倍并附加未除缩放的滚动偏移，落到页外被 `slot` 裁切完全消失。
+public enum PaperViewportCoordinateMapper {
+    /// 将 `contentView` 坐标系中的点（经 `contentView.convert(viewportPoint, from: sourceView)` 得到）
+    /// 精确换算为目标页 `PKDrawing` 页内点坐标（`0...page.size`）。
+    public static func contentPointToPagePoint(
+        _ pointInContent: CGPoint,
+        pageFrameInPagePoints: CGRect,
+        bakedScale: CGFloat
+    ) -> CGPoint {
+        let scale = max(bakedScale, 0.001)
+        let frameInContentX = pageFrameInPagePoints.minX * scale
+        let frameInContentY = pageFrameInPagePoints.minY * scale
+        return CGPoint(
+            x: (pointInContent.x - frameInContentX) / scale,
+            y: (pointInContent.y - frameInContentY) / scale
+        )
+    }
+
+    /// 精确逆变换：将目标页 `PKDrawing` 页内点坐标换算回 `contentView` 坐标系。
+    public static func pagePointToContentPoint(
+        _ pagePoint: CGPoint,
+        pageFrameInPagePoints: CGRect,
+        bakedScale: CGFloat
+    ) -> CGPoint {
+        let scale = max(bakedScale, 0.001)
+        return CGPoint(
+            x: (pageFrameInPagePoints.minX + pagePoint.x) * scale,
+            y: (pageFrameInPagePoints.minY + pagePoint.y) * scale
+        )
+    }
+
+    /// 将页内矩形精确换算到 `contentView` 坐标系。
+    public static func pageRectToContentRect(
+        _ pageRect: CGRect,
+        pageFrameInPagePoints: CGRect,
+        bakedScale: CGFloat
+    ) -> CGRect {
+        let scale = max(bakedScale, 0.001)
+        return CGRect(
+            x: (pageFrameInPagePoints.minX + pageRect.minX) * scale,
+            y: (pageFrameInPagePoints.minY + pageRect.minY) * scale,
+            width: pageRect.width * scale,
+            height: pageRect.height * scale
+        )
+    }
+
+    /// 视口 1pt 对应的目标页 `PKDrawing` 页内点数（用于将视口笔宽/擦除半径无损换算到 `PKStrokePoint.size`）。
+    public static func strokeWidthScale(
+        bakedScale: CGFloat,
+        livePinchZoomScale: CGFloat = 1.0
+    ) -> CGFloat {
+        let effective = max(bakedScale * max(livePinchZoomScale, 0.05), 0.05)
+        return max(0.15, min(4.0, 1.0 / effective))
+    }
+}
+
 /// 激光笔或视口定位锚点模式。
 public enum RealtimeAnchorMode: String, Codable, Hashable, Sendable {
     /// 直接按 `anchor` 给定的视口归一化坐标落笔。
@@ -351,17 +418,67 @@ public enum RealtimeShapeKind: String, Codable, Hashable, Sendable {
     case angle
 
     public static func parse(_ raw: String?) -> RealtimeShapeKind? {
-        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+            .lowercased(),
+              !key.isEmpty else { return nil }
         switch key {
-        case "line", "segment": return .line
-        case "arrow", "vector": return .arrow
-        case "rect", "rectangle", "box": return .rect
-        case "circle": return .circle
-        case "ellipse", "oval": return .ellipse
-        case "polygon", "triangle", "quad": return .polygon
-        case "arc": return .arc
-        case "angle": return .angle
+        case "line", "segment", "直线", "线段": return .line
+        case "arrow", "vector", "箭头", "向量": return .arrow
+        case "rect", "rectangle", "box", "矩形", "长方形": return .rect
+        case "circle", "圆", "圆形": return .circle
+        case "ellipse", "oval", "椭圆": return .ellipse
+        case "polygon", "regular_polygon", "regularpolygon", "ngon", "n_gon",
+             "triangle", "equilateral_triangle", "right_triangle", "isosceles_triangle",
+             "quad", "quadrilateral", "square", "diamond", "rhombus", "parallelogram", "trapezoid",
+             "pentagon", "hexagon", "heptagon", "octagon", "nonagon", "decagon", "dodecagon",
+             "多边形", "正多边形", "三角形", "等边三角形", "正三角形", "直角三角形", "等腰三角形",
+             "正方形", "四边形", "菱形", "平行四边形", "梯形",
+             "五边形", "正五边形", "六边形", "正六边形", "七边形", "正七边形",
+             "八边形", "正八边形", "九边形", "十边形", "十二边形":
+            return .polygon
+        case "arc", "圆弧", "弧": return .arc
+        case "angle", "角", "直角": return .angle
         default: return nil
+        }
+    }
+
+    /// 从常见具名多边形字符串推导默认边数与菱形旋转标记（供缺省 `points` 时精准生成正多边形）。
+    public static func inferredPolygonSpec(from raw: String?) -> (sides: Int?, isDiamond: Bool) {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: " ", with: "_")
+            .lowercased(),
+              !key.isEmpty else {
+            return (nil, false)
+        }
+        switch key {
+        case "triangle", "equilateral_triangle", "right_triangle", "isosceles_triangle",
+             "三角形", "等边三角形", "正三角形", "直角三角形", "等腰三角形":
+            return (3, false)
+        case "square", "正方形":
+            return (4, false)
+        case "diamond", "rhombus", "菱形":
+            return (4, true)
+        case "quad", "quadrilateral", "四边形":
+            return (4, false)
+        case "pentagon", "五边形", "正五边形":
+            return (5, false)
+        case "hexagon", "六边形", "正六边形":
+            return (6, false)
+        case "heptagon", "七边形", "正七边形":
+            return (7, false)
+        case "octagon", "八边形", "正八边形":
+            return (8, false)
+        case "nonagon", "九边形":
+            return (9, false)
+        case "decagon", "十边形":
+            return (10, false)
+        case "dodecagon", "十二边形":
+            return (12, false)
+        default:
+            return (nil, false)
         }
     }
 }
@@ -371,6 +488,10 @@ public struct WriteInkCommand: Codable, Hashable, Sendable {
     public var id: String
     public var text: String
     public var anchor: RealtimeNormPoint?
+    /// 明确的视口左上角坐标。独立标注不应接在上一个段落末尾。
+    public var exactPlacement = false
+    /// visible_plots 中的坐标系 ID，位置相对该图实际边界确定。
+    public var targetPlotID: String?
     public var anchorMode: RealtimeAnchorMode
     public var colorHex: String?
     public var fontSizePt: Double
@@ -414,7 +535,7 @@ public struct WriteInkCommand: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, anchor, anchorMode, colorHex, fontSizePt, tool, lineWidth
+        case id, text, anchor, anchorMode, colorHex, fontSizePt, tool, lineWidth, exactPlacement, targetPlotID
         case targetLandmarkID, targetText, annotateExisting, nearLandmarkID
     }
 
@@ -434,18 +555,26 @@ public struct WriteInkCommand: Codable, Hashable, Sendable {
             annotateExisting: try c.decodeIfPresent(Bool.self, forKey: .annotateExisting) ?? false,
             nearLandmarkID: try c.decodeIfPresent(String.self, forKey: .nearLandmarkID)
         )
+        exactPlacement = try c.decodeIfPresent(Bool.self, forKey: .exactPlacement) ?? false
+        targetPlotID = try c.decodeIfPresent(String.self, forKey: .targetPlotID)
     }
 }
 
 /// 在屏幕上以原生可编辑 `PKStroke` 绘制几何图形（严格对齐 `SnappedShape` 控制点规范）。
 public struct DrawShapeCommand: Codable, Hashable, Sendable {
     public var id: String
+    /// 由模型明确指定全视口位置，不再另做排版、吸附或改投便签。
+    public var exactPlacement = false
     public var kind: RealtimeShapeKind
+    public var construction: PolygonCircleConstruction?
+    public var targetFigureID: String?
     public var points: [RealtimeNormPoint]
     public var center: RealtimeNormPoint?
     public var radius: Double?
     public var rx: Double?
     public var ry: Double?
+    /// 可选：正多边形边数（如 3=三角形、4=正方形、5=五边形、6=六边形、8=八边形）；当 `points` 省略或仅给边界时按圆心与半径精确生成等边多边形。
+    public var sides: Int?
     public var rotationDeg: Double
     public var startDeg: Double?
     public var endDeg: Double?
@@ -467,6 +596,7 @@ public struct DrawShapeCommand: Codable, Hashable, Sendable {
         radius: Double? = nil,
         rx: Double? = nil,
         ry: Double? = nil,
+        sides: Int? = nil,
         rotationDeg: Double = 0,
         startDeg: Double? = nil,
         endDeg: Double? = nil,
@@ -486,6 +616,7 @@ public struct DrawShapeCommand: Codable, Hashable, Sendable {
         self.radius = radius.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
         self.rx = rx.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
         self.ry = ry.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+        self.sides = sides.map { min(max($0, 3), 24) }
         self.rotationDeg = rotationDeg
         self.startDeg = startDeg
         self.endDeg = endDeg
@@ -503,7 +634,8 @@ public struct DrawShapeCommand: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, points, center, radius, rx, ry, rotationDeg, startDeg, endDeg
+        case exactPlacement, construction, targetFigureID
+        case id, kind, points, center, radius, rx, ry, sides, rotationDeg, startDeg, endDeg
         case colorHex, lineWidth, dashed, label
         case targetLandmarkID, targetText, annotateExisting, nearLandmarkID
     }
@@ -518,6 +650,7 @@ public struct DrawShapeCommand: Codable, Hashable, Sendable {
             radius: try c.decodeIfPresent(Double.self, forKey: .radius),
             rx: try c.decodeIfPresent(Double.self, forKey: .rx),
             ry: try c.decodeIfPresent(Double.self, forKey: .ry),
+            sides: try c.decodeIfPresent(Int.self, forKey: .sides),
             rotationDeg: try c.decodeIfPresent(Double.self, forKey: .rotationDeg) ?? 0,
             startDeg: try c.decodeIfPresent(Double.self, forKey: .startDeg),
             endDeg: try c.decodeIfPresent(Double.self, forKey: .endDeg),
@@ -530,12 +663,17 @@ public struct DrawShapeCommand: Codable, Hashable, Sendable {
             annotateExisting: try c.decodeIfPresent(Bool.self, forKey: .annotateExisting) ?? false,
             nearLandmarkID: try c.decodeIfPresent(String.self, forKey: .nearLandmarkID)
         )
+        construction = try c.decodeIfPresent(PolygonCircleConstruction.self, forKey: .construction)
+        targetFigureID = try c.decodeIfPresent(String.self, forKey: .targetFigureID)
+        exactPlacement = try c.decodeIfPresent(Bool.self, forKey: .exactPlacement) ?? false
     }
 }
 
 /// 在屏幕上绘制自由手绘折线、荧光标注或箭头轨迹。
 public struct DrawPolylineCommand: Codable, Hashable, Sendable {
     public var id: String
+    /// 由模型明确指定全视口位置，不再另做排版、吸附或改投便签。
+    public var exactPlacement = false
     public var points: [RealtimeNormPoint]
     public var tool: RealtimeInkTool
     public var colorHex: String?
@@ -575,6 +713,7 @@ public struct DrawPolylineCommand: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case exactPlacement
         case id, points, tool, colorHex, lineWidth, arrowEnd
         case targetLandmarkID, targetText, annotateExisting, nearLandmarkID
     }
@@ -593,6 +732,7 @@ public struct DrawPolylineCommand: Codable, Hashable, Sendable {
             annotateExisting: try c.decodeIfPresent(Bool.self, forKey: .annotateExisting) ?? false,
             nearLandmarkID: try c.decodeIfPresent(String.self, forKey: .nearLandmarkID)
         )
+        exactPlacement = try c.decodeIfPresent(Bool.self, forKey: .exactPlacement) ?? false
     }
 }
 
@@ -705,6 +845,8 @@ public struct PlotConicSpec: Codable, Hashable, Sendable {
 /// 在屏幕上直接以原生 PencilKit 笔迹绘制平面直角坐标系、刻度箭头、函数曲线与标准圆锥曲线。
 public struct DrawAxesPlotCommand: Codable, Hashable, Sendable {
     public var id: String
+    /// 由模型明确指定全视口位置，不再另做排版、吸附或改投便签。
+    public var exactPlacement = false
     public var bounds: RealtimeNormRect
     public var xMin: Double
     public var xMax: Double
@@ -756,6 +898,7 @@ public struct DrawAxesPlotCommand: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case exactPlacement
         case id, bounds, xMin, xMax, yMin, yMax, curves, conics, keyPoints, axisColorHex, lineWidth, anchorMode, hasExplicitBounds, nearLandmarkID
     }
 
@@ -791,6 +934,7 @@ public struct DrawAxesPlotCommand: Codable, Hashable, Sendable {
             hasExplicitBounds: hasExplicitBounds,
             nearLandmarkID: nearLandmarkID
         )
+        exactPlacement = try c.decodeIfPresent(Bool.self, forKey: .exactPlacement) ?? false
     }
 }
 
@@ -895,33 +1039,108 @@ public struct UIInteractionCommand: Codable, Hashable, Sendable {
     }
 }
 
-/// 原生橡皮擦真实擦除笔迹（区域擦除 / 路径擦除 / 擦除最近一批 / 清空本页），严禁用白色画笔遮盖冒充擦除。
+/// 套索仿射变换与 AI 专属笔迹筛选的纯几何数学辅助（跨纸张/PDF/白板与 HTML 双端共享，可直接单元测试）。
+public enum RealtimeLassoTransformMath: Sendable {
+    public static let minScaleFactor: CGFloat = 0.2
+    public static let maxScaleFactor: CGFloat = 4.0
+
+    public static func clampedScaleFactor(_ raw: Double) -> CGFloat {
+        guard raw.isFinite, raw > 0 else { return 1.0 }
+        return CGFloat(min(max(raw, Double(minScaleFactor)), Double(maxScaleFactor)))
+    }
+
+    /// 绕给定中心点顺时针旋转 `angleDeg` 度（iOS / CoreGraphics Y 轴向下坐标系）。
+    public static func rotationTransform(angleDeg: Double, around pivot: CGPoint) -> CGAffineTransform {
+        guard angleDeg.isFinite else { return .identity }
+        let radians = CGFloat(angleDeg * .pi / 180.0)
+        return CGAffineTransform(translationX: -pivot.x, y: -pivot.y)
+            .concatenating(CGAffineTransform(rotationAngle: radians))
+            .concatenating(CGAffineTransform(translationX: pivot.x, y: pivot.y))
+    }
+
+    /// 绕给定中心点等比缩放 `factor` 倍（自动安全钳制至 `0.2...4.0`）。
+    public static func scaleTransform(factor: Double, around pivot: CGPoint) -> CGAffineTransform {
+        let s = clampedScaleFactor(factor)
+        return CGAffineTransform(translationX: -pivot.x, y: -pivot.y)
+            .concatenating(CGAffineTransform(scaleX: s, y: s))
+            .concatenating(CGAffineTransform(translationX: pivot.x, y: pivot.y))
+    }
+
+    /// 计算套索变换锚点：优先显式 `point`，其次命中笔迹联合外框中心，最后退回选区中心。
+    public static func resolvePivot(
+        explicitPoint: CGPoint?,
+        selectionUnionRect: CGRect,
+        fallbackRect: CGRect
+    ) -> CGPoint {
+        if let explicitPoint {
+            return explicitPoint
+        }
+        if !selectionUnionRect.isNull, !selectionUnionRect.isEmpty {
+            return CGPoint(x: selectionUnionRect.midX, y: selectionUnionRect.midY)
+        }
+        return CGPoint(x: fallbackRect.midX, y: fallbackRect.midY)
+    }
+
+    /// 精准剔除命中 `aiTokens`（AI 写入笔迹创建时间指纹集合）的条目，100% 保留其余用户手写笔迹。
+    public static func filterRemovingAIStrokes<T>(
+        _ items: [T],
+        aiTokens: Set<Date>,
+        tokenOf: (T) -> Date
+    ) -> (kept: [T], removedCount: Int) {
+        guard !aiTokens.isEmpty else { return (items, 0) }
+        var kept: [T] = []
+        kept.reserveCapacity(items.count)
+        var removed = 0
+        for item in items {
+            if aiTokens.contains(tokenOf(item)) {
+                removed += 1
+            } else {
+                kept.append(item)
+            }
+        }
+        return (kept, removed)
+    }
+}
+
+/// 原生橡皮擦真实擦除笔迹（区域擦除 / 路径擦除 / 擦除最近一批 / 仅清空本会话 AI 笔迹 / 清空本页），严禁用白色画笔遮盖冒充擦除。
 public struct EraseInkCommand: Codable, Hashable, Sendable {
     public enum Scope: String, Codable, Hashable, Sendable {
         case region
         case last
+        case aiAll = "ai_all"
         case all
     }
 
     public var id: String
     public var scope: Scope
+    /// 可选擦除目标标识（如 `"ai_all"` 表示仅清空本会话 AI 临时笔迹、100% 保留用户手写）。
+    public var target: String?
     public var bounds: RealtimeNormRect?
     public var points: [RealtimeNormPoint]
     /// 路径擦除半径（视口像素，默认 26pt）。
     public var radius: Double
-    /// 是否同时清理命中区域内的胶带/文本框（默认 true）。
+    /// 是否同时清理命中区域内的胶带/文本框（`ai_all` 默认 false，其它默认 true）。
     public var includeItems: Bool
 
     public init(
         id: String = UUID().uuidString,
         scope: Scope = .region,
+        target: String? = nil,
         bounds: RealtimeNormRect? = nil,
         points: [RealtimeNormPoint] = [],
         radius: Double = 26,
         includeItems: Bool = true
     ) {
         self.id = id
-        self.scope = scope
+        let trimmedTarget = target?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedTarget = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
+        if normalizedTarget == "ai_all" || scope == .aiAll {
+            self.scope = .aiAll
+            self.target = normalizedTarget ?? "ai_all"
+        } else {
+            self.scope = scope
+            self.target = normalizedTarget
+        }
         self.bounds = bounds
         self.points = points
         self.radius = min(max(radius, 8), 120)
@@ -929,7 +1148,7 @@ public struct EraseInkCommand: Codable, Hashable, Sendable {
     }
 }
 
-/// 墨页工具箱原生实体操控指令（复习胶带、可编辑文本框、荧光笔、套索删除/变色/移动、直尺、激光笔指示、切换画笔样式）。
+/// 墨页工具箱原生实体操控指令（复习胶带、可编辑文本框、荧光笔、套索删除/变色/移动/旋转/缩放、直尺、激光笔指示、切换画笔样式）。
 public struct ToolboxActionCommand: Codable, Hashable, Sendable {
     public enum Operation: String, Codable, Hashable, Sendable {
         case addTape = "add_tape"
@@ -942,6 +1161,8 @@ public struct ToolboxActionCommand: Codable, Hashable, Sendable {
         case lassoDelete = "lasso_delete"
         case lassoRecolor = "lasso_recolor"
         case lassoMove = "lasso_move"
+        case lassoRotate = "lasso_rotate"
+        case lassoScale = "lasso_scale"
         case toggleRuler = "toggle_ruler"
         case laserPoint = "laser_point"
         case setBrush = "set_brush"
@@ -961,6 +1182,8 @@ public struct ToolboxActionCommand: Codable, Hashable, Sendable {
     public var dashed: Bool?
     public var visible: Bool?
     public var angleDeg: Double?
+    /// 套索缩放倍率（0.2 ~ 4.0，用于 `lasso_scale`）。
+    public var scaleFactor: Double?
     public var tapeStyle: String?
     public var targetLandmarkID: String?
     public var targetText: String?
@@ -980,6 +1203,7 @@ public struct ToolboxActionCommand: Codable, Hashable, Sendable {
         dashed: Bool? = nil,
         visible: Bool? = nil,
         angleDeg: Double? = nil,
+        scaleFactor: Double? = nil,
         tapeStyle: String? = nil,
         targetLandmarkID: String? = nil,
         targetText: String? = nil
@@ -1000,7 +1224,8 @@ public struct ToolboxActionCommand: Codable, Hashable, Sendable {
         self.tool = (trimmedTool?.isEmpty == false) ? trimmedTool : nil
         self.dashed = dashed
         self.visible = visible
-        self.angleDeg = angleDeg
+        self.angleDeg = angleDeg.flatMap { $0.isFinite ? $0 : nil }
+        self.scaleFactor = scaleFactor.flatMap { ($0.isFinite && $0 > 0) ? Double(RealtimeLassoTransformMath.clampedScaleFactor($0)) : nil }
         let trimmedTape = tapeStyle?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.tapeStyle = (trimmedTape?.isEmpty == false) ? trimmedTape : nil
         let trimmedID = targetLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1190,6 +1415,16 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
     case uiAction(UIInteractionCommand)
     case coursewareLiveAction(CoursewareLiveActionCommand)
 
+    public var requestsExactPlacement: Bool {
+        switch self {
+        case .writeInk(let c): (c.exactPlacement && c.anchor != nil) || c.targetPlotID != nil
+        case .drawShape(let c): c.exactPlacement && (c.center != nil || !c.points.isEmpty)
+        case .drawPolyline(let c): c.exactPlacement
+        case .drawAxesPlot(let c): c.exactPlacement && c.hasExplicitBounds
+        default: false
+        }
+    }
+
     public var commandID: String {
         switch self {
         case .writeInk(let cmd): return cmd.id
@@ -1243,6 +1478,7 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
         case .eraseInk(let cmd):
             switch cmd.scope {
             case .all: return "清空本页笔迹"
+            case .aiAll: return "清空 AI 临时笔迹"
             case .last: return "擦除上一组笔迹"
             case .region: return "橡皮擦除选定区域"
             }
@@ -1258,6 +1494,16 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
             case .lassoDelete: return "套索删除选区笔迹"
             case .lassoRecolor: return "套索改色"
             case .lassoMove: return "套索移动选区笔迹"
+            case .lassoRotate:
+                if let deg = cmd.angleDeg {
+                    return "套索旋转 \(Int(deg.rounded()))°"
+                }
+                return "套索旋转选区笔迹"
+            case .lassoScale:
+                if let scale = cmd.scaleFactor {
+                    return String(format: "套索缩放 %.2f×", scale)
+                }
+                return "套索缩放选区笔迹"
             case .toggleRuler: return (cmd.visible == false) ? "收起直尺" : "切换直尺"
             case .laserPoint: return "激光笔指向标注"
             case .setBrush: return "调整工具箱笔刷样式"
@@ -1333,14 +1579,17 @@ public enum RealtimeToolSchemaRegistry {
         var lines = [
             "你是墨页（InkBridge）超低延迟实时教学与执行助手（Skydive 双 AI 协同模式 · 内容与教学线程）。",
             "客户端已为你并发启动伴生「视觉排版导演 AI」协同负责屏幕精准落位、字号笔粗、笔刷风格与是否贴便签决策，你只需专注做好教学内容、数学公式推导、图形表达与准确工具调用！同时你依然拥有完整的屏幕上下文（page_landmarks 含 id 如 L1/L2 与精确 bbox_1000、controls、blank_zones、active_sticky_notes、laser_box、last_ai_figure_box_1000）与全部原生工具接口。",
+            "画布坐标按整个可视窗口左上 (0,0) 到右下 (1000,1000)，半径按窗口短边的千分比。visible_pages 中每个 bbox_1000 是一张纸的可见范围。请根据用户指向和画面自主选择位置，优先为新图预留作辅助线和外接圆的空间。选好精确的主画布坐标可传 placement=viewport，程序保留原坐标。需要便签时不要传此字段。",
+            "补画几何内切圆（内接圆）或外接圆时，用 draw_shape(kind=circle, construction=incircle 或 circumcircle, target_figure_id=visible_polygons 中的 id)。在原图上作图，不新建便签，不擦除原图，不加坐标轴。vertices_1000 是已落墨的真实顶点，不能把外框中心当圆心。",
+            "图像下的解析式用 write_ink(text=公式, target_plot_id=visible_plots 里的 id)，每图单独一次，按该图的 equation 写上下分式。各图名称或公式分开写，不将多幅图的标签堆成一列。没有图 ID 可用 placement=viewport 和 anchor 指定每条文字的左上角。修改公式不能擦图或坐标轴，只有用户明确要求文本框才用 add_text_box。",
             "核心执行原则：",
             enableVoicePlayback
                 ? "1. 动作绝对优先：第一行立刻调用工具执行，最后再附一句不超过 12 字的简短口语确认。"
                 : "1. 静默直办模式：禁止输出任何寒暄、解释或 speak 语音字段，直接输出最短动作指令立即执行。",
-            "2. 严格区分「圈出/标注页面已有内容」与「新建示意图/函数图」：① 圈出、框出、划出、下划线、波浪线、高亮、箭头指出页面已有公式或文字时，从 page_landmarks 选出目标并传 target_landmark_id=\"L...\" 与 annotate_existing=true（红圈用 kind=\"ellipse\"、红框用 kind=\"rect\"、下划线用 kind=\"line\"、箭头用 kind=\"arrow\"，color=\"#E0453A\"）；② 绘制全新函数图像或圆锥曲线（双曲线/椭圆/抛物线/圆）时，不得传 annotate_existing=true，必须用 draw_axes_plot 连同完整直角坐标系一次画出（圆锥曲线用 conics 数组，函数用 curves 数组），并可附 near_landmark_id=\"L...\" 表明关联算式；追问补画坐标轴/渐近线/焦点时对齐 last_ai_figure_box_1000 原位补全；要求「换一个」时先调 erase_ink(scope=\"last\") 再画新图。",
+            "2. 严格区分「圈出/标注页面已有内容」与「新建示意图/函数图」：① 圈出、框出、划出、下划线、波浪线、高亮、箭头指出页面已有公式或文字时，从 page_landmarks 选出目标并传 target_landmark_id=\"L...\" 与 annotate_existing=true（红圈用 kind=\"ellipse\"、红框用 kind=\"rect\"、下划线用 kind=\"line\"、箭头用 kind=\"arrow\"，color=\"#E0453A\"）；② 绘制全新函数图像或解析几何曲线（双曲线/椭圆/抛物线/圆方程）时，不得传 annotate_existing=true，必须用 draw_axes_plot 连同完整直角坐标系一次画出（圆锥曲线用 conics 数组，函数用 curves 数组），并可附 near_landmark_id=\"L...\" 表明关联算式；追问补画坐标轴/渐近线/焦点时对齐 last_ai_figure_box_1000 原位补全；要求「换一个」时先调 erase_ink(scope=\"last\") 再画新图。",
             "3. 写字与可揭开便签（sticky_note）：① 数学公式请始终使用标准 LaTeX（如 \\frac{1}{2}、x^{2}、\\sqrt{x}、\\kappa、\\alpha、\\parallel、\\Rightarrow，JSON 中反斜杠双写 \\\\）；写板书、公式或解题步骤直接调用 write_ink（可附 near_landmark_id=\"L...\"）或 sticky_note，伴生视觉排版导演 AI 会自动协调精准落位与是否写入便签；② 当你主动调用 sticky_note(action=\"create\", title=\"...\", text=\"...\", style=...) 时请尽量一次性带入 text/lines（即使先建便签再跟 write_ink，客户端也会同轮绑定同一便签绝不写散）；续写用 sticky_note(action=\"append\")，揭开/盖回用 peel / unpeel。",
-            "4. 擦除笔迹必须调用 erase_ink（scope=\"region\"/\"last\"/\"all\"），严禁用画白线冒充擦除。",
-            "5. 你可以自由调用全部工具箱原生能力 toolbox_action（复习胶带 add_tape/toggle_tape/reveal_all_tapes/cover_all_tapes/remove_tape、文本框 add_text_box、荧光笔 highlight、套索 lasso_delete/lasso_recolor/lasso_move、直尺 toggle_ruler、激光笔 laser_point、笔刷 set_brush）。",
+            "4. 擦除笔迹必须调用 erase_ink（scope=\"region\"/\"last\"/\"ai_all\"/\"all\"；连续追问换画新图时优先调用 erase_ink(scope=\"ai_all\", target=\"ai_all\") 仅清空本会话 AI 临时笔迹并 100% 保留用户自己的手写内容），严禁用画白线冒充擦除。",
+            "5. 你可以自由调用全部工具箱原生能力 toolbox_action（复习胶带 add_tape/toggle_tape/reveal_all_tapes/cover_all_tapes/remove_tape、文本框 add_text_box、荧光笔 highlight、套索 lasso_delete/lasso_recolor/lasso_move/lasso_rotate/lasso_scale、直尺 toggle_ruler、激光笔 laser_point、笔刷 set_brush）。新图自行选择空白处，补图应与原图精确重合。没有用户指令不要移动或清除原图。",
             "6. 操控 HTML 课件与界面控件统一调用 ui_action（点击 tap、调节滑块/数值必须用 set_value 传 target 与 value/delta、拖拽 drag、滚动 scroll、翻页 turn_page、缩放 zoom、切工具 switch_tool、撤销/重做 undo/redo）。",
             "7. 诚实底线：用户输入明显未说完的碎片时严禁擅自乱写无关内容；凡用户要求操作画布、滑块、工具箱或便签，必须真正发出对应工具指令，绝不口头假装已完成。"
         ]
@@ -1362,20 +1611,26 @@ public enum RealtimeToolSchemaRegistry {
         - 圈出/框出/下划线/指向页面已有公式或文字（优先从上下文 page_landmarks 取对应 id 填入 target_landmark_id 并设 annotate_existing:true，客户端自动按真实 DOM 像素外框零误差套住）：
           红圈套住公式：{"tool":"draw_shape","kind":"ellipse","target_landmark_id":"L2","target_text":"x^2/25.00 + y^2/16.00 = 1","annotate_existing":true,"color":"#E0453A","width":2.8}
           红框/下划线/箭头指向已有元素：{"tool":"draw_shape","kind":"rect","target_landmark_id":"L4","annotate_existing":true,"color":"#E0453A"} 或 {"tool":"draw_shape","kind":"line","target_landmark_id":"L2","annotate_existing":true,"color":"#E0453A"}
-        - 画全新几何图（新建示意图不得设 annotate_existing:true，若与某算式相关请传 near_landmark_id="L..." 以就近画在紧邻空白区，严禁叠画在课件原有图形上）：{"tool":"draw_shape","kind":"arrow","points":[{"x":300,"y":400},{"x":500,"y":320}],"near_landmark_id":"L3","color":"#E0453A","width":2.6,"dashed":false}
-        - 画自由路径（避开已有课件配图与正文）：{"tool":"draw_polyline","points":[{"x":200,"y":200},{"x":260,"y":240}],"tool_kind":"pen","color":"#1C1E22","width":2.4}
-        - 画坐标系与函数/圆锥曲线（画双曲线/椭圆/抛物线/圆/函数图必须一步带完整坐标轴，严禁只用 draw_polyline 漏画坐标轴；若与屏幕某解析式相关务必传 near_landmark_id="L..." 就近落位；空白红圈内加 anchor_mode="laser_inside"；补画坐标轴时 bounds 对齐 last_ai_figure_box_1000 且 curves 可为空）：
+        - 直接在纸页或主画布选定精确位置时，draw_shape、draw_polyline、draw_axes_plot 可传 "placement":"viewport"，全部点均为全视口千分坐标，画在 visible_pages 给出的同一纸面内。要画入便签时省略 placement。
+        - 每个图下面分别标注用多次 {"tool":"write_ink","target_plot_id":"从 visible_plots 复制具体 id","text":"对应图的解析式"}。没有 id 时给各条独立的 "placement":"viewport" 和 "anchor"。仅写公式切勿擦除或重画坐标系。
+        - 在已有多边形上作圆：{"tool":"draw_shape","kind":"circle","construction":"circumcircle","target_figure_id":"从 visible_polygons 复制原图 id"}。内切圆改用 incircle。省略 id 指最近一幅图，省略圆心与半径。
+        - 画全新几何图与多边形（三角形/正方形/矩形/五边形/六边形/八边形等一切多边形必须单次调用 draw_shape，严格只画 N 条干净直线边，严禁用 draw_polyline 描多边形或拆成多条重复线段叠加！新建示意图不得设 annotate_existing:true，若与某算式相关请传 near_landmark_id="L..." 就近画在空白区）：
+          三角形（传 3 个精确顶点，勿重复起点）：{"tool":"draw_shape","kind":"triangle","points":[{"x":350,"y":280},{"x":260,"y":460},{"x":440,"y":460}],"color":"#1E4FB8","width":2.6}
+          正多边形（如正方形/正五/六/八边形，优先传 center + radius + sides，客户端自动按真实屏幕纵横比精确生成等边多边形）：{"tool":"draw_shape","kind":"octagon","center":{"x":520,"y":420},"radius":140,"sides":8,"color":"#1E4FB8","width":2.6}
+          直线/箭头/矩形：{"tool":"draw_shape","kind":"arrow","points":[{"x":300,"y":400},{"x":500,"y":320}],"near_landmark_id":"L3","color":"#E0453A","width":2.6,"dashed":false}
+        - 画自由手绘路径（仅用于波浪下划线、自由曲线或勾画批注，画多边形请用 draw_shape）：{"tool":"draw_polyline","points":[{"x":200,"y":200},{"x":260,"y":240}],"tool_kind":"pen","color":"#1C1E22","width":2.4}
+        - 画坐标系与函数/圆锥曲线（画双曲线/椭圆/抛物线/圆方程/函数图必须一步带完整坐标轴，严禁只用 draw_polyline 漏画坐标轴；若与屏幕某解析式相关务必传 near_landmark_id="L..." 就近落位；空白红圈内加 anchor_mode="laser_inside"；补画坐标轴时 bounds 对齐 last_ai_figure_box_1000 且 curves 可为空）：
           函数示例：{"tool":"draw_axes_plot","bounds":{"x":580,"y":360,"w":340,"h":210},"anchor_mode":"laser_inside","near_landmark_id":"L3","x_range":[-4,4],"y_range":[-4,6],"curves":[{"expr":"x^2","color":"#1E78FF","label":"y = x^2"}]}
           双曲线/圆锥曲线示例：{"tool":"draw_axes_plot","bounds":{"x":580,"y":360,"w":340,"h":210},"anchor_mode":"laser_inside","x_range":[-5,5],"y_range":[-4,4],"conics":[{"kind":"hyperbola","a":1.6,"b":1.2,"show_asymptotes":true,"color":"#1E78FF"}]}
           支持 conic kind：hyperbola（左右支双曲线）、hyperbola_vertical（上下支双曲线）、ellipse（椭圆）、parabola（抛物线，可设 orientation="right"/"left"/"up"/"down" 与 p）、circle（圆）。
-        - 橡皮擦除笔迹（严禁用画白线代替擦除）：
-          {"tool":"erase_ink","scope":"region","bounds":{"x":650,"y":720,"w":260,"h":150}} 或 {"tool":"erase_ink","scope":"last"} 或 {"tool":"erase_ink","scope":"all"}
-        - 工具箱原生操作（胶带/文本框/荧光笔/套索/直尺/激光笔/改笔刷）：
+        - 橡皮擦除笔迹（严禁用画白线代替擦除；连续画新图前如需清场且保留用户手写，用 target="ai_all"）：
+          {"tool":"erase_ink","scope":"region","bounds":{"x":650,"y":720,"w":260,"h":150}} 或 {"tool":"erase_ink","scope":"last"} 或 {"tool":"erase_ink","scope":"ai_all","target":"ai_all"}（仅清空本会话 AI 临时笔迹，100% 保留用户手写） 或 {"tool":"erase_ink","scope":"all"}
+        - 工具箱原生操作（胶带/文本框/荧光笔/套索删改移旋缩/直尺/激光笔/改笔刷；连续多轮画图空间不足时，先用 lasso_move/lasso_scale/lasso_rotate 腾挪/缩小/旋转旧图，或用 erase_ink(target="ai_all") 清理旧 AI 笔迹，严禁新图叠画在旧图上）：
           {"tool":"toolbox_action","op":"add_tape","bounds":{"x":600,"y":520,"w":180,"h":36},"tape_style":"classicCream"}
           {"tool":"toolbox_action","op":"reveal_all_tapes"} / {"tool":"toolbox_action","op":"cover_all_tapes"} / {"tool":"toolbox_action","op":"remove_tape","point":{"x":680,"y":540}}
           {"tool":"toolbox_action","op":"add_text_box","text":"重点：同位角相等","point":{"x":640,"y":760},"font_size":18,"color":"#1C1E22"}
           {"tool":"toolbox_action","op":"highlight","bounds":{"x":600,"y":500,"w":240,"h":26},"color":"#F2C230"}
-          {"tool":"toolbox_action","op":"lasso_recolor","bounds":{"x":600,"y":700,"w":260,"h":160},"color":"#E0453A"} / {"tool":"toolbox_action","op":"lasso_move","bounds":{"x":600,"y":700,"w":260,"h":160},"end_point":{"x":220,"y":760}} / {"tool":"toolbox_action","op":"lasso_delete","bounds":{"x":600,"y":700,"w":260,"h":160}}
+          {"tool":"toolbox_action","op":"lasso_recolor","bounds":{"x":600,"y":700,"w":260,"h":160},"color":"#E0453A"} / {"tool":"toolbox_action","op":"lasso_move","bounds":{"x":600,"y":700,"w":260,"h":160},"end_point":{"x":220,"y":760}} / {"tool":"toolbox_action","op":"lasso_rotate","bounds":{"x":600,"y":700,"w":260,"h":160},"angle_deg":90} / {"tool":"toolbox_action","op":"lasso_scale","bounds":{"x":600,"y":700,"w":260,"h":160},"scale_factor":0.75} / {"tool":"toolbox_action","op":"lasso_delete","bounds":{"x":600,"y":700,"w":260,"h":160}}
           {"tool":"toolbox_action","op":"toggle_ruler","visible":true} / {"tool":"toolbox_action","op":"laser_point","point":{"x":350,"y":420}} / {"tool":"toolbox_action","op":"set_brush","tool_kind":"highlighter","color":"#F2C230","width":18}
         - 点击/调滑块/拖拽/滑动/翻页/缩放/切工具/撤销：
           {"tool":"ui_action","op":"tap","target":"开始演示","point":{"x":500,"y":620}}
@@ -1406,6 +1661,8 @@ public enum RealtimeToolSchemaRegistry {
                 properties: [
                     "text": ["type": "string", "description": "要书写的算式或文字，支持 \\frac{a}{b}、x^2、\\sqrt{x}、汉字等"],
                     "anchor": pointSchema("落笔左上起点（0~1000 归一化视口坐标）"),
+                    "placement": ["type": "string", "enum": ["viewport", "auto"], "description": "viewport 保留独立 anchor，不接续上一段"],
+                    "target_plot_id": ["type": "string", "description": "对应图像下的解析式或图名，传 visible_plots 中的 id，每图单独调用"],
                     "anchor_mode": ["type": "string", "enum": ["viewport", "laser_inside", "laser_center", "laser_right", "laser_below", "laser_above"]],
                     "color": ["type": "string", "description": "十六进制颜色如 #1E4FB8、#E0453A、#1C1E22"],
                     "font_size": ["type": "number", "description": "字号（14~64pt，默认 28）"],
@@ -1438,12 +1695,16 @@ public enum RealtimeToolSchemaRegistry {
             ),
             openAITool(
                 name: "draw_shape",
-                description: "在屏幕上用原生可编辑几何笔迹绘制直线、箭头、矩形、多边形、圆、椭圆、圆弧或角度标记；圈出/框出/下划线/指向页面已有公式或文字时请传入 target_landmark_id 与 annotate_existing=true。",
+                description: "在屏幕上用原生可编辑几何笔迹绘制直线、箭头、矩形、三角形、正方形、正多边形（五/六/八边形等）、圆、椭圆、圆弧或角度标记；画多边形必须单次调用此工具（传精确顶点 points，或传 center+radius+sides），严禁拆成多条重复线段叠加或用 draw_polyline 近似。圈出/框出/下划线/指向页面已有公式或文字时请传入 target_landmark_id 与 annotate_existing=true。",
                 properties: [
-                    "kind": ["type": "string", "enum": ["line", "arrow", "rect", "circle", "ellipse", "polygon", "arc", "angle"]],
-                    "points": ["type": "array", "items": pointSchema("顶点 0~1000 坐标")],
-                    "center": pointSchema("圆心/椭圆心/弧心 0~1000 坐标"),
-                    "radius": ["type": "number", "description": "半径（0~500 归一化值）"],
+                    "placement": ["type": "string", "enum": ["viewport", "auto"], "description": "viewport 采用你指定的全视口精确位置，auto 由排版 AI 选区"],
+                    "construction": ["type": "string", "enum": ["incircle", "circumcircle"], "description": "按原多边形的每条边作内切圆或按全部顶点作外接圆，无需估算圆心半径"],
+                    "target_figure_id": ["type": "string", "description": "visible_polygons 的原图 id，包括便签内图形"],
+                    "kind": ["type": "string", "enum": ["line", "arrow", "rect", "circle", "ellipse", "polygon", "triangle", "square", "pentagon", "hexagon", "octagon", "arc", "angle"]],
+                    "points": ["type": "array", "items": pointSchema("顶点 0~1000 坐标（三角形传 3 点、任意多边形传 N 个不重复顶点，自动闭合为 N 条直线边）")],
+                    "center": pointSchema("圆心/椭圆心/正多边形中心/弧心 0~1000 坐标"),
+                    "radius": ["type": "number", "description": "半径（0~500 归一化值，支持圆与正多边形）"],
+                    "sides": ["type": "integer", "description": "正多边形边数（3=三角形、4=正方形、5=五边形、6=六边形、8=八边形等，配合 center+radius 使用）"],
                     "rx": ["type": "number"],
                     "ry": ["type": "number"],
                     "rotation_deg": ["type": "number"],
@@ -1464,6 +1725,7 @@ public enum RealtimeToolSchemaRegistry {
                 name: "draw_polyline",
                 description: "用钢笔/荧光笔/虚线笔绘制自由曲线、波浪下划线或勾画批注。",
                 properties: [
+                    "placement": ["type": "string", "enum": ["viewport", "auto"], "description": "viewport 采用你指定的全视口精确位置，auto 由排版 AI 选区"],
                     "points": ["type": "array", "items": pointSchema("路径点 0~1000 坐标")],
                     "tool": ["type": "string", "enum": ["pen", "fountain_pen", "monoline", "pencil", "marker", "highlighter", "dashed"]],
                     "color": ["type": "string"],
@@ -1480,6 +1742,7 @@ public enum RealtimeToolSchemaRegistry {
                 name: "draw_axes_plot",
                 description: "直接在画布上用原生笔迹一次性画出完整平面直角坐标系（x/y 轴箭头、刻度与原点 O）与函数曲线或标准圆锥曲线（双曲线、椭圆、抛物线、圆）。画双曲线/椭圆/抛物线/函数图像时必须优先调用此工具；仅补画坐标轴时 curves 与 conics 可为空。",
                 properties: [
+                    "placement": ["type": "string", "enum": ["viewport", "auto"], "description": "viewport 采用你指定的全视口精确位置，auto 由排版 AI 选区"],
                     "bounds": rectSchema("坐标系占据的归一化区域（0~1000）；空白红圈内对齐 suggested_write_zone，补画坐标轴时居中对齐 last_ai_figure_box_1000"),
                     "anchor_mode": ["type": "string", "enum": ["viewport", "laser_inside"]],
                     "near_landmark_id": ["type": "string", "description": "可选：关联解析式/题目的 page_landmarks ID（如 L3 椭圆解析式），图像将优先画在紧邻该算式的干净空白处"],
@@ -1538,24 +1801,27 @@ public enum RealtimeToolSchemaRegistry {
             ),
             openAITool(
                 name: "erase_ink",
-                description: "使用原生橡皮擦真实擦除指定区域、路径经过的笔迹，或擦除上一组笔迹/清空本页（绝不要画白色线条假装擦除）。",
+                description: "使用原生橡皮擦真实擦除指定区域、路径经过的笔迹，或擦除上一组笔迹、仅清空本会话 AI 临时笔迹（target=ai_all，100% 保留用户手写）或清空本页（绝不要画白色线条假装擦除）。连续多轮画新图若版面不够，优先用 target=ai_all 清掉旧 AI 临时笔迹防重叠。",
                 properties: [
-                    "scope": ["type": "string", "enum": ["region", "last", "all"], "description": "region 擦除指定矩形或路径处笔迹；last 擦除最近一组笔迹；all 清空本页"],
+                    "scope": ["type": "string", "enum": ["region", "last", "ai_all", "all"], "description": "region 擦除指定矩形或路径处笔迹；last 擦除最近一组笔迹；ai_all 仅清空本会话 AI 写入的临时笔迹并保留用户手写；all 清空本页"],
+                    "target": ["type": "string", "enum": ["ai_all", "last", "region", "all"], "description": "设为 ai_all 时精准只删除本会话 AI 临时笔迹，100% 保留用户自己手写的内容"],
                     "bounds": rectSchema("待擦除区域（0~1000 归一化坐标，scope=region 时使用）"),
                     "points": ["type": "array", "items": pointSchema("橡皮划过轨迹（0~1000 坐标，可选）")],
                     "radius": ["type": "number", "description": "橡皮半径（pt，默认 26）"],
-                    "include_items": ["type": "boolean", "description": "是否同时移除命中区域的胶带或文本框（默认 true）"]
+                    "include_items": ["type": "boolean", "description": "是否同时移除命中区域的胶带或文本框（ai_all 默认 false，其它默认 true）"]
                 ],
                 required: ["scope"]
             ),
             openAITool(
                 name: "toolbox_action",
-                description: "直接调用墨页工具箱原生工具：添加/切换/揭开/盖上/删除复习胶带、插入可编辑文本框、荧光笔高亮、套索删除/改色/移动、开关直尺、激光笔指向、调整画笔颜色粗细。",
+                description: "直接调用墨页工具箱原生工具：添加/切换/揭开/盖上/删除复习胶带、插入可编辑文本框、荧光笔高亮、套索删除/改色/移动/旋转/缩放（lasso_delete/lasso_recolor/lasso_move/lasso_rotate/lasso_scale）、开关直尺、激光笔指向、调整画笔颜色粗细。连续画新图空间不足时，优先用 lasso_move/lasso_scale/lasso_rotate 腾挪或缩小旧图避免画面重叠。",
                 properties: [
-                    "op": ["type": "string", "enum": ["add_tape", "toggle_tape", "reveal_all_tapes", "cover_all_tapes", "remove_tape", "add_text_box", "highlight", "lasso_delete", "lasso_recolor", "lasso_move", "toggle_ruler", "laser_point", "set_brush"]],
-                    "bounds": rectSchema("目标区域（0~1000 归一化坐标，用于胶带/文本框/高亮/套索）"),
-                    "point": pointSchema("目标点（0~1000 坐标，用于文本框/胶带/激光笔）"),
+                    "op": ["type": "string", "enum": ["add_tape", "toggle_tape", "reveal_all_tapes", "cover_all_tapes", "remove_tape", "add_text_box", "highlight", "lasso_delete", "lasso_recolor", "lasso_move", "lasso_rotate", "lasso_scale", "toggle_ruler", "laser_point", "set_brush"]],
+                    "bounds": rectSchema("目标区域（0~1000 归一化坐标，用于胶带/文本框/高亮/套索；套索操作省略时自动回退最近 AI 图形区域）"),
+                    "point": pointSchema("目标点或旋转/缩放中心 pivot（0~1000 坐标，用于文本框/胶带/激光笔/lasso_rotate/lasso_scale；旋转缩放省略时默认取选中笔迹中心）"),
                     "end_point": pointSchema("套索移动终点中心（0~1000 坐标，用于 lasso_move）"),
+                    "angle_deg": ["type": "number", "description": "套索顺时针旋转角度（度，如 90、-45、180，用于 lasso_rotate）"],
+                    "scale_factor": ["type": "number", "description": "套索等比缩放倍率（0.2~4.0，如 0.7 缩小腾空间、1.5 放大细节，用于 lasso_scale）"],
                     "points": ["type": "array", "items": pointSchema("荧光笔自由轨迹点（可选）")],
                     "text": ["type": "string", "description": "文本框内容（add_text_box）"],
                     "color": ["type": "string", "description": "十六进制颜色（如 #F2C230、#E0453A、#1E4FB8）"],
@@ -1719,7 +1985,7 @@ public enum RealtimeToolSchemaRegistry {
             let targetText = parseOverlayTargetText(from: arguments)
             let annotateExisting = parseAnnotateExistingFlag(from: arguments)
             let nearLandmarkID = parseNearLandmarkID(from: arguments)
-            let cmd = WriteInkCommand(
+            var cmd = WriteInkCommand(
                 id: commandID,
                 text: text,
                 anchor: anchor,
@@ -1733,6 +1999,11 @@ public enum RealtimeToolSchemaRegistry {
                 annotateExisting: annotateExisting,
                 nearLandmarkID: nearLandmarkID
             )
+            cmd.exactPlacement = (arguments["placement"] as? String) == "viewport"
+            if let plotID = (arguments["target_plot_id"] as? String ?? arguments["plot_id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !plotID.isEmpty {
+                cmd.targetPlotID = plotID
+            }
             return .writeInk(cmd)
 
         case "sticky_note", "stickynote", "sticky", "add_sticky_note", "create_sticky_note", "append_sticky_note", "peel_sticky_note", "unpeel_sticky_note", "note_pad", "post_it":
@@ -1789,34 +2060,69 @@ public enum RealtimeToolSchemaRegistry {
                     nearLandmarkID: parseNearLandmarkID(from: arguments)
                 ))
             }
-            guard let kind = RealtimeShapeKind.parse(rawKindStr) else {
+            let construction = PolygonCircleConstruction.parse(arguments["construction"] as? String)
+                ?? PolygonCircleConstruction.parse(rawKindStr)
+            guard let kind = construction == nil ? RealtimeShapeKind.parse(rawKindStr) : .circle else {
                 return nil
             }
-            let rawPoints = (arguments["points"] as? [Any] ?? []).compactMap(RealtimeNormPoint.parse)
+            let rawPoints = (
+                arguments["points"] as? [Any]
+                ?? arguments["vertices"] as? [Any]
+                ?? arguments["corners"] as? [Any]
+                ?? []
+            ).compactMap(RealtimeNormPoint.parse)
             var pts = rawPoints
             if pts.isEmpty,
                let from = RealtimeNormPoint.parse(arguments["from"]),
                let to = RealtimeNormPoint.parse(arguments["to"]) {
                 pts = [from, to]
             }
-            if pts.isEmpty, let rect = RealtimeNormRect.parse(arguments["rect"] ?? arguments["bounds"]) {
+            let parsedRect = RealtimeNormRect.parse(arguments["rect"] ?? arguments["bounds"])
+            if pts.isEmpty, let rect = parsedRect {
                 pts = [
                     RealtimeNormPoint(x: rect.x, y: rect.y),
                     RealtimeNormPoint(x: rect.x + rect.width, y: rect.y + rect.height)
                 ]
             }
-            let center = RealtimeNormPoint.parse(arguments["center"] ?? arguments["at"])
+            let inferredPoly = RealtimeShapeKind.inferredPolygonSpec(from: rawKindStr)
+            let explicitSides = asDouble(
+                arguments["sides"]
+                ?? arguments["num_sides"]
+                ?? arguments["n"]
+                ?? arguments["vertex_count"]
+                ?? arguments["edges"]
+            ).map { Int($0.rounded()) }
+            let sides = explicitSides ?? inferredPoly.sides
+            var center = RealtimeNormPoint.parse(arguments["center"] ?? arguments["at"])
             let rawRadius = asDouble(arguments["radius"] ?? arguments["r"])
-            let radius = rawRadius.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+            var radius = rawRadius.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
             let rawRx = asDouble(arguments["rx"])
             let rawRy = asDouble(arguments["ry"])
-            let rx = rawRx.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
-            let ry = rawRy.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+            var rx = rawRx.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+            var ry = rawRy.map { abs($0) > 1.0001 ? $0 / 1000.0 : $0 }
+            if rx == nil, let w = asDouble(arguments["box_width"] ?? arguments["w"] ?? arguments["size"]) {
+                let normW = abs(w) > 1.0001 ? w / 1000.0 : w
+                rx = normW * 0.5
+            }
+            if ry == nil, let h = asDouble(arguments["box_height"] ?? arguments["h"] ?? arguments["size"]) {
+                let normH = abs(h) > 1.0001 ? h / 1000.0 : h
+                ry = normH * 0.5
+            }
+            if center == nil, let rect = parsedRect {
+                center = rect.center
+                if radius == nil && rx == nil && ry == nil {
+                    radius = min(rect.width, rect.height) * 0.5
+                }
+            }
+            var rotationDeg = asDouble(arguments["rotation_deg"] ?? arguments["rotation"]) ?? 0
+            if inferredPoly.isDiamond && abs(rotationDeg) < 1e-3 {
+                rotationDeg = 45
+            }
             let landmarkID = parseLandmarkID(from: arguments)
             let targetText = parseOverlayTargetText(from: arguments)
             let annotateExisting = parseAnnotateExistingFlag(from: arguments) || landmarkID != nil || targetText != nil
             let nearLandmarkID = parseNearLandmarkID(from: arguments)
-            let cmd = DrawShapeCommand(
+            var cmd = DrawShapeCommand(
                 id: commandID,
                 kind: kind,
                 points: pts,
@@ -1824,7 +2130,8 @@ public enum RealtimeToolSchemaRegistry {
                 radius: radius,
                 rx: rx,
                 ry: ry,
-                rotationDeg: asDouble(arguments["rotation_deg"] ?? arguments["rotation"]) ?? 0,
+                sides: sides,
+                rotationDeg: rotationDeg,
                 startDeg: asDouble(arguments["start_deg"] ?? arguments["start_degrees"]),
                 endDeg: asDouble(arguments["end_deg"] ?? arguments["end_degrees"]),
                 colorHex: arguments["color"] as? String,
@@ -1836,6 +2143,9 @@ public enum RealtimeToolSchemaRegistry {
                 annotateExisting: annotateExisting,
                 nearLandmarkID: nearLandmarkID
             )
+            cmd.exactPlacement = (arguments["placement"] as? String) == "viewport"
+            cmd.construction = construction
+            cmd.targetFigureID = arguments["target_figure_id"] as? String
             return .drawShape(cmd)
 
         case "draw_polyline", "polyline", "draw_ink":
@@ -1861,7 +2171,7 @@ public enum RealtimeToolSchemaRegistry {
             }
             let tool = RealtimeInkTool.parse(rawTool)
             let annotateExisting = parseAnnotateExistingFlag(from: arguments) || landmarkID != nil || targetText != nil
-            let cmd = DrawPolylineCommand(
+            var cmd = DrawPolylineCommand(
                 id: commandID,
                 points: pts,
                 tool: tool,
@@ -1873,35 +2183,52 @@ public enum RealtimeToolSchemaRegistry {
                 annotateExisting: annotateExisting,
                 nearLandmarkID: parseNearLandmarkID(from: arguments)
             )
+            cmd.exactPlacement = (arguments["placement"] as? String) == "viewport"
             return .drawPolyline(cmd)
 
-        case "erase_ink", "erase", "eraser":
+        case "erase_ink", "erase", "eraser", "clear_ai_ink", "erase_ai_ink":
             let rawScope = (arguments["scope"] as? String ?? arguments["mode"] as? String ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let rawTarget = (arguments["target"] as? String ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let bounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"] ?? arguments["area"])
             let pts = (arguments["points"] as? [Any] ?? []).compactMap(RealtimeNormPoint.parse)
+            let aiAllAliases: Set<String> = ["ai_all", "ai", "ai_only", "ai_ink", "ai_strokes", "clear_ai", "clear_ai_ink", "erase_ai_ink"]
             let scope: EraseInkCommand.Scope
-            if let explicit = EraseInkCommand.Scope(rawValue: rawScope) {
+            let resolvedTarget: String?
+            if normalized == "clear_ai_ink" || normalized == "erase_ai_ink" || aiAllAliases.contains(rawTarget) || aiAllAliases.contains(rawScope) {
+                scope = .aiAll
+                resolvedTarget = "ai_all"
+            } else if let explicit = EraseInkCommand.Scope(rawValue: rawScope) {
                 scope = explicit
+                resolvedTarget = rawTarget.isEmpty ? nil : rawTarget
+            } else if let explicitTarget = EraseInkCommand.Scope(rawValue: rawTarget) {
+                scope = explicitTarget
+                resolvedTarget = rawTarget
             } else if rawScope == "clear" || rawScope == "clear_all" {
                 scope = .all
+                resolvedTarget = rawTarget.isEmpty ? nil : rawTarget
             } else if rawScope == "recent" || rawScope == "previous" || rawScope == "undo" {
                 scope = .last
+                resolvedTarget = rawTarget.isEmpty ? nil : rawTarget
             } else if bounds != nil || !pts.isEmpty {
                 scope = .region
+                resolvedTarget = rawTarget.isEmpty ? nil : rawTarget
             } else {
                 scope = .last
+                resolvedTarget = rawTarget.isEmpty ? nil : rawTarget
             }
             return .eraseInk(EraseInkCommand(
                 id: commandID,
                 scope: scope,
+                target: resolvedTarget,
                 bounds: bounds,
                 points: pts,
                 radius: asDouble(arguments["radius"] ?? arguments["width"]) ?? 26,
-                includeItems: (arguments["include_items"] as? Bool) ?? true
+                includeItems: (arguments["include_items"] as? Bool) ?? (scope != .aiAll)
             ))
 
-        case "toolbox_action", "toolbox", "add_tape", "toggle_tape", "reveal_all_tapes", "cover_all_tapes", "remove_tape", "add_text_box", "highlight", "lasso_delete", "lasso_recolor", "lasso_move", "toggle_ruler", "laser_point", "set_brush":
+        case "toolbox_action", "toolbox", "add_tape", "toggle_tape", "reveal_all_tapes", "cover_all_tapes", "remove_tape", "add_text_box", "highlight", "lasso_delete", "lasso_recolor", "lasso_move", "lasso_rotate", "lasso_scale", "rotate_ink", "scale_ink", "toggle_ruler", "laser_point", "set_brush":
             let explicitOp = (
                 arguments["op"] as? String
                 ?? arguments["operation"] as? String
@@ -1923,6 +2250,8 @@ public enum RealtimeToolSchemaRegistry {
                 case "delete_region", "lasso_erase": return .lassoDelete
                 case "recolor", "change_color": return .lassoRecolor
                 case "move", "move_ink": return .lassoMove
+                case "rotate", "rotate_ink", "lasso_turn", "turn_ink": return .lassoRotate
+                case "scale", "resize", "scale_ink", "resize_ink", "lasso_resize": return .lassoScale
                 case "ruler", "show_ruler", "hide_ruler": return .toggleRuler
                 case "laser", "point", "laser_circle": return .laserPoint
                 case "brush", "style", "pen_style": return .setBrush
@@ -1931,7 +2260,7 @@ public enum RealtimeToolSchemaRegistry {
             }()
             guard let op else { return nil }
             let bounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"])
-            let point = RealtimeNormPoint.parse(arguments["point"] ?? arguments["at"] ?? arguments["origin"])
+            let point = RealtimeNormPoint.parse(arguments["point"] ?? arguments["pivot"] ?? arguments["center"] ?? arguments["at"] ?? arguments["origin"])
                 ?? pointFromXY(arguments["x"], arguments["y"])
             let endPoint = RealtimeNormPoint.parse(arguments["end_point"] ?? arguments["endPoint"] ?? arguments["to"])
                 ?? pointFromXY(arguments["end_x"] ?? arguments["to_x"], arguments["end_y"] ?? arguments["to_y"])
@@ -1959,7 +2288,8 @@ public enum RealtimeToolSchemaRegistry {
                 tool: tool,
                 dashed: arguments["dashed"] as? Bool,
                 visible: visible,
-                angleDeg: asDouble(arguments["angle_deg"] ?? arguments["angle"]),
+                angleDeg: asDouble(arguments["angle_deg"] ?? arguments["angleDeg"] ?? arguments["angle"] ?? arguments["degrees"] ?? arguments["rotation_deg"] ?? arguments["rotation"]),
+                scaleFactor: asDouble(arguments["scale_factor"] ?? arguments["scaleFactor"] ?? arguments["scale"] ?? arguments["factor"] ?? arguments["ratio"]),
                 tapeStyle: arguments["tape_style"] as? String ?? arguments["style"] as? String,
                 targetLandmarkID: landmarkID,
                 targetText: targetText
@@ -2022,7 +2352,7 @@ public enum RealtimeToolSchemaRegistry {
                 return PlotKeyPointSpec(x: x, y: y, label: item["label"] as? String)
             }
             let anchorMode = (arguments["anchor_mode"] as? String).flatMap(parseAnchorMode)
-            let cmd = DrawAxesPlotCommand(
+            var cmd = DrawAxesPlotCommand(
                 id: commandID,
                 bounds: bounds,
                 xMin: xMin,
@@ -2038,6 +2368,7 @@ public enum RealtimeToolSchemaRegistry {
                 hasExplicitBounds: explicitBounds != nil,
                 nearLandmarkID: parseNearLandmarkID(from: arguments)
             )
+            cmd.exactPlacement = (arguments["placement"] as? String) == "viewport"
             return .drawAxesPlot(cmd)
 
         case "courseware_live_action", "courseware_action", "harness_action":
@@ -2599,10 +2930,22 @@ public enum RealtimeFallbackActionSynthesizer {
             return Result()
         }
 
+        // 只有明确要求给每张已有图补解析式时才由宿主读取原参数，不能把口头答复整段写到第一张图下。
+        if PlotCaptionIntent(cleanUtterance).canFillFromPlots {
+            var command = WriteInkCommand(text: "")
+            command.targetPlotID = "all"
+            return Result(action: .writeInk(command), spokenText: cleanReply.isEmpty ? nil : String(cleanReply.prefix(80)))
+        }
         // 场景 B：纸张 / PDF / 无限白板 / HTML 互动课件
         // 1) 优先识别明确的擦除 / 工具箱口令（擦掉、胶带、文本框、直尺）
         if let eraseOrToolbox = inferEraseOrToolboxAction(utterance: cleanUtterance) {
             return Result(action: eraseOrToolbox, spokenText: nil)
+        }
+        if ["画", "补上", "作出", "加上"].contains(where: cleanUtterance.contains),
+           let construction = PolygonCircleConstruction.requested(in: cleanUtterance).first {
+            var shape = DrawShapeCommand(kind: .circle)
+            shape.construction = construction
+            return Result(action: .drawShape(shape))
         }
         // 1.2) 若用户明确要求圈出/框出/划出/高亮页面已有公式或文字，但模型只回了口头「圈好了」漏发工具，结合 pageLandmarks 自动精准补发
         if !pageLandmarks.isEmpty,
@@ -2771,12 +3114,43 @@ public enum RealtimeFallbackActionSynthesizer {
         guard !utterance.isEmpty else { return nil }
         let lower = utterance.lowercased()
 
+        // 仅清空本会话 AI 临时笔迹（100% 保留用户自己手写的内容）
+        if containsAny(lower, [
+            "清空ai笔迹", "清除ai笔迹", "擦掉ai笔迹", "擦除ai笔迹",
+            "清空ai画的", "清除ai画的", "清掉ai画的", "擦掉ai画的", "删掉ai画的", "删除ai画的",
+            "清空你画的", "清除你画的", "清掉你画的", "擦掉你画的", "删掉你画的",
+            "把你画的清掉", "把你画的擦掉", "把ai画的清掉", "把ai画的擦掉", "只清空ai",
+            "clear ai ink", "erase ai ink"
+        ]) {
+            return .eraseInk(EraseInkCommand(scope: .aiAll, target: "ai_all", includeItems: false))
+        }
+
         // 真实擦除口令（避免被模型误回画白线或纯文字假装已擦）
         if containsAny(lower, ["全部擦掉", "全擦掉", "擦掉全部", "擦掉所有", "清空全部笔迹", "清空本页批注", "清空批注", "清空笔迹"]) {
             return .eraseInk(EraseInkCommand(scope: .all))
         }
         if containsAny(lower, ["擦掉我画的", "擦掉刚才", "擦掉这个", "擦掉这一个", "擦掉那条", "擦掉这条", "把刚才擦掉", "把我画的擦掉", "擦掉"]) && utterance.count <= 22 {
             return .eraseInk(EraseInkCommand(scope: .last))
+        }
+
+        // 套索旋转 / 缩放最近图形口令（避免与页面视口缩放混淆，仅匹配指向图形/笔迹的短指令）
+        if containsAny(lower, ["把图缩小", "把图形缩小", "把刚画的缩小", "把刚才画的缩小", "把笔迹缩小", "图形缩小"]) {
+            let factor: Double = containsAny(lower, ["一半", "0.5"]) ? 0.5 : 0.7
+            return .toolboxAction(ToolboxActionCommand(op: .lassoScale, scaleFactor: factor))
+        }
+        if containsAny(lower, ["把图放大", "把图形放大", "把刚画的放大", "把刚才画的放大", "把笔迹放大", "图形放大"]) {
+            let factor: Double = containsAny(lower, ["两倍", "2倍"]) ? 2.0 : 1.4
+            return .toolboxAction(ToolboxActionCommand(op: .lassoScale, scaleFactor: factor))
+        }
+        if containsAny(lower, ["把图旋转", "把图形旋转", "把刚画的旋转", "把刚才画的旋转", "旋转图形", "顺时针旋转", "逆时针旋转"]) {
+            let isCCW = lower.contains("逆时针")
+            let angle: Double
+            if lower.contains("180") { angle = 180 }
+            else if lower.contains("45") { angle = isCCW ? -45 : 45 }
+            else if lower.contains("60") { angle = isCCW ? -60 : 60 }
+            else if lower.contains("30") { angle = isCCW ? -30 : 30 }
+            else { angle = isCCW ? -90 : 90 }
+            return .toolboxAction(ToolboxActionCommand(op: .lassoRotate, angleDeg: angle))
         }
 
         // 可揭开便签口令（揭开 / 盖回 / 贴新便签 / 续写）

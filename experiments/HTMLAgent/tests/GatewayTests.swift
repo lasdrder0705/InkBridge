@@ -230,6 +230,7 @@ private struct GatewayTests {
         precondition(MockModelProtocol.count == beforeRedirect + 1)
         try await streamTests(gateway)
         try await liveDisplayTests(gateway)
+        try await streamWatchdogAndPhaseTests()
         try await providerStreamTests()
         try await parallelTests(gateway)
         try await workshopRunTests()
@@ -365,6 +366,74 @@ private struct GatewayTests {
             }
         }
         print("通过实时思考和正文、隐藏设置、工具与签名隔离、认证信息分包及转义、取消和迟到事件测试。")
+    }
+
+    @MainActor
+    private static func streamWatchdogAndPhaseTests() async throws {
+        // 1. 验证中间分片携带空字符串 finish_reason: "" 不会提前停用 live display，
+        //    关闭思考展示(showThoughts=false)时仍输出 thinkingBytes/toolName/toolArgsBytes 且零泄漏思考原文。
+        let emptyReasonChunks =
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"深度推导过程\"},\"finish_reason\":\"\"}]}\r\n\r\n" +
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"write_\"}}]},\"finish_reason\":\"\"}]}\r\n\r\n" +
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"document\",\"arguments\":\"{\\\"html\\\":\\\"<html>\"}}]},\"finish_reason\":\"\"}]}\r\n\r\n" +
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"</html>\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\r\n\r\n" +
+            "data: [DONE]\r\n\r\n"
+        var hiddenStream = ModelEventStream(
+            provider: .openai,
+            credential: ModelCredentialCheck(key: secret),
+            display: ModelStreamDisplay(key: secret, showThoughts: false, showAnswer: true)
+        )
+        hiddenStream.consume(Data(emptyReasonChunks.utf8), final: true)
+        let phase = hiddenStream.display!.drain()
+        precondition(phase.thought.isEmpty && !phase.summary)
+        precondition(phase.thinkingBytes == "深度推导过程".utf8.count)
+        precondition(phase.writing && phase.toolName == "write_document")
+        precondition(phase.toolArgsBytes == "{\"html\":\"<html></html>\"}".utf8.count)
+        precondition(!hiddenStream.rejected)
+
+        // 2. 扩展的写代码工具（replace_in_files / replace_lines / create_scaffold）也能触发 writing 态
+        for toolName in ["replace_in_files", "replace_lines", "create_scaffold"] {
+            var s = ModelEventStream(
+                provider: .openai,
+                credential: ModelCredentialCheck(key: secret),
+                display: ModelStreamDisplay(key: secret, showThoughts: false, showAnswer: false)
+            )
+            let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"\(toolName)\",\"arguments\":\"{}\"}}]}}]}\r\n\r\n"
+            s.consume(Data(chunk.utf8), final: true)
+            let d = s.display!.drain()
+            precondition(d.writing && d.toolName == toolName && d.toolArgsBytes == 2)
+        }
+
+        // 3. 隐藏思考(showThoughts=false)下若思考流中回显密钥，依然即时拦截拒绝
+        let leakedHiddenThought = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\(secret)\"}}]}\r\n\r\n"
+        var leakStream = ModelEventStream(
+            provider: .openai,
+            credential: ModelCredentialCheck(key: secret),
+            display: ModelStreamDisplay(key: secret, showThoughts: false, showAnswer: true)
+        )
+        leakStream.consume(Data(leakedHiddenThought.utf8), final: true)
+        precondition(leakStream.rejected)
+
+        // 4. 真实输出停滞看门狗：空 SSE 心跳与半路卡死都必须在设定窗口内超时中断，不再无限挂起
+        let fastGateway = ModelGateway(
+            testProtocol: MockModelProtocol.self,
+            responseLimit: 1024 * 1024,
+            firstOutputTimeout: 0.08,
+            streamStallTimeout: 0.08
+        )
+        _ = try fastGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
+        let streamPayload = ["body": #"{"model":"test-model","stream":true}"#, "runID": "watchdog"]
+
+        // 4a. 仅有 SSE 注释心跳无真实输出 -> 触发首包停滞超时
+        MockModelProtocol.prepare(.stream([Data(": keep-alive\r\n\r\n".utf8)], finish: false))
+        await rejected("超时") { try await fastGateway.request(streamPayload) }
+
+        // 4b. 输出过一段推理后中途停滞不结束 -> 触发流中途停滞超时
+        let partialReasoning = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"先思考一步\"}}]}\r\n\r\n"
+        MockModelProtocol.prepare(.stream([Data(partialReasoning.utf8)], finish: false))
+        await rejected("超时") { try await fastGateway.request(streamPayload) }
+
+        print("通过空 finish_reason 兼容、隐藏思考实时阶段计数、密钥拦截与流式停滞看门狗测试。")
     }
 
     @MainActor
@@ -665,7 +734,7 @@ private struct GatewayTests {
         let post = MockModelProtocol.last
         precondition(post.url?.absoluteString == "https://fixture.invalid/generate")
         precondition(post.value(forHTTPHeaderField: "Authorization") == secret)
-        for cap in [8192, 0, 32768] {
+        for cap in [8192, 0, 32768, 65536, 131072] {
             args["output"] = cap
             _ = try reopened.configure(args)
             precondition(open().fields?["output"] as? Int == cap)

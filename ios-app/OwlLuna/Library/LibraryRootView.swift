@@ -60,6 +60,8 @@ struct LibraryRootView: View {
     @State private var coursewareStore = CoursewareStore.shared
     @State private var authoringTasks = CourseAuthoringTasks()
     @State private var openHTMLCourseware: HTMLCoursewareItem?
+    @State private var showingHomeQA = false
+    @State private var pendingHomeQAOpenNotebookID: UUID?
     @State private var showingLANImport = false
     @State private var pendingLANOpenCourseware: HTMLCoursewareItem?
     @State private var pendingLANOpenNotebookID: UUID?
@@ -108,6 +110,7 @@ struct LibraryRootView: View {
             },
             onImportFiles: { importingCoursewareFiles = true },
             onOpenLANImport: { showingLANImport = true },
+            onOpenHomeQA: { showingHomeQA = true },
             onOpenSettings: { showingSettings = true }
         )
     }
@@ -212,6 +215,25 @@ struct LibraryRootView: View {
             .id(htmlItem.id)
             .appModels(app)
             .incomingPDFs(incoming, active: true, edge: .top)
+            .inkBridgeFullScreen()
+        }
+        .fullScreenCover(
+            isPresented: $showingHomeQA,
+            onDismiss: {
+                if let savedNotebookID = pendingHomeQAOpenNotebookID {
+                    pendingHomeQAOpenNotebookID = nil
+                    openNotebook(savedNotebookID)
+                }
+            }
+        ) {
+            HomeQADeskView(
+                onClose: { showingHomeQA = false },
+                onOpenSavedNotebook: { savedID in
+                    pendingHomeQAOpenNotebookID = savedID
+                    showingHomeQA = false
+                }
+            )
+            .appModels(app)
             .inkBridgeFullScreen()
         }
         .sheet(
@@ -600,7 +622,7 @@ struct LibraryRootView: View {
 
     /// Library shortcuts only act when nothing else is in front of the library.
     private var libraryInFront: Bool {
-        open == nil && !creating && !showingSettings && !creatingQuickNote && app.phase == .ready && curtain?.isUp != true
+        open == nil && !showingHomeQA && !creating && !showingSettings && !creatingQuickNote && app.phase == .ready && curtain?.isUp != true
     }
 
     private func quickNote() { createAndOpen { try await store.createQuickNote(folder: folder) } }

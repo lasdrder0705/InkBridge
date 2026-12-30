@@ -887,7 +887,15 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
                 guard let self, let runID, let requestID, self.running[runID] != nil else {return}
                 self.shell.callAsyncJavaScript("window.labDisplay?.(run,request,sequence,delta)", arguments: [
                     "run":runID, "request":requestID, "sequence":sequence,
-                    "delta":["thought":delta.thought,"summary":delta.summary,"text":delta.text,"writing":delta.writing] as [String:Any]
+                    "delta":[
+                        "thought":delta.thought,
+                        "summary":delta.summary,
+                        "text":delta.text,
+                        "writing":delta.writing,
+                        "thinkingBytes":delta.thinkingBytes,
+                        "toolName":delta.toolName,
+                        "toolArgsBytes":delta.toolArgsBytes
+                    ] as [String:Any]
                 ], in:nil, in:.page, completionHandler:nil)
             }
             let progress:ModelProgress = { [weak self] bytes, firstMS in

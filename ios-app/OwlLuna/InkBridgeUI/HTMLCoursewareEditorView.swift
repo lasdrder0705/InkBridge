@@ -1,7 +1,26 @@
 import SwiftUI
+import PencilKit
 import UniformTypeIdentifiers
 import UIKit
+import WebKit
 import InkBridgeKit
+
+/// 书架按课件 ID 区分编辑器。重算全屏封面时沿用同一个工作区、识别器和讲题窗口。
+@MainActor
+final class HTMLCoursewareEditorOwner: LessonSessionOwner {
+    let workspace: HTMLCoursewareWorkspaceController
+    let authoring: CourseAuthoringPresenter
+
+    init(
+        item: HTMLCoursewareItem, store: CoursewareStore, authoringTasks: CourseAuthoringTasks?,
+        aiCoordinator: AIInkCaptureCoordinator?, prefs: InkBridgePreferencesStore
+    ) {
+        let ai = aiCoordinator ?? AIInkCaptureCoordinator()
+        workspace = HTMLCoursewareWorkspaceController(item: item, store: store, aiCoordinator: ai, prefs: prefs)
+        authoring = CourseAuthoringPresenter(tasks: authoringTasks)
+        super.init(windowID: "html-\(ai.sessionID.uuidString)")
+    }
+}
 
 // MARK: - HTMLCoursewareEditorView（HTML 互动课件完整经典 Notability 编辑器）
 
@@ -14,9 +33,10 @@ import InkBridgeKit
 /// - 右侧页面与章节 `sceneKey` 图层管理抽屉（支持全局悬浮黑板层）
 /// - Notability 投屏比例对齐视口框与快捷控制气泡
 struct HTMLCoursewareEditorView: View {
-    @State var controller: HTMLCoursewareWorkspaceController
+    @StateObject private var editorOwner: HTMLCoursewareEditorOwner
+    var controller: HTMLCoursewareWorkspaceController { editorOwner.workspace }
     @Bindable var coursewareStore: CoursewareStore
-    @State var aiCoordinator: AIInkCaptureCoordinator
+    var aiCoordinator: AIInkCaptureCoordinator { controller.aiCoordinator }
     @Bindable var externalDisplay: ExternalDisplay
     @Bindable var prefs: InkBridgePreferencesStore
     var onClose: () -> Void
@@ -31,6 +51,7 @@ struct HTMLCoursewareEditorView: View {
     @State private var showPageDrawer = false
     @State private var showProjectionBubble = false
     @State private var showSettingsSheet = false
+    @State private var settingsInitialTab: InkBridgeSettingsModalView.SectionTab = .aiAssistant
     @State private var showLANImportSheet = false
     @State private var pendingLANCourseware: HTMLCoursewareItem?
     private enum EditorDestination {
@@ -46,9 +67,14 @@ struct HTMLCoursewareEditorView: View {
     @State private var archiveFeedback: String?
     @State private var archiveFeedbackIsError = false
     @State private var formulaReplacementFailed = false
-    @State private var authoring: CourseAuthoringPresenter
+    private var authoring: CourseAuthoringPresenter { editorOwner.authoring }
     @State private var htmlCanvasProvider: HTMLCoursewareCanvasProvider?
-    @State private var liveVoice = LiveVoiceSessionController()
+    private var liveVoice: LiveVoiceSessionController { editorOwner.liveVoice }
+    private var lessonController: LessonSessionController { editorOwner.controller }
+    @State private var isLessonBoardExpanded = true
+    @State private var lessonPanelOffset: CGSize = .zero
+    @GestureState private var lessonPanelLiveDrag: CGSize = .zero
+    @State private var lessonSourceRevisionCounter: Int = 1
 
     // 投屏与系统屏幕镜像自动共享状态
     @State private var previewPreset: IBProjectorAspectPreset = IBProjectorAspectPreset.allPresets[0]
@@ -71,16 +97,11 @@ struct HTMLCoursewareEditorView: View {
         onClose: @escaping () -> Void,
         onOpenCourseware: @escaping (HTMLCoursewareItem) -> Void = { _ in }
     ) {
-        let isolatedAI = aiCoordinator ?? AIInkCaptureCoordinator()
-        self._authoring = State(initialValue: CourseAuthoringPresenter(tasks: authoringTasks))
-        self._controller = State(initialValue: HTMLCoursewareWorkspaceController(
-            item: item,
-            store: coursewareStore,
-            aiCoordinator: isolatedAI,
-            prefs: prefs
+        self._editorOwner = StateObject(wrappedValue: HTMLCoursewareEditorOwner(
+            item: item, store: coursewareStore, authoringTasks: authoringTasks,
+            aiCoordinator: aiCoordinator, prefs: prefs
         ))
         self.coursewareStore = coursewareStore
-        self._aiCoordinator = State(initialValue: isolatedAI)
         self.externalDisplay = externalDisplay
         self.prefs = prefs
         self.onClose = onClose
@@ -173,6 +194,13 @@ struct HTMLCoursewareEditorView: View {
                 AIStagingStrokeOverlayRepresentable(stagingView: liveVoice.committer.stagingOverlayView)
                     .allowsHitTesting(false)
                     .zIndex(17)
+
+                // 0b. 透明讲题辅助图元、点名与高亮层（绝不阻塞 PencilKit 手写、便签、胶带或套索）
+                if lessonController.isSessionActive && shouldShowHTMLCanvasLessonOverlay {
+                    LessonCanvasOverlayView(controller: lessonController)
+                        .allowsHitTesting(false)
+                        .zIndex(17.5)
+                }
 
                 // 1. 外屏取景范围或手动预览
                 if isAnyProjectionOrSharingActive {
@@ -288,13 +316,32 @@ struct HTMLCoursewareEditorView: View {
                                 } else {
                                     contentRect = defaultViewportRect
                                 }
+                                let resolvedGeoSpec = analysisResult.plotSpec?.geometrySpec
+                                let resolvedGeoState = resolvedGeoSpec?.makeInitialState()
+                                let resolvedGeoStaticSVG: String? = {
+                                    guard let spec = resolvedGeoSpec, let state = resolvedGeoState,
+                                          case .success(let eval) = GeometryEvaluator.evaluate(spec: spec, state: state) else {
+                                        return analysisResult.plotSpec?.svgMarkup
+                                    }
+                                    return GeometryStaticSVGRenderer.renderSVG(
+                                        evaluation: eval,
+                                        width: 360,
+                                        height: 300,
+                                        theme: aiCoordinator.activeCardTheme
+                                    )
+                                }()
                                 let card = PinnedAICard(
                                     rect: contentRect,
                                     title: analysisResult.plotSpec?.title ?? "AI 数学解析",
                                     recognizedExpressionLatex: analysisResult.recognizedExpression,
                                     finalAnswerLatex: analysisResult.finalAnswerLatex,
                                     renderedHTML: html,
-                                    cardTheme: aiCoordinator.activeCardTheme
+                                    plotSpec: analysisResult.plotSpec,
+                                    parameterValues: analysisResult.plotSpec?.defaultParameterValues,
+                                    cardTheme: aiCoordinator.activeCardTheme,
+                                    geometrySpec: resolvedGeoSpec,
+                                    geometryState: resolvedGeoState,
+                                    geometryStaticSVG: resolvedGeoStaticSVG
                                 )
                                 aiCoordinator.onPinCardRequested?(card)
                             }
@@ -317,6 +364,23 @@ struct HTMLCoursewareEditorView: View {
                         onReplaceHandwritingWithFormula: { _, asset in
                             replaceHandwritingWithFormulaInHTML(asset)
                         },
+                        onTeachResult: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { result in
+                            startTeachingFromHTMLAnalysisResult(result, startStepIndex: 0)
+                        } : nil,
+                        onTeachFromStep: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { result, stepIdx in
+                            startTeachingFromHTMLAnalysisResult(result, startStepIndex: stepIdx)
+                        } : nil,
+                        onTeachAsset: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { result, asset in
+                            startTeachingFromHTMLAsset(result: result, asset: asset)
+                        } : nil,
+                        onResumeHistoryLesson: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { recordID in
+                            closeAICard()
+                            isLessonBoardExpanded = true
+                            lessonController.restoreFromHistory(recordID: recordID)
+                        } : nil,
+                        onTeachHistoryThread: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { thread in
+                            startTeachingFromHTMLHistoryThread(thread)
+                        } : nil,
                         onRetry: {
                             aiCoordinator.retryLastAnalysis()
                         },
@@ -327,6 +391,18 @@ struct HTMLCoursewareEditorView: View {
                     .padding(.trailing, (showPageDrawer && stageWidth >= 740) ? 320 : 18)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
                     .zIndex(28)
+                }
+
+                // 8b. 可展开/可拖移嵌入式 AI 讲题板（绝不阻塞页面原生手写与套索）
+                if lessonController.isPresented {
+                    embeddedHTMLLessonBoardLayer
+                        .zIndex(27)
+                }
+
+                // 8c. 外接投影期间教师端常驻一键暂停与结束控制条（即使工具栏/语音微囊隐藏仍随时可控）
+                if projectedCanvasSize != nil && lessonController.isSessionActive {
+                    teacherExternalProjectionLessonControls
+                        .zIndex(35)
                 }
 
                 // 9. 右侧章节图层管理抽屉
@@ -508,13 +584,14 @@ struct HTMLCoursewareEditorView: View {
                             .contentShape(Rectangle())
                             .onTapGesture { openStylePopoverTool = nil }
 
+                        @Bindable var workspace = controller
                         ToolStylePopoverView(
                             activeTool: popoverTool,
                             writingStyle: writingStyleBinding,
-                            eraserStyle: $controller.eraserStyle,
+                            eraserStyle: $workspace.eraserStyle,
                             tapeState: tapeStateBinding,
-                            stickyNoteStyle: $controller.stickyNoteStyle,
-                            laserSettings: $controller.laserSettings,
+                            stickyNoteStyle: $workspace.stickyNoteStyle,
+                            laserSettings: $workspace.laserSettings,
                             canAddFavorite: !coursewareStore.favoriteToolBar.isFull,
                             caretOffsetX: placement.caretOffsetX,
                             onAddToFavorites: addCurrentBrushToFavorites,
@@ -537,15 +614,28 @@ struct HTMLCoursewareEditorView: View {
             syncSystemScreenSharingState()
             bindHTMLAIConversationDocument()
             attachLiveVoiceHTMLSurface()
+            bindHTMLLessonCallbacks()
             controller.onWebFullscreenChange = { active in
                 setFullscreenState(active, notifyWeb: false)
             }
         }
         .onChange(of: controller.item.id) { _, _ in
+            lessonController.endSession()
             liveVoice.stop()
             htmlCanvasProvider = nil
             bindHTMLAIConversationDocument()
             attachLiveVoiceHTMLSurface()
+            bindHTMLLessonCallbacks()
+        }
+        .onChange(of: controller.currentSceneKey) { _, newSceneKey in
+            if lessonController.isSessionActive,
+               let srcLayer = lessonController.state.source.layerKey,
+               !srcLayer.isEmpty,
+               srcLayer != newSceneKey {
+                lessonController.pause()
+                LessonExternalProjectionHub.shared.clear(windowID: lessonController.windowID)
+                externalDisplay.clearLessonProjectionOverlay()
+            }
         }
         .alert("已保留原笔迹", isPresented: $formulaReplacementFailed) {
             Button("知道了", role: .cancel) {}
@@ -568,7 +658,8 @@ struct HTMLCoursewareEditorView: View {
         .courseAuthoring(authoring) { item in requestLeave(.courseware(item)) }
         .onDisappear {
             if authoring.request == nil {
-                liveVoice.stop()
+                controller.onWebFullscreenChange = nil
+                editorOwner.detachHost()
                 aiCoordinator.resetForDocumentSwitch()
             }
         }
@@ -641,7 +732,7 @@ struct HTMLCoursewareEditorView: View {
             .presentationSizing(.page)
         }
         .sheet(isPresented: $showSettingsSheet) {
-            InkBridgeSettingsModalView()
+            InkBridgeSettingsModalView(initialTab: settingsInitialTab)
                 .presentationSizing(.page)
         }
         .sheet(isPresented: Binding(get: { shareImageItems != nil }, set: { if !$0 { shareImageItems = nil } })) {
@@ -1028,6 +1119,7 @@ struct HTMLCoursewareEditorView: View {
                             set: { aiCoordinator.selectedTaskMode = $0 }
                         ),
                         history: aiCoordinator.history,
+                        isTeachingActive: lessonController.isSessionActive,
                         onSelectMode: { mode in
                             if case .completed = aiCoordinator.state,
                                aiCoordinator.latestResult?.analysisResult.taskMode != mode {
@@ -1036,7 +1128,10 @@ struct HTMLCoursewareEditorView: View {
                         },
                         onRestoreHistory: { item in
                             aiCoordinator.restoreFromHistory(item)
-                        }
+                        },
+                        onTeach: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? {
+                            startTeachingFromHTMLPill()
+                        } : nil
                     )
                 }
 
@@ -1079,6 +1174,7 @@ struct HTMLCoursewareEditorView: View {
     }
 
     private func leave(_ destination: EditorDestination) {
+        lessonController.endSession()
         liveVoice.stop()
         aiCoordinator.resetForDocumentSwitch()
         switch destination {
@@ -1221,9 +1317,10 @@ struct HTMLCoursewareEditorView: View {
 
     private func lassoFloatingBar(_ lasso: CanvasLassoSelectionSnapshot) -> some View {
         GeometryReader { geo in
+            let teachingEnabled = UnifiedAIServiceStore.shared.bindings.teaching.isEnabled
             let stageWidth = max(geo.size.width, 360)
             let stageHeight = max(geo.size.height, 320)
-            let safeHalfWidth = min(204, stageWidth * 0.45)
+            let safeHalfWidth = min(teachingEnabled ? 278 : 204, stageWidth * 0.47)
             let clampedX = min(
                 max(lasso.screenBounds.midX, safeHalfWidth + 12),
                 stageWidth - safeHalfWidth - 12
@@ -1303,6 +1400,35 @@ struct HTMLCoursewareEditorView: View {
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(IBColor.accent)
                 .buttonStyle(.plain)
+
+                if teachingEnabled {
+                    Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
+
+                    Button {
+                        startTeachingFromHTMLLasso(lasso, preferredMode: .inkOnly)
+                    } label: {
+                        Text("讲手写")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(IBColor.textPrimary)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("html.lasso.teachInkOnly")
+
+                    Button {
+                        startTeachingFromHTMLLasso(lasso, preferredMode: .composite)
+                    } label: {
+                        HStack(spacing: 3) {
+                            InkBridgeIcon(.aiTutor, size: 12, color: IBColor.accent)
+                            Text("连底图讲")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(IBColor.accent)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("html.lasso.teachWithBackdrop")
+                }
 
                 Button("删除") { controller.deleteLassoSelection() }
                     .font(IBFont.caption)
@@ -1485,6 +1611,775 @@ struct HTMLCoursewareEditorView: View {
                 return await delegate.captureFastHTMLInteractiveContext()
             }
         )
+        liveVoice.onRequestEnterTeachingMode = { utterance, laserRect in
+            guard UnifiedAIServiceStore.shared.bindings.teaching.isEnabled else { return }
+            startTeachingFromHTMLVoiceHandoff(utterance: utterance, laserRect: laserRect)
+        }
+    }
+
+    // MARK: - 实时 AI 讲题集成（套索双图合成取材 + 结果卡直通 + 透明演示层 + 原层精准落盘）
+
+    private var activeHTMLEditingLayerKey: String {
+        Self.activeLayerKey(in: controller)
+    }
+
+    private static func activeLayerKey(in controller: HTMLCoursewareWorkspaceController) -> String {
+        if let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+            return delegate.activeHTMLSceneKey
+        }
+        return controller.isGlobalBlackboardActive
+            ? HTMLCoursewareDocument.globalBlackboardSceneKey
+            : controller.currentSceneKey
+    }
+
+    private var shouldShowHTMLCanvasLessonOverlay: Bool {
+        let src = lessonController.state.source
+        if src.kind == .blank { return true }
+        guard src.courseID == controller.item.id.uuidString else { return false }
+        if let expectedLayer = src.layerKey, !expectedLayer.isEmpty {
+            return expectedLayer == activeHTMLEditingLayerKey
+        }
+        return true
+    }
+
+    @ViewBuilder
+    private var embeddedHTMLLessonBoardLayer: some View {
+        let panelWidth = min(max(stageWidth * 0.64, 340), min(stageWidth - 28, 780))
+        let panelHeight = min(max(stageHeight * 0.66, 360), min(stageHeight - activeTopChromeHeight - 36, 620))
+
+        if isLessonBoardExpanded {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Capsule()
+                        .fill(IBColor.lineStrong)
+                        .frame(width: 34, height: 4)
+                    Spacer()
+                    Button {
+                        withAnimation(IBMotion.springBase) {
+                            isLessonBoardExpanded = false
+                        }
+                    } label: {
+                        Text("收起面板")
+                            .font(IBFont.caption2)
+                            .foregroundStyle(IBColor.textSecondary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(Capsule().fill(IBColor.surfaceSunken))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(IBColor.surfaceRaised)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                        .updating($lessonPanelLiveDrag) { value, state, _ in
+                            state = value.translation
+                        }
+                        .onEnded { value in
+                            lessonPanelOffset = CGSize(
+                                width: min(max(lessonPanelOffset.width + value.translation.width, -stageWidth * 0.45), stageWidth * 0.45),
+                                height: min(max(lessonPanelOffset.height + value.translation.height, -120), stageHeight * 0.45)
+                            )
+                        }
+                )
+
+                LessonBoardView(
+                    controller: lessonController,
+                    presentationMode: .embeddedPanel,
+                    onClose: {
+                        aiCoordinator.attachLessonCheckpointToActiveThread(
+                            recordID: lessonController.activeRecordID,
+                            summary: lessonController.state.source.summary
+                        )
+                        lessonController.endSession()
+                        lessonPanelOffset = .zero
+                    }
+                )
+            }
+            .frame(width: panelWidth, height: panelHeight)
+            .clipShape(RoundedRectangle(cornerRadius: IBRadius.xl, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: IBRadius.xl, style: .continuous)
+                    .stroke(IBColor.lineHairline, lineWidth: 1)
+            )
+            .ibShadow(.popover)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .padding(.trailing, (showPageDrawer && stageWidth >= 740) ? 316 : 16)
+            .padding(.bottom, 16)
+            .offset(
+                x: lessonPanelOffset.width + lessonPanelLiveDrag.width,
+                y: lessonPanelOffset.height + lessonPanelLiveDrag.height
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else {
+            HStack(spacing: 8) {
+                InkBridgeIcon(.aiTutor, size: 14, color: IBColor.accent)
+                Text(lessonController.statusMessage)
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textPrimary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 180, alignment: .leading)
+
+                Button {
+                    if lessonController.state.phase == .playing {
+                        lessonController.pause()
+                    } else {
+                        lessonController.resume()
+                    }
+                } label: {
+                    Text(lessonController.state.phase == .playing ? "暂停" : "继续")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(IBColor.accent)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Capsule().fill(IBColor.accentSoft))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(IBMotion.springBase) {
+                        isLessonBoardExpanded = true
+                    }
+                } label: {
+                    Text("展开讲题板")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(IBColor.onAccent)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(Capsule().fill(IBColor.accent))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    lessonController.endSession()
+                } label: {
+                    InkBridgeIcon(.close, size: 12, color: IBColor.textTertiary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .ibLiquidGlass(in: Capsule())
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .padding(.trailing, 18)
+            .padding(.bottom, 18)
+        }
+    }
+
+    private var teacherExternalProjectionLessonControls: some View {
+        HStack(spacing: 8) {
+            InkBridgeIcon(.aiTutor, size: 13.5, color: IBColor.accent)
+            Text("学生屏演示中")
+                .font(IBFont.caption)
+                .foregroundStyle(IBColor.textSecondary)
+
+            Button {
+                if lessonController.state.phase == .playing {
+                    lessonController.pause()
+                } else {
+                    lessonController.resume()
+                }
+            } label: {
+                Text(lessonController.state.phase == .playing ? "暂停" : "继续")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(IBColor.accent)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(Capsule().fill(IBColor.accentSoft))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                lessonController.endSession()
+                externalDisplay.clearLessonProjectionOverlay()
+            } label: {
+                Text("结束讲题")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(IBColor.danger)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(Capsule().fill(IBColor.dangerSoft))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .ibLiquidGlass(in: Capsule())
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(.top, 12)
+        .padding(.trailing, 14)
+    }
+
+    private func bindHTMLLessonCallbacks() {
+        lessonController.onOpenAISettings = { [tab = $settingsInitialTab, show = $showSettingsSheet] in
+            tab.wrappedValue = .aiTeaching
+            show.wrappedValue = true
+        }
+        let windowID = lessonController.windowID
+        lessonController.onSessionActiveChanged = { [weak liveVoice, weak externalDisplay] active in
+            if active {
+                liveVoice?.suspendForTeachingSession(windowID: windowID)
+            } else {
+                liveVoice?.resumeAfterTeachingSession(windowID: windowID)
+                externalDisplay?.clearLessonProjectionOverlay()
+            }
+        }
+        lessonController.onCommitSave = { [weak controller] payload in
+            guard let controller else { return .failure(CancellationError()) }
+            return await Self.commitHTMLLessonSave(payload, controller: controller)
+        }
+    }
+
+    private func startTeachingFromHTMLPill() {
+        bindHTMLLessonCallbacks()
+        if let lasso = controller.lassoSelection {
+            startTeachingFromHTMLLasso(lasso, preferredMode: .composite)
+            return
+        }
+        Task { @MainActor in
+            let draft = await captureHTMLViewportTeachingMaterial(preferredMode: .fullViewport, overrideViewportRect: nil, initialQuestion: nil)
+            isLessonBoardExpanded = true
+            lessonController.prepare(material: draft)
+        }
+    }
+
+    private func startTeachingFromHTMLLasso(
+        _ lasso: CanvasLassoSelectionSnapshot,
+        preferredMode: LessonMaterialAttachMode
+    ) {
+        bindHTMLLessonCallbacks()
+        Task { @MainActor in
+            let draft = await captureHTMLLassoTeachingMaterial(lasso: lasso, preferredMode: preferredMode)
+            isLessonBoardExpanded = true
+            lessonController.prepare(material: draft)
+        }
+    }
+
+    private func startTeachingFromHTMLVoiceHandoff(utterance: String, laserRect: CGRect?) {
+        bindHTMLLessonCallbacks()
+        if let lasso = controller.lassoSelection {
+            Task { @MainActor in
+                var draft = await captureHTMLLassoTeachingMaterial(lasso: lasso, preferredMode: .composite)
+                draft.initialQuestion = utterance
+                isLessonBoardExpanded = true
+                lessonController.prepare(material: draft)
+            }
+            return
+        }
+        Task { @MainActor in
+            let draft = await captureHTMLViewportTeachingMaterial(
+                preferredMode: laserRect != nil ? .composite : .fullViewport,
+                overrideViewportRect: laserRect,
+                initialQuestion: utterance
+            )
+            isLessonBoardExpanded = true
+            lessonController.prepare(material: draft)
+        }
+    }
+
+    private func startTeachingFromHTMLAnalysisResult(_ result: AIAnalysisResult, startStepIndex: Int) {
+        bindHTMLLessonCallbacks()
+        let latest = aiCoordinator.latestResult
+        let steps = buildReusableTeachingSteps(from: result, startStepIndex: startStepIndex)
+        let summary = buildReusableSummary(from: result)
+        let source = LessonSource(
+            kind: .history,
+            courseID: controller.item.id.uuidString,
+            sceneKey: controller.lastWebSceneKey,
+            layerKey: activeHTMLEditingLayerKey,
+            summary: summary,
+            sourceImagePosition: LessonRect(x: 24, y: 24, width: 502, height: 500)
+        )
+        let initialQ: String? = (result.intent == .grade && steps.isEmpty)
+            ? "请结合批改反馈讲解这道题的错因与正确做法。"
+            : nil
+        let draft = LessonMaterialDraft(
+            source: source,
+            compositeImageData: latest?.snapshotPNGData,
+            preferredMode: .composite,
+            existingResultSteps: steps,
+            existingSummary: summary,
+            initialQuestion: initialQ,
+            initialGeometrySpec: result.plotSpec?.geometrySpec
+        )
+        closeAICard()
+        isLessonBoardExpanded = true
+        lessonController.prepare(material: draft, skipConfirmation: !steps.isEmpty)
+    }
+
+    private func startTeachingFromHTMLAsset(result: AIAnalysisResult, asset: AIStandaloneAsset) {
+        bindHTMLLessonCallbacks()
+        let latest = aiCoordinator.latestResult
+        let summary = asset.title.isEmpty ? buildReusableSummary(from: result) : asset.title
+        let source = LessonSource(
+            kind: .pinnedCard,
+            courseID: controller.item.id.uuidString,
+            sceneKey: controller.lastWebSceneKey,
+            layerKey: activeHTMLEditingLayerKey,
+            cardID: asset.id,
+            summary: summary,
+            sourceImagePosition: LessonRect(x: 24, y: 24, width: 502, height: 500)
+        )
+        let draft = LessonMaterialDraft(
+            source: source,
+            compositeImageData: latest?.snapshotPNGData,
+            preferredMode: .composite,
+            existingResultSteps: result.steps,
+            existingSummary: summary,
+            initialQuestion: "请结合这张图讲解关键结论与推理过程。",
+            initialGeometrySpec: asset.geometrySpec ?? result.plotSpec?.geometrySpec
+        )
+        closeAICard()
+        isLessonBoardExpanded = true
+        lessonController.prepare(material: draft, skipConfirmation: !result.steps.isEmpty)
+    }
+
+    private func startTeachingFromHTMLHistoryThread(_ thread: NoteAIConversationThread) {
+        bindHTMLLessonCallbacks()
+        guard let turn = thread.turns.last else { return }
+        if let recordID = turn.lessonRecordID {
+            closeAICard()
+            isLessonBoardExpanded = true
+            lessonController.restoreFromHistory(recordID: recordID)
+            return
+        }
+        let snapshotData = aiCoordinator.loadPersistedSnapshotData(for: turn)
+        let steps = buildReusableTeachingSteps(from: turn.analysisResult, startStepIndex: 0)
+        let summary = buildReusableSummary(from: turn.analysisResult)
+        let source = LessonSource(
+            kind: .history,
+            courseID: controller.item.id.uuidString,
+            sceneKey: turn.anchor?.sceneKey ?? controller.lastWebSceneKey,
+            layerKey: turn.anchor?.layerKey ?? activeHTMLEditingLayerKey,
+            summary: summary,
+            sourceImagePosition: LessonRect(x: 24, y: 24, width: 502, height: 500)
+        )
+        let draft = LessonMaterialDraft(
+            source: source,
+            compositeImageData: snapshotData,
+            preferredMode: .composite,
+            existingResultSteps: steps,
+            existingSummary: summary,
+            initialGeometrySpec: turn.analysisResult.plotSpec?.geometrySpec
+        )
+        closeAICard()
+        isLessonBoardExpanded = true
+        lessonController.prepare(material: draft, skipConfirmation: !steps.isEmpty)
+    }
+
+    /// 完整复合取材：同时抓取（a）套索手写 `inkOnlyImageData`、（b）外扩干净 HTML 页面区域 `backdropImageData`、（c）精准对齐合成图 `compositeImageData`、（d）完整视口 `fullViewportImageData`。
+    private func captureHTMLLassoTeachingMaterial(
+        lasso: CanvasLassoSelectionSnapshot,
+        preferredMode: LessonMaterialAttachMode
+    ) async -> LessonMaterialDraft {
+        let host = controller.hostViewController
+        let viewportBounds = host?.htmlViewportBounds ?? CGRect(x: 0, y: 0, width: max(stageWidth, 360), height: max(stageHeight, 480))
+        let expandedRect = lasso.screenBounds
+            .insetBy(dx: -44, dy: -36)
+            .intersection(viewportBounds)
+        let effectiveCropViewport = (expandedRect.isNull || expandedRect.width < 40 || expandedRect.height < 40)
+            ? viewportBounds
+            : expandedRect
+
+        // (a) 仅套索选中的手写笔迹图
+        let lassoContentRect = aiCoordinator.viewportToContentRectConverter?(lasso.screenBounds.insetBy(dx: -6, dy: -6))
+            ?? lasso.screenBounds
+        let inkOnlyData: Data? = {
+            if let src = aiCoordinator.sourceProvider?(lassoContentRect) {
+                return AILassoCapture(sources: [src], viewportRect: lasso.screenBounds).imageData()
+            }
+            return nil
+        }()
+
+        // (c) 完整合成图（复用 AIInkCaptureCoordinator.compositeHTMLSnapshot：HTML + 贴卡 + 文本 + 胶带 + 对齐手写笔迹）
+        let compositeCaptured = await aiCoordinator.captureMaterialOnly(
+            viewportRect: effectiveCropViewport,
+            highlightPolygon: nil,
+            includeStructuredContext: true
+        )
+
+        // (b) 套索外扩区域对应的干净 HTML 课件页面区域截图（不含手写笔迹）
+        let cleanBackdropData: Data? = await captureCleanHTMLBackdropSnapshot(
+            inViewportRect: effectiveCropViewport,
+            hostViewController: host
+        ) ?? compositeCaptured.imageData
+
+        // (d) 当前完整视口截图
+        let fullViewportCaptured = await aiCoordinator.captureMaterialOnly(
+            viewportRect: viewportBounds,
+            highlightPolygon: nil,
+            includeStructuredContext: false
+        )
+        let fullViewportData: Data?
+        if let raw = fullViewportCaptured.imageData {
+            fullViewportData = raw
+        } else {
+            fullViewportData = await host?.captureHTMLPureViewportImage()?.pngData()
+        }
+
+        let contentRect = compositeCaptured.captureRectInContent
+        let frozenSource = buildFrozenHTMLSource(
+            kind: preferredMode == .inkOnly ? .htmlLassoInkOnly : .htmlLassoWithBackdrop,
+            viewportCrop: effectiveCropViewport,
+            contentCrop: contentRect,
+            imageData: compositeCaptured.imageData ?? cleanBackdropData ?? inkOnlyData,
+            ocrText: compositeCaptured.structuredContext
+        )
+
+        return LessonMaterialDraft(
+            source: frozenSource,
+            compositeImageData: compositeCaptured.imageData,
+            inkOnlyImageData: inkOnlyData,
+            backdropImageData: cleanBackdropData,
+            fullViewportImageData: fullViewportData,
+            preferredMode: preferredMode,
+            existingSummary: frozenSource.summary
+        )
+    }
+
+    private func captureHTMLViewportTeachingMaterial(
+        preferredMode: LessonMaterialAttachMode,
+        overrideViewportRect: CGRect?,
+        initialQuestion: String?
+    ) async -> LessonMaterialDraft {
+        let host = controller.hostViewController
+        let viewportBounds = host?.htmlViewportBounds ?? CGRect(x: 0, y: 0, width: max(stageWidth, 360), height: max(stageHeight, 480))
+        let targetRect: CGRect
+        if let overrideViewportRect, !overrideViewportRect.isEmpty {
+            let expanded = overrideViewportRect.insetBy(dx: -36, dy: -28).intersection(viewportBounds)
+            targetRect = (expanded.isNull || expanded.width < 40 || expanded.height < 40) ? viewportBounds : expanded
+        } else {
+            targetRect = viewportBounds
+        }
+
+        let captured = await aiCoordinator.captureMaterialOnly(
+            viewportRect: targetRect,
+            highlightPolygon: nil,
+            includeStructuredContext: true
+        )
+        let fullData: Data?
+        if targetRect == viewportBounds {
+            fullData = captured.imageData
+        } else {
+            fullData = await aiCoordinator.captureMaterialOnly(
+                viewportRect: viewportBounds,
+                highlightPolygon: nil,
+                includeStructuredContext: false
+            ).imageData
+        }
+        let backdropData = await captureCleanHTMLBackdropSnapshot(inViewportRect: targetRect, hostViewController: host)
+            ?? captured.imageData
+
+        let source = buildFrozenHTMLSource(
+            kind: .htmlFullViewport,
+            viewportCrop: targetRect,
+            contentCrop: captured.captureRectInContent,
+            imageData: captured.imageData ?? fullData,
+            ocrText: captured.structuredContext
+        )
+        return LessonMaterialDraft(
+            source: source,
+            compositeImageData: captured.imageData,
+            inkOnlyImageData: nil,
+            backdropImageData: backdropData,
+            fullViewportImageData: fullData ?? captured.imageData,
+            preferredMode: preferredMode,
+            existingSummary: source.summary,
+            initialQuestion: initialQuestion
+        )
+    }
+
+    private func captureCleanHTMLBackdropSnapshot(
+        inViewportRect viewportRect: CGRect,
+        hostViewController: HTMLCoursewareViewController?
+    ) async -> Data? {
+        guard let hostView = hostViewController?.view,
+              let courseWebView = Self.findPrimaryCoursewareWebView(in: hostView) else {
+            return nil
+        }
+        let localRect = courseWebView.convert(viewportRect, from: hostView).intersection(courseWebView.bounds)
+        guard !localRect.isNull, localRect.width >= 8, localRect.height >= 8 else { return nil }
+        let snapConfig = WKSnapshotConfiguration()
+        snapConfig.rect = localRect
+        snapConfig.afterScreenUpdates = false
+        snapConfig.snapshotWidth = NSNumber(value: Double(min(localRect.width * 2.0, 1800)))
+        guard let image = try? await courseWebView.takeSnapshot(configuration: snapConfig) else {
+            return nil
+        }
+        return image.pngData()
+    }
+
+    private static func findPrimaryCoursewareWebView(in root: UIView) -> WKWebView? {
+        var queue: [UIView] = [root]
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            if current is PinnedAICardOverlayView || current is PinnedAICardLayerView {
+                continue
+            }
+            if let webView = current as? WKWebView {
+                return webView
+            }
+            queue.append(contentsOf: current.subviews)
+        }
+        return nil
+    }
+
+    private func buildFrozenHTMLSource(
+        kind: LessonSourceKind,
+        viewportCrop: CGRect,
+        contentCrop: CGRect,
+        imageData: Data?,
+        ocrText: String?
+    ) -> LessonSource {
+        lessonSourceRevisionCounter += 1
+        let rev = lessonSourceRevisionCounter
+        let webScene = controller.lastWebSceneKey
+        let layerKey = activeHTMLEditingLayerKey
+        let containerID = controller.viewportGeometrySignature ?? controller.currentSceneKey
+        let safeContentCrop = (contentCrop.width > 4 && contentCrop.height > 4) ? contentCrop : viewportCrop
+        let contentLessonRect = LessonRect(
+            x: Double(safeContentCrop.minX),
+            y: Double(safeContentCrop.minY),
+            width: Double(safeContentCrop.width),
+            height: Double(safeContentCrop.height)
+        )
+        let imgSize: LessonSize = {
+            if let data = imageData, let img = UIImage(data: data), img.size.width > 1, img.size.height > 1 {
+                return LessonSize(width: Double(img.size.width), height: Double(img.size.height))
+            }
+            return LessonSize(width: max(1, Double(viewportCrop.width)), height: max(1, Double(viewportCrop.height)))
+        }()
+        let boardContentFrame = LessonRect(x: 24, y: 24, width: 502, height: 500)
+        let letterbox = LessonLetterboxMapping(imageSize: imgSize, contentFrame: boardContentFrame)
+
+        let sx = Double(viewportCrop.width) / max(Double(safeContentCrop.width), 1e-6)
+        let sy = Double(viewportCrop.height) / max(Double(safeContentCrop.height), 1e-6)
+        let tx = Double(viewportCrop.minX) - Double(safeContentCrop.minX) * sx
+        let ty = Double(viewportCrop.minY) - Double(safeContentCrop.minY) * sy
+        let sourceToVP = LessonAffineTransform2D(a: sx, b: 0, c: 0, d: sy, tx: tx, ty: ty)
+
+        let transform = LessonTransform(
+            sourceRevision: rev,
+            sourceSpace: .htmlContent,
+            sourceCropRect: contentLessonRect,
+            sourcePlacementTransform: .identity,
+            boardLetterbox: letterbox,
+            sourceToViewport: sourceToVP,
+            htmlSceneKey: webScene,
+            htmlLayerKey: layerKey,
+            htmlContainerID: containerID
+        )
+        let titlePiece = controller.currentSceneTitle.isEmpty ? controller.item.title : "\(controller.item.title) · \(controller.currentSceneTitle)"
+        return LessonSource(
+            kind: kind,
+            courseID: controller.item.id.uuidString,
+            sceneKey: webScene,
+            layerKey: layerKey,
+            containerID: containerID,
+            crop: contentLessonRect,
+            transform: transform,
+            sourceRevision: rev,
+            summary: titlePiece,
+            ocrText: ocrText,
+            sourceImagePosition: letterbox.fittedImageRect
+        )
+    }
+
+    private func buildReusableTeachingSteps(from result: AIAnalysisResult, startStepIndex: Int) -> [AISolutionStep] {
+        if !result.steps.isEmpty {
+            let safeStart = max(0, min(startStepIndex, result.steps.count - 1))
+            return Array(result.steps[safeStart...])
+        }
+        if result.intent == .grade, let grading = result.grading, !grading.lineChecks.isEmpty {
+            let errorFirst = grading.lineChecks.filter { $0.status != .correct }
+            let targetLines = errorFirst.isEmpty ? grading.lineChecks : errorFirst
+            return targetLines.prefix(6).map { line in
+                let exp = line.diagnosis.isEmpty ? "检查第 \(line.stepIndex) 步推导过程。" : line.diagnosis
+                let latex = line.correctionLatex.isEmpty ? line.originalLatex : line.correctionLatex
+                return AISolutionStep(title: "第 \(line.stepIndex) 步错因", latex: latex, explanation: exp)
+            }
+        }
+        return []
+    }
+
+    private func buildReusableSummary(from result: AIAnalysisResult) -> String {
+        let sum = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sum.isEmpty { return sum }
+        let rec = result.recognizedExpression.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rec.isEmpty { return rec }
+        return controller.item.title
+    }
+
+    /// 讲题「保留」落盘回调：严格校验原场景与原图层，切层后拒绝旧保存！
+    private static func commitHTMLLessonSave(
+        _ payload: LessonSavePayload, controller: HTMLCoursewareWorkspaceController
+    ) async -> Result<String, Error> {
+        let aiCoordinator = controller.aiCoordinator
+        guard let host = controller.hostViewController else {
+            return .failure(NSError(domain: "InkBridge.LessonSave", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前 HTML 课件宿主未就绪，请重试。"]))
+        }
+        let targetSource = payload.targetSource
+        if let expectedCourse = targetSource.courseID, expectedCourse != controller.item.id.uuidString {
+            return .failure(NSError(domain: "InkBridge.LessonSave", code: 2, userInfo: [NSLocalizedDescriptionKey: "已切换至其他课件，已拒绝写入旧讲题内容。"]))
+        }
+
+        let currentLayerKey = activeLayerKey(in: controller)
+        if let expectedLayer = targetSource.layerKey, !expectedLayer.isEmpty, expectedLayer != currentLayerKey {
+            return .failure(NSError(domain: "InkBridge.LessonSave", code: 3, userInfo: [NSLocalizedDescriptionKey: "当前图层已切换，为避免写错章节已拒绝旧保存；请切回原图层后再保留。"]))
+        }
+
+        switch payload.mode {
+        case .editableInk:
+            guard !payload.boardStrokes.isEmpty else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 4, userInfo: [NSLocalizedDescriptionKey: "当前没有可保留的新增讲题笔迹。"]))
+            }
+            let targetSceneKey = targetSource.layerKey ?? currentLayerKey
+            let transform = targetSource.transform
+            let fallbackOrigin = host.convertHTMLViewportPointToContent(CGPoint(x: 64, y: 120))
+            let pkStrokes = Self.buildPKStrokesFromLessonPayload(
+                polylines: payload.boardStrokes,
+                colorsHex: payload.strokeColorsHex,
+                mapPoint: { boardPt in
+                    if let t = transform,
+                       let contentPt = t.convert(LessonPoint(x: Double(boardPt.x), y: Double(boardPt.y)), from: .board550, to: .htmlContent) {
+                        return CGPoint(x: contentPt.x, y: contentPt.y)
+                    }
+                    return CGPoint(x: fallbackOrigin.x + boardPt.x * 0.85, y: fallbackOrigin.y + boardPt.y * 0.85)
+                }
+            )
+            guard !pkStrokes.isEmpty else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 5, userInfo: [NSLocalizedDescriptionKey: "笔迹转换结果为空，请重试。"]))
+            }
+            guard activeLayerKey(in: controller) == targetSceneKey else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 6, userInfo: [NSLocalizedDescriptionKey: "图层在写入前已切换，已安全取消保存。"]))
+            }
+            let ok = host.commitAIHTMLStrokes(pkStrokes, targetSceneKey: targetSceneKey, actionName: "保留 AI 讲题笔迹")
+            return ok
+                ? .success("已保留 \(pkStrokes.count) 条可编辑讲题笔迹到当前图层")
+                : .failure(NSError(domain: "InkBridge.LessonSave", code: 7, userInfo: [NSLocalizedDescriptionKey: "写入图层笔迹失败，请重试。"]))
+
+        case .pinnedDynamicGeometry:
+            guard let spec = payload.geometrySpec else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 8, userInfo: [NSLocalizedDescriptionKey: "当前讲解不含可保留的动态二维几何构造。"]))
+            }
+            let state = payload.geometryState ?? spec.makeInitialState()
+            let evalResult = GeometryEvaluator.evaluate(spec: spec, state: state)
+            guard case .success(let evaluation) = evalResult else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 9, userInfo: [NSLocalizedDescriptionKey: "动态几何状态校验未通过，请重试。"]))
+            }
+            let title = payload.title.isEmpty ? (spec.title ?? "动态几何图") : payload.title
+            let staticSVG = GeometryStaticSVGRenderer.renderSVG(evaluation: evaluation, width: 440, height: 320, theme: aiCoordinator.activeCardTheme)
+            let cardID = UUID()
+            let html = GeometryRuntimeTemplate.renderStandaloneHTML(
+                evaluation: evaluation,
+                title: title,
+                assetPaths: AIMathCardAssetPaths.appBundle,
+                theme: aiCoordinator.activeCardTheme,
+                cardID: cardID.uuidString
+            )
+            let targetRect = preferredHTMLCardContentRect(from: targetSource, width: 440, height: 320, host: host)
+            let plotSpec = AIPlotSpec(title: title, geometrySpec: spec)
+            let card = PinnedAICard(
+                id: cardID,
+                rect: targetRect,
+                title: title,
+                recognizedExpressionLatex: payload.summary,
+                finalAnswerLatex: "",
+                renderedHTML: html,
+                isCollapsed: false,
+                createdAt: Date(),
+                displayMode: .standaloneAsset,
+                assetKind: AIStandaloneAssetKind.geometry.rawValue,
+                plotSpec: plotSpec,
+                cardTheme: aiCoordinator.activeCardTheme,
+                geometrySpec: spec,
+                geometryState: state,
+                geometryStaticSVG: staticSVG
+            )
+            host.upsertPinnedAICard(card)
+            return .success("已将离线动态二维几何图卡贴入当前课件图层")
+
+        case .boardSnapshotImage, .newNotebook:
+            guard let pngData = payload.snapshotPNGData, !pngData.isEmpty else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 10, userInfo: [NSLocalizedDescriptionKey: "生成讲题画面快照失败，请重试。"]))
+            }
+            let targetRect = preferredHTMLCardContentRect(from: targetSource, width: 440, height: 300, host: host)
+            let dataURI = "data:image/png;base64,\(pngData.base64EncodedString())"
+            let escapedTitle = payload.title
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+            let html = """
+            <!DOCTYPE html>
+            <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>html,body{margin:0;padding:0;width:100%;height:100%;background:#FFFDF8;display:flex;align-items:center;justify-content:center;overflow:hidden;}img{max-width:100%;max-height:100%;object-fit:contain;display:block;}</style>
+            </head><body><img src="\(dataURI)" alt="\(escapedTitle)"></body></html>
+            """
+            let card = PinnedAICard(
+                id: UUID(),
+                rect: targetRect,
+                title: payload.title.isEmpty ? "AI 讲题板书" : payload.title,
+                recognizedExpressionLatex: payload.summary,
+                finalAnswerLatex: "",
+                renderedHTML: html,
+                isCollapsed: false,
+                createdAt: Date(),
+                displayMode: .standaloneAsset,
+                assetKind: AIStandaloneAssetKind.svgDiagram.rawValue,
+                cardTheme: aiCoordinator.activeCardTheme,
+                geometryStaticSVG: payload.staticSVG
+            )
+            host.upsertPinnedAICard(card)
+            return .success("已将当前讲题静态画面贴入课件图层")
+        }
+    }
+
+    private static func preferredHTMLCardContentRect(
+        from source: LessonSource,
+        width: CGFloat,
+        height: CGFloat,
+        host: HTMLCoursewareViewController
+    ) -> CGRect {
+        if let crop = source.crop, crop.isValidPositive {
+            return CGRect(x: max(16, CGFloat(crop.x)), y: max(16, CGFloat(crop.y)), width: width, height: height)
+        }
+        let origin = host.convertHTMLViewportPointToContent(CGPoint(x: 64, y: 120))
+        return CGRect(x: max(16, origin.x), y: max(16, origin.y), width: width, height: height)
+    }
+
+    private static func buildPKStrokesFromLessonPayload(
+        polylines: [[CGPoint]],
+        colorsHex: [String],
+        mapPoint: (CGPoint) -> CGPoint
+    ) -> [PKStroke] {
+        var result: [PKStroke] = []
+        let now = Date()
+        for (idx, poly) in polylines.enumerated() where poly.count >= 2 {
+            let colorHex = colorsHex.indices.contains(idx) ? colorsHex[idx] : "#315FE7"
+            let color = LessonSavePayloadBuilder.uiColor(hex: colorHex)
+            let ink = PKInk(.pen, color: color)
+            var controlPoints: [PKStrokePoint] = []
+            for (ptIdx, rawPt) in poly.enumerated() {
+                let mapped = mapPoint(rawPt)
+                guard mapped.x.isFinite && mapped.y.isFinite else { continue }
+                controlPoints.append(PKStrokePoint(
+                    location: mapped,
+                    timeOffset: TimeInterval(ptIdx) * 0.012,
+                    size: CGSize(width: 2.8, height: 2.8),
+                    opacity: 1.0,
+                    force: 1.0,
+                    azimuth: 0,
+                    altitude: .pi / 2
+                ))
+            }
+            guard controlPoints.count >= 2 else { continue }
+            let path = PKStrokePath(controlPoints: controlPoints, creationDate: now)
+            result.append(PKStroke(ink: ink, path: path))
+        }
+        return result
     }
 
     private func bindHTMLAIConversationDocument() {
@@ -1534,15 +2429,22 @@ struct HTMLCoursewareEditorView: View {
             } else {
                 contentRect = defaultViewportRect
             }
+            let resolvedGeoSpec = asset.geometrySpec ?? asset.plotSpec?.geometrySpec ?? analysisResult.plotSpec?.geometrySpec
+            let resolvedGeoState = asset.geometryState ?? resolvedGeoSpec?.makeInitialState()
             let card = PinnedAICard(
                 rect: contentRect,
                 title: asset.title,
-                recognizedExpressionLatex: analysisResult.recognizedExpression,
+                recognizedExpressionLatex: asset.sourceLatex ?? analysisResult.recognizedExpression,
                 finalAnswerLatex: analysisResult.finalAnswerLatex,
                 renderedHTML: asset.renderedHTML,
                 displayMode: .standaloneAsset,
                 assetKind: asset.kind.rawValue,
-                cardTheme: aiCoordinator.activeCardTheme
+                plotSpec: asset.plotSpec,
+                parameterValues: asset.parameterValues ?? asset.plotSpec?.defaultParameterValues,
+                cardTheme: aiCoordinator.activeCardTheme,
+                geometrySpec: resolvedGeoSpec,
+                geometryState: resolvedGeoState,
+                geometryStaticSVG: asset.geometryStaticSVG
             )
             aiCoordinator.onPinCardRequested?(card)
         }

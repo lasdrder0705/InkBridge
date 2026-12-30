@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import InkBridgeKit
 import Observation
+import PencilKit
 import UIKit
 
 // MARK: - 实时语音看屏协同会话总控（连接音频、激光视觉融合、传输引擎与原生无冲突 PencilKit 提交）
@@ -33,9 +34,16 @@ final class LiveVoiceSessionController {
     private(set) var isTextOnlySession: Bool = false
     private(set) var lastError: String?
     private(set) var committedActionCount: Int = 0
+    /// 是否正被实时 AI 讲题模式接管（接管期间彻底冻结普通语音助手事件、自动朗读与自动补写并移交音频）。
+    private(set) var isSuspendedForTeaching: Bool = false
+    private(set) var teachingTakeoverWindowID: String?
 
     var isWritingInk: Bool { activeActionHint != nil }
     var canRetry: Bool { lastError != nil }
+
+    /// 当普通语音助手收到明确口令“讲这道题”时，先冻结普通助手再通知当前窗口进入讲题模式。
+    @ObservationIgnored var onRequestEnterTeachingMode: ((_ utterance: String, _ laserRect: CGRect?) -> Void)?
+    @ObservationIgnored private var suspendedTeachingSnapshot: (showSubtitles: Bool, isSpeakerMuted: Bool)?
 
     // MARK: 内部子引擎
 
@@ -84,8 +92,25 @@ final class LiveVoiceSessionController {
     @ObservationIgnored private var lastDispatchedUtteranceAt: Date = .distantPast
     /// Barge-In / 手动打断后至收到传输层 `.interrupted`（或开启新一轮）前抑制在途尾随音频块，防止已入流的残余 PCM/TTS 倒灌重新静音麦。
     @ObservationIgnored private var suppressOutputAudioUntilInterrupted: Bool = false
-    /// 记录各页面/场景中近期 AI 落笔占据的视口矩形，供后续落笔自动防重叠避让。
+    private struct PaperAIFigurePageMemory {
+        var pageID: UUID
+        var pageBounds: CGRect
+        var constituentPageRects: [CGRect]
+        var figureKind: String
+        var updatedAt: Date
+    }
+
+    /// 记录各页面/场景中近期 AI 落笔占据的视口矩形，供后续落笔自动防重叠避让（HTML/通用场景使用）。
     @ObservationIgnored private var recentAIWriteRectsByScene: [String: [CGRect]] = [:]
+    /// 纸张 / PDF / 40,000×40,000 无限白板专用：以页内点坐标记录近期 AI 落笔包围盒，在平移/缩放后实时反投影回当前视口，彻底根治缩放或滚屏后陈旧视口占用框把后续板书不断挤向右下角的问题。
+    @ObservationIgnored private var recentPaperAIWritePageRects: [UUID: [CGRect]] = [:]
+    /// 纸张 / PDF / 无限白板专用：以页内点坐标记录最近一轮 AI 绘制图形，使缩放后追问「补上坐标轴」仍能精准对齐原图。
+    @ObservationIgnored private var recentPaperAIFigureByPage: [UUID: PaperAIFigurePageMemory] = [:]
+    @ObservationIgnored private var lastPaperTurnGeometrySignature: String?
+    @ObservationIgnored private var pdfLandmarks: (signature: String, lines: [(String, CGRect)])?
+    @ObservationIgnored private var constructedThisTurn: Set<String> = []
+    @ObservationIgnored private var captionedThisTurn: Set<String> = []
+    @ObservationIgnored private var frozenPreviousPaperFigureForTurn: RecentAIFigureMemory?
     /// 记录各页面/场景中最近一次 AI 落笔包含的笔画数，供 `erase_ink(scope="last")` 整组擦除（如「换一个函数图」）。
     @ObservationIgnored private var lastCommittedAIStrokeCountByScene: [String: Int] = [:]
     /// 轮次级成组几何避让与连续书写流式游标协调器（防叠画原图、保持同组几何相对位置、连续换行不盖底部导航按钮）。
@@ -133,6 +158,9 @@ final class LiveVoiceSessionController {
             brushStyle: brushStyleHandler
         )
 
+        committer.stagingOverlayView.viewportSource = (session.canvas as? PageStackController)?.viewIfLoaded
+        fusionCoordinator.viewportBoundsProvider = { [weak session] in session?.canvas?.canvasViewportBounds }
+        fusionCoordinator.canvasGeometryProvider = { [weak self] in self?.canvasGeometryJSON(in: $0) }
         fusionCoordinator.captureViewportImage = { [weak session] in
             await (session?.canvas as? PageStackController)?.captureFlashFreeViewportImage(maxLongEdge: 640)
         }
@@ -147,6 +175,11 @@ final class LiveVoiceSessionController {
             let base = await structuredContextProvider()
             guard let self, let session else { return base }
             let vp = session.canvas?.canvasViewportBounds ?? CGRect(x: 0, y: 0, width: 1024, height: 768)
+            if let stack = session.canvas as? PageStackController,
+               let sig = self.resolvePaperGeometrySignature(for: session), sig != self.pdfLandmarks?.signature {
+                let lines = await stack.visiblePDFTextLines()
+                if sig == self.resolvePaperGeometrySignature(for: session) { self.pdfLandmarks = (sig, lines) }
+            }
             let landmarks = self.resolvePaperPageLandmarks(for: session, viewportBounds: vp)
             guard !landmarks.isEmpty,
                   let data = try? JSONSerialization.data(
@@ -163,7 +196,11 @@ final class LiveVoiceSessionController {
         }
         fusionCoordinator.occupiedRectsProvider = { [weak self, weak session] in
             guard let self else { return [] }
-            let recent = self.recentAIWriteRectsByScene[self.currentSceneKeyForInkHistory()] ?? []
+            let vp = session?.canvas?.canvasViewportBounds ?? CGRect(x: 0, y: 0, width: 1024, height: 768)
+            let recent = self.currentRecentAIRectsInViewport(
+                for: self.currentSceneKeyForInkHistory(),
+                viewportBounds: vp
+            )
             let stickyRects = session?.visibleStickyNotesInViewport()
                 .filter { !$0.isPeeled }
                 .map(\.viewportRect) ?? []
@@ -178,7 +215,7 @@ final class LiveVoiceSessionController {
         }
         fusionCoordinator.recentAIFigureContextProvider = { [weak self] in
             guard let self else { return nil }
-            return self.turnLayoutCoordinator.recentAIFigure(for: self.currentSceneKeyForInkHistory())
+            return self.resolvedCurrentRecentFigure(for: self.currentSceneKeyForInkHistory())
         }
         fusionCoordinator.activeStickyNotesProvider = { [weak session] in
             guard let session else { return [] }
@@ -197,6 +234,12 @@ final class LiveVoiceSessionController {
     ) {
         surface = .html(controller: WeakBox(controller))
 
+        committer.stagingOverlayView.viewportSource = nil
+        fusionCoordinator.viewportBoundsProvider = { [weak controller] in
+            guard let controller else { return nil }
+            return HTMLLiveInkCommitRegistry.shared.delegate(for: controller)?.htmlViewportBounds
+        }
+        fusionCoordinator.canvasGeometryProvider = { [weak self] in self?.canvasGeometryJSON(in: $0) }
         fusionCoordinator.captureViewportImage = { [weak controller] in
             guard let controller,
                   let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) else {
@@ -255,9 +298,81 @@ final class LiveVoiceSessionController {
         fusionCoordinator.ownsLaserSourceView = { _ in false }
     }
 
+    // MARK: - 讲题模式显式隔离开关（规范第 04.1 & 06.3 节）
+
+    /// 讲题模式启动时调用：立即冻结普通语音助手的全部事件循环、自动朗读、自动补写、激光视觉回调并彻底释放/移交音频设备。
+    func suspendForTeachingSession(windowID: String) {
+        if !isSuspendedForTeaching {
+            suspendedTeachingSnapshot = (showSubtitles: showSubtitles, isSpeakerMuted: isSpeakerMuted)
+        }
+        isSuspendedForTeaching = true
+        teachingTakeoverWindowID = windowID
+        suppressOutputAudioUntilInterrupted = true
+        stop(preserveError: false)
+    }
+
+    /// 讲题模式结束时调用：恢复普通语音助手原显示配置，**绝不自动开麦或自动重连**。
+    func resumeAfterTeachingSession(windowID: String) {
+        guard isSuspendedForTeaching else { return }
+        if let owner = teachingTakeoverWindowID, owner != windowID, owner != "live-voice-handoff" {
+            return
+        }
+        isSuspendedForTeaching = false
+        teachingTakeoverWindowID = nil
+        if let snapshot = suspendedTeachingSnapshot {
+            showSubtitles = snapshot.showSubtitles
+            isSpeakerMuted = snapshot.isSpeakerMuted
+            suspendedTeachingSnapshot = nil
+        }
+        // 严格保持未开麦空闲态
+        isActive = false
+        state = .idle
+    }
+
+    /// 仅识别明确的「讲这道题 / 讲题模式」切换口令（绝不做题目内容匹配）。
+    static func isExplicitTeachProblemCommand(_ rawText: String) -> Bool {
+        let normalized = rawText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "，", with: "")
+            .replacingOccurrences(of: "。", with: "")
+            .replacingOccurrences(of: "？", with: "")
+            .replacingOccurrences(of: "！", with: "")
+        guard !normalized.isEmpty, normalized.count <= 24 else { return false }
+        let triggers = [
+            "讲这道题",
+            "讲一下这道题",
+            "帮我讲这道题",
+            "给我讲这道题",
+            "老师讲这道题",
+            "讲这题",
+            "进入讲题",
+            "开始讲题",
+            "打开讲题"
+        ]
+        return triggers.contains { normalized.contains($0) }
+    }
+
+    @discardableResult
+    private func handoffToTeachingModeIfRequested(_ utterance: String) -> Bool {
+        guard !isSuspendedForTeaching,
+              let handoff = onRequestEnterTeachingMode,
+              Self.isExplicitTeachProblemCommand(utterance) else {
+            return false
+        }
+        let laserRect = (fusionCoordinator.latestLaserAnchor?.isFresh == true)
+            ? fusionCoordinator.latestLaserAnchor?.laserBoxInViewport
+            : nil
+        // 先彻底冻结普通助手并移交音频，再切入讲题模式，杜绝双助手同时答同一句话
+        suspendForTeachingSession(windowID: teachingTakeoverWindowID ?? "live-voice-handoff")
+        handoff(utterance, laserRect)
+        return true
+    }
+
     // MARK: - 会话生命周期控制
 
     func toggleSession() {
+        guard !isSuspendedForTeaching else { return }
         if isActive || state == .connecting {
             stop()
         } else {
@@ -268,6 +383,7 @@ final class LiveVoiceSessionController {
     }
 
     func start() async {
+        guard !isSuspendedForTeaching else { return }
         guard !isActive, state != .connecting else { return }
         lastError = nil
         liveSubtitle = ""
@@ -418,6 +534,10 @@ final class LiveVoiceSessionController {
         audioEngine.stop()
         committer.stagingOverlayView.clearAll()
         recentAIWriteRectsByScene.removeAll()
+        recentPaperAIWritePageRects.removeAll()
+        recentPaperAIFigureByPage.removeAll()
+        lastPaperTurnGeometrySignature = nil
+        frozenPreviousPaperFigureForTurn = nil
         lastCommittedAIStrokeCountByScene.removeAll()
         turnLayoutCoordinator.resetAll()
         cancelLayoutDirectorAndResetTurn()
@@ -495,11 +615,13 @@ final class LiveVoiceSessionController {
 
     /// 支持无麦克风环境、权限受限态或安静环境下快捷文本直发（如直测「写个 1+2=3」立即落笔）。
     func sendQuickText(_ text: String) {
+        guard !isSuspendedForTeaching else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if handoffToTeachingModeIfRequested(trimmed) { return }
 
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, !self.isSuspendedForTeaching else { return }
             self.lastError = nil
             self.showSubtitles = UnifiedAIServiceStore.shared.bindings.realtimeVoice.showSubtitles
 
@@ -514,7 +636,7 @@ final class LiveVoiceSessionController {
                 }
             }
 
-            guard let activeTransport = self.transport else { return }
+            guard !self.isSuspendedForTeaching, let activeTransport = self.transport else { return }
             self.suppressOutputAudioUntilInterrupted = false
             self.turnUserUtterance = trimmed
             self.turnAssistantText = ""
@@ -523,11 +645,7 @@ final class LiveVoiceSessionController {
             let activeLaserBox = (self.fusionCoordinator.latestLaserAnchor?.isFresh == true)
                 ? self.fusionCoordinator.latestLaserAnchor?.laserBoxInViewport
                 : nil
-            self.turnLayoutCoordinator.beginTurn(
-                utterance: trimmed,
-                sceneKey: self.currentSceneKeyForInkHistory(),
-                activeLaserBox: activeLaserBox
-            )
+            self.beginTurnLayoutTracking(utterance: trimmed, activeLaserBox: activeLaserBox)
             self.beginDualAITurn()
             let expectedSerial = self.layoutDirectorTurnSerial
             self.showUserTranscript(trimmed, autoClearAfter: 4.0)
@@ -573,7 +691,7 @@ final class LiveVoiceSessionController {
     ) async throws {
         configureAudioCallbacks(for: activeTransport)
         fusionCoordinator.onFusedFrameReady = { [weak self, weak activeTransport] frame in
-            guard let self, let activeTransport, self.isActive else { return }
+            guard let self, let activeTransport, self.isActive, !self.isSuspendedForTeaching else { return }
             self.showTransientActionHint("已锁定激光笔圈选区", duration: 1.6)
             Task {
                 await activeTransport.sendVisualFrame(frame)
@@ -701,7 +819,7 @@ final class LiveVoiceSessionController {
         try await streamingTransport.connect()
 
         fusionCoordinator.onFusedFrameReady = { [weak self, weak streamingTransport] frame in
-            guard let self, let streamingTransport, self.isActive else { return }
+            guard let self, let streamingTransport, self.isActive, !self.isSuspendedForTeaching else { return }
             self.showTransientActionHint("已锁定激光笔圈选区", duration: 1.6)
             Task {
                 await streamingTransport.sendVisualFrame(frame)
@@ -741,6 +859,10 @@ final class LiveVoiceSessionController {
                 self.showTransientActionHint("已打断播报，继续聆听", duration: 1.4)
             }
             if let activeTransport, activeTransport.consumesRawAudioStream, self.isActive {
+                // 原生全双工通道不会经过 dispatchFinalUtteranceIfUnique，不能把上一轮工具计数带入本轮。
+                self.resetTurnTracking()
+                self.constructedThisTurn.removeAll()
+                self.captionedThisTurn.removeAll()
                 Task { @MainActor [weak self, weak activeTransport] in
                     guard let self, let activeTransport else { return }
                     await self.pushVisualFrame(to: activeTransport, force: false)
@@ -857,8 +979,10 @@ final class LiveVoiceSessionController {
         _ rawText: String,
         to activeTransport: any RealtimeSessionTransport
     ) {
+        guard !isSuspendedForTeaching else { return }
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isActive else { return }
+        if handoffToTeachingModeIfRequested(trimmed) { return }
         let now = Date()
         if trimmed == lastDispatchedUtteranceText && now.timeIntervalSince(lastDispatchedUtteranceAt) < 1.5 {
             return
@@ -874,11 +998,7 @@ final class LiveVoiceSessionController {
         let activeLaserBox = (fusionCoordinator.latestLaserAnchor?.isFresh == true)
             ? fusionCoordinator.latestLaserAnchor?.laserBoxInViewport
             : nil
-        turnLayoutCoordinator.beginTurn(
-            utterance: trimmed,
-            sceneKey: currentSceneKeyForInkHistory(),
-            activeLaserBox: activeLaserBox
-        )
+        beginTurnLayoutTracking(utterance: trimmed, activeLaserBox: activeLaserBox)
         beginDualAITurn()
         let expectedSerial = layoutDirectorTurnSerial
         state = .thinking
@@ -912,7 +1032,7 @@ final class LiveVoiceSessionController {
         eventLoopTask?.cancel()
         eventLoopTask = Task { @MainActor [weak self] in
             for await event in activeTransport.events {
-                guard let self, !Task.isCancelled else { break }
+                guard let self, !Task.isCancelled, !self.isSuspendedForTeaching else { break }
                 // 忽略已经切换走的旧通道尾随事件
                 guard self.transport === activeTransport else { break }
                 await self.handleTransportEvent(event, transport: activeTransport)
@@ -924,6 +1044,7 @@ final class LiveVoiceSessionController {
         _ event: RealtimeEvent,
         transport activeTransport: any RealtimeSessionTransport
     ) async {
+        guard !isSuspendedForTeaching else { return }
         switch event {
         case .stateChanged(let nextState):
             let previousState = state
@@ -952,8 +1073,11 @@ final class LiveVoiceSessionController {
             }
 
         case .userTranscript(let text, let isFinal):
-            turnUserUtterance = isFinal ? text : (turnUserUtterance.isEmpty ? text : text)
+            turnUserUtterance = text
             if isFinal {
+                if handoffToTeachingModeIfRequested(text) {
+                    return
+                }
                 suppressOutputAudioUntilInterrupted = false
                 // 仅在原生全双工音频通道（Gemini Live / OpenAI Realtime，未经过 dispatchFinalUtteranceIfUnique）
                 // 或尚未为本轮拉起视觉排版导演线程时，启动新一轮并并发拉起线程 2
@@ -962,11 +1086,7 @@ final class LiveVoiceSessionController {
                     let activeLaserBox = (fusionCoordinator.latestLaserAnchor?.isFresh == true)
                         ? fusionCoordinator.latestLaserAnchor?.laserBoxInViewport
                         : nil
-                    turnLayoutCoordinator.beginTurn(
-                        utterance: text,
-                        sceneKey: currentSceneKeyForInkHistory(),
-                        activeLaserBox: activeLaserBox
-                    )
+                    beginTurnLayoutTracking(utterance: text, activeLaserBox: activeLaserBox)
                     beginDualAITurn()
                     let expectedSerial = layoutDirectorTurnSerial
                     let frame = await fusionCoordinator.fastVisualFrameForUtterance()
@@ -1026,10 +1146,16 @@ final class LiveVoiceSessionController {
     }
 
     private func applyTurnEndFallbackIfNeeded(transport activeTransport: any RealtimeSessionTransport) async {
+        guard !isSuspendedForTeaching else { return }
         let expectedSerial = layoutDirectorTurnSerial
         let utterance = turnUserUtterance
         let reply = turnAssistantText
-        resetTurnTracking()
+        // 补发工具也需要本轮原话，例如“同时补上内切圆和外接圆”。
+        defer {
+            if layoutDirectorTurnSerial == expectedSerial && turnUserUtterance == utterance {
+                resetTurnTracking()
+            }
+        }
 
         let includeCourseware = shouldIncludeCoursewareTools()
         var harnessBusy = false
@@ -1039,6 +1165,7 @@ final class LiveVoiceSessionController {
             harnessPage = harnessState.page > 0 ? harnessState.page : nil
         }
         guard isActive,
+              !isSuspendedForTeaching,
               transport === activeTransport,
               layoutDirectorTurnSerial == expectedSerial,
               !Task.isCancelled else {
@@ -1079,6 +1206,14 @@ final class LiveVoiceSessionController {
         action: RealtimeCanvasAction,
         transport activeTransport: any RealtimeSessionTransport
     ) async {
+        if let result = placePlotCaptions(for: action, utterance: turnUserUtterance) {
+            showTransientActionHint(result.detail, duration: result.ok ? 2.0 : 3.8)
+            if result.count > 0 { committedActionCount += 1 }
+            await activeTransport.sendToolResult(
+                callID: callID, outputJSON: Self.encodeCommitResult(strokes: result.count, summary: result.detail, ok: result.ok)
+            )
+            return
+        }
         if case .eraseInk(let command) = action {
             await executeEraseInkAction(callID: callID, command: command, transport: activeTransport)
             return
@@ -1114,9 +1249,19 @@ final class LiveVoiceSessionController {
             return
         }
 
+        // 关系作图在原图所在的图层、坐标系执行，不经过新图的选区与便签续写。
+        if let result = constructPolygonCircle(for: action, utterance: turnUserUtterance) {
+            showTransientActionHint(result.detail, duration: result.ok ? 2.0 : 3.8)
+            if result.ok { committedActionCount += 1 }
+            await activeTransport.sendToolResult(
+                callID: callID, outputJSON: Self.encodeCommitResult(strokes: result.count, summary: result.detail, ok: result.ok)
+            )
+            return
+        }
+
         // 所有画布落笔 / 绘图 / 便签指令：先捕获轮次序号并汇聚等待并发中的「视觉排版导演 AI（线程 2）」决策（3.8s 软超时，超时自动平滑降级）
         let expectedSerial = layoutDirectorTurnSerial
-        let turnDirective = await awaitTurnLayoutDirectiveIfNeeded()
+        let turnDirective = action.requestsExactPlacement ? nil : await awaitTurnLayoutDirectiveIfNeeded()
         guard isActive,
               transport === activeTransport,
               layoutDirectorTurnSerial == expectedSerial,
@@ -1136,7 +1281,7 @@ final class LiveVoiceSessionController {
             }
         }
 
-        let baseContext = buildSynthesisAnchorContext(layoutDirective: turnDirective)
+        let baseContext = buildSynthesisAnchorContext(layoutDirective: turnDirective, action: action)
         let liveStickySummaries = currentVisibleStickyNotes()
         let activeStickyPromptSummaries = liveStickySummaries.map(Self.mapStickyNoteSummary)
         let route = dualAITurnRouter.routeAction(
@@ -1217,8 +1362,23 @@ final class LiveVoiceSessionController {
         case .drawOnMainCanvas(let canvasAction, let effectiveDirective):
             var context = baseContext
             context.layoutDirective = effectiveDirective
+            // 没有排版指令时仍尊重内容模型给的纸面坐标，不用避让器擅自移动整张图。
+            if case .paper = surface, effectiveDirective?.hasActivePlacement != true,
+               context.laserBoxInViewport == nil, !context.isSupplementingRecentFigure {
+                switch canvasAction {
+                case .drawShape(let c) where c.nearLandmarkID == nil && (c.center != nil || !c.points.isEmpty):
+                    context.allowOverlayOnExistingContent = true
+                case .drawPolyline(let c) where c.nearLandmarkID == nil:
+                    context.allowOverlayOnExistingContent = true
+                case .drawAxesPlot(let c) where c.hasExplicitBounds && c.nearLandmarkID == nil:
+                    context.allowOverlayOnExistingContent = true
+                default: break
+                }
+            }
             let sceneKey = currentSceneKeyForInkHistory()
-            let (synthesized, writeOutcome) = turnLayoutCoordinator.synthesizeNextWithOutcome(
+            // 先在副本上排版，只有实际进入提交队列的笔迹才能成为下一轮的定位依据。
+            var proposedLayout = turnLayoutCoordinator
+            let (synthesized, writeOutcome) = proposedLayout.synthesizeNextWithOutcome(
                 action: canvasAction,
                 baseContext: context,
                 sceneKey: sceneKey
@@ -1263,67 +1423,64 @@ final class LiveVoiceSessionController {
                 return
             }
 
+            let plot: DrawAxesPlotCommand? = if case .drawAxesPlot(let cmd) = canvasAction { cmd } else { nil }
+            switch surface {
+            case .paper(let sessionBox, _, _, _):
+                guard let session = sessionBox.value else {
+                    await activeTransport.sendToolResult(callID: callID, outputJSON: #"{"ok":false,"reason":"paper_session_unavailable"}"#)
+                    return
+                }
+                guard committer.stageAndCommitToPaper(synthesized: synthesized, session: session, plot: plot) else {
+                    let detail = "落点超出当前纸面或页面不可写，请在可见纸面内重新选位"
+                    showTransientActionHint(detail, duration: 2.8)
+                    await activeTransport.sendToolResult(callID: callID,
+                        outputJSON: Self.encodeCommitResult(strokes: 0, summary: detail, ok: false))
+                    return
+                }
+            case .html(let controllerBox):
+                guard let controller = controllerBox.value else {
+                    await activeTransport.sendToolResult(callID: callID, outputJSON: #"{"ok":false,"reason":"html_controller_unavailable"}"#)
+                    return
+                }
+                committer.stageAndCommitToHTML(synthesized: synthesized, controller: controller,
+                                               fallbackSceneKey: controller.currentSceneKey, actionName: "AI 书写", plot: plot)
+            case .harness, .none:
+                await activeTransport.sendToolResult(callID: callID, outputJSON: #"{"ok":false,"reason":"no_ink_canvas_attached"}"#)
+                return
+            }
+            turnLayoutCoordinator = proposedLayout
+            let figure: RecentAIFigureMemory?
+            switch canvasAction {
+            case .drawShape, .drawAxesPlot, .drawPolyline: figure = proposedLayout.recentAIFigure(for: sceneKey)
+            default: figure = nil
+            }
             // 记录本次 AI 落笔包围盒与笔画数，避免连续多轮叠字并支持「擦掉上一组 / 换一个」整组精准擦除
             lastCommittedAIStrokeCountByScene[sceneKey] = synthesized.count
-            let unionRect = synthesized.reduce(CGRect.null) { $0.union($1.boundingRect) }
-            if !unionRect.isNull && !unionRect.isEmpty {
+            let rawUnionRect = synthesized.reduce(CGRect.null) { $0.union($1.boundingRect) }
+            if !rawUnionRect.isNull {
+                let unionRect = CGRect(
+                    x: rawUnionRect.minX,
+                    y: rawUnionRect.minY,
+                    width: max(rawUnionRect.width, 2.0),
+                    height: max(rawUnionRect.height, 2.0)
+                )
                 var list = recentAIWriteRectsByScene[sceneKey] ?? []
                 list.append(unionRect)
                 if list.count > 12 {
                     list.removeFirst(list.count - 12)
                 }
                 recentAIWriteRectsByScene[sceneKey] = list
+                recordPaperAIWriteGeometryIfNeeded(
+                    viewportUnionRect: unionRect,
+                    recentFigure: figure
+                )
                 fusionCoordinator.invalidateCachedFrame()
             }
 
             showTransientActionHint("正在\(canvasAction.summary)", duration: 2.2)
-
-            switch surface {
-            case .paper(let sessionBox, _, _, _):
-                if let session = sessionBox.value {
-                    committer.stageAndCommitToPaper(
-                        synthesized: synthesized,
-                        session: session,
-                        actionName: "AI 书写"
-                    )
-                    committedActionCount += 1
-                    await activeTransport.sendToolResult(
-                        callID: callID,
-                        outputJSON: Self.encodeCommitOK(strokes: synthesized.count, summary: canvasAction.summary)
-                    )
-                } else {
-                    await activeTransport.sendToolResult(
-                        callID: callID,
-                        outputJSON: #"{"ok":false,"reason":"paper_session_unavailable"}"#
-                    )
-                }
-
-            case .html(let controllerBox):
-                if let controller = controllerBox.value {
-                    committer.stageAndCommitToHTML(
-                        synthesized: synthesized,
-                        controller: controller,
-                        fallbackSceneKey: controller.currentSceneKey,
-                        actionName: "AI 书写"
-                    )
-                    committedActionCount += 1
-                    await activeTransport.sendToolResult(
-                        callID: callID,
-                        outputJSON: Self.encodeCommitOK(strokes: synthesized.count, summary: canvasAction.summary)
-                    )
-                } else {
-                    await activeTransport.sendToolResult(
-                        callID: callID,
-                        outputJSON: #"{"ok":false,"reason":"html_controller_unavailable"}"#
-                    )
-                }
-
-            case .harness, .none:
-                await activeTransport.sendToolResult(
-                    callID: callID,
-                    outputJSON: #"{"ok":false,"reason":"no_ink_canvas_attached"}"#
-                )
-            }
+            committedActionCount += 1
+            await activeTransport.sendToolResult(callID: callID,
+                outputJSON: Self.encodeCommitResult(strokes: synthesized.count, summary: canvasAction.summary))
         }
     }
 
@@ -1355,13 +1512,58 @@ final class LiveVoiceSessionController {
         var detail = ""
         var erasedCount = 0
 
+        var targetPaperPageID: UUID?
+        var targetPaperPageIndex: Int?
+        var targetPaperEraseRect: CGRect?
+
         switch surface {
         case .paper(let sessionBox, _, _, _):
             if let session = sessionBox.value, let pageStack = session.canvas as? PageStackController {
-                let res = await pageStack.eraseLiveVoiceInk(command, lastAIStrokeCount: lastBatchCount, session: session)
+                let eraseViewportRect: CGRect? = {
+                    if let rect = command.bounds?.toRect(in: viewportBounds) {
+                        return rect
+                    }
+                    if !command.points.isEmpty {
+                        let pts = command.points.map { $0.toPoint(in: viewportBounds) }
+                        let xs = pts.map(\.x), ys = pts.map(\.y)
+                        if let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() {
+                            return CGRect(x: minX - 18, y: minY - 18, width: max(36, maxX - minX + 36), height: max(36, maxY - minY + 36))
+                        }
+                    }
+                    return nil
+                }()
+                let hitCenter = eraseViewportRect.map { CGPoint(x: $0.midX, y: $0.midY) }
+                let resolvedPageIndex = pageStack.liveVoiceTargetPageIndex(
+                    forViewportPoint: hitCenter,
+                    fallbackPageIndex: session.currentPage
+                ) ?? session.currentPage
+                let pageID: UUID? = session.document.pages.indices.contains(resolvedPageIndex)
+                    ? session.document.pages[resolvedPageIndex].id
+                    : nil
+                targetPaperPageID = pageID
+                targetPaperPageIndex = resolvedPageIndex
+                if let eraseViewportRect, session.document.pages.indices.contains(resolvedPageIndex) {
+                    targetPaperEraseRect = pageStack.convertViewportRectToPage(
+                        eraseViewportRect,
+                        pageIndex: resolvedPageIndex
+                    )
+                }
+                if let pageID, command.scope == .aiAll || command.scope == .all {
+                    committer.cancelPendingPaperAIStrokes(forPageID: pageID)
+                }
+                let aiDates = pageID.map { committer.aiStrokeCreationDates(forPageID: $0) } ?? []
+                let res = await pageStack.eraseLiveVoiceInk(
+                    command,
+                    lastAIStrokeCount: lastBatchCount,
+                    aiStrokeCreationDates: aiDates,
+                    session: session
+                )
                 ok = res.ok
                 detail = res.detail
                 erasedCount = res.erasedCount
+                if ok, let pageID, command.scope == .aiAll || command.scope == .all {
+                    committer.clearTrackedAIStrokes(forPageID: pageID)
+                }
             } else {
                 detail = "纸张画布不可用"
             }
@@ -1369,10 +1571,22 @@ final class LiveVoiceSessionController {
         case .html(let controllerBox):
             if let controller = controllerBox.value,
                let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
-                let res = await delegate.eraseHTMLInk(command, lastAIStrokeCount: lastBatchCount)
+                let htmlSceneKey = delegate.activeHTMLSceneKey
+                if command.scope == .aiAll || command.scope == .all {
+                    committer.cancelPendingHTMLAIStrokes(forHTMLScene: htmlSceneKey)
+                }
+                let aiDates = committer.aiStrokeCreationDates(forHTMLScene: htmlSceneKey)
+                let res = await delegate.eraseHTMLInk(
+                    command,
+                    lastAIStrokeCount: lastBatchCount,
+                    aiStrokeCreationDates: aiDates
+                )
                 ok = res.ok
                 detail = res.detail
                 erasedCount = res.erasedCount
+                if ok, command.scope == .aiAll || command.scope == .all {
+                    committer.clearTrackedAIStrokes(forHTMLScene: htmlSceneKey)
+                }
             } else {
                 detail = "HTML 画布不可用"
             }
@@ -1385,15 +1599,50 @@ final class LiveVoiceSessionController {
             committedActionCount += 1
             if command.scope == .all {
                 recentAIWriteRectsByScene[sceneKey] = []
+                if let targetPaperPageID {
+                    recentPaperAIWritePageRects[targetPaperPageID] = []
+                    recentPaperAIFigureByPage.removeValue(forKey: targetPaperPageID)
+                }
+                frozenPreviousPaperFigureForTurn = nil
                 lastCommittedAIStrokeCountByScene[sceneKey] = 0
                 turnLayoutCoordinator.resetAll()
+            } else if command.scope == .aiAll {
+                recentAIWriteRectsByScene[sceneKey] = []
+                if let targetPaperPageID {
+                    recentPaperAIWritePageRects[targetPaperPageID] = []
+                    recentPaperAIFigureByPage.removeValue(forKey: targetPaperPageID)
+                }
+                frozenPreviousPaperFigureForTurn = nil
+                lastCommittedAIStrokeCountByScene[sceneKey] = 0
+                turnLayoutCoordinator.clearRecentFigure(for: sceneKey)
             } else if command.scope == .last {
                 if var rects = recentAIWriteRectsByScene[sceneKey], !rects.isEmpty {
                     rects.removeLast()
                     recentAIWriteRectsByScene[sceneKey] = rects
                 }
+                if let targetPaperPageID {
+                    if var pageRects = recentPaperAIWritePageRects[targetPaperPageID], !pageRects.isEmpty {
+                        pageRects.removeLast()
+                        recentPaperAIWritePageRects[targetPaperPageID] = pageRects
+                    }
+                    recentPaperAIFigureByPage.removeValue(forKey: targetPaperPageID)
+                }
+                frozenPreviousPaperFigureForTurn = nil
                 lastCommittedAIStrokeCountByScene[sceneKey] = 0
                 turnLayoutCoordinator.clearRecentFigure(for: sceneKey)
+            } else if command.scope == .region,
+                      let targetPaperPageID,
+                      let targetPaperEraseRect,
+                      targetPaperPageIndex != nil {
+                if var pageRects = recentPaperAIWritePageRects[targetPaperPageID] {
+                    pageRects.removeAll { $0.intersects(targetPaperEraseRect) }
+                    recentPaperAIWritePageRects[targetPaperPageID] = pageRects
+                }
+                if let fig = recentPaperAIFigureByPage[targetPaperPageID],
+                   fig.pageBounds.intersects(targetPaperEraseRect) {
+                    recentPaperAIFigureByPage.removeValue(forKey: targetPaperPageID)
+                    frozenPreviousPaperFigureForTurn = nil
+                }
             }
             showTransientActionHint(detail, duration: 2.0)
             fusionCoordinator.invalidateCachedFrame()
@@ -1407,7 +1656,7 @@ final class LiveVoiceSessionController {
         }
         await activeTransport.sendToolResult(
             callID: callID,
-            outputJSON: Self.encodeCommitOK(strokes: erasedCount, summary: detail)
+            outputJSON: Self.encodeCommitResult(strokes: erasedCount, summary: detail, ok: ok)
         )
     }
 
@@ -1423,12 +1672,29 @@ final class LiveVoiceSessionController {
         }
         let context = buildSynthesisAnchorContext()
         let viewportBounds = context.viewportBounds
-        let command = PageLandmarkResolver.resolveToolboxCommand(
+        let sceneKey = currentSceneKeyForInkHistory()
+        var command = PageLandmarkResolver.resolveToolboxCommand(
             rawCommand,
             utterance: turnUserUtterance,
             landmarks: context.pageLandmarks,
             viewportBounds: viewportBounds
         )
+        // 套索操作若模型未显式给 bounds，自动回退最近一轮 AI 绘制的图形区域，让“把刚画的缩小/旋转/挪开”直接可用
+        if command.bounds == nil,
+           [.lassoDelete, .lassoRecolor, .lassoMove, .lassoRotate, .lassoScale].contains(command.op),
+           viewportBounds.width > 1,
+           viewportBounds.height > 1 {
+            let fallbackRect = resolvedCurrentRecentFigure(for: sceneKey)?.boundsInViewport
+                ?? currentRecentAIRectsInViewport(for: sceneKey, viewportBounds: viewportBounds).last
+            if let rect = fallbackRect, !rect.isNull, !rect.isEmpty {
+                command.bounds = RealtimeNormRect(
+                    x: max(0, min(1, Double((rect.minX - viewportBounds.minX) / viewportBounds.width))),
+                    y: max(0, min(1, Double((rect.minY - viewportBounds.minY) / viewportBounds.height))),
+                    width: max(0.02, min(1, Double(rect.width / viewportBounds.width))),
+                    height: max(0.02, min(1, Double(rect.height / viewportBounds.height)))
+                )
+            }
+        }
 
         // 1) 激光笔指向：直接在 120Hz 只读覆盖层播放醒目激光光点/红框
         if command.op == .laserPoint {
@@ -1443,7 +1709,7 @@ final class LiveVoiceSessionController {
             showTransientActionHint("激光笔已标注位置", duration: 2.0)
             await activeTransport.sendToolResult(
                 callID: callID,
-                outputJSON: Self.encodeCommitOK(strokes: 0, summary: "激光笔已指向")
+                outputJSON: Self.encodeCommitResult(strokes: 0, summary: "激光笔已指向")
             )
             return
         }
@@ -1462,25 +1728,28 @@ final class LiveVoiceSessionController {
                 return
             }
             let sceneKey = currentSceneKeyForInkHistory()
-            lastCommittedAIStrokeCountByScene[sceneKey] = strokes.count
-            showTransientActionHint("正在荧光笔高亮…", duration: 1.8)
+            let accepted: Bool
             switch surface {
             case .paper(let sessionBox, _, _, _):
-                if let session = sessionBox.value {
-                    committer.stageAndCommitToPaper(synthesized: strokes, session: session, actionName: "AI 荧光标注")
-                    committedActionCount += 1
-                }
+                accepted = sessionBox.value.map {
+                    committer.stageAndCommitToPaper(synthesized: strokes, session: $0, actionName: "AI 荧光标注")
+                } ?? false
             case .html(let controllerBox):
                 if let controller = controllerBox.value {
                     committer.stageAndCommitToHTML(synthesized: strokes, controller: controller, fallbackSceneKey: controller.currentSceneKey, actionName: "AI 荧光标注")
-                    committedActionCount += 1
-                }
-            case .harness, .none:
-                break
+                    accepted = true
+                } else { accepted = false }
+            case .harness, .none: accepted = false
+            }
+            if accepted {
+                lastCommittedAIStrokeCountByScene[sceneKey] = strokes.count
+                showTransientActionHint("正在荧光笔高亮…", duration: 1.8)
+                committedActionCount += 1
             }
             await activeTransport.sendToolResult(
                 callID: callID,
-                outputJSON: Self.encodeCommitOK(strokes: strokes.count, summary: "已荧光笔高亮")
+                outputJSON: Self.encodeCommitResult(strokes: accepted ? strokes.count : 0,
+                    summary: accepted ? "已荧光笔高亮" : "高亮位置超出当前纸面或页面不可写", ok: accepted)
             )
             return
         }
@@ -1515,6 +1784,58 @@ final class LiveVoiceSessionController {
 
         if ok {
             committedActionCount += 1
+            // 套索删除/移动/旋转/缩放成功后同步更新本场景 AI 占用记录，释放旧位置空间并记录新位置防后续重叠
+            if let normRect = command.bounds,
+               [.lassoDelete, .lassoMove, .lassoRotate, .lassoScale].contains(command.op) {
+                let selectionRect = normRect.toRect(in: viewportBounds).insetBy(dx: -12, dy: -12)
+                var rects = recentAIWriteRectsByScene[sceneKey] ?? []
+                switch command.op {
+                case .lassoDelete:
+                    rects.removeAll { $0.intersects(selectionRect) }
+                    turnLayoutCoordinator.clearRecentFigure(for: sceneKey)
+                case .lassoMove:
+                    if let endPt = command.endPoint {
+                        let dest = endPt.toPoint(in: viewportBounds)
+                        let dx = dest.x - selectionRect.midX
+                        let dy = dest.y - selectionRect.midY
+                        rects = rects.map { r in
+                            r.intersects(selectionRect) ? r.offsetBy(dx: dx, dy: dy) : r
+                        }
+                    } else {
+                        rects.removeAll { $0.intersects(selectionRect) }
+                    }
+                    turnLayoutCoordinator.clearRecentFigure(for: sceneKey)
+                case .lassoRotate:
+                    if let deg = command.angleDeg {
+                        let pivot = command.point?.toPoint(in: viewportBounds)
+                            ?? CGPoint(x: selectionRect.midX, y: selectionRect.midY)
+                        let rot = RealtimeLassoTransformMath.rotationTransform(angleDeg: deg, around: pivot)
+                        rects = rects.map { r in
+                            r.intersects(selectionRect) ? r.applying(rot) : r
+                        }
+                    }
+                    turnLayoutCoordinator.clearRecentFigure(for: sceneKey)
+                case .lassoScale:
+                    if let factor = command.scaleFactor {
+                        let pivot = command.point?.toPoint(in: viewportBounds)
+                            ?? CGPoint(x: selectionRect.midX, y: selectionRect.midY)
+                        let sc = RealtimeLassoTransformMath.scaleTransform(factor: factor, around: pivot)
+                        rects = rects.map { r in
+                            r.intersects(selectionRect) ? r.applying(sc) : r
+                        }
+                    }
+                    turnLayoutCoordinator.clearRecentFigure(for: sceneKey)
+                default:
+                    break
+                }
+                recentAIWriteRectsByScene[sceneKey] = rects
+                updatePaperAIWriteRectsAfterLassoIfNeeded(
+                    op: command.op,
+                    selectionViewportRect: selectionRect,
+                    command: command,
+                    viewportBounds: viewportBounds
+                )
+            }
             showTransientActionHint(detail, duration: 2.0)
             fusionCoordinator.invalidateCachedFrame()
             Task { @MainActor [weak self] in
@@ -1527,7 +1848,7 @@ final class LiveVoiceSessionController {
         }
         await activeTransport.sendToolResult(
             callID: callID,
-            outputJSON: Self.encodeCommitOK(strokes: 0, summary: detail)
+            outputJSON: Self.encodeCommitResult(strokes: 0, summary: detail, ok: ok)
         )
     }
 
@@ -1773,7 +2094,7 @@ final class LiveVoiceSessionController {
         let outputJSON: String = {
             guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
                   let str = String(data: data, encoding: .utf8) else {
-                return Self.encodeCommitOK(strokes: strokeCount, summary: detail)
+                return Self.encodeCommitResult(strokes: strokeCount, summary: detail)
             }
             return str
         }()
@@ -1801,6 +2122,8 @@ final class LiveVoiceSessionController {
     // MARK: - 双 AI 并行线程 2（视觉排版导演 AI）调度与单轮便签统一执行器
 
     private func beginDualAITurn() {
+        constructedThisTurn.removeAll()
+        captionedThisTurn.removeAll()
         cancelActiveLayoutDirectorTask()
         layoutDirectorTurnSerial += 1
         activeTurnLayoutDirective = nil
@@ -1857,8 +2180,11 @@ final class LiveVoiceSessionController {
         let freshAnchor = (fusionCoordinator.latestLaserAnchor?.isFresh == true)
             ? fusionCoordinator.latestLaserAnchor
             : nil
-        let recentFigure = turnLayoutCoordinator.previousTurnFigure(for: currentSceneKeyForInkHistory())
-        let summary = SpatialLayoutSceneSummary.from(
+        let recentFigure = resolvedPreviousTurnFigure(
+            for: currentSceneKeyForInkHistory(),
+            viewportBounds: context.viewportBounds
+        )
+        var summary = SpatialLayoutSceneSummary.from(
             utterance: trimmed,
             surfaceKind: surfaceKind,
             context: context,
@@ -1867,6 +2193,7 @@ final class LiveVoiceSessionController {
             laserIsBlank: freshAnchor?.isBlankTarget,
             recentFigure: recentFigure
         )
+        summary.canvasGeometryJSON = canvasGeometryJSON(in: context.viewportBounds)
         let gridInput = fusionCoordinator.prepareDirectorGridRenderInput(
             pageLandmarks: context.pageLandmarks,
             activeStickyNotes: activeNotes,
@@ -2354,7 +2681,7 @@ final class LiveVoiceSessionController {
         }
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
               let str = String(data: data, encoding: .utf8) else {
-            return Self.encodeCommitOK(strokes: strokes, summary: summary)
+            return Self.encodeCommitResult(strokes: strokes, summary: summary)
         }
         return str
     }
@@ -2471,12 +2798,279 @@ final class LiveVoiceSessionController {
         }
         await activeTransport.sendToolResult(
             callID: callID,
-            outputJSON: Self.encodeCommitOK(strokes: 0, summary: detail)
+            outputJSON: Self.encodeCommitResult(strokes: 0, summary: detail, ok: ok)
         )
     }
 
-    private func buildSynthesisAnchorContext(
-        layoutDirective: SpatialLayoutDirective? = nil
+    private func visiblePolygons() -> [LiveVoicePolygon] {
+        let polygons: [LiveVoicePolygon]
+        switch surface {
+        case .paper(let box, _, _, _):
+            guard let stack = box.value?.canvas as? PageStackController else { return [] }
+            polygons = stack.visibleLivePolygons { committer.stagedStrokes(page: $0) }
+        case .html(let box):
+            guard let controller = box.value,
+                  let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) else { return [] }
+            polygons = delegate.visibleLivePolygons(staged: committer.stagedStrokes(scene: delegate.activeHTMLSceneKey))
+        case .none, .harness: return []
+        }
+        return Array(polygons.sorted { $0.date > $1.date }.prefix(6))
+    }
+
+    func visiblePlots() -> [LiveVoicePlot] {
+        var plots: [LiveVoicePlot]
+        switch surface {
+        case .paper(let box, _, _, _):
+            guard let stack = box.value?.canvas as? PageStackController else { return [] }
+            plots = stack.visibleLivePlots { committer.stagedStrokes(page: $0) }
+        case .html(let box):
+            guard let controller = box.value,
+                  let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) else { return [] }
+            plots = delegate.visibleLivePlots(staged: committer.stagedStrokes(scene: delegate.activeHTMLSceneKey))
+        case .none, .harness: return []
+        }
+        for i in plots.indices { plots[i].info = committer.plotInk.description(for: plots[i].id) }
+        return Array(LiveVoicePlot.readingOrder(plots).prefix(12))
+    }
+
+    func canvasGeometryJSON(in viewport: CGRect) -> String? {
+        guard viewport.width > 1, viewport.height > 1 else { return nil }
+        var info: [String: Any] = ["viewport_size": [Int(viewport.width.rounded()), Int(viewport.height.rounded())]]
+        if case .paper(let box, _, _, _) = surface, let stack = box.value?.canvas as? PageStackController {
+            info["visible_pages"] = stack.liveVoiceVisiblePages.map { item -> [String: Any] in
+                ["page": item.index + 1, "bbox_1000": SpatialLayoutSceneSummary.bbox1000(for: item.frame, in: viewport)]
+            }
+        }
+        let plots = visiblePlots()
+        if !plots.isEmpty { info["visible_plots"] = plots.map { $0.promptEntry(in: viewport) } }
+        let figures = visiblePolygons()
+        if !figures.isEmpty { info["visible_polygons"] = figures.map { $0.promptEntry(in: viewport) } }
+        guard let data = try? JSONSerialization.data(withJSONObject: info, options: .sortedKeys) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func placePlotCaptions(
+        for action: RealtimeCanvasAction, utterance: String
+    ) -> (ok: Bool, count: Int, detail: String)? {
+        let intent = PlotCaptionIntent(utterance)
+        let command: WriteInkCommand
+        switch action {
+        case .writeInk(let write):
+            guard write.targetPlotID != nil || (intent.isCaption && !write.exactPlacement) else { return nil }
+            command = write
+        case .toolboxAction(let box) where box.op == .addTextBox:
+            guard intent.isCaption, !intent.explicitTextBox, let text = box.text else { return nil }
+            command = WriteInkCommand(text: text, anchor: box.bounds?.center ?? box.point,
+                                      colorHex: box.colorHex, fontSizePt: max(24, box.fontSizePt ?? 26))
+        case .eraseInk, .toolboxAction, .uiAction:
+            guard intent.protectDrawing else { return nil }
+            if case .toolboxAction(let tool) = action, tool.op != .lassoDelete { return nil }
+            if case .uiAction(let ui) = action, ui.op != .undo { return nil }
+            guard !visiblePlots().isEmpty else { return nil }
+            return (false, 0, "已保留原图和坐标轴。请按图像 ID 直接改写图注，无需擦除")
+        default: return nil
+        }
+        let plots = visiblePlots()
+        guard !plots.isEmpty else {
+            return command.targetPlotID == nil ? nil : (false, 0, "当前画面找不到目标坐标系，请刷新图像位置")
+        }
+        let context = buildSynthesisAnchorContext()
+        guard let captions = LiveVoicePlot.captions(for: command, utterance: utterance, intent: intent,
+                plots: plots, viewport: context.viewportBounds, placed: captionedThisTurn) else {
+            return (false, 0, "图像或解析式无法一一对应，请按 visible_plots 的实际 ID 分别标注")
+        }
+        guard !captions.isEmpty else { return (true, 0, "本轮已写好对应图注") }
+
+        // 每页一次合并，避免一份公式横跨两页，也便于整组撤销。
+        var batches: [Int: (ink: [SynthesizedStroke], ranges: [String: Range<Int>])] = [:]
+        for caption in captions {
+            var write = command
+            write.text = caption.text
+            let target = caption.plot
+            var clip = target.clip
+            for other in plots where other.id != target.id && other.pageIndex == target.pageIndex
+                && other.bounds.minX < target.bounds.maxX && other.bounds.maxX > target.bounds.minX {
+                if caption.above && other.bounds.maxY <= target.bounds.minY {
+                    clip = clip.intersection(CGRect(x: clip.minX, y: other.bounds.maxY, width: clip.width,
+                                                    height: clip.maxY - other.bounds.maxY))
+                } else if !caption.above && other.bounds.minY >= target.bounds.maxY {
+                    clip.size.height = min(clip.height, other.bounds.minY - clip.minY)
+                }
+            }
+            let strokes = StrokeSynthesizer.synthesizePlotCaption(write, plot: target.bounds, clip: clip,
+                above: caption.above, defaultColor: context.defaultColorHex)
+            guard !strokes.isEmpty else {
+                return (false, 0, "图注位置空间不足，请缩小画面或留出空白，原图已保留")
+            }
+            let page = target.pageIndex ?? -1
+            let start = batches[page]?.ink.count ?? 0
+            batches[page, default: ([], [:])].ink.append(contentsOf: strokes)
+            batches[page]?.ranges[caption.key] = start..<(start + strokes.count)
+        }
+        var count = 0
+        for (page, batch) in batches {
+            switch surface {
+            case .paper(let box, _, _, _):
+                guard let session = box.value, page >= 0,
+                      committer.stageAndCommitToPaper(synthesized: batch.ink, session: session,
+                            actionName: "AI 图注", targetPageIndex: page, captions: batch.ranges)
+                else { return (false, count, "图注超出当前纸面或页面不可写") }
+            case .html(let box):
+                guard let controller = box.value else { return (false, count, "课件已关闭") }
+                committer.stageAndCommitToHTML(synthesized: batch.ink, controller: controller,
+                    fallbackSceneKey: controller.currentSceneKey, actionName: "AI 图注", captions: batch.ranges)
+            case .none, .harness: return (false, count, "当前没有可写画布")
+            }
+            count += batch.ink.count
+            captionedThisTurn.formUnion(batch.ranges.keys)
+            fusionCoordinator.invalidateCachedFrame()
+        }
+        lastCommittedAIStrokeCountByScene[currentSceneKeyForInkHistory()] = count
+        return (true, count, "已对齐 \(captions.count) 个图注")
+    }
+
+    /// 返回 nil 代表普通绘图。明确要求作圆而目标不存在时返回失败，不在空白处生成无关的圆。
+    func constructPolygonCircle(
+        for action: RealtimeCanvasAction, utterance: String
+    ) -> (ok: Bool, count: Int, detail: String)? {
+        let requested = PolygonCircleConstruction.requested(in: utterance)
+        let command: DrawShapeCommand
+        switch action {
+        case .drawShape(let shape) where shape.kind == .circle || shape.kind == .ellipse:
+            command = shape
+        case .drawAxesPlot(let plot) where !requested.isEmpty && plot.conics.contains(where: { $0.kind == .circle }):
+            command = DrawShapeCommand(kind: .circle, colorHex: plot.conics.first?.colorHex, lineWidth: plot.lineWidth)
+        case .drawPolyline(let line) where !requested.isEmpty && line.points.count >= 8:
+            command = DrawShapeCommand(kind: .circle, colorHex: line.colorHex, lineWidth: line.lineWidth)
+        default: return nil
+        }
+        guard command.construction != nil || !requested.isEmpty else { return nil }
+        let figures = visiblePolygons()
+        let target: LiveVoicePolygon?
+        if let id = command.targetFigureID, !id.isEmpty, id != "latest" {
+            target = figures.first { $0.id == id }
+        } else if let laser = fusionCoordinator.latestLaserAnchor, laser.isFresh {
+            let box = laser.laserBoxInViewport.insetBy(dx: -12, dy: -12)
+            // 激光笔用来指明目标。若之后才画出新图，先前用于选空白区的旧指针不能遮蔽新图。
+            target = figures.first { $0.date > laser.capturedAt || $0.bounds.intersects(box) }
+        } else {
+            target = figures.first
+        }
+        guard let target else { return (false, 0, "当前区域未找到原多边形，请把原图移入视野或用激光笔指向它") }
+        let kinds = requested.isEmpty ? command.construction.map { [$0] } ?? [] : requested
+        let scale = max(0.001, hypot(target.toViewport.a, target.toViewport.b))
+        var strokes: [SynthesizedStroke] = []
+        var completed: [String] = []
+        var issues: [String] = []
+        for kind in kinds {
+            let key = target.id + "-" + kind.rawValue
+            if constructedThisTurn.contains(key) { continue }
+            // 在便签内部用正文局部点直接叠加；主画布沿用已投影的 UIKit 点。
+            let local = target.isOnNote
+            guard let circle = kind.resolve(vertices: local ? target.vertices : target.screenVertices) else {
+                issues.append("这个多边形没有满足全部条件的\(kind.title)")
+                continue
+            }
+            if case .note(_, let width) = target.surface,
+               circle.bounds.minX < 0 || circle.bounds.minY < 0 || circle.bounds.maxX > width {
+                issues.append("原图靠近便签边缘，\(kind.title)超出便签，请先缩小原图")
+                continue
+            }
+            strokes += StrokeSynthesizer.synthesizeConstructionCircle(
+                circle, colorHex: command.colorHex ?? "#1E4FB8",
+                lineWidth: CGFloat(command.lineWidth) / (local ? scale : 1), dashed: command.dashed
+            )
+            completed.append(key)
+        }
+        guard !strokes.isEmpty else {
+            return issues.isEmpty ? (true, 0, "本轮已经在原图上作圆") : (false, 0, issues.joined(separator: "，"))
+        }
+        let success: Bool
+        switch (target.surface, surface) {
+        case (.paper(let index), .paper(let box, _, _, _)):
+            guard let session = box.value else { return (false, 0, "纸面已关闭") }
+            success = committer.stageAndCommitToPaper(synthesized: strokes, session: session,
+                                                       actionName: "AI 原图作圆", targetPageIndex: index)
+        case (.html, .html(let box)):
+            guard let controller = box.value else { return (false, 0, "课件已关闭") }
+            committer.stageAndCommitToHTML(synthesized: strokes, controller: controller,
+                                           fallbackSceneKey: controller.currentSceneKey, actionName: "AI 原图作圆")
+            success = true
+        case (.note(let id, _), _):
+            let ink = ConflictFreeInkCommitter.convertToPKStrokes(strokes, pointTransform: { $0 }, widthScale: 1)
+            switch surface {
+            case .paper(let box, _, _, _):
+                success = box.value?.appendStrokesToStickyNote(ink, stickyNoteID: id, coordinateSpace: .localBody,
+                                                              autoExpandHeight: true, actionName: "AI 便签原图作圆") == true
+            case .html(let box):
+                success = box.value?.appendStrokesToStickyNote(ink, stickyNoteID: id, coordinateSpace: .localBody,
+                                                              autoExpandHeight: true, actionName: "AI 便签原图作圆") == true
+            default: success = false
+            }
+            if success {
+                dualAITurnRouter.bindActiveTurnStickyNote(id: id.uuidString)
+                schedulePostStickyNoteFrameRefresh()
+            }
+        default: success = false
+        }
+        guard success else { return (false, 0, "圆超出原纸面或图层不可写，未移动原图") }
+        constructedThisTurn.formUnion(completed)
+        fusionCoordinator.invalidateCachedFrame()
+        if !target.isOnNote {
+            lastCommittedAIStrokeCountByScene[currentSceneKeyForInkHistory()] = strokes.count
+        }
+        let detail = issues.isEmpty ? "已在原图上作圆" : "已画出可作的圆，" + issues.joined(separator: "，")
+        return (issues.isEmpty, strokes.count, detail)
+    }
+
+    /// 一屏两页时，先按当前工具的真实目标选纸，再计算该页的软边距和物理裁切边。
+    private func paperPlacementTarget(
+        action: RealtimeCanvasAction?, directive: SpatialLayoutDirective?, landmarks: [RealtimePageLandmark], viewport: CGRect
+    ) -> CGPoint? {
+        func center(_ rect: CGRect?) -> CGPoint? { rect.map { CGPoint(x: $0.midX, y: $0.midY) } }
+        var raw: CGPoint?
+        var targetID: String?
+        var targetText: String?
+        var preferText = false
+        switch action {
+        case .drawShape(let c):
+            targetID = c.targetLandmarkID
+            targetText = c.targetText
+            raw = c.center?.toPoint(in: viewport) ?? center(PageLandmarkResolver.estimateRawShapeRect(c, in: viewport))
+        case .drawPolyline(let c):
+            targetID = c.targetLandmarkID
+            targetText = c.targetText
+            raw = center(PageLandmarkResolver.estimateRawPolylineRect(c, in: viewport))
+        case .drawAxesPlot(let c):
+            if c.hasExplicitBounds { raw = c.bounds.center.toPoint(in: viewport) }
+        case .writeInk(let c):
+            preferText = true
+            targetID = c.targetLandmarkID
+            targetText = c.targetText
+            raw = c.anchor?.toPoint(in: viewport)
+        case .stickyNote(let c): raw = c.anchor?.toPoint(in: viewport)
+        default: break
+        }
+        let id = targetID ?? directive?.overlayTargetLandmarkID
+        if id != nil || targetText != nil,
+           let match = PageLandmarkResolver.matchTargetLandmark(
+            targetLandmarkID: id, targetText: targetText, utterance: turnUserUtterance,
+            proposedRectInViewport: raw.map { CGRect(origin: $0, size: .zero) },
+            viewportBounds: viewport, landmarks: landmarks
+           ) {
+            return center(match.landmark.rect(in: viewport))
+        }
+        if action?.requestsExactPlacement == true { return raw }
+        if let overlay = directive?.overlayRect(in: viewport) { return center(overlay) }
+        if let laser = fusionCoordinator.latestLaserAnchor, laser.isFresh { return center(laser.laserBoxInViewport) }
+        if LaserWriteZoneResolver.hasFigureSupplementVoiceIntent(turnUserUtterance),
+           let figure = frozenPreviousPaperFigureForTurn { return center(figure.boundsInViewport) }
+        let zone = preferText ? directive?.writeRegion(in: viewport) : directive?.plotRegion(in: viewport)
+        return center(zone ?? directive?.stickyNoteRect(in: viewport) ?? directive?.writeRegion(in: viewport)) ?? raw
+    }
+
+    func buildSynthesisAnchorContext(
+        layoutDirective: SpatialLayoutDirective? = nil, action: RealtimeCanvasAction? = nil
     ) -> StrokeSynthesisAnchorContext {
         let viewportBounds: CGRect
         let colorHex: String
@@ -2496,11 +3090,13 @@ final class LiveVoiceSessionController {
             let style = styleProvider()
             colorHex = style.color.hexString
             lineWidth = max(1.8, min(6.0, CGFloat(style.lineWidth)))
-            safeBounds = resolveVisiblePaperSafeBounds(for: session, fallbackViewport: viewportBounds)
-            canvasClipBounds = resolveVisiblePaperClipBounds(for: session, fallbackViewport: viewportBounds)
             if let session {
+                committer.stagingOverlayView.viewportSource = (session.canvas as? PageStackController)?.viewIfLoaded
                 pageLandmarks = resolvePaperPageLandmarks(for: session, viewportBounds: viewportBounds)
-                occupiedRects = session.visibleStickyNotesInViewport()
+                let target = paperPlacementTarget(action: action, directive: layoutDirective, landmarks: pageLandmarks, viewport: viewportBounds)
+                canvasClipBounds = resolveVisiblePaperClipBounds(for: session, fallbackViewport: viewportBounds, target: target)
+                safeBounds = resolveVisiblePaperSafeBounds(for: session, fallbackViewport: viewportBounds, clip: canvasClipBounds)
+                occupiedRects = pageLandmarks.map { $0.rect(in: viewportBounds) } + session.visibleStickyNotesInViewport()
                     .filter { !$0.isPeeled }
                     .map(\.viewportRect)
             }
@@ -2538,7 +3134,7 @@ final class LiveVoiceSessionController {
             ? fusionCoordinator.latestLaserAnchor
             : nil
         let sceneKey = currentSceneKeyForInkHistory()
-        let recentFigure = turnLayoutCoordinator.previousTurnFigure(for: sceneKey)
+        let recentFigure = resolvedPreviousTurnFigure(for: sceneKey, viewportBounds: viewportBounds)
         let isSupplement = LaserWriteZoneResolver.shouldSupplementRecentFigure(
             utterance: turnUserUtterance,
             recentFigureBounds: recentFigure?.boundsInViewport,
@@ -2548,7 +3144,7 @@ final class LiveVoiceSessionController {
 
         // 若当前轮为对上一 AI 图形的原位补全（如「坐标轴呢」「补上坐标轴」「加渐近线」「标焦点」），
         // 必须将该图形的笔迹从 avoidRects 中豁免，彻底杜绝把坐标轴从双曲线上强行推飞 300px！
-        let rawAIRects = recentAIWriteRectsByScene[sceneKey] ?? []
+        let rawAIRects = currentRecentAIRectsInViewport(for: sceneKey, viewportBounds: viewportBounds)
         let filteredAIRects: [CGRect]
         if isSupplement, let fig = recentFigure {
             let exemptZone = fig.boundsInViewport.insetBy(dx: -24, dy: -24)
@@ -2584,26 +3180,240 @@ final class LiveVoiceSessionController {
 
     /// 纸张/PDF 场景优先将当前页真实 `pageCanvas` 映射到 `pageStack.view` 并与视口求交后再算安全边距，
     /// 彻底避免横屏居中 A4 纸张下 Skydive 动画在纸外桌面上可见、提交到 `pageCanvas(clipsToBounds=true)` 瞬间被裁消失。
-    private func resolveVisiblePaperSafeBounds(for session: EditorSession?, fallbackViewport viewport: CGRect) -> CGRect {
-        if let visiblePaper = resolveVisiblePaperClipBounds(for: session, fallbackViewport: viewport) {
-            return StrokeSynthesisAnchorContext.defaultSafeBounds(in: visiblePaper)
+    private func resolveVisiblePaperSafeBounds(for session: EditorSession?, fallbackViewport viewport: CGRect, clip: CGRect? = nil) -> CGRect {
+        let baseRect = clip ?? resolveVisiblePaperClipBounds(for: session, fallbackViewport: viewport) ?? viewport
+        var safe = StrokeSynthesisAnchorContext.defaultSafeBounds(in: baseRect)
+        let chromeTop = max(0, session?.topFloatingChromeInset ?? 0)
+        if chromeTop > 0 {
+            let minSafeY = max(safe.minY, chromeTop + 16)
+            if minSafeY < safe.maxY - 60 {
+                safe = CGRect(
+                    x: safe.minX,
+                    y: minSafeY,
+                    width: safe.width,
+                    height: safe.maxY - minSafeY
+                )
+            }
         }
-        return StrokeSynthesisAnchorContext.defaultSafeBounds(in: viewport)
+        return safe
     }
 
-    private func resolveVisiblePaperClipBounds(for session: EditorSession?, fallbackViewport viewport: CGRect) -> CGRect? {
-        guard let session,
+    private func beginTurnLayoutTracking(utterance: String, activeLaserBox: CGRect?) {
+        let sceneKey = currentSceneKeyForInkHistory()
+        if case .paper(let sessionBox, _, _, _) = surface,
+           let session = sessionBox.value {
+            frozenPreviousPaperFigureForTurn = projectedPaperFigureInViewport(
+                for: session,
+                sceneKey: sceneKey
+            )
+            let sig = resolvePaperGeometrySignature(for: session)
+            if let prevSig = lastPaperTurnGeometrySignature, prevSig != sig {
+                // 用户在两轮之间滚动或缩放了纸张/白板：清空旧视口系游标与图形缓存，改用页内坐标实时反投影
+                turnLayoutCoordinator.resetAll()
+            }
+            lastPaperTurnGeometrySignature = sig
+        } else {
+            frozenPreviousPaperFigureForTurn = nil
+        }
+        turnLayoutCoordinator.beginTurn(
+            utterance: utterance,
+            sceneKey: sceneKey,
+            activeLaserBox: activeLaserBox
+        )
+    }
+
+    private func currentRecentAIRectsInViewport(for sceneKey: String, viewportBounds: CGRect) -> [CGRect] {
+        guard case .paper(let sessionBox, _, _, _) = surface,
+              let session = sessionBox.value,
               let pageStack = session.canvas as? PageStackController,
-              pageStack.isViewLoaded,
-              let pageCanvas = pageStack.canvas(forPage: session.currentPage) else {
+              pageStack.isViewLoaded else {
+            return recentAIWriteRectsByScene[sceneKey] ?? []
+        }
+        return pageStack.liveVoiceVisiblePages.flatMap { item -> [CGRect] in
+            guard session.document.pages.indices.contains(item.index) else { return [] }
+            let id = session.document.pages[item.index].id
+            return (recentPaperAIWritePageRects[id] ?? []).compactMap { pageRect in
+                guard let rect = pageStack.convertPageRectToViewport(pageRect, pageIndex: item.index),
+                      rect.intersects(viewportBounds) else { return nil }
+                return rect
+            }
+        }
+    }
+
+    private func projectedPaperFigureInViewport(
+        for session: EditorSession,
+        sceneKey: String,
+        viewportOverride: CGRect? = nil
+    ) -> RecentAIFigureMemory? {
+        guard let pageStack = session.canvas as? PageStackController,
+              pageStack.isViewLoaded else {
             return nil
         }
-        let paperInViewport = pageCanvas.convert(pageCanvas.bounds, to: pageStack.view)
-        let visiblePaper = paperInViewport.intersection(viewport)
-        guard !visiblePaper.isNull, visiblePaper.width >= 80, visiblePaper.height >= 80 else {
-            return nil
+        let vp = viewportOverride ?? pageStack.canvasViewportBounds
+        let visible = pageStack.liveVoiceVisiblePages.compactMap { item -> (Int, PaperAIFigurePageMemory, CGRect)? in
+            guard session.document.pages.indices.contains(item.index),
+                  let stored = recentPaperAIFigureByPage[session.document.pages[item.index].id],
+                  let bounds = pageStack.convertPageRectToViewport(stored.pageBounds, pageIndex: item.index),
+                  bounds.intersects(vp) else { return nil }
+            return (item.index, stored, bounds)
         }
-        return visiblePaper
+        guard let (pageIndex, stored, vpBounds) = visible.max(by: { $0.1.updatedAt < $1.1.updatedAt }) else { return nil }
+        let projectedParts = stored.constituentPageRects.compactMap {
+            pageStack.convertPageRectToViewport($0, pageIndex: pageIndex)
+        }
+        return RecentAIFigureMemory(
+            sceneKey: sceneKey,
+            boundsInViewport: vpBounds,
+            viewportBounds: vp,
+            figureKind: stored.figureKind,
+            constituentRects: projectedParts.isEmpty ? [vpBounds] : projectedParts,
+            updatedAt: stored.updatedAt
+        )
+    }
+
+    private func resolvedCurrentRecentFigure(for sceneKey: String) -> RecentAIFigureMemory? {
+        if case .paper(let sessionBox, _, _, _) = surface,
+           let session = sessionBox.value {
+            return projectedPaperFigureInViewport(for: session, sceneKey: sceneKey)
+        }
+        return turnLayoutCoordinator.recentAIFigure(for: sceneKey)
+    }
+
+    private func resolvedPreviousTurnFigure(for sceneKey: String, viewportBounds: CGRect) -> RecentAIFigureMemory? {
+        if case .paper(let sessionBox, _, _, _) = surface,
+           let session = sessionBox.value {
+            guard let frozen = frozenPreviousPaperFigureForTurn else { return nil }
+            // 若本轮内视口未再变化则直接用本轮起始冻结快照；若刚刚发生了缩放/滚动则按最新视口重投影同一图形
+            if let live = projectedPaperFigureInViewport(
+                for: session,
+                sceneKey: sceneKey,
+                viewportOverride: viewportBounds
+            ),
+               abs(live.updatedAt.timeIntervalSince(frozen.updatedAt)) < 0.001 {
+                return live
+            }
+            return frozen.boundsInViewport.intersects(viewportBounds) ? frozen : nil
+        }
+        return turnLayoutCoordinator.previousTurnFigure(for: sceneKey)
+    }
+
+    private func recordPaperAIWriteGeometryIfNeeded(
+        viewportUnionRect: CGRect,
+        recentFigure: RecentAIFigureMemory?
+    ) {
+        guard case .paper(let sessionBox, _, _, _) = surface,
+              let session = sessionBox.value,
+              let pageStack = session.canvas as? PageStackController,
+              pageStack.isViewLoaded else {
+            return
+        }
+        let hitCenter = CGPoint(x: viewportUnionRect.midX, y: viewportUnionRect.midY)
+        guard let pageIndex = pageStack.liveVoiceTargetPageIndex(
+            forViewportPoint: hitCenter,
+            fallbackPageIndex: session.currentPage
+        ),
+              session.document.pages.indices.contains(pageIndex),
+              let pageRect = pageStack.convertViewportRectToPage(viewportUnionRect, pageIndex: pageIndex) else {
+            return
+        }
+        let pageID = session.document.pages[pageIndex].id
+        var list = recentPaperAIWritePageRects[pageID] ?? []
+        list.append(pageRect)
+        if list.count > 12 {
+            list.removeFirst(list.count - 12)
+        }
+        recentPaperAIWritePageRects[pageID] = list
+
+        if let recentFigure,
+           let figPageBounds = pageStack.convertViewportRectToPage(recentFigure.boundsInViewport, pageIndex: pageIndex) {
+            let partPageRects = recentFigure.constituentRects.compactMap {
+                pageStack.convertViewportRectToPage($0, pageIndex: pageIndex)
+            }
+            recentPaperAIFigureByPage[pageID] = PaperAIFigurePageMemory(
+                pageID: pageID,
+                pageBounds: figPageBounds,
+                constituentPageRects: partPageRects.isEmpty ? [figPageBounds] : partPageRects,
+                figureKind: recentFigure.figureKind,
+                updatedAt: recentFigure.updatedAt
+            )
+        }
+        lastPaperTurnGeometrySignature = resolvePaperGeometrySignature(for: session)
+    }
+
+    private func updatePaperAIWriteRectsAfterLassoIfNeeded(
+        op: ToolboxActionCommand.Operation,
+        selectionViewportRect: CGRect,
+        command: ToolboxActionCommand,
+        viewportBounds: CGRect
+    ) {
+        guard case .paper(let sessionBox, _, _, _) = surface,
+              let session = sessionBox.value,
+              let pageStack = session.canvas as? PageStackController,
+              pageStack.isViewLoaded else {
+            return
+        }
+        let mid = CGPoint(x: selectionViewportRect.midX, y: selectionViewportRect.midY)
+        guard let pageIndex = pageStack.liveVoiceTargetPageIndex(
+            forViewportPoint: mid,
+            fallbackPageIndex: session.currentPage
+        ),
+              session.document.pages.indices.contains(pageIndex),
+              let selPageRect = pageStack.convertViewportRectToPage(selectionViewportRect, pageIndex: pageIndex) else {
+            return
+        }
+        let pageID = session.document.pages[pageIndex].id
+        var rects = recentPaperAIWritePageRects[pageID] ?? []
+        switch op {
+        case .lassoDelete:
+            rects.removeAll { $0.intersects(selPageRect) }
+        case .lassoMove:
+            if let endPt = command.endPoint,
+               let destPagePt = pageStack.convertViewportPointToPage(endPt.toPoint(in: viewportBounds), pageIndex: pageIndex) {
+                let dx = destPagePt.x - selPageRect.midX
+                let dy = destPagePt.y - selPageRect.midY
+                rects = rects.map { $0.intersects(selPageRect) ? $0.offsetBy(dx: dx, dy: dy) : $0 }
+            } else {
+                rects.removeAll { $0.intersects(selPageRect) }
+            }
+        case .lassoRotate:
+            if let deg = command.angleDeg {
+                let pivotVp = command.point?.toPoint(in: viewportBounds)
+                    ?? CGPoint(x: selectionViewportRect.midX, y: selectionViewportRect.midY)
+                let pivotPage = pageStack.convertViewportPointToPage(pivotVp, pageIndex: pageIndex)
+                    ?? CGPoint(x: selPageRect.midX, y: selPageRect.midY)
+                let rot = RealtimeLassoTransformMath.rotationTransform(angleDeg: deg, around: pivotPage)
+                rects = rects.map { $0.intersects(selPageRect) ? $0.applying(rot) : $0 }
+            }
+        case .lassoScale:
+            if let factor = command.scaleFactor {
+                let pivotVp = command.point?.toPoint(in: viewportBounds)
+                    ?? CGPoint(x: selectionViewportRect.midX, y: selectionViewportRect.midY)
+                let pivotPage = pageStack.convertViewportPointToPage(pivotVp, pageIndex: pageIndex)
+                    ?? CGPoint(x: selPageRect.midX, y: selPageRect.midY)
+                let sc = RealtimeLassoTransformMath.scaleTransform(factor: factor, around: pivotPage)
+                rects = rects.map { $0.intersects(selPageRect) ? $0.applying(sc) : $0 }
+            }
+        default:
+            break
+        }
+        recentPaperAIWritePageRects[pageID] = rects
+        recentPaperAIFigureByPage.removeValue(forKey: pageID)
+        frozenPreviousPaperFigureForTurn = nil
+    }
+
+    private func resolveVisiblePaperClipBounds(for session: EditorSession?, fallbackViewport viewport: CGRect, target: CGPoint? = nil) -> CGRect? {
+        guard let stack = session?.canvas as? PageStackController else { return nil }
+        let point = target ?? CGPoint(x: viewport.midX, y: viewport.midY)
+        let candidates = stack.liveVoiceVisiblePages.map { $0.frame.intersection(viewport) }
+            .filter { $0.width >= 40 && $0.height >= 40 }
+        if let hit = candidates.first(where: { $0.contains(point) }) { return hit }
+        if target != nil {
+            func distance(_ rect: CGRect) -> CGFloat {
+                hypot(max(0, rect.minX - point.x, point.x - rect.maxX), max(0, rect.minY - point.y, point.y - rect.maxY))
+            }
+            return candidates.min { distance($0) < distance($1) }
+        }
+        return candidates.max { $0.width * $0.height < $1.width * $1.height }
     }
 
     private func resolvePaperGeometrySignature(for session: EditorSession?) -> String? {
@@ -2613,13 +3423,20 @@ final class LiveVoiceSessionController {
             return session.map { "page:\($0.currentPage + 1)" }
         }
         let vp = pageStack.view.bounds
-        if let pageCanvas = pageStack.canvas(forPage: session.currentPage) {
-            let rect = pageCanvas.convert(pageCanvas.bounds, to: pageStack.view)
+        if let pageIndex = pageStack.liveVoiceTargetPageIndex(
+            forViewportPoint: CGPoint(x: vp.midX, y: vp.midY),
+            fallbackPageIndex: session.currentPage
+        ),
+           session.document.pages.indices.contains(pageIndex),
+           let rect = pageStack.convertPageRectToViewport(
+            CGRect(origin: .zero, size: session.document.pages[pageIndex].size),
+            pageIndex: pageIndex
+           ) {
             let x = Int((rect.minX / 2.0).rounded())
             let y = Int((rect.minY / 2.0).rounded())
             let w = Int((rect.width / 2.0).rounded())
             let h = Int((rect.height / 2.0).rounded())
-            return "page:\(session.currentPage + 1)|\(Int(vp.width))x\(Int(vp.height))|\(x),\(y),\(w),\(h)"
+            return "page:\(pageIndex + 1):\(session.document.pages[pageIndex].id)|\(Int(vp.width))x\(Int(vp.height))|\(x),\(y),\(w),\(h)"
         }
         return "page:\(session.currentPage + 1)|\(Int(vp.width))x\(Int(vp.height))"
     }
@@ -2631,49 +3448,52 @@ final class LiveVoiceSessionController {
     ) -> [RealtimePageLandmark] {
         guard viewportBounds.width > 10, viewportBounds.height > 10,
               let pageStack = session.canvas as? PageStackController,
-              pageStack.isViewLoaded,
-              session.document.pages.indices.contains(session.currentPage),
-              let pageCanvas = pageStack.canvas(forPage: session.currentPage) else {
-            return []
-        }
-        let page = session.document.pages[session.currentPage]
-        let sheetSize = page.sheetSize
-        guard sheetSize.width > 10, sheetSize.height > 10 else { return [] }
-        let sx = pageCanvas.bounds.width / sheetSize.width
-        let sy = pageCanvas.bounds.height / sheetSize.height
-
+              pageStack.isViewLoaded else { return [] }
         var landmarks: [RealtimePageLandmark] = []
-        for item in page.items {
-            guard landmarks.count < 28 else { break }
-            let itemRectInCanvas = CGRect(
-                x: (item.center.x - item.size.width * 0.5) * sx,
-                y: (item.center.y - item.size.height * 0.5) * sy,
-                width: item.size.width * sx,
-                height: item.size.height * sy
-            )
-            let inViewport = pageCanvas.convert(itemRectInCanvas, to: pageStack.view).intersection(viewportBounds)
-            guard !inViewport.isNull, inViewport.width >= 8, inViewport.height >= 8 else { continue }
-            let norm = RealtimeNormRect.from(rect: inViewport, in: viewportBounds)
-            switch item.content {
-            case .text(let box):
-                let txt = box.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !txt.isEmpty else { continue }
-                let isMath = ["=", "^", "²", "/", "√", "\\frac"].contains { txt.contains($0) }
-                landmarks.append(RealtimePageLandmark(
-                    id: "L\(landmarks.count + 1)",
-                    kind: isMath ? .formula : .text,
-                    label: String(txt.prefix(80)),
-                    bounds: norm
-                ))
-            case .image:
-                landmarks.append(RealtimePageLandmark(
-                    id: "L\(landmarks.count + 1)",
-                    kind: .diagram,
-                    label: "页面配图",
-                    bounds: norm
-                ))
-            default:
-                break
+        for (pageIndex, _) in pageStack.liveVoiceVisiblePages where session.document.pages.indices.contains(pageIndex) {
+            let page = session.document.pages[pageIndex]
+            for item in page.items {
+                guard landmarks.count < 28 else { break }
+                let itemRectInPage = CGRect(
+                    x: item.center.x - item.size.width * 0.5,
+                    y: item.center.y - item.size.height * 0.5,
+                    width: item.size.width,
+                    height: item.size.height
+                )
+                guard let mapped = pageStack.convertPageRectToViewport(itemRectInPage, pageIndex: pageIndex) else {
+                    continue
+                }
+                let inViewport = mapped.intersection(viewportBounds)
+                guard !inViewport.isNull, inViewport.width >= 8, inViewport.height >= 8 else { continue }
+                let norm = RealtimeNormRect.from(rect: inViewport, in: viewportBounds)
+                switch item.content {
+                case .text(let box):
+                    let txt = box.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !txt.isEmpty else { continue }
+                    let isMath = ["=", "^", "²", "/", "√", "\\frac"].contains { txt.contains($0) }
+                    landmarks.append(RealtimePageLandmark(
+                        id: "L\(landmarks.count + 1)",
+                        kind: isMath ? .formula : .text,
+                        label: String(txt.prefix(80)),
+                        bounds: norm
+                    ))
+                case .image:
+                    landmarks.append(RealtimePageLandmark(
+                        id: "L\(landmarks.count + 1)",
+                        kind: .diagram,
+                        label: "页面配图",
+                        bounds: norm
+                    ))
+                default:
+                    break
+                }
+            }
+        }
+        if let pdfLandmarks, pdfLandmarks.signature == resolvePaperGeometrySignature(for: session) {
+            for (text, rect) in pdfLandmarks.lines.prefix(max(0, 28 - landmarks.count)) {
+                let kind: RealtimePageLandmark.Kind = text.contains(where: "=√±∠²³".contains) ? .formula : .text
+                landmarks.append(RealtimePageLandmark(id: "L\(landmarks.count + 1)", kind: kind, label: text,
+                                                     bounds: .from(rect: rect, in: viewportBounds)))
             }
         }
         return landmarks
@@ -2688,6 +3508,7 @@ final class LiveVoiceSessionController {
 
     @discardableResult
     private func pushVisualFrame(to activeTransport: any RealtimeSessionTransport, force: Bool) async -> RealtimeVisualFrame? {
+        guard !isSuspendedForTeaching else { return nil }
         if case .harness = surface {
             if let img = await harnessBridge.capturePreviewSnapshot(),
                let jpeg = img.jpegData(compressionQuality: 0.55) {
@@ -2788,15 +3609,15 @@ final class LiveVoiceSessionController {
         }
     }
 
-    private static func encodeCommitOK(strokes: Int, summary: String) -> String {
+    private static func encodeCommitResult(strokes: Int, summary: String, ok: Bool = true) -> String {
         let dict: [String: Any] = [
-            "ok": true,
+            "ok": ok,
             "strokes": strokes,
             "summary": summary
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
               let json = String(data: data, encoding: .utf8) else {
-            return #"{"ok":true}"#
+            return #"{"ok":false}"#
         }
         return json
     }

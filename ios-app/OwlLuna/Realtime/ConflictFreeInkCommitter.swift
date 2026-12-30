@@ -17,6 +17,8 @@ protocol HTMLLiveInkCommitDelegate: AnyObject {
     /// 当前画布视口尺寸。
     var htmlViewportBounds: CGRect { get }
     /// 将视口坐标点转换为当前场景的内容坐标点（考虑缩放与滚动偏移）。
+    func visibleLivePolygons(staged: [PKStroke]) -> [LiveVoicePolygon]
+    func visibleLivePlots(staged: [PKStroke]) -> [LiveVoicePlot]
     func convertHTMLViewportPointToContent(_ point: CGPoint) -> CGPoint
     /// 异步截取当前 HTML 课件 + 笔迹的纯净视口图像（基于 `WKWebView.takeSnapshot(afterScreenUpdates: false)` + CoreGraphics 笔迹合成，零 `drawHierarchy` 闪屏）。
     func captureHTMLPureViewportImage() async -> UIImage?
@@ -28,13 +30,17 @@ protocol HTMLLiveInkCommitDelegate: AnyObject {
     var preferredHTMLBlankViewportZones: [CGRect] { get }
     /// 在 HTML 课件上直接执行点击、双击、滚动、滑动、翻页、缩放、切换工具、撤销/重做等 UI 操控动作。
     func performHTMLUIAction(_ command: UIInteractionCommand) async -> (ok: Bool, detail: String)
-    /// 使用原生橡皮擦真实擦除笔迹（区域/路径/上一组/全部，单步可撤销）。
-    func eraseHTMLInk(_ command: EraseInkCommand, lastAIStrokeCount: Int) async -> (ok: Bool, detail: String, erasedCount: Int)
+    /// 使用原生橡皮擦真实擦除笔迹（区域/路径/上一组/仅清空 AI 临时笔迹/全部，单步可撤销）。
+    func eraseHTMLInk(
+        _ command: EraseInkCommand,
+        lastAIStrokeCount: Int,
+        aiStrokeCreationDates: Set<Date>
+    ) async -> (ok: Bool, detail: String, erasedCount: Int)
     /// 调用墨页工具箱原生实体能力（胶带、可编辑文本框、套索删改移、直尺、切换画笔样式）。
     func performHTMLToolboxAction(_ command: ToolboxActionCommand) async -> (ok: Bool, detail: String)
     /// 原子增量追加一组 AI 合成的原生 `PKStroke` 到目标 `sceneKey`（内部走 `commitIncrementalStrokes` 自动完成多滚动窗格锚定 + 单步撤销）。
     @discardableResult
-    func commitAIHTMLStrokes(_ strokes: [PKStroke], targetSceneKey: String, actionName: String) -> Bool
+    func commitAIHTMLStrokes(_ strokes: [PKStroke], targetSceneKey: String, actionName: String, replacing: Set<Date>) -> Bool
 }
 
 /// 按 `HTMLCoursewareWorkspaceController` 实例隔离的轻量弱引用注册表（无需改动禁止修改的 `HTMLCoursewareWorkspace.swift` 即可预留完整契约）。
@@ -75,7 +81,10 @@ final class AIStagingStrokeOverlayView: UIView {
         let strokes: [SynthesizedStroke]
         let startTime: CFTimeInterval
         let strokeStartOffsets: [CFTimeInterval]
+        let strokeDurations: [CFTimeInterval]
+        let currentProjection: (@MainActor () -> CGAffineTransform?)?
         let totalDuration: CFTimeInterval
+        let adaptsForDarkCanvas: Bool
     }
 
     private struct PointerGestureFeedback {
@@ -89,6 +98,19 @@ final class AIStagingStrokeOverlayView: UIView {
         let kind: Kind
         let startTime: CFTimeInterval
         let duration: CFTimeInterval
+    }
+
+    /// 传入点始终属于画布视口。只在绘制预览/手势反馈时转换为 SwiftUI 覆盖层坐标。
+    weak var viewportSource: UIView?
+
+    var viewportTransform: CGAffineTransform {
+        guard let source = viewportSource, let window, source.window === window else { return .identity }
+        let origin = convert(CGPoint.zero, from: source)
+        let x = convert(CGPoint(x: 100, y: 0), from: source)
+        let y = convert(CGPoint(x: 0, y: 100), from: source)
+        return CGAffineTransform(a: (x.x - origin.x) / 100, b: (x.y - origin.y) / 100,
+                                 c: (y.x - origin.x) / 100, d: (y.y - origin.y) / 100,
+                                 tx: origin.x, ty: origin.y)
     }
 
     private var batches: [StagedBatch] = []
@@ -109,7 +131,12 @@ final class AIStagingStrokeOverlayView: UIView {
 
     /// 推入一批即将落盘的 AI 合成笔迹，以 60ms 笔间提前交接（Handover）开启 120Hz 拟真连贯手写动画；返回动画总时长（秒）。
     @discardableResult
-    func enqueueStaging(id: UUID, strokes: [SynthesizedStroke]) -> TimeInterval {
+    func enqueueStaging(
+        id: UUID,
+        strokes: [SynthesizedStroke],
+        adaptsForDarkCanvas: Bool = false,
+        currentProjection: (@MainActor () -> CGAffineTransform?)? = nil
+    ) -> TimeInterval {
         guard !strokes.isEmpty else { return 0 }
         let now = CACurrentMediaTime()
         let handover: CFTimeInterval = 0.06
@@ -147,7 +174,10 @@ final class AIStagingStrokeOverlayView: UIView {
             strokes: strokes,
             startTime: now,
             strokeStartOffsets: offsets,
-            totalDuration: totalDuration
+            strokeDurations: rawDurations.map { max(0.045, $0 * speedScale) },
+            currentProjection: currentProjection,
+            totalDuration: totalDuration,
+            adaptsForDarkCanvas: adaptsForDarkCanvas
         ))
         startDisplayLink()
         return totalDuration
@@ -214,6 +244,40 @@ final class AIStagingStrokeOverlayView: UIView {
         if newWindow == nil { clearAll() }
     }
 
+    static func relativeLuminance(of color: UIColor) -> CGFloat {
+        var r: CGFloat = 0
+        var g: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return 0.5 }
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    static func adaptInkColorForDarkCanvasIfNeeded(_ baseColor: UIColor, isHighlighter: Bool) -> UIColor {
+        guard !isHighlighter, relativeLuminance(of: baseColor) < 0.22 else {
+            return baseColor
+        }
+        let converted = PKInkingTool.convertColor(baseColor, from: .light, to: .dark)
+        if relativeLuminance(of: converted) >= 0.35 {
+            return converted
+        }
+        return UIColor(red: 0.957, green: 0.945, blue: 0.918, alpha: 1.0)
+    }
+
+    private static func resolvedStagingColor(
+        hex: String,
+        opacity: CGFloat,
+        tool: RealtimeInkTool,
+        adaptsForDarkCanvas: Bool
+    ) -> UIColor {
+        let base = InkColor(hex: hex)?.uiColor ?? UIColor.systemBlue
+        let isHighlighter = (tool == .marker || tool == .highlighter)
+        let effective = adaptsForDarkCanvas
+            ? adaptInkColorForDarkCanvasIfNeeded(base, isHighlighter: isHighlighter)
+            : base
+        return effective.withAlphaComponent(opacity)
+    }
+
     private func startDisplayLink() {
         isHidden = false
         setNeedsDisplay()
@@ -245,21 +309,32 @@ final class AIStagingStrokeOverlayView: UIView {
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext(), (!batches.isEmpty || !pointerFeedbacks.isEmpty) else { return }
         let now = CACurrentMediaTime()
+        ctx.concatenate(viewportTransform)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
 
         for batch in batches {
+            ctx.saveGState()
+            defer { ctx.restoreGState() }
+            if let projection = batch.currentProjection {
+                guard let transform = projection() else { continue }
+                ctx.concatenate(transform)
+            }
             let elapsed = now - batch.startTime
             for (idx, stroke) in batch.strokes.enumerated() {
                 let startOffset = batch.strokeStartOffsets[idx]
                 guard elapsed >= startOffset, !stroke.points.isEmpty else { continue }
                 let localElapsed = elapsed - startOffset
-                let dur = max(0.05, stroke.animationDuration * 0.75)
+                let dur = batch.strokeDurations[idx]
                 let progress = min(max(localElapsed / dur, 0.0), 1.0)
                 let visibleCount = max(1, Int((Double(stroke.points.count) * progress).rounded(.up)))
 
-                let color = (InkColor(hex: stroke.colorHex)?.uiColor ?? UIColor.systemBlue)
-                    .withAlphaComponent(stroke.opacity)
+                let color = Self.resolvedStagingColor(
+                    hex: stroke.colorHex,
+                    opacity: stroke.opacity,
+                    tool: stroke.tool,
+                    adaptsForDarkCanvas: batch.adaptsForDarkCanvas
+                )
                 ctx.setStrokeColor(color.cgColor)
                 ctx.setLineWidth(stroke.lineWidth)
 
@@ -390,14 +465,96 @@ struct AIStagingStrokeOverlayRepresentable: UIViewRepresentable {
 final class ConflictFreeInkCommitter {
 
     let stagingOverlayView = AIStagingStrokeOverlayView()
+    private(set) var plotInk = LiveVoicePlotInkIndex()
 
     /// 纸张端待提交队列（按 `pageID` 隔离，并发写入排队串行合并）。
     private var pendingPaperBatches: [UUID: [(stagingID: UUID, strokes: [PKStroke], actionName: String)]] = [:]
     private var paperFenceScheduled: Set<UUID> = []
 
+    // 动画进行中的笔画也可被同一轮的构造命令引用。清场会同时取消尚未入队的批次。
+    private var animatingPaper: [UUID: (page: UUID, strokes: [PKStroke])] = [:]
+    private var animatingHTML: [UUID: (scene: String, strokes: [PKStroke])] = [:]
+
+    func stagedStrokes(page: UUID) -> [PKStroke] {
+        animatingPaper.values.filter { $0.page == page }.flatMap(\.strokes)
+            + (pendingPaperBatches[page] ?? []).flatMap(\.strokes)
+    }
+
+    func stagedStrokes(scene: String) -> [PKStroke] {
+        animatingHTML.values.filter { $0.scene == scene }.flatMap(\.strokes)
+            + pendingHTMLBatches.filter { $0.sceneKey == scene }.flatMap(\.strokes)
+    }
+
     /// HTML 端待提交队列（当用户正在落笔时挂起等待抬笔）。
     private var pendingHTMLBatches: [(stagingID: UUID, sceneKey: String, strokes: [PKStroke], actionName: String)] = []
     private var htmlFenceTask: Task<Void, Never>?
+
+    /// 记录本会话内由 AI 成功落盘的 `PKStroke.path.creationDate` 指纹（按纸张 `pageID` / HTML `sceneKey` 隔离），
+    /// 供 `erase_ink(target: "ai_all")` 精准清除 AI 临时笔迹并 100% 保留用户自己的手写内容。
+    private var committedAIStrokeDatesByPage: [UUID: Set<Date>] = [:]
+    private var committedAIStrokeDatesByHTMLScene: [String: Set<Date>] = [:]
+    /// 单调递增毫秒时间戳种子，确保同一会话内每条 AI 笔迹的 `creationDate` 严格唯一且无浮点精度抖动。
+    private static var lastAICreationSeedMs: Int64 = 0
+
+    /// 查询指定纸张页在本会话内由 AI 写入的笔迹时间指纹集合。
+    func aiStrokeCreationDates(forPageID pageID: UUID) -> Set<Date> {
+        committedAIStrokeDatesByPage[pageID] ?? []
+    }
+
+    /// 查询指定 HTML 场景在本会话内由 AI 写入的笔迹时间指纹集合。
+    func aiStrokeCreationDates(forHTMLScene sceneKey: String) -> Set<Date> {
+        committedAIStrokeDatesByHTMLScene[sceneKey] ?? []
+    }
+
+    /// 取消指定纸张页尚未落盘的 AI 挂起动画批次，防止清场后旧笔迹延迟落地。
+    func cancelPendingPaperAIStrokes(forPageID pageID: UUID) {
+        for (id, batch) in animatingPaper where batch.page == pageID {
+            animatingPaper[id] = nil
+            stagingOverlayView.removeStaging(id: id)
+        }
+        let dropped = pendingPaperBatches.removeValue(forKey: pageID) ?? []
+        paperFenceScheduled.remove(pageID)
+        for item in dropped {
+            stagingOverlayView.removeStaging(id: item.stagingID)
+        }
+    }
+
+    /// 取消指定 HTML 场景尚未落盘的 AI 挂起动画批次。
+    func cancelPendingHTMLAIStrokes(forHTMLScene sceneKey: String) {
+        for (id, batch) in animatingHTML where batch.scene == sceneKey {
+            animatingHTML[id] = nil
+            stagingOverlayView.removeStaging(id: id)
+        }
+        let dropped = pendingHTMLBatches.filter { $0.sceneKey == sceneKey }
+        pendingHTMLBatches.removeAll { $0.sceneKey == sceneKey }
+        for item in dropped {
+            stagingOverlayView.removeStaging(id: item.stagingID)
+        }
+    }
+
+    /// 清空指定纸张页已记录的 AI 笔迹指纹（在 `erase_ink(ai_all / all)` 完成后调用）。
+    func clearTrackedAIStrokes(forPageID pageID: UUID) {
+        committedAIStrokeDatesByPage.removeValue(forKey: pageID)
+    }
+
+    /// 清空指定 HTML 场景已记录的 AI 笔迹指纹。
+    func clearTrackedAIStrokes(forHTMLScene sceneKey: String) {
+        committedAIStrokeDatesByHTMLScene.removeValue(forKey: sceneKey)
+    }
+
+    private func recordCommittedAIStrokes(_ strokes: [PKStroke], forPageID pageID: UUID) {
+        guard !strokes.isEmpty else { return }
+        var set = committedAIStrokeDatesByPage[pageID] ?? []
+        for s in strokes { set.insert(s.path.creationDate) }
+        committedAIStrokeDatesByPage[pageID] = set
+    }
+
+    private func recordCommittedAIStrokes(_ strokes: [PKStroke], forHTMLScene sceneKey: String) {
+        guard !strokes.isEmpty else { return }
+        var set = committedAIStrokeDatesByHTMLScene[sceneKey] ?? []
+        for s in strokes { set.insert(s.path.creationDate) }
+        committedAIStrokeDatesByHTMLScene[sceneKey] = set
+    }
 
     /// 最近一次异步跨页写入通知文案（如“已在第 2 页写入”）。
     var onCrossPageCommitNotice: ((String) -> Void)?
@@ -406,54 +563,88 @@ final class ConflictFreeInkCommitter {
 
     // MARK: 1. 纸张 / PDF / 无限白板无冲突提交
 
+    @discardableResult
     func stageAndCommitToPaper(
         synthesized: [SynthesizedStroke],
         session: EditorSession,
-        actionName: String = "AI 书写"
-    ) {
-        guard !synthesized.isEmpty,
-              let pageStack = session.canvas as? PageStackController,
-              let pageIndex = session.document.pages.indices.contains(session.currentPage) ? session.currentPage : nil else {
-            return
+        actionName: String = "AI 书写",
+        targetPageIndex: Int? = nil,
+        plot: DrawAxesPlotCommand? = nil,
+        captions: [String: Range<Int>] = [:]
+    ) -> Bool {
+        guard !synthesized.isEmpty, !session.document.isReadOnly,
+              let pageStack = session.canvas as? PageStackController, pageStack.isViewLoaded else {
+            return false
         }
-        let targetPageID = session.document.pages[pageIndex].id
-        guard let pageCanvas = pageStack.canvas(forPage: pageIndex) else {
-            // 页面画布尚未挂载时，直接后台安全合并到文档模型
-            let fallbackStrokes = Self.convertToPKStrokes(synthesized, pointTransform: { $0 }, widthScale: 1.0)
-            Task { @MainActor in
-                let latest = await session.document.ink(targetPageID)
-                let merged = PKDrawing(strokes: latest.strokes + fallbackStrokes)
-                _ = session.document.updateInk([targetPageID: merged], actionName: actionName)
-            }
-            return
-        }
+        stagingOverlayView.viewportSource = pageStack.view
+        let hasVisibleOverlay = stagingOverlayView.window != nil && stagingOverlayView.window === pageStack.view.window
+        let unionBounds = synthesized.reduce(CGRect.null) { $0.union($1.boundingRect) }
+        let hitCenter = CGPoint(x: unionBounds.midX, y: unionBounds.midY)
+        guard !unionBounds.isNull,
+              let pageIndex = targetPageIndex ?? pageStack.liveVoiceTargetPageIndex(
+                forViewportPoint: hitCenter, fallbackPageIndex: session.currentPage
+              ), session.document.pages.indices.contains(pageIndex),
+              let localBounds = pageStack.convertViewportRectToPage(unionBounds, pageIndex: pageIndex),
+              CGRect(origin: .zero, size: session.document.pages[pageIndex].size)
+                .insetBy(dx: -0.1, dy: -0.1).contains(localBounds),
+              let origin = pageStack.convertViewportPointToPage(.zero, pageIndex: pageIndex),
+              let axis = pageStack.convertViewportPointToPage(CGPoint(x: 100, y: 0), pageIndex: pageIndex)
+        else { return false }
+        let targetPage = session.document.pages[pageIndex]
+        let targetPageID = targetPage.id
+        let pageIsDark = targetPage.isDark(night: pageStack.isNightActive)
+        // 炭黑纸张（.charcoal）底色为深色但 PKCanvasView 运行在 .light 外观下不会自动反色，需显式将深黑墨水转为柔和粉笔白
+        let forceLightInkOnDarkPaper = pageIsDark && (targetPage.inkAppearance(night: pageStack.isNightActive) == .light)
 
-        // 将视口坐标精准映射为目标 PKCanvasView 页面坐标（自动计入缩放、滚动、白板平移）
-        let sampleA = pageCanvas.convert(CGPoint(x: 0, y: 0), from: pageStack.view)
-        let sampleB = pageCanvas.convert(CGPoint(x: 100, y: 0), from: pageStack.view)
-        let widthScale = max(0.2, min(4.0, hypot(sampleB.x - sampleA.x, sampleB.y - sampleA.y) / 100.0))
-
+        // 严格经由 PageStackController.convertViewportPointToPage（已除 bakedScale）映射至 PKDrawing 页内点坐标系，
+        // 确保空白纸张、多页 PDF 与 40,000×40,000 无限白板在任意缩放/滚动下都与 Staging 动画 0px 误差重合且持久可见！
+        let widthScale = (axis.x - origin.x) / 100
+        guard widthScale.isFinite, widthScale > 0 else { return false }
+        let toPage = CGAffineTransform(a: widthScale, b: 0, c: 0, d: widthScale, tx: origin.x, ty: origin.y)
         let pkStrokes = Self.convertToPKStrokes(
             synthesized,
-            pointTransform: { pt in pageCanvas.convert(pt, from: pageStack.view) },
-            widthScale: widthScale
+            pointTransform: { pt in
+                pt.applying(toPage)
+            },
+            widthScale: widthScale,
+            forceLightInkOnDarkPaper: forceLightInkOnDarkPaper
         )
-        guard !pkStrokes.isEmpty else { return }
+        guard !pkStrokes.isEmpty else { return false }
+        plotInk.register(pkStrokes, plot: plot, captions: captions)
 
         // 若 Staging 覆盖层已上树则启动 120Hz 拟真书写动画；否则直接无等待进入静止栅栏落盘
         let stagingID = UUID()
-        let hasVisibleOverlay = (stagingOverlayView.window != nil)
         let animDuration = hasVisibleOverlay
-            ? stagingOverlayView.enqueueStaging(id: stagingID, strokes: synthesized)
+            ? stagingOverlayView.enqueueStaging(
+                id: stagingID,
+                strokes: synthesized,
+                adaptsForDarkCanvas: pageIsDark,
+                currentProjection: { [weak pageStack, weak session] in
+                    // 书写动画期间也可能翻页、平移或捏合。用提交时的页内坐标重新投影每一帧。
+                    guard let stack = pageStack, let doc = session?.document,
+                          let index = doc.index(of: targetPageID),
+                          let page = stack.convertPageRectToViewport(
+                            CGRect(origin: .zero, size: doc.pages[index].size), pageIndex: index
+                          ), page.intersects(stack.canvasViewportBounds) else { return nil }
+                    let scale = page.width / max(1, doc.pages[index].size.width)
+                    return toPage.concatenating(CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                                                                 tx: page.minX, ty: page.minY))
+                }
+            )
             : 0
 
+        animatingPaper[stagingID] = (targetPageID, pkStrokes)
         Task { @MainActor [weak self, weak session, weak pageStack] in
             if hasVisibleOverlay && animDuration > 0 {
                 // 等待拟真书写动画播完再过静止栅栏落盘，避免刚画一半突然跳变
                 let waitNs = UInt64(max(0.16, animDuration) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: waitNs)
             }
-            guard let self, let session, let pageStack else { return }
+            guard let self, self.animatingPaper.removeValue(forKey: stagingID) != nil else { return }
+            guard let session, let pageStack else {
+                self.stagingOverlayView.removeStaging(id: stagingID)
+                return
+            }
             self.enqueuePaperCommitWithRestFence(
                 stagingID: stagingID,
                 pkStrokes: pkStrokes,
@@ -463,6 +654,7 @@ final class ConflictFreeInkCommitter {
                 pageStack: pageStack
             )
         }
+        return true
     }
 
     private func enqueuePaperCommitWithRestFence(
@@ -484,45 +676,51 @@ final class ConflictFreeInkCommitter {
         session: EditorSession,
         pageStack: PageStackController
     ) {
-        guard let pageIndex = session.document.index(of: targetPageID) else {
-            // 页面已被删除，安全清理 Staging 动画层
-            let dropped = pendingPaperBatches.removeValue(forKey: targetPageID) ?? []
-            paperFenceScheduled.remove(targetPageID)
-            for item in dropped { stagingOverlayView.removeStaging(id: item.stagingID) }
+        guard let first = pendingPaperBatches[targetPageID]?.first else { return }
+        guard let pageIndex = session.document.index(of: targetPageID), !session.document.isReadOnly else {
+            cancelPendingPaperAIStrokes(forPageID: targetPageID)
             return
         }
 
-        if let canvas = pageStack.canvas(forPage: pageIndex) {
-            if canvas.isInUse || canvas.canvasRest.isTouched {
-                // 用户正在落笔或触碰画布：严格交由 OwlLuna 原生 CanvasRest 静止栅栏排队等待，绝不打断笔画！
-                canvas.canvasRest.whenAtRest { [weak self, weak session, weak pageStack] in
-                    guard let self, let session, let pageStack else { return }
-                    self.drainPaperQueueWhenAtRest(targetPageID: targetPageID, session: session, pageStack: pageStack)
+        // CanvasRest.whenAtRest 只保留最后一个回调，不能覆盖页面已有的重绘任务。
+        // 等待期间批次仍可供后续作图读取，也可以被取消。加载后重新检查页面和触笔状态。
+        let canvas = pageStack.canvas(forPage: pageIndex)
+        let busy = canvas.map { $0.isInUse || $0.canvasRest.isTouched || $0.canvasRest.isWaiting } ?? false
+        guard !busy, let latest = session.document.loadedInk(targetPageID) else {
+            let token = first.stagingID
+            Task { @MainActor [weak self, weak session, weak pageStack] in
+                if busy {
+                    try? await Task.sleep(for: .seconds(CanvasRest.liftPause))
+                } else {
+                    _ = await session?.document.ink(targetPageID)
                 }
-                return
+                guard let self, self.pendingPaperBatches[targetPageID]?.first?.stagingID == token else { return }
+                guard let session, let pageStack else {
+                    self.cancelPendingPaperAIStrokes(forPageID: targetPageID)
+                    return
+                }
+                self.drainPaperQueueWhenAtRest(targetPageID: targetPageID, session: session, pageStack: pageStack)
             }
+            return
         }
 
+        // 从读最新笔迹到追加、移除预览都在同一个主线程事件中，避免用户刚补写的内容被旧快照覆盖。
         let batches = pendingPaperBatches.removeValue(forKey: targetPageID) ?? []
         paperFenceScheduled.remove(targetPageID)
-        guard !batches.isEmpty else { return }
-
-        let allNewStrokes = batches.flatMap(\.strokes)
+        let (allNewStrokes, replaced) = plotInk.captionUpdate(batches.flatMap(\.strokes))
         let actionName = batches.last?.actionName ?? "AI 书写"
-
-        Task { @MainActor [weak self, weak session] in
-            guard let self, let session else { return }
-            // 提交瞬间读取最新笔迹做 Append-Only Delta Merge，并使用 PKDrawing(strokes:) 浅拷贝避开 PencilKit 版本回滚坑
-            let latest = await session.document.ink(targetPageID)
-            let merged = PKDrawing(strokes: latest.strokes + allNewStrokes)
-            _ = session.document.updateInk([targetPageID: merged], actionName: actionName)
-            for item in batches {
-                self.stagingOverlayView.removeStaging(id: item.stagingID)
-            }
-            self.onStrokesCommitted?(allNewStrokes.count, actionName)
-            if let currentID = session.shownPage?.id, currentID != targetPageID,
-               let idx = session.document.index(of: targetPageID) {
-                self.onCrossPageCommitNotice?("AI 笔迹已安全写入第 \(idx + 1) 页")
+        let kept = replaced.isEmpty ? latest.strokes : latest.strokes.filter { !replaced.contains($0.path.creationDate) }
+        let merged = PKDrawing(strokes: kept + allNewStrokes)
+        let committed = session.document.undoManager.withInkUndoStep {
+            session.document.updateInk([targetPageID: merged], actionName: actionName)
+        }
+        for item in batches { stagingOverlayView.removeStaging(id: item.stagingID) }
+        if committed {
+            recordCommittedAIStrokes(allNewStrokes, forPageID: targetPageID)
+            session.refreshUndoState()
+            onStrokesCommitted?(allNewStrokes.count, actionName)
+            if let currentID = session.shownPage?.id, currentID != targetPageID {
+                onCrossPageCommitNotice?("AI 笔迹已安全写入第 \(pageIndex + 1) 页")
             }
         }
     }
@@ -533,7 +731,9 @@ final class ConflictFreeInkCommitter {
         synthesized: [SynthesizedStroke],
         controller: AnyObject,
         fallbackSceneKey: String,
-        actionName: String = "AI 书写"
+        actionName: String = "AI 书写",
+        plot: DrawAxesPlotCommand? = nil,
+        captions: [String: Range<Int>] = [:]
     ) {
         guard !synthesized.isEmpty else { return }
         let stagingID = UUID()
@@ -559,12 +759,18 @@ final class ConflictFreeInkCommitter {
             pkStrokes = Self.convertToPKStrokes(synthesized, pointTransform: { $0 }, widthScale: 1.0)
         }
 
+        plotInk.register(pkStrokes, plot: plot, captions: captions)
+        animatingHTML[stagingID] = (targetSceneKey, pkStrokes)
         Task { @MainActor [weak self, weak controller] in
             if hasVisibleOverlay && animDuration > 0 {
                 let waitNs = UInt64(max(0.16, animDuration) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: waitNs)
             }
-            guard let self, let controller else { return }
+            guard let self, self.animatingHTML.removeValue(forKey: stagingID) != nil else { return }
+            guard let controller else {
+                self.stagingOverlayView.removeStaging(id: stagingID)
+                return
+            }
             self.pendingHTMLBatches.append((stagingID, targetSceneKey, pkStrokes, actionName))
             self.drainHTMLQueueWhenIdle(controller: controller)
         }
@@ -599,9 +805,10 @@ final class ConflictFreeInkCommitter {
         pendingHTMLBatches.removeAll()
         let grouped = Dictionary(grouping: batches, by: \.sceneKey)
         for (sceneKey, items) in grouped {
-            let strokes = items.flatMap(\.strokes)
+            let (strokes, replaced) = plotInk.captionUpdate(items.flatMap(\.strokes))
             let name = items.last?.actionName ?? "AI 书写"
-            if delegate.commitAIHTMLStrokes(strokes, targetSceneKey: sceneKey, actionName: name) {
+            if delegate.commitAIHTMLStrokes(strokes, targetSceneKey: sceneKey, actionName: name, replacing: replaced) {
+                recordCommittedAIStrokes(strokes, forHTMLScene: sceneKey)
                 onStrokesCommitted?(strokes.count, name)
             }
             for item in items {
@@ -611,6 +818,48 @@ final class ConflictFreeInkCommitter {
     }
 
     // MARK: 2B. 可揭开便签（Sticky Note）高清原生手写笔迹创建与续写提交
+
+    struct StickyNoteLayoutMetrics: Equatable {
+        let insetTop: CGFloat
+        let insetLeft: CGFloat
+        let insetBottom: CGFloat
+        let insetRight: CGFloat
+        let fontSizePt: CGFloat
+        let lineWidth: Double?
+        let appendGap: CGFloat
+
+        var contentInsets: (top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat) {
+            (insetTop, insetLeft, insetBottom, insetRight)
+        }
+    }
+
+    /// 将屏幕期望边距（左 22pt / 右 20pt / 上 14pt / 下 18pt）与字号/笔宽按 `contentScale` 精确换算到便签局部逻辑坐标，
+    /// 确保在纸张/PDF/无限白板与 HTML 任意缩放倍率下每行首字左侧都拥有充裕可见留白且不因高缩放倍率过度膨胀。
+    static func resolveStickyNoteLayoutMetrics(
+        fontSizePt: CGFloat,
+        lineWidth: Double?,
+        contentScale rawScale: CGFloat,
+        noteLogicalWidth: CGFloat
+    ) -> StickyNoteLayoutMetrics {
+        let scale = max(0.25, min(4.0, rawScale))
+        let safeW = max(StickyNoteAnnotation.minSize.width, noteLogicalWidth)
+        let left = min(max(18.0, 22.0 * scale), max(18.0, safeW * 0.22))
+        let right = min(max(16.0, 20.0 * scale), max(16.0, safeW * 0.20))
+        let top = max(12.0, 14.0 * scale)
+        let bottom = max(16.0, 18.0 * scale)
+        let scaledFont = min(max(fontSizePt * scale, 14.0), 42.0)
+        let scaledLW = lineWidth.map { min(max($0 * Double(scale), 0.9), 6.0) }
+        let appendGap = max(12.0, 14.0 * scale)
+        return StickyNoteLayoutMetrics(
+            insetTop: top,
+            insetLeft: left,
+            insetBottom: bottom,
+            insetRight: right,
+            fontSizePt: scaledFont,
+            lineWidth: scaledLW,
+            appendGap: appendGap
+        )
+    }
 
     /// 在纸张 / PDF 端创建可揭开便签并原子写入高清中文 + 数学公式原生 `PKStroke`（一步可撤销，零裁切）。
     @discardableResult
@@ -626,13 +875,25 @@ final class ConflictFreeInkCommitter {
         session: EditorSession
     ) -> (noteID: UUID?, strokeCount: Int) {
         let contentScale = resolvePaperViewportToContentScale(session: session)
+        let pageMaxWidth: CGFloat = {
+            guard let pageW = session.shownPage?.size.width, pageW > 0 else {
+                return StickyNoteAnnotation.maxWidth
+            }
+            return min(StickyNoteAnnotation.maxWidth, max(StickyNoteAnnotation.minSize.width, pageW - 24.0))
+        }()
         let localBodyWidth = min(
             max(viewportRect.width * contentScale, StickyNoteAnnotation.minSize.width),
-            StickyNoteAnnotation.maxWidth
+            pageMaxWidth
         )
         let localBodyHeight = max(
             StickyNoteAnnotation.minSize.height - StickyNoteAnnotation.headerHeight,
             viewportRect.height * contentScale - StickyNoteAnnotation.headerHeight
+        )
+        let metrics = Self.resolveStickyNoteLayoutMetrics(
+            fontSizePt: fontSizePt,
+            lineWidth: lineWidth,
+            contentScale: contentScale,
+            noteLogicalWidth: localBodyWidth
         )
         let cleanText = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let localPKStrokes: [PKStroke]
@@ -644,11 +905,11 @@ final class ConflictFreeInkCommitter {
                 text: cleanText,
                 noteRect: CGRect(x: 0, y: 0, width: localBodyWidth, height: localBodyHeight),
                 headerHeight: 0,
-                contentInsets: (12, 16, 16, 16),
-                fontSizePt: fontSizePt,
+                contentInsets: metrics.contentInsets,
+                fontSizePt: metrics.fontSizePt,
                 colorHex: colorHex,
                 tool: tool,
-                lineWidth: lineWidth,
+                lineWidth: metrics.lineWidth,
                 maxNoteHeight: StickyNoteAnnotation.maxHeight - StickyNoteAnnotation.headerHeight
             )
             localPKStrokes = Self.convertToPKStrokes(synth.strokes, pointTransform: { $0 }, widthScale: 1.0)
@@ -684,19 +945,31 @@ final class ConflictFreeInkCommitter {
         session: EditorSession
     ) -> (noteID: UUID?, strokeCount: Int) {
         let contentScale = resolvePaperViewportToContentScale(session: session)
+        let pageMaxWidth: CGFloat = {
+            guard let pageW = session.shownPage?.size.width, pageW > 0 else {
+                return StickyNoteAnnotation.maxWidth
+            }
+            return min(StickyNoteAnnotation.maxWidth, max(StickyNoteAnnotation.minSize.width, pageW - 24.0))
+        }()
         let localBodyWidth = min(
             max(viewportRect.width * contentScale, StickyNoteAnnotation.minSize.width),
-            StickyNoteAnnotation.maxWidth
+            pageMaxWidth
         )
         let localBodyHeight = max(
             StickyNoteAnnotation.minSize.height - StickyNoteAnnotation.headerHeight,
             viewportRect.height * contentScale - StickyNoteAnnotation.headerHeight
         )
+        let metrics = Self.resolveStickyNoteLayoutMetrics(
+            fontSizePt: typography?.clampedFontSize ?? 20.0,
+            lineWidth: typography?.lineWidth,
+            contentScale: contentScale,
+            noteLogicalWidth: localBodyWidth
+        )
         let synth = StrokeSynthesizer.synthesizeStickyNoteDiagram(
             action: diagramAction,
             noteRect: CGRect(x: 0, y: 0, width: localBodyWidth, height: localBodyHeight),
             headerHeight: 0,
-            contentInsets: (12, 16, 16, 16),
+            contentInsets: metrics.contentInsets,
             typography: typography
         )
         let localPKStrokes = Self.convertToPKStrokes(synth.strokes, pointTransform: { $0 }, widthScale: 1.0)
@@ -732,17 +1005,26 @@ final class ConflictFreeInkCommitter {
     ) -> (ok: Bool, strokeCount: Int) {
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanText.isEmpty else { return (false, 0) }
-        let startY: CGFloat = target.contentInkMaxY > 1.0 ? (target.contentInkMaxY + 14.0) : 12.0
+        let contentScale = resolvePaperViewportToContentScale(session: session)
+        let metrics = Self.resolveStickyNoteLayoutMetrics(
+            fontSizePt: fontSizePt,
+            lineWidth: lineWidth,
+            contentScale: contentScale,
+            noteLogicalWidth: target.writableSize.width
+        )
+        let startY: CGFloat = target.contentInkMaxY > 1.0
+            ? (target.contentInkMaxY + metrics.appendGap)
+            : metrics.insetTop
         let synth = StrokeSynthesizer.synthesizeStickyNoteInk(
             text: cleanText,
             noteRect: CGRect(origin: .zero, size: target.writableSize),
             headerHeight: 0,
-            contentInsets: (12, 16, 16, 16),
+            contentInsets: metrics.contentInsets,
             startYOffset: startY,
-            fontSizePt: fontSizePt,
+            fontSizePt: metrics.fontSizePt,
             colorHex: colorHex,
             tool: tool,
-            lineWidth: lineWidth,
+            lineWidth: metrics.lineWidth,
             maxNoteHeight: StickyNoteAnnotation.maxHeight - StickyNoteAnnotation.headerHeight
         )
         let pkStrokes = Self.convertToPKStrokes(synth.strokes, pointTransform: { $0 }, widthScale: 1.0)
@@ -768,12 +1050,21 @@ final class ConflictFreeInkCommitter {
         typography: SpatialLayoutDirective.Typography?,
         session: EditorSession
     ) -> (ok: Bool, strokeCount: Int) {
-        let startY: CGFloat = target.contentInkMaxY > 1.0 ? (target.contentInkMaxY + 14.0) : 12.0
+        let contentScale = resolvePaperViewportToContentScale(session: session)
+        let metrics = Self.resolveStickyNoteLayoutMetrics(
+            fontSizePt: typography?.clampedFontSize ?? 20.0,
+            lineWidth: typography?.lineWidth,
+            contentScale: contentScale,
+            noteLogicalWidth: target.writableSize.width
+        )
+        let startY: CGFloat = target.contentInkMaxY > 1.0
+            ? (target.contentInkMaxY + metrics.appendGap)
+            : metrics.insetTop
         let synth = StrokeSynthesizer.synthesizeStickyNoteDiagram(
             action: diagramAction,
             noteRect: CGRect(origin: .zero, size: target.writableSize),
             headerHeight: 0,
-            contentInsets: (12, 16, 16, 16),
+            contentInsets: metrics.contentInsets,
             startYOffset: startY,
             typography: typography
         )
@@ -814,6 +1105,12 @@ final class ConflictFreeInkCommitter {
             StickyNoteAnnotation.minSize.height - StickyNoteAnnotation.headerHeight,
             viewportRect.height * contentScale - StickyNoteAnnotation.headerHeight
         )
+        let metrics = Self.resolveStickyNoteLayoutMetrics(
+            fontSizePt: fontSizePt,
+            lineWidth: lineWidth,
+            contentScale: contentScale,
+            noteLogicalWidth: localBodyWidth
+        )
         let cleanText = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let localPKStrokes: [PKStroke]
         var adjustedViewportRect = viewportRect
@@ -823,11 +1120,11 @@ final class ConflictFreeInkCommitter {
                 text: cleanText,
                 noteRect: CGRect(x: 0, y: 0, width: localBodyWidth, height: localBodyHeight),
                 headerHeight: 0,
-                contentInsets: (12, 16, 16, 16),
-                fontSizePt: fontSizePt,
+                contentInsets: metrics.contentInsets,
+                fontSizePt: metrics.fontSizePt,
                 colorHex: colorHex,
                 tool: tool,
-                lineWidth: lineWidth,
+                lineWidth: metrics.lineWidth,
                 maxNoteHeight: StickyNoteAnnotation.maxHeight - StickyNoteAnnotation.headerHeight
             )
             localPKStrokes = Self.convertToPKStrokes(synth.strokes, pointTransform: { $0 }, widthScale: 1.0)
@@ -871,11 +1168,17 @@ final class ConflictFreeInkCommitter {
             StickyNoteAnnotation.minSize.height - StickyNoteAnnotation.headerHeight,
             viewportRect.height * contentScale - StickyNoteAnnotation.headerHeight
         )
+        let metrics = Self.resolveStickyNoteLayoutMetrics(
+            fontSizePt: typography?.clampedFontSize ?? 20.0,
+            lineWidth: typography?.lineWidth,
+            contentScale: contentScale,
+            noteLogicalWidth: localBodyWidth
+        )
         let synth = StrokeSynthesizer.synthesizeStickyNoteDiagram(
             action: diagramAction,
             noteRect: CGRect(x: 0, y: 0, width: localBodyWidth, height: localBodyHeight),
             headerHeight: 0,
-            contentInsets: (12, 16, 16, 16),
+            contentInsets: metrics.contentInsets,
             typography: typography
         )
         let localPKStrokes = Self.convertToPKStrokes(synth.strokes, pointTransform: { $0 }, widthScale: 1.0)
@@ -911,17 +1214,26 @@ final class ConflictFreeInkCommitter {
     ) -> (ok: Bool, strokeCount: Int) {
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanText.isEmpty else { return (false, 0) }
-        let startY: CGFloat = target.contentInkMaxY > 1.0 ? (target.contentInkMaxY + 14.0) : 12.0
+        let contentScale = resolveHTMLViewportToContentScale(controller: controller)
+        let metrics = Self.resolveStickyNoteLayoutMetrics(
+            fontSizePt: fontSizePt,
+            lineWidth: lineWidth,
+            contentScale: contentScale,
+            noteLogicalWidth: target.writableSize.width
+        )
+        let startY: CGFloat = target.contentInkMaxY > 1.0
+            ? (target.contentInkMaxY + metrics.appendGap)
+            : metrics.insetTop
         let synth = StrokeSynthesizer.synthesizeStickyNoteInk(
             text: cleanText,
             noteRect: CGRect(origin: .zero, size: target.writableSize),
             headerHeight: 0,
-            contentInsets: (12, 16, 16, 16),
+            contentInsets: metrics.contentInsets,
             startYOffset: startY,
-            fontSizePt: fontSizePt,
+            fontSizePt: metrics.fontSizePt,
             colorHex: colorHex,
             tool: tool,
-            lineWidth: lineWidth,
+            lineWidth: metrics.lineWidth,
             maxNoteHeight: StickyNoteAnnotation.maxHeight - StickyNoteAnnotation.headerHeight
         )
         let pkStrokes = Self.convertToPKStrokes(synth.strokes, pointTransform: { $0 }, widthScale: 1.0)
@@ -947,12 +1259,21 @@ final class ConflictFreeInkCommitter {
         typography: SpatialLayoutDirective.Typography?,
         controller: HTMLCoursewareWorkspaceController
     ) -> (ok: Bool, strokeCount: Int) {
-        let startY: CGFloat = target.contentInkMaxY > 1.0 ? (target.contentInkMaxY + 14.0) : 12.0
+        let contentScale = resolveHTMLViewportToContentScale(controller: controller)
+        let metrics = Self.resolveStickyNoteLayoutMetrics(
+            fontSizePt: typography?.clampedFontSize ?? 20.0,
+            lineWidth: typography?.lineWidth,
+            contentScale: contentScale,
+            noteLogicalWidth: target.writableSize.width
+        )
+        let startY: CGFloat = target.contentInkMaxY > 1.0
+            ? (target.contentInkMaxY + metrics.appendGap)
+            : metrics.insetTop
         let synth = StrokeSynthesizer.synthesizeStickyNoteDiagram(
             action: diagramAction,
             noteRect: CGRect(origin: .zero, size: target.writableSize),
             headerHeight: 0,
-            contentInsets: (12, 16, 16, 16),
+            contentInsets: metrics.contentInsets,
             startYOffset: startY,
             typography: typography
         )
@@ -973,15 +1294,10 @@ final class ConflictFreeInkCommitter {
 
     private func resolvePaperViewportToContentScale(session: EditorSession) -> CGFloat {
         guard let pageStack = session.canvas as? PageStackController,
-              pageStack.isViewLoaded,
-              session.document.pages.indices.contains(session.currentPage),
-              let pageCanvas = pageStack.canvas(forPage: session.currentPage) else {
+              pageStack.isViewLoaded else {
             return 1.0
         }
-        let page = session.document.pages[session.currentPage]
-        let rectInView = pageCanvas.convert(pageCanvas.bounds, to: pageStack.view)
-        guard rectInView.width > 10, page.sheetSize.width > 10 else { return 1.0 }
-        return max(0.25, min(4.0, page.sheetSize.width / rectInView.width))
+        return max(0.25, min(4.0, pageStack.viewportToPagePointScale))
     }
 
     private func resolveHTMLViewportToContentScale(controller: HTMLCoursewareWorkspaceController) -> CGFloat {
@@ -996,9 +1312,13 @@ final class ConflictFreeInkCommitter {
     func reset() {
         htmlFenceTask?.cancel()
         htmlFenceTask = nil
+        animatingPaper.removeAll()
+        animatingHTML.removeAll()
         pendingPaperBatches.removeAll()
         paperFenceScheduled.removeAll()
         pendingHTMLBatches.removeAll()
+        committedAIStrokeDatesByPage.removeAll()
+        committedAIStrokeDatesByHTMLScene.removeAll()
         stagingOverlayView.clearAll()
     }
 
@@ -1007,9 +1327,12 @@ final class ConflictFreeInkCommitter {
     static func convertToPKStrokes(
         _ synthesized: [SynthesizedStroke],
         pointTransform: (CGPoint) -> CGPoint,
-        widthScale: CGFloat
+        widthScale: CGFloat,
+        forceLightInkOnDarkPaper: Bool = false
     ) -> [PKStroke] {
-        let baseDate = Date()
+        let nowMs = Int64((Date().timeIntervalSinceReferenceDate * 1000.0).rounded())
+        let seedMs = max(nowMs, lastAICreationSeedMs + 1)
+        lastAICreationSeedMs = seedMs + Int64(max(1, synthesized.count))
         return synthesized.enumerated().compactMap { index, stroke -> PKStroke? in
             guard !stroke.points.isEmpty else { return nil }
             let inkType: PKInk.InkType
@@ -1024,16 +1347,29 @@ final class ConflictFreeInkCommitter {
                 inkType = .marker
             }
             // 与 InkBridge CanvasStrokeEngine 严格保持一致：PKInk.color 存 alpha=1 纯色，真实透明度存入 PKStrokePoint.opacity
-            let pureColor = (InkColor(hex: stroke.colorHex)?.uiColor ?? UIColor(red: 0.118, green: 0.310, blue: 0.722, alpha: 1.0))
+            let rawBaseColor = (InkColor(hex: stroke.colorHex)?.uiColor ?? UIColor(red: 0.118, green: 0.310, blue: 0.722, alpha: 1.0))
                 .withAlphaComponent(1.0)
+            let pureColor = forceLightInkOnDarkPaper
+                ? AIStagingStrokeOverlayView.adaptInkColorForDarkCanvasIfNeeded(
+                    rawBaseColor,
+                    isHighlighter: inkType == .marker
+                ).withAlphaComponent(1.0)
+                : rawBaseColor
             let ink = PKInk(inkType, color: pureColor)
 
             let controlPoints: [PKStrokePoint] = stroke.points.map { pt in
                 let mappedLocation = pointTransform(pt.location)
-                let scaledSize = CGSize(
-                    width: max(0.6, pt.size.width * widthScale),
-                    height: max(0.6, pt.size.height * widthScale)
-                )
+                let scaledSize: CGSize
+                switch inkType {
+                case .monoline, .fountainPen:
+                    // 合成笔迹和动画记录可见线宽。先按纸面比例换算，再补上笔尖自身的固定边距。
+                    // 直接缩放笔尖会让细笔画在放大时宽度变为零，落盘后分数线和坐标轴就消失了。
+                    scaledSize = InkRestyle.pointSize(for: inkType,
+                        drawing: max(0.6, pt.size.width) * widthScale, opacity: pt.opacity)
+                default:
+                    scaledSize = CGSize(width: max(0.6, pt.size.width * widthScale),
+                                        height: max(0.6, pt.size.height * widthScale))
+                }
                 return PKStrokePoint(
                     location: mappedLocation,
                     timeOffset: pt.timeOffset,
@@ -1044,9 +1380,10 @@ final class ConflictFreeInkCommitter {
                     altitude: .pi * 0.42
                 )
             }
+            let strokeDate = Date(timeIntervalSinceReferenceDate: Double(seedMs + Int64(index)) / 1000.0)
             let path = PKStrokePath(
                 controlPoints: controlPoints,
-                creationDate: baseDate.addingTimeInterval(Double(index) * 0.001)
+                creationDate: strokeDate
             )
             return PKStroke(ink: ink, path: path, transform: .identity)
         }

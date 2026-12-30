@@ -435,6 +435,9 @@ public struct PinnedAICard: Codable, Hashable, Sendable, Identifiable {
     public var plotSpec: AIPlotSpec?
     public var parameterValues: [String: Double]?
     public var cardTheme: AIMathCardTheme?
+    public var geometrySpec: GeometrySpec?
+    public var geometryState: GeometryState?
+    public var geometryStaticSVG: String?
 
     public init(
         id: UUID = UUID(),
@@ -449,7 +452,10 @@ public struct PinnedAICard: Codable, Hashable, Sendable, Identifiable {
         assetKind: String? = nil,
         plotSpec: AIPlotSpec? = nil,
         parameterValues: [String: Double]? = nil,
-        cardTheme: AIMathCardTheme? = nil
+        cardTheme: AIMathCardTheme? = nil,
+        geometrySpec: GeometrySpec? = nil,
+        geometryState: GeometryState? = nil,
+        geometryStaticSVG: String? = nil
     ) {
         self.id = id
         self.rect = rect
@@ -464,6 +470,9 @@ public struct PinnedAICard: Codable, Hashable, Sendable, Identifiable {
         self.plotSpec = plotSpec
         self.parameterValues = parameterValues
         self.cardTheme = cardTheme
+        self.geometrySpec = geometrySpec
+        self.geometryState = geometryState
+        self.geometryStaticSVG = geometryStaticSVG
     }
 
     public var resolvedCardTheme: AIMathCardTheme {
@@ -471,10 +480,18 @@ public struct PinnedAICard: Codable, Hashable, Sendable, Identifiable {
         return renderedHTML.contains("data-theme=\"dark\"") ? .dark : .light
     }
 
+    /// 是否承载动态二维几何构造（独立几何卡或包含几何规格的解析卡）。
+    public var isDynamicGeometryCard: Bool {
+        geometrySpec != nil
+            || plotSpec?.geometrySpec != nil
+            || assetKind == AIStandaloneAssetKind.geometry.rawValue
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id, rect, title, recognizedExpressionLatex, finalAnswerLatex
         case renderedHTML, isCollapsed, createdAt, displayMode, assetKind
         case plotSpec, parameterValues, cardTheme
+        case geometrySpec, geometryState, geometryStaticSVG
     }
 
     public init(from decoder: Decoder) throws {
@@ -492,6 +509,9 @@ public struct PinnedAICard: Codable, Hashable, Sendable, Identifiable {
         plotSpec = try c.decodeIfPresent(AIPlotSpec.self, forKey: .plotSpec)
         parameterValues = try c.decodeIfPresent([String: Double].self, forKey: .parameterValues)
         cardTheme = try? c.decodeIfPresent(AIMathCardTheme.self, forKey: .cardTheme)
+        geometrySpec = try? c.decodeIfPresent(GeometrySpec.self, forKey: .geometrySpec)
+        geometryState = try? c.decodeIfPresent(GeometryState.self, forKey: .geometryState)
+        geometryStaticSVG = try? c.decodeIfPresent(String.self, forKey: .geometryStaticSVG)
     }
 }
 

@@ -34,6 +34,7 @@ struct AISettingsView: View {
         case authoring
         case critic
         case realtimeVoice
+        case teaching
     }
 
     @State private var selectedTab: SectionTab = .models
@@ -53,6 +54,7 @@ struct AISettingsView: View {
     @State private var authoringModelDraft = ""
     @State private var criticModelDraft = ""
     @State private var realtimeVoiceModelDraft = ""
+    @State private var teachingModelDraft = ""
     @State private var activeTasks: [UUID: Task<Void, Never>] = [:]
     @State private var viewportWidth: CGFloat = 560
     @State private var auditionPlayer = RealtimeVoiceAuditionPlayer()
@@ -339,7 +341,7 @@ struct AISettingsView: View {
         }
     }
 
-    // MARK: - 分段 1：「模型」（4 行统一节奏卡片）
+    // MARK: - 分段 1：「模型」（5 行统一节奏卡片）
 
     private var modelsTabContent: some View {
         VStack(spacing: 0) {
@@ -350,6 +352,8 @@ struct AISettingsView: View {
             criticRoleRow
             rowDivider
             realtimeVoiceRoleRow
+            rowDivider
+            teachingRoleRow
         }
         .frame(maxWidth: .infinity)
         .background(IBColor.surface)
@@ -556,6 +560,303 @@ struct AISettingsView: View {
                 )
             }
         )
+    }
+
+    private var teachingRoleRow: some View {
+        let binding = store.bindings.teaching
+        let resolvedProfile = store.resolvedTeachingProfile()
+        let resolvedModel = store.resolvedTeachingModel()
+        let suggestions = candidateModels(for: resolvedProfile)
+        let liveModel: String = {
+            if binding.followMode == .custom {
+                let draft = teachingModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !draft.isEmpty { return draft }
+            }
+            return resolvedModel
+        }()
+        let thinkingProfile: AIModelThinkingProfile = {
+            guard let resolvedProfile else {
+                return AIModelThinkingProfile(supportsThinkingControl: false, supportedLevels: [], wireStrategy: .unsupported)
+            }
+            return AIModelThinkingCapabilities.resolve(
+                provider: resolvedProfile.provider,
+                baseURL: resolvedProfile.baseURL,
+                model: liveModel
+            )
+        }()
+        let customWarning: String? = {
+            guard binding.followMode == .custom,
+                  let resolvedProfile,
+                  !resolvedProfile.provider.supportsNoteVision else {
+                return nil
+            }
+            return "当前自定义服务商协议不支持读图，纯文字问答仍可用"
+        }()
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .center, spacing: 8) {
+                InkBridgeIcon(.aiTutor, size: 15, color: IBColor.aiCyan)
+                Text("AI 讲题")
+                    .font(IBFont.subheadMedium)
+                    .foregroundStyle(IBColor.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    if thinkingProfile.supportsThinkingControl {
+                        teachingThinkingMenu(profile: thinkingProfile)
+                    }
+                    teachingProtocolMenu(current: binding.protocolPreference)
+                    Toggle(
+                        "启用 AI 讲题",
+                        isOn: Binding(
+                            get: { store.bindings.teaching.isEnabled },
+                            set: { value in
+                                store.updateTeachingBinding { $0.isEnabled = value }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .tint(IBColor.accent)
+                    .scaleEffect(0.82)
+                    .fixedSize()
+                }
+            }
+            .frame(minHeight: 24)
+
+            VStack(alignment: .leading, spacing: 8) {
+                // 模型来源切换：跟随笔记识别 / 跟随实时语音 / 自定义
+                HStack(spacing: 2) {
+                    teachingFollowModeSegment("跟随笔记识别", mode: .followRecognition)
+                    teachingFollowModeSegment("跟随实时语音", mode: .followRealtimeVoice)
+                    teachingFollowModeSegment("自定义", mode: .custom)
+                }
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                        .fill(IBColor.surfaceSunken)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                        .stroke(IBColor.lineHairline, lineWidth: 1)
+                )
+
+                if binding.followMode == .custom {
+                    if isNarrowLayout {
+                        VStack(alignment: .leading, spacing: 8) {
+                            providerPickerMenu(
+                                selectedID: binding.profileID ?? resolvedProfile?.id,
+                                nilTitle: nil,
+                                placeholder: "选择服务商"
+                            ) { pickedID in
+                                store.updateTeachingBinding { item in
+                                    item.followMode = .custom
+                                    item.profileID = pickedID
+                                    item.modelOverride = nil
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+
+                            combinedModelField(
+                                text: $teachingModelDraft,
+                                focusTag: .teaching,
+                                placeholder: resolvedProfile?.defaultModel ?? "模型名称",
+                                suggestions: suggestions,
+                                onCommit: { commitTeachingModel($0) }
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            providerPickerMenu(
+                                selectedID: binding.profileID ?? resolvedProfile?.id,
+                                nilTitle: nil,
+                                placeholder: "选择服务商"
+                            ) { pickedID in
+                                store.updateTeachingBinding { item in
+                                    item.followMode = .custom
+                                    item.profileID = pickedID
+                                    item.modelOverride = nil
+                                }
+                            }
+                            .frame(minWidth: 156, idealWidth: 188, maxWidth: 214)
+
+                            combinedModelField(
+                                text: $teachingModelDraft,
+                                focusTag: .teaching,
+                                placeholder: resolvedProfile?.defaultModel ?? "模型名称",
+                                suggestions: suggestions,
+                                onCommit: { commitTeachingModel($0) }
+                            )
+                            .frame(minWidth: 0, maxWidth: .infinity)
+                        }
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        providerStatusDot(profile: resolvedProfile, isAutoOption: false)
+                        if let resolvedProfile {
+                            let providerTitle = AIProfileDisplayFormatter.displayName(for: resolvedProfile, in: store.profiles)
+                            Text("当前生效 · \(providerTitle)")
+                                .font(IBFont.footnote)
+                                .foregroundStyle(IBColor.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 8)
+                            Text(resolvedModel)
+                                .font(IBFont.mono(12))
+                                .foregroundStyle(IBColor.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text("尚未配置可用服务商")
+                                .font(IBFont.footnote)
+                                .foregroundStyle(IBColor.warning)
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+                    .background(inputBoxBackground)
+                }
+            }
+            .opacity(binding.isEnabled ? 1.0 : 0.45)
+
+            if let customWarning {
+                Text(customWarning)
+                    .font(IBFont.caption2)
+                    .foregroundStyle(IBColor.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if thinkingProfile.supportsThinkingControl {
+                Text("默认「自动（极速优先）」自动启用低延迟快速思考（\(thinkingProfile.recommendedRealtimeLevel.shortDisplayName)），缩短首字等待时间。")
+                    .font(IBFont.caption2)
+                    .foregroundStyle(IBColor.textTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .opacity(binding.isEnabled ? 1.0 : 0.45)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func teachingThinkingMenu(profile: AIModelThinkingProfile) -> some View {
+        let current = profile.clamped(store.bindings.teaching.thinkingEffort)
+        let levels = profile.recognitionPickerLevels
+        let pillLabel = current == .auto ? "思考 · 自动" : "思考 · \(current.shortDisplayName)"
+        return Menu {
+            Section("默认自动启用低延迟快速思考以缩短首字等待") {
+                ForEach(levels) { level in
+                    let itemTitle = level == .auto ? "自动（极速优先）" : level.displayName
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        store.updateTeachingBinding { $0.thinkingEffort = level }
+                    } label: {
+                        if current == level {
+                            Label(itemTitle, systemImage: "checkmark")
+                        } else {
+                            Text(itemTitle)
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(pillLabel)
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textSecondary)
+                    .lineLimit(1)
+                InkBridgeIcon(.chevronDown, size: 11, color: IBColor.textTertiary)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                    .fill(IBColor.surfaceSunken)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                    .stroke(IBColor.line, lineWidth: 1)
+            )
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func teachingFollowModeSegment(_ title: String, mode: AITeachingModelFollowMode) -> some View {
+        let isSelected = store.bindings.teaching.followMode == mode
+        return Button {
+            guard store.bindings.teaching.followMode != mode else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            focusedRoleField = nil
+            store.updateTeachingBinding { item in
+                item.followMode = mode
+                if mode == .custom {
+                    if item.profileID == nil {
+                        item.profileID = store.resolvedRecognitionProfile()?.id ?? store.profiles.first?.id
+                    }
+                } else {
+                    item.modelOverride = nil
+                }
+            }
+        } label: {
+            Text(title)
+                .font(IBFont.caption)
+                .fontWeight(isSelected ? .semibold : .regular)
+                .foregroundStyle(isSelected ? IBColor.textPrimary : IBColor.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity)
+                .frame(height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                        .fill(isSelected ? IBColor.surfaceRaised : .clear)
+                        .ibShadow(isSelected ? .sm : .xs)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func teachingProtocolMenu(current: AITeachingProtocolPreference) -> some View {
+        let menuLabel: (AITeachingProtocolPreference) -> String = { pref in
+            switch pref {
+            case .auto: return "自动"
+            case .toolCall: return "工具调用"
+            case .jsonlStream: return "流式文本"
+            }
+        }
+        return Menu {
+            ForEach(AITeachingProtocolPreference.allCases) { pref in
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    store.updateTeachingBinding { $0.protocolPreference = pref }
+                } label: {
+                    if current == pref {
+                        Label(menuLabel(pref), systemImage: "checkmark")
+                    } else {
+                        Text(menuLabel(pref))
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text("协议 · \(menuLabel(current))")
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textSecondary)
+                    .lineLimit(1)
+                InkBridgeIcon(.chevronDown, size: 11, color: IBColor.textTertiary)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                    .fill(IBColor.surfaceSunken)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                    .stroke(IBColor.line, lineWidth: 1)
+            )
+        }
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private func roleRowContainer<Trailing: View, PickerContent: View, FieldContent: View>(
@@ -1212,6 +1513,20 @@ struct AISettingsView: View {
                             .frame(height: 22)
                             .background(RoundedRectangle(cornerRadius: IBRadius.sm).fill(IBColor.aiSoft))
                             .buttonStyle(.plain)
+
+                            Button("讲题") {
+                                store.updateTeachingBinding {
+                                    $0.followMode = .custom
+                                    $0.profileID = profile.id
+                                    $0.modelOverride = model.id
+                                }
+                            }
+                            .font(IBFont.caption2)
+                            .foregroundStyle(IBColor.accent)
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                            .background(RoundedRectangle(cornerRadius: IBRadius.sm).fill(IBColor.accentSoft))
+                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
@@ -1783,6 +2098,9 @@ struct AISettingsView: View {
         if store.bindings.authoring.profileID == profileID { tags.append("开发") }
         if store.bindings.critic.profileID == profileID { tags.append("复检") }
         if store.bindings.realtimeVoice.profileID == profileID { tags.append("语音") }
+        if store.bindings.teaching.followMode == .custom && store.bindings.teaching.profileID == profileID {
+            tags.append("讲题")
+        }
         return tags
     }
 
@@ -1816,6 +2134,10 @@ struct AISettingsView: View {
         if focusedRoleField != .realtimeVoice {
             let voice = store.resolvedRealtimeVoiceModel()
             if realtimeVoiceModelDraft != voice { realtimeVoiceModelDraft = voice }
+        }
+        if focusedRoleField != .teaching {
+            let teaching = store.resolvedTeachingModel()
+            if teachingModelDraft != teaching { teachingModelDraft = teaching }
         }
     }
 
@@ -1851,12 +2173,22 @@ struct AISettingsView: View {
         }
     }
 
+    private func commitTeachingModel(_ raw: String) {
+        guard store.bindings.teaching.followMode == .custom else { return }
+        let boundDefault = store.resolvedTeachingProfile()?.defaultModel
+        store.updateTeachingBinding { binding in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            binding.modelOverride = (trimmed.isEmpty || trimmed == boundDefault) ? nil : trimmed
+        }
+    }
+
     private func commitRoleModelDraft(for role: RoleFocusField) {
         switch role {
         case .recognition: commitRecognitionModel(recognitionModelDraft)
         case .authoring: commitAuthoringModel(authoringModelDraft)
         case .critic: commitCriticModel(criticModelDraft)
         case .realtimeVoice: commitRealtimeVoiceModel(realtimeVoiceModelDraft)
+        case .teaching: commitTeachingModel(teachingModelDraft)
         }
     }
 
@@ -1867,6 +2199,9 @@ struct AISettingsView: View {
             commitCriticModel(criticModelDraft)
         }
         commitRealtimeVoiceModel(realtimeVoiceModelDraft)
+        if store.bindings.teaching.followMode == .custom {
+            commitTeachingModel(teachingModelDraft)
+        }
     }
 
     private func runConnectionTest(for profile: AIServiceProfile) {

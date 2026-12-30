@@ -116,7 +116,7 @@ public struct RecentAIFigureMemory: Equatable, Sendable {
         let h = Int((norm.height * 1000).rounded())
         let cx = Int(((norm.x + norm.width * 0.5) * 1000).rounded())
         let cy = Int(((norm.y + norm.height * 0.5) * 1000).rounded())
-        return "[last_ai_figure_box_1000: {\"x\":\(x),\"y\":\(y),\"w\":\(w),\"h\":\(h),\"cx\":\(cx),\"cy\":\(cy),\"kind\":\"\(figureKind)\"}；若用户追问补画/加上坐标轴、渐近线、焦点、准线、切线或标注，必须直接以中心 (\(cx),\(cy)) 对齐原位叠加，严禁画到别处]"
+        return "[last_ai_figure_box_1000: {\"x\":\(x),\"y\":\(y),\"w\":\(w),\"h\":\(h),\"cx\":\(cx),\"cy\":\(cy),\"kind\":\"\(figureKind)\"}；补图应在原位叠加。外框中心仅用于定位，内切圆和外接圆以 visible_polygons 中实时顶点为准。]"
     }
 }
 
@@ -473,6 +473,7 @@ public enum LaserWriteZoneResolver {
         guard let raw = utterance?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return false
         }
+        if !PolygonCircleConstruction.requested(in: raw).isEmpty { return true }
         if isAxesSupplementVoiceIntent(raw) {
             return true
         }
@@ -858,6 +859,8 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
     private var recentFigureTurnIDByScene: [String: Int] = [:]
     /// 当前轮开启时从上一轮冻结快照下来的目标图形记忆（严禁同轮内第 1 笔误触发同轮第 2 笔的跨轮补全逻辑，并保证同轮多笔补全共用同一基准中心）。
     private var previousTurnFigureSnapshot: RecentAIFigureMemory?
+    /// 本轮已输出过的原始直线段端点对（视口坐标），用于拦截模型在画三角形/多边形后重复叠画完全重合的边。
+    private var emittedRawSegments: [(CGPoint, CGPoint)] = []
 
     public init() {}
 
@@ -899,6 +902,7 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
         currentTurnUtterance = utterance
         activeGeometryGroup = nil
         previousTurnFigureSnapshot = recentFigureByScene[sceneKey]
+        emittedRawSegments.removeAll(keepingCapacity: true)
 
         if let cursor = writeCursor {
             let sameScene = cursor.sceneKey == sceneKey
@@ -923,18 +927,75 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
         currentTurnUtterance = ""
         lastWriteOutcome = nil
         previousTurnFigureSnapshot = nil
+        emittedRawSegments.removeAll()
         recentFigureByScene.removeAll()
         recentFigureTurnIDByScene.removeAll()
     }
 
+    private func isDuplicateRawSegment(_ a: CGPoint, _ b: CGPoint, tolerance: CGFloat = 6.0) -> Bool {
+        emittedRawSegments.contains { prevA, prevB in
+            let forward = hypot(a.x - prevA.x, a.y - prevA.y) <= tolerance
+                && hypot(b.x - prevB.x, b.y - prevB.y) <= tolerance
+            let backward = hypot(a.x - prevB.x, a.y - prevB.y) <= tolerance
+                && hypot(b.x - prevA.x, b.y - prevA.y) <= tolerance
+            return forward || backward
+        }
+    }
+
+    private mutating func recordEmittedRawSegments(for action: RealtimeCanvasAction, in viewport: CGRect) {
+        switch action {
+        case .drawShape(let cmd):
+            let pts = cmd.points.map { $0.toPoint(in: viewport) }
+            switch cmd.kind {
+            case .line where pts.count >= 2:
+                emittedRawSegments.append((pts[0], pts[1]))
+            case .rect:
+                let corners = StrokeSynthesizer.resolvedRectCorners(for: cmd, in: viewport)
+                if corners.count >= 3 {
+                    for i in corners.indices {
+                        emittedRawSegments.append((corners[i], corners[(i + 1) % corners.count]))
+                    }
+                }
+            case .polygon:
+                let corners = StrokeSynthesizer.resolvedPolygonCorners(for: cmd, in: viewport)
+                if corners.count >= 3 {
+                    for i in corners.indices {
+                        emittedRawSegments.append((corners[i], corners[(i + 1) % corners.count]))
+                    }
+                }
+            default:
+                break
+            }
+        case .drawPolyline(let cmd):
+            let pts = cmd.points.map { $0.toPoint(in: viewport) }
+            if pts.count == 2 {
+                emittedRawSegments.append((pts[0], pts[1]))
+            } else if pts.count >= 4 {
+                let classified = StrokeSynthesizer.classifyPolylineForRendering(pts, tool: cmd.tool)
+                if classified.mode == .closedPolygon && classified.corners.count >= 3 {
+                    for i in classified.corners.indices {
+                        emittedRawSegments.append((classified.corners[i], classified.corners[(i + 1) % classified.corners.count]))
+                    }
+                }
+            }
+        default:
+            break
+        }
+        if emittedRawSegments.count > 96 {
+            emittedRawSegments.removeFirst(emittedRawSegments.count - 96)
+        }
+    }
+
     private mutating func recordRecentFigure(
         sceneKey: String,
-        placedRect: CGRect,
+        placedRect rawPlacedRect: CGRect,
         viewportBounds: CGRect,
         action: RealtimeCanvasAction,
         isSupplement: Bool
     ) {
-        guard !placedRect.isNull, !placedRect.isEmpty else { return }
+        guard !rawPlacedRect.isNull else { return }
+        let placedRect = StrokeSynthesizer.nonEmptyGeometryRect(rawPlacedRect)
+        guard !placedRect.isEmpty else { return }
         let kind = Self.inferFigureKind(action: action, utterance: currentTurnUtterance)
         if var existing = recentFigureByScene[sceneKey],
            (recentFigureTurnIDByScene[sceneKey] == currentTurnID || isSupplement) {
@@ -1004,6 +1065,29 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
     ) -> (strokes: [SynthesizedStroke], writeOutcome: WriteInkPlacementOutcome?) {
         lastWriteOutcome = nil
         var ctx = baseContext
+        if action.requestsExactPlacement {
+            ctx.allowOverlayOnExistingContent = true
+            ctx.layoutDirective = nil
+            ctx.laserPreferredAnchorMode = nil
+            ctx.laserBoxInViewport = nil
+            ctx.isSupplementingRecentFigure = false
+            ctx.safeContentBounds = ctx.canvasClipBounds ?? ctx.viewportBounds
+            ctx.canvasClipBounds = ctx.safeContentBounds
+            if case .writeInk(let cmd) = action {
+                // 独立文字不使用段落游标，也不覆盖上一张图的记忆。
+                let outcome = StrokeSynthesizer.synthesizeWriteInkWithOutcome(
+                    cmd, context: ctx, externalGlyphProvider: externalGlyphProvider)
+                lastWriteOutcome = outcome
+                return (outcome.strokes, outcome)
+            }
+            let strokes = StrokeSynthesizer.synthesize(action: action, context: ctx, externalGlyphProvider: externalGlyphProvider)
+            let bounds = strokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
+            if !bounds.isNull {
+                recordEmittedRawSegments(for: action, in: ctx.viewportBounds)
+                recordRecentFigure(sceneKey: sceneKey, placedRect: bounds, viewportBounds: ctx.viewportBounds, action: action, isSupplement: false)
+            }
+            return (strokes, nil)
+        }
         if !ctx.allowOverlayOnExistingContent && LaserWriteZoneResolver.hasExplicitOverlayVoiceIntent(currentTurnUtterance) {
             ctx.allowOverlayOnExistingContent = true
         }
@@ -1159,6 +1243,29 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
 
         switch effectiveAction {
         case .drawShape, .drawPolyline:
+            // 同轮重复线段去重：若模型在画完多边形或直线后又发出与已有边完全重合的直线段，直接跳过杜绝叠画
+            if !hasExplicitAnnotationTarget {
+                if case .drawShape(let lineCmd) = effectiveAction,
+                   lineCmd.kind == .line,
+                   lineCmd.label == nil,
+                   lineCmd.points.count >= 2 {
+                    let a = lineCmd.points[0].toPoint(in: ctx.viewportBounds)
+                    let b = lineCmd.points[1].toPoint(in: ctx.viewportBounds)
+                    if isDuplicateRawSegment(a, b) {
+                        return ([], nil)
+                    }
+                } else if case .drawPolyline(let polyCmd) = effectiveAction,
+                          polyCmd.tool != .highlighter,
+                          !polyCmd.arrowEnd,
+                          polyCmd.points.count == 2 {
+                    let a = polyCmd.points[0].toPoint(in: ctx.viewportBounds)
+                    let b = polyCmd.points[1].toPoint(in: ctx.viewportBounds)
+                    if isDuplicateRawSegment(a, b) {
+                        return ([], nil)
+                    }
+                }
+            }
+
             var rawCtx = ctx
             rawCtx.avoidRects = []
             rawCtx.preferredBlankZones = []
@@ -1184,8 +1291,11 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
                 externalGlyphProvider: externalGlyphProvider
             )
             guard !rawStrokes.isEmpty else { return ([], nil) }
-            let rawRect = rawStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
-            guard !rawRect.isNull else { return (rawStrokes, nil) }
+            let rawUnion = rawStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
+            guard !rawUnion.isNull else { return (rawStrokes, nil) }
+            // 纯水平/垂直直线在 CoreGraphics 中 width==0 或 height==0，需扩充到非空最小包围盒避免避让求解器跳过
+            let rawRect = StrokeSynthesizer.nonEmptyGeometryRect(rawUnion)
+            recordEmittedRawSegments(for: effectiveAction, in: ctx.viewportBounds)
 
             let isHighlighterPolyline: Bool = {
                 if case .drawPolyline(let poly) = effectiveAction, poly.tool == .highlighter { return true }
@@ -1341,9 +1451,10 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
             }
 
             // 2) 检查是否属于本轮同一示意图组（含红圈内图组与导演 AI 指定区域图组，严格共享相似变换与刚体平移）
+            //    放宽同轮并排图形聚类半径（如左右并排的一组相似三角形 △ABC 与 △DEF），严禁把第二个三角形叠画到第一个中心！
             if var group = activeGeometryGroup,
                group.sceneKey == sceneKey,
-               group.rawUnionRect.insetBy(dx: -160, dy: -160).intersects(rawRect) {
+               group.rawUnionRect.insetBy(dx: -340, dy: -260).intersects(rawRect) {
                 var shifted = StrokeSynthesizer.transformStrokesPublic(
                     rawStrokes,
                     scale: group.appliedScale,
@@ -1357,7 +1468,7 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
                 let shiftedRect = shifted.reduce(CGRect.null) { $0.union($1.boundingRect) }
                 group.rawUnionRect = group.rawUnionRect.union(rawRect)
                 if !shiftedRect.isNull {
-                    group.shiftedUnionRect = group.shiftedUnionRect.union(shiftedRect)
+                    group.shiftedUnionRect = group.shiftedUnionRect.union(StrokeSynthesizer.nonEmptyGeometryRect(shiftedRect))
                     recordRecentFigure(sceneKey: sceneKey, placedRect: shiftedRect, viewportBounds: ctx.viewportBounds, action: action, isSupplement: false)
                 }
                 activeGeometryGroup = group
@@ -1379,9 +1490,21 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
                 }()
                 if let targetRegion, targetRegion.width >= 32, targetRegion.height >= 24 {
                     let alreadyInside = targetRegion.insetBy(dx: -8, dy: -8).contains(rawRect)
+                        && (activeGeometryGroup == nil || !activeGeometryGroup!.shiftedUnionRect.intersects(rawRect))
                     let fit: (scale: CGFloat, pivot: CGPoint, shift: CGPoint)
                     if alreadyInside {
                         fit = (1.0, .zero, .zero)
+                    } else if let prevGroup = activeGeometryGroup,
+                              prevGroup.sceneKey == sceneKey,
+                              prevGroup.shiftedUnionRect.intersects(targetRegion) {
+                        // 本轮已有图形占据该导演区，自动避让前一个图形（优先并排摆放）而不叠在同一中心
+                        fit = StrokeSynthesizer.resolveNonOverlappingGeometryTransform(
+                            for: rawRect,
+                            avoiding: ctx.avoidRects + [prevGroup.shiftedUnionRect],
+                            preferredBlankZones: [targetRegion] + ctx.preferredBlankZones,
+                            safeBounds: hardBounds,
+                            subjectProximityRect: prevGroup.shiftedUnionRect
+                        )
                     } else {
                         let allowUpscale: Bool = {
                             if case .drawShape(let cmd) = effectiveAction {
@@ -1408,7 +1531,7 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
                         sceneKey: sceneKey,
                         rawUnionRect: rawRect,
                         appliedShift: fit.shift,
-                        shiftedUnionRect: finalRect.isNull ? targetRegion : finalRect,
+                        shiftedUnionRect: finalRect.isNull ? targetRegion : StrokeSynthesizer.nonEmptyGeometryRect(finalRect),
                         appliedScale: fit.scale,
                         scalePivot: fit.pivot,
                         isLaserInsideGroup: dir.placementMode == .laserRegion
@@ -1489,7 +1612,7 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
             return (finalStrokes, nil)
 
         case .writeInk(var cmd):
-            // 1) 判断是否是紧贴本轮成组几何图形的短标签（如 "通径"、"F₂"、"x"、"y"、"O"、"2b²/a"），若是则随图形组刚体平移绝不拆散
+            // 1) 判断是否是紧贴本轮成组几何图形的短标签（如 "A"、"B"、"C"、"通径"、"F₂"、"x"、"y"、"O"、"2b²/a"），若是则随图形组刚体平移绝不拆散
             if var group = activeGeometryGroup,
                group.sceneKey == sceneKey,
                cmd.anchorMode == .viewport,
@@ -1497,7 +1620,10 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
                !cmd.text.contains("\n"),
                cmd.text.count <= 18 {
                 let rawAnchorPt = anchor.toPoint(in: ctx.viewportBounds)
-                if group.rawUnionRect.insetBy(dx: -105, dy: -85).contains(rawAnchorPt) {
+                let isShortVertexLabel = cmd.text.trimmingCharacters(in: .whitespacesAndNewlines).count <= 6
+                let padX: CGFloat = isShortVertexLabel ? 150 : 105
+                let padY: CGFloat = isShortVertexLabel ? 120 : 85
+                if group.rawUnionRect.insetBy(dx: -padX, dy: -padY).contains(rawAnchorPt) {
                     var labelCtx = ctx
                     labelCtx.avoidRects = []
                     labelCtx.allowOverlayOnExistingContent = true
@@ -1932,6 +2058,18 @@ public enum StrokeSynthesizer {
             }
             let unionRect = builtStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
             return (builtStrokes, unionRect)
+        }
+
+        // 图像 ID 由宿主在实际笔迹中解析，失效时不得退回左上角写一个无关公式。
+        if rawCmd.targetPlotID != nil {
+            return WriteInkPlacementOutcome(strokes: [], status: .placedAsRequested, placedBounds: .null)
+        }
+        if rawCmd.exactPlacement, let anchor = rawCmd.anchor {
+            let point = anchor.toPoint(in: context.viewportBounds)
+            let block = buildBlock(at: point, fontSize: baseFontSize,
+                                   lineMaxWidth: max(64, hardBounds.maxX - point.x))
+            return WriteInkPlacementOutcome(strokes: block.strokes, status: .placedAsRequested,
+                                            placedBounds: block.bounds, effectiveFontSize: baseFontSize)
         }
 
         // 视觉排版导演 AI 自主决策落位直通车（blankCanvas / overlayTarget / laserRegion）：
@@ -2645,7 +2783,7 @@ public enum StrokeSynthesizer {
         text: String,
         noteRect rawNoteRect: CGRect,
         headerHeight: CGFloat = StickyNoteAnnotation.headerHeight,
-        contentInsets: (top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat) = (12, 16, 16, 16),
+        contentInsets: (top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat) = (14, 22, 18, 20),
         startYOffset: CGFloat? = nil,
         fontSizePt: CGFloat = 21,
         colorHex: String? = nil,
@@ -2661,7 +2799,11 @@ public enum StrokeSynthesizer {
             height: max(120, rawNoteRect.height)
         )
         let cleanedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseStartY = baseNoteRect.minY + headerHeight + contentInsets.top
+        let safeTop = max(contentInsets.top, 10.0)
+        let safeBottom = max(contentInsets.bottom, 14.0)
+        let safeLeft = min(max(contentInsets.left, 18.0), max(18.0, baseNoteRect.width * 0.28))
+        let safeRight = min(max(contentInsets.right, 16.0), max(16.0, baseNoteRect.width * 0.24))
+        let baseStartY = baseNoteRect.minY + headerHeight + safeTop
         let effectiveStartY = startYOffset.map { max(baseStartY, baseNoteRect.minY + $0) } ?? baseStartY
 
         guard !cleanedText.isEmpty else {
@@ -2677,8 +2819,11 @@ public enum StrokeSynthesizer {
 
         let resolvedColor = normalizeColorHex(colorHex, fallback: "#1E3A6E")
         let fallbackProvider = externalGlyphProvider ?? defaultCoreTextGlyphProvider
-        let innerMinX = baseNoteRect.minX + contentInsets.left
-        let innerMaxWidth = max(100, baseNoteRect.width - contentInsets.left - contentInsets.right)
+        let estimatedLineWidth = lineWidth.map { CGFloat(min(max($0, 0.9), 6.0)) }
+            ?? CGFloat(max(1.35, min(2.8, Double(fontSizePt) * 0.072)))
+        let strokePad = ceil(estimatedLineWidth * 0.65) + 1.0
+        let innerMinX = baseNoteRect.minX + safeLeft + strokePad
+        let innerMaxWidth = max(72, baseNoteRect.width - safeLeft - safeRight - strokePad * 2)
         let lines = cleanedText
             .replacingOccurrences(of: "\r\n", with: "\n")
             .split(separator: "\n", omittingEmptySubsequences: false)
@@ -2734,9 +2879,9 @@ public enum StrokeSynthesizer {
 
         // 若提供了最大高度上限且略超，尝试先温和微缩字号（底线 16pt）再按实际需求撑高便签避免裁切
         if let maxH = maxNoteHeight, !rendered.bounds.isNull {
-            let neededH = (rendered.bounds.maxY - baseNoteRect.minY) + contentInsets.bottom
+            let neededH = (rendered.bounds.maxY - baseNoteRect.minY) + safeBottom
             if neededH > maxH && effectiveFont > 16.5 {
-                let availInkH = max(48, maxH - (effectiveStartY - baseNoteRect.minY) - contentInsets.bottom)
+                let availInkH = max(48, maxH - (effectiveStartY - baseNoteRect.minY) - safeBottom)
                 let scale = max(16.0 / effectiveFont, sqrt(availInkH / max(rendered.bounds.height, 1)) * 0.95)
                 if scale < 0.96 {
                     effectiveFont = max(16.0, (effectiveFont * scale).rounded(.down))
@@ -2745,9 +2890,70 @@ public enum StrokeSynthesizer {
             }
         }
 
-        let neededHeight: CGFloat = rendered.bounds.isNull
+        // 左边距守卫与续写 Y 锚定保底适配：严禁将内容向左推破 safeLeft，也严禁在 append 时把续写笔迹居中拉回旧内容之上
+        let safeMinX = baseNoteRect.minX + safeLeft
+        let safeMaxX = max(safeMinX + 60.0, baseNoteRect.maxX - safeRight)
+        let safeMinY = startYOffset != nil
+            ? effectiveStartY
+            : (baseNoteRect.minY + headerHeight + max(8.0, safeTop * 0.6))
+
+        var fittedStrokes = rendered.strokes
+        let usableW = max(60.0, safeMaxX - safeMinX)
+        let rawBounds = fittedStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
+        if !rawBounds.isNull, !rawBounds.isEmpty {
+            if rawBounds.width > usableW + 0.5 {
+                let targetMinX = safeMinX + min(strokePad, 2.0)
+                let availW = max(48.0, safeMaxX - targetMinX)
+                let fitScale = max(0.25, min(1.0, availW / rawBounds.width))
+                let pivot = CGPoint(x: rawBounds.minX, y: rawBounds.minY)
+                let targetMinY = max(rawBounds.minY, safeMinY)
+                fittedStrokes = transformStrokes(
+                    fittedStrokes,
+                    scale: fitScale,
+                    pivot: pivot,
+                    dx: targetMinX - rawBounds.minX,
+                    dy: targetMinY - rawBounds.minY
+                )
+            } else {
+                if rawBounds.minX < safeMinX {
+                    fittedStrokes = translateStrokes(fittedStrokes, dx: safeMinX - rawBounds.minX, dy: 0)
+                }
+                let afterLeft = fittedStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
+                if !afterLeft.isNull && afterLeft.maxX > safeMaxX + 0.5 {
+                    let overflow = afterLeft.maxX - safeMaxX
+                    let leftSlack = max(0.0, afterLeft.minX - safeMinX)
+                    if overflow <= leftSlack {
+                        fittedStrokes = translateStrokes(fittedStrokes, dx: -overflow, dy: 0)
+                    } else {
+                        if leftSlack > 0.1 {
+                            fittedStrokes = translateStrokes(fittedStrokes, dx: -leftSlack, dy: 0)
+                        }
+                        let shifted = fittedStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
+                        if !shifted.isNull && shifted.maxX > safeMaxX + 0.5 {
+                            let availFromMinX = max(48.0, safeMaxX - shifted.minX)
+                            let fitScale = max(0.25, min(1.0, availFromMinX / max(shifted.width, 1.0)))
+                            fittedStrokes = transformStrokes(
+                                fittedStrokes,
+                                scale: fitScale,
+                                pivot: CGPoint(x: shifted.minX, y: shifted.minY),
+                                dx: 0,
+                                dy: 0
+                            )
+                        }
+                    }
+                }
+            }
+
+            let afterHoriz = fittedStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
+            if !afterHoriz.isNull && afterHoriz.minY < safeMinY {
+                fittedStrokes = translateStrokes(fittedStrokes, dx: 0, dy: safeMinY - afterHoriz.minY)
+            }
+        }
+
+        let finalBounds = fittedStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
+        let neededHeight: CGFloat = finalBounds.isNull
             ? baseNoteRect.height
-            : ceil((rendered.bounds.maxY - baseNoteRect.minY) + contentInsets.bottom)
+            : ceil((finalBounds.maxY - baseNoteRect.minY) + safeBottom)
         let finalHeight = max(baseNoteRect.height, neededHeight)
         let finalNoteRect = CGRect(
             x: baseNoteRect.minX,
@@ -2755,22 +2961,12 @@ public enum StrokeSynthesizer {
             width: baseNoteRect.width,
             height: finalHeight
         )
-
-        // 对极窄便签下的极端长词做内接安全框保底钳制，杜绝任何笔画越出便签边缘
-        let innerSafe = CGRect(
-            x: finalNoteRect.minX + contentInsets.left * 0.5,
-            y: finalNoteRect.minY + headerHeight + 2,
-            width: max(60, finalNoteRect.width - (contentInsets.left + contentInsets.right) * 0.5),
-            height: max(40, finalNoteRect.height - headerHeight - contentInsets.bottom * 0.5 - 2)
-        )
-        let finalStrokes = clampStrokesToBounds(rendered.strokes, bounds: innerSafe)
-        let finalBounds = finalStrokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
         let nextCursorY: CGFloat = finalBounds.isNull
             ? (effectiveStartY - finalNoteRect.minY)
             : (finalBounds.maxY - finalNoteRect.minY) + max(10, effectiveFont * 0.44)
 
         return StickyNoteInkSynthesisResult(
-            strokes: finalStrokes,
+            strokes: fittedStrokes,
             finalNoteRect: finalNoteRect,
             inkBounds: finalBounds,
             effectiveFontSize: effectiveFont,
@@ -2785,7 +2981,7 @@ public enum StrokeSynthesizer {
         action: RealtimeCanvasAction,
         noteRect rawNoteRect: CGRect,
         headerHeight: CGFloat = 0,
-        contentInsets: (top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat) = (12, 16, 16, 16),
+        contentInsets: (top: CGFloat, left: CGFloat, bottom: CGFloat, right: CGFloat) = (14, 22, 18, 20),
         startYOffset: CGFloat? = nil,
         typography: SpatialLayoutDirective.Typography? = nil,
         externalGlyphProvider: ExternalGlyphProvider? = nil
@@ -2796,12 +2992,14 @@ public enum StrokeSynthesizer {
             width: max(160, rawNoteRect.width),
             height: max(120, rawNoteRect.height)
         )
-        let baseStartY = baseNoteRect.minY + headerHeight + contentInsets.top
+        let baseStartY = baseNoteRect.minY + headerHeight + max(contentInsets.top, 10.0)
         let effectiveStartY = startYOffset.map { max(baseStartY, baseNoteRect.minY + $0) } ?? baseStartY
-        let innerW = max(110, baseNoteRect.width - contentInsets.left - contentInsets.right)
+        let safeLeft = min(max(contentInsets.left, 18.0), max(18.0, baseNoteRect.width * 0.28))
+        let safeRight = min(max(contentInsets.right, 16.0), max(16.0, baseNoteRect.width * 0.24))
+        let innerW = max(96, baseNoteRect.width - safeLeft - safeRight)
         let targetH = min(230, max(130, innerW * 0.68))
         let diagramBox = CGRect(
-            x: baseNoteRect.minX + contentInsets.left,
+            x: baseNoteRect.minX + safeLeft,
             y: effectiveStartY,
             width: innerW,
             height: targetH
@@ -2837,7 +3035,22 @@ public enum StrokeSynthesizer {
             let unscaled = synthesize(action: action, context: virtualCtx, externalGlyphProvider: externalGlyphProvider)
             let rawBounds = unscaled.reduce(CGRect.null) { $0.union($1.boundingRect) }
             if !unscaled.isEmpty, !rawBounds.isNull, !rawBounds.isEmpty {
-                let fit = fitGeometryTransformPublic(from: rawBounds, into: diagramBox, allowUpscale: true)
+                // 便签中首幅多边形给外接圆预留真实边距，尤其避免直角三角形的外接圆顶端被裁。
+                let vertices: [CGPoint]
+                switch action {
+                case .drawShape(let c) where c.kind == .polygon: vertices = resolvedPolygonCorners(for: c, in: virtualVP)
+                case .drawShape(let c) where c.kind == .rect: vertices = resolvedRectCorners(for: c, in: virtualVP)
+                case .drawPolyline(let c):
+                    let path = classifyPolylineForRendering(c.points.map { $0.toPoint(in: virtualVP) }, tool: c.tool)
+                    vertices = path.mode == .closedPolygon ? path.corners : []
+                default: vertices = []
+                }
+                var footprint = rawBounds
+                if let circle = PolygonCircleConstruction.circumcircle.resolve(vertices: vertices),
+                   circle.radius <= max(rawBounds.width, rawBounds.height) {
+                    footprint = footprint.union(circle.bounds)
+                }
+                let fit = fitGeometryTransformPublic(from: footprint, into: diagramBox, allowUpscale: true)
                 rawStrokes = transformStrokes(unscaled, scale: fit.scale, pivot: fit.pivot, dx: fit.shift.x, dy: fit.shift.y)
             } else {
                 rawStrokes = []
@@ -3161,9 +3374,25 @@ public enum StrokeSynthesizer {
         ).shift
     }
 
+    /// 将非空但宽或高为 0 的直线包围盒补足为至少 2pt 厚度，防止水平/垂直边被 `CGRect.isEmpty` 误跳过。
+    internal static func nonEmptyGeometryRect(_ rect: CGRect) -> CGRect {
+        guard !rect.isNull else { return rect }
+        let minDim: CGFloat = 2.0
+        var r = rect
+        if r.width < minDim {
+            let cx = r.midX
+            r = CGRect(x: cx - minDim * 0.5, y: r.minY, width: minDim, height: r.height)
+        }
+        if r.height < minDim {
+            let cy = r.midY
+            r = CGRect(x: r.minX, y: cy - minDim * 0.5, width: r.width, height: minDim)
+        }
+        return r
+    }
+
     /// 支持就近微缩（仅当紧邻关联主体的空白区略窄于原图宽/高时按 `0.62~1.0` 等比微缩以就近落位）的几何图元避让求解器。
     public static func resolveNonOverlappingGeometryTransform(
-        for block: CGRect,
+        for rawBlock: CGRect,
         avoiding avoidRects: [CGRect],
         preferredBlankZones: [CGRect],
         safeBounds: CGRect,
@@ -3171,7 +3400,9 @@ public enum StrokeSynthesizer {
         allowScaleDown: Bool = true
     ) -> (scale: CGFloat, pivot: CGPoint, shift: CGPoint) {
         let identity: (CGFloat, CGPoint, CGPoint) = (1.0, .zero, .zero)
-        guard !block.isNull, !block.isEmpty else { return identity }
+        guard !rawBlock.isNull else { return identity }
+        let block = nonEmptyGeometryRect(rawBlock)
+        guard !block.isEmpty else { return identity }
 
         let currentOverlap = overlapFraction(of: block, with: avoidRects)
         let outOfSafe = block.minX < safeBounds.minX - 2
@@ -3289,7 +3520,7 @@ public enum StrokeSynthesizer {
         let padY = min(10, vp.height * 0.02)
         let vpInset = vp.insetBy(dx: padX, dy: padY)
         if let clip = context.canvasClipBounds, !clip.isNull, clip.width >= 40, clip.height >= 40 {
-            let inter = clip.intersection(vpInset)
+            let inter = clip.intersection(vp)
             if !inter.isNull, inter.width >= 40, inter.height >= 40 {
                 return inter
             }
@@ -3311,7 +3542,7 @@ public enum StrokeSynthesizer {
         clampStrokesToBounds(strokes, bounds: bounds)
     }
 
-    /// 优先整组刚体平移回到目标边界内；若单组图形自身尺寸超出边界，再对越界采样点做保底钳制，杜绝任何点越出画布消失。
+    /// 优先整组刚体平移回到目标边界内；若单组图形自身宽高仍超出目标边界，先按中心等比缩放入框（严禁逐点 y 钳制把三角形/正方形/八边形底部压扁成一堆叠加水平线！），最后仅做浮点误差保护。
     private static func clampStrokesToBounds(_ strokes: [SynthesizedStroke], bounds: CGRect) -> [SynthesizedStroke] {
         guard !strokes.isEmpty, !bounds.isNull, bounds.width >= 10, bounds.height >= 10 else {
             return strokes
@@ -3319,13 +3550,29 @@ public enum StrokeSynthesizer {
         var result = strokes
         let rect = result.reduce(CGRect.null) { $0.union($1.boundingRect) }
         guard !rect.isNull else { return result }
-        let shift = clampShiftInside(rect: rect, safeBounds: bounds)
-        if shift != .zero {
-            result = translateStrokes(result, dx: shift.x, dy: shift.y)
+
+        if rect.width > bounds.width + 0.5 || rect.height > bounds.height + 0.5 {
+            let scaleX = rect.width > 0.5 ? (bounds.width * 0.96) / rect.width : 1.0
+            let scaleY = rect.height > 0.5 ? (bounds.height * 0.96) / rect.height : 1.0
+            let uniformScale = max(0.15, min(1.0, min(scaleX, scaleY)))
+            let pivot = CGPoint(x: rect.midX, y: rect.midY)
+            let dx = bounds.midX - rect.midX
+            let dy = bounds.midY - rect.midY
+            result = transformStrokes(result, scale: uniformScale, pivot: pivot, dx: dx, dy: dy)
         }
+
+        let afterScale = result.reduce(CGRect.null) { $0.union($1.boundingRect) }
+        if !afterScale.isNull {
+            let shift = clampShiftInside(rect: afterScale, safeBounds: bounds)
+            if shift != .zero {
+                result = translateStrokes(result, dx: shift.x, dy: shift.y)
+            }
+        }
+
         let after = result.reduce(CGRect.null) { $0.union($1.boundingRect) }
-        if after.minX < bounds.minX - 0.5 || after.maxX > bounds.maxX + 0.5
-            || after.minY < bounds.minY - 0.5 || after.maxY > bounds.maxY + 0.5 {
+        if !after.isNull,
+           (after.minX < bounds.minX - 0.5 || after.maxX > bounds.maxX + 0.5
+            || after.minY < bounds.minY - 0.5 || after.maxY > bounds.maxY + 0.5) {
             result = result.map { stroke in
                 var copy = stroke
                 copy.points = stroke.points.map { pt in
@@ -3512,6 +3759,8 @@ public enum StrokeSynthesizer {
         context rawContext: StrokeSynthesisAnchorContext,
         externalGlyphProvider: ExternalGlyphProvider?
     ) -> [SynthesizedStroke] {
+        // 关系作图必须在宿主读取实际图形后执行，不能在原图缺失时退化成默认位置的圆。
+        guard rawCmd.construction == nil else { return [] }
         let adapted: (command: DrawShapeCommand, matchedLandmark: RealtimePageLandmark?, isAnnotation: Bool)
         if rawCmd.targetLandmarkID != nil || rawCmd.targetText != nil || rawCmd.annotateExisting {
             adapted = PageLandmarkResolver.adaptShapeCommand(rawCmd, utterance: nil, context: rawContext)
@@ -3550,20 +3799,15 @@ public enum StrokeSynthesizer {
             result.append(contentsOf: emitShapeStrokes(pts, colorHex: colorHex, lineWidth: width, dashed: cmd.dashed, snapped: !cmd.dashed))
 
         case .rect:
-            guard viewPoints.count >= 2 else { return [] }
-            let a = viewPoints[0], b = viewPoints[1]
-            let corners = [
-                CGPoint(x: min(a.x, b.x), y: min(a.y, b.y)),
-                CGPoint(x: max(a.x, b.x), y: min(a.y, b.y)),
-                CGPoint(x: max(a.x, b.x), y: max(a.y, b.y)),
-                CGPoint(x: min(a.x, b.x), y: max(a.y, b.y))
-            ]
+            let corners = Self.resolvedRectCorners(for: cmd, in: viewport)
+            guard corners.count >= 4 else { return [] }
             let pts = snappedPolylinePoints(corners: corners, closed: true)
             result.append(contentsOf: emitShapeStrokes(pts, colorHex: colorHex, lineWidth: width, dashed: cmd.dashed, snapped: !cmd.dashed))
 
         case .polygon:
-            guard viewPoints.count >= 3 else { return [] }
-            let pts = snappedPolylinePoints(corners: viewPoints, closed: true)
+            let corners = Self.resolvedPolygonCorners(for: cmd, in: viewport)
+            guard corners.count >= 3 else { return [] }
+            let pts = snappedPolylinePoints(corners: corners, closed: true)
             result.append(contentsOf: emitShapeStrokes(pts, colorHex: colorHex, lineWidth: width, dashed: cmd.dashed, snapped: !cmd.dashed))
 
         case .circle:
@@ -3666,6 +3910,8 @@ public enum StrokeSynthesizer {
 
         // 成组刚体偏移、导演 AI 选定区域、红圈内居中构图或防叠画避让
         guard !result.isEmpty else { return [] }
+        // 精确落位时原样交给宿主按目标纸页校验。若跨越纸边，应让模型重选，而不能平移到另一页。
+        if rawCmd.exactPlacement && (rawCmd.center != nil || !rawCmd.points.isEmpty) { return result }
         let safeBounds = context.effectiveSafeBounds
         let hardBounds = hardClipGuardBounds(for: context)
         if let groupShift = context.groupTranslation {
@@ -3747,26 +3993,61 @@ public enum StrokeSynthesizer {
         let colorHex = normalizeColorHex(dirTypo?.colorHex ?? cmd.colorHex, fallback: context.defaultColorHex)
         let width = dirTypo?.clampedLineWidth ?? CGFloat(cmd.lineWidth)
         let effectiveTool = (cmd.tool == .highlighter || cmd.tool == .dashed) ? cmd.tool : (dirTypo?.penTool ?? cmd.tool)
-        let smooth = smoothPolyline(pts)
 
+        // 自动识别模型通过 draw_polyline 发送的闭合多边形（如 4 点三角形、5 点正方形、9 点八边形）或稀疏折线：
+        // 严禁对多边形顶点执行 smoothPolyline 二次贝塞尔切角（会导致起点一个尖角、其余顶角被切成一堆碎直线弧）！
+        let classified = Self.classifyPolylineForRendering(pts, tool: effectiveTool)
         var out: [SynthesizedStroke] = []
-        if effectiveTool == .dashed {
-            for run in splitDashed(points: smooth, dashLength: max(8, width * 3.2), gapLength: max(6, width * 2.4)) {
-                out.append(buildHandwritingStroke(points: run, tool: .pen, colorHex: colorHex, lineWidth: width))
-            }
-        } else {
-            out.append(buildHandwritingStroke(points: smooth, tool: effectiveTool, colorHex: colorHex, lineWidth: width))
-        }
+        switch classified.mode {
+        case .closedPolygon:
+            let snappedPts = snappedPolylinePoints(corners: classified.corners, closed: true)
+            out.append(contentsOf: emitShapeStrokes(
+                snappedPts,
+                colorHex: colorHex,
+                lineWidth: width,
+                dashed: effectiveTool == .dashed,
+                snapped: effectiveTool != .dashed
+            ))
 
-        if cmd.arrowEnd, smooth.count >= 2 {
-            let prev = smooth[smooth.count - 2], tip = smooth[smooth.count - 1]
-            let angle = atan2(tip.y - prev.y, tip.x - prev.x)
-            let headLen = max(10, width * 4.5)
-            let wingA = CGPoint(x: tip.x + cos(angle + 2.6) * headLen, y: tip.y + sin(angle + 2.6) * headLen)
-            let wingB = CGPoint(x: tip.x + cos(angle - 2.6) * headLen, y: tip.y + sin(angle - 2.6) * headLen)
-            out.append(buildUniformStroke(points: [wingA, tip, wingB], colorHex: colorHex, lineWidth: width, snapped: false))
+        case .openSharpPolyline:
+            let snappedPts = snappedPolylinePoints(corners: classified.corners, closed: false)
+            out.append(contentsOf: emitShapeStrokes(
+                snappedPts,
+                colorHex: colorHex,
+                lineWidth: width,
+                dashed: effectiveTool == .dashed,
+                snapped: effectiveTool != .dashed && !cmd.arrowEnd
+            ))
+            if cmd.arrowEnd, classified.corners.count >= 2 {
+                let prev = classified.corners[classified.corners.count - 2]
+                let tip = classified.corners[classified.corners.count - 1]
+                let angle = atan2(tip.y - prev.y, tip.x - prev.x)
+                let headLen = max(10, width * 4.5)
+                let wingA = CGPoint(x: tip.x + cos(angle + 2.6) * headLen, y: tip.y + sin(angle + 2.6) * headLen)
+                let wingB = CGPoint(x: tip.x + cos(angle - 2.6) * headLen, y: tip.y + sin(angle - 2.6) * headLen)
+                out.append(buildUniformStroke(points: [wingA, tip, wingB], colorHex: colorHex, lineWidth: width, snapped: false))
+            }
+
+        case .smoothFreehand:
+            let smooth = smoothPolyline(pts)
+            if effectiveTool == .dashed {
+                for run in splitDashed(points: smooth, dashLength: max(8, width * 3.2), gapLength: max(6, width * 2.4)) {
+                    out.append(buildHandwritingStroke(points: run, tool: .pen, colorHex: colorHex, lineWidth: width))
+                }
+            } else {
+                out.append(buildHandwritingStroke(points: smooth, tool: effectiveTool, colorHex: colorHex, lineWidth: width))
+            }
+            if cmd.arrowEnd, smooth.count >= 2 {
+                let prev = smooth[smooth.count - 2], tip = smooth[smooth.count - 1]
+                let angle = atan2(tip.y - prev.y, tip.x - prev.x)
+                let headLen = max(10, width * 4.5)
+                let wingA = CGPoint(x: tip.x + cos(angle + 2.6) * headLen, y: tip.y + sin(angle + 2.6) * headLen)
+                let wingB = CGPoint(x: tip.x + cos(angle - 2.6) * headLen, y: tip.y + sin(angle - 2.6) * headLen)
+                out.append(buildUniformStroke(points: [wingA, tip, wingB], colorHex: colorHex, lineWidth: width, snapped: false))
+            }
         }
         guard !out.isEmpty else { return [] }
+        if rawCmd.exactPlacement { return out }
         let safeBounds = context.effectiveSafeBounds
         let hardBounds = hardClipGuardBounds(for: context)
         if let groupShift = context.groupTranslation {
@@ -3836,7 +4117,9 @@ public enum StrokeSynthesizer {
 
         // 1) 跨轮原位补全（如首轮画了双曲线，第二轮用户说「坐标轴呢 / 把坐标轴补上」）：
         //    绝不被 avoidRects 推开；若模型未给 bounds 或给错坐标偏离上一图形，强制以对称外扩框居中包住上一图形！
-        if context.isSupplementingRecentFigure, let figRect = context.recentAIFigureBounds, !figRect.isNull, !figRect.isEmpty {
+        if cmd.exactPlacement && cmd.hasExplicitBounds {
+            rect = cmd.bounds.toRect(in: context.viewportBounds)
+        } else if context.isSupplementingRecentFigure, let figRect = context.recentAIFigureBounds, !figRect.isNull, !figRect.isEmpty {
             let axesFrame = expandedAxesFrame(around: figRect, within: hardBounds)
             let centerDist = hypot(rect.midX - figRect.midX, rect.midY - figRect.midY)
             let offTarget = !cmd.hasExplicitBounds
@@ -4567,8 +4850,282 @@ public enum StrokeSynthesizer {
         )
     }
 
-    /// 严格按照 `ShapeGeometry.straight` 规范生成角点 3 重叠 + 均匀边插值点列。
-    public static func snappedPolylinePoints(corners: [CGPoint], closed: Bool) -> [CGPoint] {
+    internal enum PolylineRenderMode: Equatable {
+        case closedPolygon
+        case openSharpPolyline
+        case smoothFreehand
+    }
+
+    /// 清洗多边形/折线顶点：去除相邻重合点、闭合时去除尾部重复起点、移除同一直线边上的多余共线中间点，
+    /// 确保三角形严格输出 3 顶点（3 条直线边）、正方形 4 顶点（4 条直线边）、八边形 8 顶点（8 条直线边）。
+    public static func cleanPolygonCorners(_ raw: [CGPoint], closed: Bool) -> [CGPoint] {
+        guard !raw.isEmpty else { return [] }
+        let rawBounds = raw.reduce(CGRect.null) { acc, pt in
+            acc.isNull ? CGRect(origin: pt, size: .zero) : acc.union(CGRect(origin: pt, size: .zero))
+        }
+        let diag = hypot(rawBounds.width, rawBounds.height)
+        let dupTol = max(1.5, min(4.0, diag * 0.012))
+
+        // 1) 去相邻重合点
+        var dedup: [CGPoint] = []
+        dedup.reserveCapacity(raw.count)
+        for pt in raw {
+            if let prev = dedup.last, hypot(pt.x - prev.x, pt.y - prev.y) <= dupTol {
+                continue
+            }
+            dedup.append(pt)
+        }
+
+        // 2) 闭合多边形：剥离尾部重复的起点，防止 snappedPolylinePoints 多拼一条 0 长度退化边
+        if closed, dedup.count >= 4 {
+            let closeTol = max(2.0, min(14.0, diag * 0.06))
+            while dedup.count >= 4,
+                  let first = dedup.first,
+                  let last = dedup.last,
+                  hypot(last.x - first.x, last.y - first.y) <= closeTol {
+                dedup.removeLast()
+            }
+        }
+
+        // 3) 闭合多边形：移除严格共线的多余边中点（偏转角 < 3.5° 且偏离弦 < 1.2pt）
+        if closed, dedup.count >= 4 {
+            var simplified = dedup
+            var changed = true
+            while changed && simplified.count > 3 {
+                changed = false
+                let count = simplified.count
+                for i in 0..<count {
+                    let prev = simplified[(i + count - 1) % count]
+                    let curr = simplified[i]
+                    let next = simplified[(i + 1) % count]
+                    let v1x = curr.x - prev.x, v1y = curr.y - prev.y
+                    let v2x = next.x - curr.x, v2y = next.y - curr.y
+                    let l1 = hypot(v1x, v1y), l2 = hypot(v2x, v2y)
+                    guard l1 > 0.001, l2 > 0.001 else {
+                        simplified.remove(at: i)
+                        changed = true
+                        break
+                    }
+                    let cosAngle = min(max((v1x * v2x + v1y * v2y) / (l1 * l2), -1.0), 1.0)
+                    let turn = acos(cosAngle)
+                    let chord = hypot(next.x - prev.x, next.y - prev.y)
+                    let perpDist = chord > 0.001
+                        ? abs((next.y - prev.y) * curr.x - (next.x - prev.x) * curr.y + next.x * prev.y - next.y * prev.x) / chord
+                        : 0
+                    if turn < 3.5 * .pi / 180.0 && perpDist <= 1.2 {
+                        simplified.remove(at: i)
+                        changed = true
+                        break
+                    }
+                }
+            }
+            return simplified
+        }
+        return dedup
+    }
+
+    /// 按真实视口尺寸生成几何精确的正 N 边形顶点（默认底边水平、等边长无纵横比拉伸）。
+    public static func regularPolygonCorners(
+        center: CGPoint,
+        rx: CGFloat,
+        ry: CGFloat,
+        sides: Int,
+        rotationRad: CGFloat = 0
+    ) -> [CGPoint] {
+        let n = min(max(sides, 3), 24)
+        let baseStartAngle: CGFloat = {
+            if n == 6 { return 0 }
+            if n % 2 == 0 { return .pi / CGFloat(n) }
+            return -.pi / 2.0
+        }()
+        let start = baseStartAngle + rotationRad
+        var corners: [CGPoint] = []
+        corners.reserveCapacity(n)
+        for i in 0..<n {
+            let a = start + (2.0 * .pi * CGFloat(i)) / CGFloat(n)
+            corners.append(CGPoint(
+                x: center.x + cos(a) * rx,
+                y: center.y + sin(a) * ry
+            ))
+        }
+        return corners
+    }
+
+    /// 解析 `draw_shape(kind: .rect)` 的 4 个角点：同时支持对角 2 点、4 顶点数组（不再把 `[TL, TR, BR, BL]` 压扁成水平线！）以及 `center + rx/ry/radius`。
+    internal static func resolvedRectCorners(for cmd: DrawShapeCommand, in viewport: CGRect) -> [CGPoint] {
+        let viewPoints = cmd.points.map { $0.toPoint(in: viewport) }
+        if viewPoints.count == 2 {
+            let a = viewPoints[0], b = viewPoints[1]
+            let dx = abs(b.x - a.x), dy = abs(b.y - a.y)
+            if dx >= 2 && dy >= 2 {
+                return [
+                    CGPoint(x: min(a.x, b.x), y: min(a.y, b.y)),
+                    CGPoint(x: max(a.x, b.x), y: min(a.y, b.y)),
+                    CGPoint(x: max(a.x, b.x), y: max(a.y, b.y)),
+                    CGPoint(x: min(a.x, b.x), y: max(a.y, b.y))
+                ]
+            }
+        }
+        if viewPoints.count >= 3 {
+            let cleaned = cleanPolygonCorners(viewPoints, closed: true)
+            if cleaned.count == 4 {
+                return cleaned
+            }
+            let xs = viewPoints.map(\.x), ys = viewPoints.map(\.y)
+            if let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max(),
+               maxX - minX >= 2, maxY - minY >= 2 {
+                return [
+                    CGPoint(x: minX, y: minY),
+                    CGPoint(x: maxX, y: minY),
+                    CGPoint(x: maxX, y: maxY),
+                    CGPoint(x: minX, y: maxY)
+                ]
+            }
+        }
+        let center = cmd.center?.toPoint(in: viewport) ?? viewPoints.first ?? CGPoint(x: viewport.midX, y: viewport.midY)
+        let refEdge = min(viewport.width, viewport.height)
+        let defaultHalf = max(24, CGFloat(cmd.radius ?? 0.12) * refEdge)
+        let halfW = cmd.rx.map { max(12, CGFloat($0) * viewport.width) } ?? defaultHalf
+        let halfH = cmd.ry.map { max(12, CGFloat($0) * viewport.height) } ?? defaultHalf
+        let rot = CGFloat(cmd.rotationDeg) * .pi / 180.0
+        let raw = [
+            CGPoint(x: -halfW, y: -halfH),
+            CGPoint(x: halfW, y: -halfH),
+            CGPoint(x: halfW, y: halfH),
+            CGPoint(x: -halfW, y: halfH)
+        ]
+        let cosR = cos(rot), sinR = sin(rot)
+        return raw.map { p in
+            CGPoint(
+                x: center.x + p.x * cosR - p.y * sinR,
+                y: center.y + p.x * sinR + p.y * cosR
+            )
+        }
+    }
+
+    /// 解析 `draw_shape(kind: .polygon)` 的干净顶点：支持任意 `points`（去重/去闭合重复/去共线）与 `sides + center + radius` 精确正多边形生成。
+    internal static func resolvedPolygonCorners(for cmd: DrawShapeCommand, in viewport: CGRect) -> [CGPoint] {
+        let viewPoints = cmd.points.map { $0.toPoint(in: viewport) }
+        if viewPoints.count >= 3 {
+            let cleaned = cleanPolygonCorners(viewPoints, closed: true)
+            if cleaned.count >= 3 {
+                return cleaned
+            }
+        }
+        if let sides = cmd.sides, sides >= 3 {
+            let rot = CGFloat(cmd.rotationDeg) * .pi / 180.0
+            let refEdge = min(viewport.width, viewport.height)
+            if viewPoints.count == 2 {
+                let a = viewPoints[0], b = viewPoints[1]
+                let center = CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+                let r = max(18, min(abs(b.x - a.x), abs(b.y - a.y)) * 0.5)
+                return regularPolygonCorners(center: center, rx: r, ry: r, sides: sides, rotationRad: rot)
+            }
+            let center = cmd.center?.toPoint(in: viewport) ?? viewPoints.first ?? CGPoint(x: viewport.midX, y: viewport.midY)
+            let defaultR = max(24, CGFloat(cmd.radius ?? 0.14) * refEdge)
+            let rx: CGFloat
+            let ry: CGFloat
+            if let explicitR = cmd.radius {
+                let r = max(18, CGFloat(explicitR) * refEdge)
+                rx = r
+                ry = r
+            } else if let explicitRx = cmd.rx, let explicitRy = cmd.ry {
+                rx = max(16, CGFloat(explicitRx) * viewport.width)
+                ry = max(16, CGFloat(explicitRy) * viewport.height)
+            } else if let explicitRx = cmd.rx {
+                let r = max(18, CGFloat(explicitRx) * refEdge)
+                rx = r
+                ry = r
+            } else {
+                rx = defaultR
+                ry = defaultR
+            }
+            return regularPolygonCorners(center: center, rx: rx, ry: ry, sides: sides, rotationRad: rot)
+        }
+        return []
+    }
+
+    /// 识别 `draw_polyline` 传入点列属于「闭合多边形」「稀疏直边折线」还是「自由手绘曲线」：
+    /// 闭合多边形与直边折线严格保留锐利顶点与直线边，绝不运行 `smoothPolyline` 切角变形！
+    internal static func classifyPolylineForRendering(
+        _ pts: [CGPoint],
+        tool: RealtimeInkTool
+    ) -> (mode: PolylineRenderMode, corners: [CGPoint]) {
+        guard tool != .highlighter, pts.count >= 3 else {
+            return (.smoothFreehand, pts)
+        }
+        let dedup = cleanPolygonCorners(pts, closed: false)
+        guard dedup.count >= 3 else {
+            return (.smoothFreehand, dedup)
+        }
+        let rawBounds = dedup.reduce(CGRect.null) { acc, pt in
+            acc.isNull ? CGRect(origin: pt, size: .zero) : acc.union(CGRect(origin: pt, size: .zero))
+        }
+        let diag = hypot(rawBounds.width, rawBounds.height)
+        guard diag >= 16 else {
+            return (.smoothFreehand, dedup)
+        }
+
+        // 1) 闭合多边形判定：首尾距离小且顶点数稀疏（<= 24，避开 36 点光滑红圈椭圆）且存在明显折角（>= 26°）
+        let closeDist = hypot(dedup.last!.x - dedup.first!.x, dedup.last!.y - dedup.first!.y)
+        let isClosedLoop = dedup.count >= 4 && closeDist <= max(16.0, diag * 0.14)
+        if isClosedLoop && dedup.count <= 24 {
+            let corners = cleanPolygonCorners(dedup, closed: true)
+            if corners.count >= 3 && corners.count <= 14 {
+                var maxTurn: CGFloat = 0
+                for i in 0..<corners.count {
+                    let prev = corners[(i + corners.count - 1) % corners.count]
+                    let curr = corners[i]
+                    let next = corners[(i + 1) % corners.count]
+                    let a1 = atan2(curr.y - prev.y, curr.x - prev.x)
+                    let a2 = atan2(next.y - curr.y, next.x - curr.x)
+                    var turn = abs(a2 - a1)
+                    if turn > .pi { turn = 2 * .pi - turn }
+                    maxTurn = max(maxTurn, turn)
+                }
+                if maxTurn >= 26.0 * .pi / 180.0 {
+                    return (.closedPolygon, corners)
+                }
+            }
+        }
+
+        // 2) 开放直边折线判定（如直角符号、折线图、开放三角形两边）：3~10 个稀疏顶点、平均边长 >= 20pt、非波浪抖动
+        if !isClosedLoop && dedup.count <= 10 {
+            var segLengths: [CGFloat] = []
+            for i in 0..<(dedup.count - 1) {
+                segLengths.append(hypot(dedup[i + 1].x - dedup[i].x, dedup[i + 1].y - dedup[i].y))
+            }
+            let meanLen = segLengths.reduce(0, +) / CGFloat(max(segLengths.count, 1))
+            var turns: [CGFloat] = []
+            var signedTurns: [CGFloat] = []
+            for i in 1..<(dedup.count - 1) {
+                let a1 = atan2(dedup[i].y - dedup[i - 1].y, dedup[i].x - dedup[i - 1].x)
+                let a2 = atan2(dedup[i + 1].y - dedup[i].y, dedup[i + 1].x - dedup[i].x)
+                var diff = a2 - a1
+                while diff > .pi { diff -= 2 * .pi }
+                while diff < -.pi { diff += 2 * .pi }
+                turns.append(abs(diff))
+                signedTurns.append(diff)
+            }
+            let isAlternatingWave: Bool = {
+                guard signedTurns.count >= 4, rawBounds.height <= 18 else { return false }
+                var flips = 0
+                for i in 1..<signedTurns.count where signedTurns[i] * signedTurns[i - 1] < 0 {
+                    flips += 1
+                }
+                return flips >= 3
+            }()
+            if !isAlternatingWave && meanLen >= 20.0 && (turns.max() ?? 0) >= 25.0 * .pi / 180.0 {
+                return (.openSharpPolyline, dedup)
+            }
+        }
+
+        return (.smoothFreehand, dedup)
+    }
+
+    /// 严格按照 `ShapeGeometry.straight` 规范生成角点 3 重叠 + 均匀边插值点列（自动清洗重复闭合点，严防退化 0 长度边）。
+    public static func snappedPolylinePoints(corners rawCorners: [CGPoint], closed: Bool) -> [CGPoint] {
+        let corners = closed ? cleanPolygonCorners(rawCorners, closed: true) : cleanPolygonCorners(rawCorners, closed: false)
         guard corners.count >= 2 else { return corners }
         let ordered = closed ? corners + [corners[0]] : corners
         var out: [CGPoint] = []
@@ -4578,6 +5135,7 @@ public enum StrokeSynthesizer {
                 out.append(contentsOf: [a, a, a])
             }
             let dist = hypot(b.x - a.x, b.y - a.y)
+            guard dist > 0.05 else { continue }
             let steps = max(2, Int((dist / 14.0).rounded(.up)))
             for s in 1..<steps {
                 let t = CGFloat(s) / CGFloat(steps)
@@ -4622,7 +5180,7 @@ public enum StrokeSynthesizer {
         return [tail, tip, wingA, tip, wingB]
     }
 
-    private static func emitShapeStrokes(
+    internal static func emitShapeStrokes(
         _ points: [CGPoint],
         colorHex: String,
         lineWidth: CGFloat,
@@ -4648,9 +5206,16 @@ public enum StrokeSynthesizer {
         var acc: CGFloat = 0
         var built: [SynthesizedStrokePoint] = []
         built.reserveCapacity(points.count)
+        let countMinusOne = Double(max(points.count - 1, 1))
+        var lastTime: TimeInterval = -1
         for i in points.indices {
             if i > 0 { acc += hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y) }
-            let t = totalLen > 0.001 ? Double(acc / totalLen) * duration : Double(i) * 0.005
+            // 与 ShapeSnap 对齐：确保三重角点 [c, c, c] 的 timeOffset 严格单调递增，防止 PencilKit 合并相邻角点控制点
+            let arcFrac = totalLen > 0.001 ? Double(acc / totalLen) : (Double(i) / countMinusOne)
+            let idxFrac = Double(i) / countMinusOne
+            let blended = (arcFrac * 0.96 + idxFrac * 0.04) * duration
+            let t = max(blended, lastTime + 0.0002)
+            lastTime = t
             built.append(SynthesizedStrokePoint(
                 location: points[i],
                 size: CGSize(width: lineWidth, height: lineWidth),
@@ -5824,7 +6389,24 @@ public enum MathInkParser {
     /// - `\sqrt{x+1}` -> 扩展横杠根号 `.sqrt`
     /// - `<=`, `>=`, `!=`, `*`, `\times`, `\cdot`, `\div`, `\pi`, `\theta`, `\alpha`, `\beta`, `\Delta`, `\pm`, `\approx`, `\angle`, `\perp`, `\triangle` -> 标准数学符号
     public static func parse(_ raw: String) -> [MathInkNode] {
-        let preNormalized = normalizeInlineOperators(raw)
+        // 和答疑板书共用分式识别规则。先解析完整的带空格、小数或上下标的分子分母，
+        // 再交给原生笔迹排版，避免把 x² / 2.25 写成 (x² / 2).25。
+        var source = raw
+        if raw.contains(where: { "/／⁄∕".contains($0) }) {
+            let pieces = LessonMathTextFormatter.tokenizeLine(raw)
+            if pieces.contains(where: {
+                if case .fraction = $0 { return true }
+                return false
+            }) {
+                source = pieces.map { part in
+                    switch part {
+                    case .text(let p): return p.text
+                    case .fraction(let n, let d): return "\\frac{\(n.text)}{\(d.text)}"
+                    }
+                }.joined()
+            }
+        }
+        let preNormalized = normalizeInlineOperators(source)
         var idx = preNormalized.startIndex
         return parseSequence(in: preNormalized, index: &idx, stopAt: nil)
     }
@@ -6275,7 +6857,8 @@ public enum MathInkLayoutEngine {
                 continue
             }
             let added = currentRow.isEmpty ? item.box.width : (interGap + item.box.width)
-            if !currentRow.isEmpty && (currentW + added) > effectiveMaxW && !isTrailingPunct {
+            let allowTrailingPunctHang = isTrailingPunct && (currentW + added) <= effectiveMaxW + fontSize * 0.48
+            if !currentRow.isEmpty && (currentW + added) > effectiveMaxW && !allowTrailingPunctHang {
                 rows.append(currentRow)
                 currentRow = isSpace ? [] : [item.box]
                 currentW = isSpace ? 0 : item.box.width

@@ -544,6 +544,7 @@ public struct SpatialLayoutSceneSummary: Sendable {
     public var laserIsBlank: Bool?
     public var recentAIFigureBox1000: [Int]?
     public var recentAIFigureKind: String?
+    public var canvasGeometryJSON: String?
 
     public init(
         utterance: String,
@@ -636,6 +637,10 @@ public struct SpatialLayoutSceneSummary: Sendable {
             "viewport_size": [Int(viewportSize.width.rounded()), Int(viewportSize.height.rounded())],
             "safe_bounds_1000": safeBounds1000
         ]
+        if let data = canvasGeometryJSON?.data(using: .utf8),
+           let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            for key in ["visible_pages", "visible_polygons", "visible_plots"] { root[key] = info[key] }
+        }
         if !pageLandmarks.isEmpty {
             root["page_landmarks"] = pageLandmarks.map(\.promptJSONObject)
         }
@@ -1009,6 +1014,8 @@ public final class SpatialLayoutDirectorClient: @unchecked Sendable {
           "reason": "≤15字简短理由"
         }
         决策准则：
+        画图位置由你结合用户指向和可见内容决定，safe_bounds_1000 和 blank_zones 是建议。纸张上以 visible_pages 的实际边界为准。内切圆、内接圆、外接圆等补图要与 visible_polygons 原图同层同位置，严禁另找空白区或另建便签。
+        用户要分别标注多个图像时，每张图按 visible_plots 独立定位，返回 placement_mode="none"，不要用统一 write_region 把多个解析式挤到同一列。
         1. 纯语音问答、翻页/滚动/点击/调滑块/擦除/揭盖便签等无需落笔任务 → placement_mode="none"。
         2. 圈出/框出/下划线/高亮/箭头指向页面已有公式或文字 → placement_mode="overlay_target"，填 overlay_target_landmark_id（优先 L1..Ln）与 overlay_rect_1000，选用醒目红 #E0453A 或荧光黄 #F2C230。
         3. 有活跃红激光圈且圈内为空白或用户要求写在/画在圈里 → placement_mode="laser_region"，write_region_1000/plot_region_1000 对齐红圈内部。
@@ -1701,6 +1708,9 @@ public struct RealtimeDualAITurnRouter: Sendable {
         viewportBounds: CGRect,
         defaultColorHex: String = "#1E4FB8"
     ) -> RealtimeDualAIActionRoute {
+        if action.requestsExactPlacement {
+            return .drawOnMainCanvas(action, directive: nil)
+        }
         let directive = activeDirective
         let typo = directive?.typography
 

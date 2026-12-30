@@ -25,9 +25,25 @@ function isKimiCodeFlash(c){
       /^\/coding(?:\/|$)/.test(url.pathname);
   }catch{return false}
 }
+export const VALID_OUTPUT_LIMITS=[1024,2048,4096,8192,16384,32768,65536,131072];
 // Automatic mode is 0. Older versions saved a number even for the default,
 // so honour every existing numeric cap, including a user's explicit 8192.
-export const outputTarget=c=>c?.output||(isKimiCodeFlash(c)?32768:8192);
+export function outputTarget(c,effort=c?.effort){
+  if(c?.output)return c.output;
+  if(isKimiCodeFlash(c))return ['max','xhigh'].includes(effort)?65536:32768;
+  const p=c?.provider;
+  if(!p||p==='ollama')return 8192;
+  const id=String(c?.model||'').toLowerCase().replace(/^(?:openai|models|anthropic|google|deepseek|alibaba|qwen|moonshot)\//,'');
+  if(!id)return 8192;
+  const highEffort=['high','xhigh','max'].includes(effort);
+  if(/^gemini-(?:2\.5|[3-9]|1\d)/.test(id))return highEffort?65536:32768;
+  if(/claude-(?:sonnet-4|opus-4|haiku-4|3-7|3\.7|4-|5)/.test(id))return highEffort?65536:32768;
+  if(/^(?:gpt-5|o[34](?:[-.]|$))/.test(id))return highEffort?65536:32768;
+  if(/^deepseek-(?:reasoner|r1|v3\.2|v4)/.test(id))return highEffort?65536:32768;
+  if(/^kimi-(?:k2\.5|k2-thinking|for-coding)/.test(id))return highEffort?65536:32768;
+  if(/^(?:qwen3|qwq)/.test(id))return 32768;
+  return 8192;
+}
 // 仅当服务端 /v1/models 未返回 context_length 且用户选择「自动」窗口时，
 // 为已知大窗口主流模型家族提供保守的上下文容量推断，避免一律退回 64K 导致过早压缩或误报错。
 export function inferContextWindow(provider, modelId = '') {
@@ -127,19 +143,40 @@ export function validPreferences(raw) {
 export function preferenceKey(c){return [c.provider,c.model].join('/')}
 export function outputAllowance(target=8192,context=65536){
   const high=Math.min(target,Math.max(1024,Math.min(context-4400,Math.floor(context/2))));
-  return [32768,16384,8192,4096,2048].find(n=>n<=high)||1024;
+  return [131072,65536,32768,16384,8192,4096,2048].find(n=>n<=high)||1024;
+}
+export function stepDownThinkingEffort(config={}){
+  const levels=modelFeatures(config).levels.filter(l=>l!=='auto');
+  if(!levels.length)return config.effort||'auto';
+  const order=['none','minimal','low','medium','high','xhigh','max'];
+  const supported=order.filter(l=>levels.includes(l));
+  if(!supported.length)return config.effort||'auto';
+  const current=config.effort||'auto';
+  if(current==='auto'){
+    return ['low','medium','minimal','none'].find(l=>supported.includes(l))||supported[0];
+  }
+  const idx=supported.indexOf(current);
+  if(idx>0)return supported[idx-1];
+  return supported[0];
+}
+export function nextOutputAllowance(currentOutput=8192,context=65536,config=null){
+  const familyCap=config?Math.max(16384,outputTarget({...config,output:0},'max')):65536;
+  const safeMax=outputAllowance(Math.min(65536,familyCap),context);
+  const next=VALID_OUTPUT_LIMITS.find(n=>n>currentOutput&&n<=safeMax);
+  return next||Math.max(currentOutput,outputAllowance(currentOutput,context));
 }
 export function configured(c,prefs){
   if(!c)return null;
   const features=modelFeatures(c);
   const level=prefs.efforts.find(r=>r.key===preferenceKey(c))?.value;
+  const resolvedEffort=features.levels.includes(level)?level:'auto';
   const declaredCap=c.info?.context||1048576;
   const context=prefs.context?Math.min(prefs.context,declaredCap):(features.context||65536);
   const {maxSteps:obsolete,...connection}=c;
   const autoCompact=typeof prefs.autoCompact==='boolean'?prefs.autoCompact:(prefs.harness?.autoCompact!==false);
   const compactThreshold=prefs.compactThreshold??prefs.harness?.compactThreshold??0.82;
-  return {...connection,effort:features.levels.includes(level)?level:'auto',
-    context,output:outputAllowance(outputTarget(c),context),
+  return {...connection,effort:resolvedEffort,
+    context,output:outputAllowance(outputTarget(c,resolvedEffort),context),
     autoCompact,compactThreshold,
     vision:prefs.vision==='on'||(prefs.vision==='auto'&&features.vision===true)};
 }

@@ -58,6 +58,11 @@ enum InkRestyle {
         Double(breadth(of: stroke.path, nib: Nib(stroke.ink.inkType)) * scale(of: stroke.transform))
     }
 
+    /// Inverse of width(of:) for a synthesized stroke whose samples specify the visible line width.
+    static func pointSize(for ink: PKInk.InkType, drawing breadth: CGFloat, opacity: CGFloat) -> CGSize {
+        Nib(ink).size(drawing: breadth, opacity: opacity)
+    }
+
     /// The stroke in another colour, as faint as it was. It is made anew: a canvas keeps its old picture of a stroke
     /// it knows whose ink alone has changed.
     static func tinted(_ stroke: PKStroke, _ tint: UInt32) -> PKStroke {

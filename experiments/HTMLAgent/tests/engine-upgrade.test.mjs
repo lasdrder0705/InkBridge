@@ -400,7 +400,7 @@ test('4 角色 Swarm、旧角色迁移、审美与评分细则解析，以及独
   assert.ok(peers.some(p => p.name === '视觉与排版验收官' && p.status === 'ok'));
 });
 
-test('Critic 门控 fail-closed：子代理异常、QA 未真实调用 run_browser 或视觉无真实截图均绝不误判 passed', async () => {
+test('Critic 门控 fail-closed 与异常安全收敛：子代理异常、QA 未调用 run_browser 或无截图均绝不误判 passed 且不触发无效返工死循环', async () => {
   const h = normalizedHarness({ agent: 'builder', team: true });
   const project = fromHTML('防放水.html', '<html><body><h1 id="t">旧</h1></body></html>');
 
@@ -409,10 +409,9 @@ test('Critic 门控 fail-closed：子代理异常、QA 未真实调用 run_brows
     ['replace_text', { changes: [{ before: '旧', after: '新' }] }],
     '改完了。',
     // QA 不调用 run_browser 直接口头通过
-    '口头通过，passed: true。',
-    // Builder 收到打回后未做进一步改动，提前结束
-    '暂不修改。'
+    '口头通过，passed: true。'
   );
+  const peersA = [];
   const resA = await runTask({
     project,
     prompt: '改标题',
@@ -429,22 +428,24 @@ test('Critic 门控 fail-closed：子代理异常、QA 未真实调用 run_brows
     automatic: true,
     harness: h,
     transmit: noEvidenceTx,
+    onPeer: p => { if (!peersA.includes(p)) peersA.push(p); },
     runTests: async (html, o) => ({ ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [] })
   });
   assert.equal(resA.criticPassed, false);
-  // 确认给 Builder 的打回提示同时指出了缺少真实截图和未实际调用 run_browser
-  const reworkPrompt = JSON.stringify(noEvidenceTx.sent.at(-1));
-  assert.match(reworkPrompt, /缺少真实渲染截图/);
-  assert.match(reworkPrompt, /未实际调用 run_browser/);
+  assert.equal(resA.criticDegraded, true);
+  assert.equal(resA.criticRounds, 1, '缺少截图或 QA 未调浏览器属验收官侧降级，不得触发无效返工重跑');
+  const notesA = (resA.criticNotes || []).join('\n');
+  assert.match(notesA, /缺少真实渲染截图/);
+  assert.match(notesA, /未调用 run_browser/);
 
-  // 场景 B：视觉验收官子代理抛出异常（!item.ok），绝不静默跳过并标 criticPassed: true
+  // 场景 B：视觉验收官子代理抛出异常（!item.ok），绝不静默跳过标 passed: true，也不盲目驱动 Builder 返工重跑
   const errTx = mockChat(
     ['replace_text', { changes: [{ before: '旧', after: '新2' }] }],
     '改完了。',
     ['run_browser', { actions: [{ op: 'visible', selector: '#t' }] }],
-    'QA 真实通过。',
-    '收到异常反馈，暂不改动。'
+    'QA 真实通过。'
   );
+  const peersB = [];
   const resB = await runTask({
     project,
     prompt: '改标题',
@@ -455,10 +456,14 @@ test('Critic 门控 fail-closed：子代理异常、QA 未真实调用 run_brows
     automatic: true,
     harness: h,
     transmit: errTx,
+    onPeer: p => { if (!peersB.includes(p)) peersB.push(p); },
     runTests: async (html, o) => ({ ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [], screenshot: tinyPng })
   });
   assert.equal(resB.criticPassed, false);
-  assert.match(JSON.stringify(errTx.sent.at(-1)), /模拟视觉验收网关超时/);
+  assert.equal(resB.criticDegraded, true);
+  assert.equal(resB.criticRounds, 1);
+  assert.match((resB.criticNotes || []).join('\n'), /模拟视觉验收网关超时/);
+  assert.ok(peersB.some(p => p.id === 'visual-critic' && p.status === 'error' && p.text.includes('模拟视觉验收网关超时')));
 });
 
 test('list_scaffolds 只读工具在常规与 Plan 模式下均可调用，且委派文本绝不拼入 undefined', async () => {

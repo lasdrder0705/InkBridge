@@ -51,36 +51,45 @@ public struct AIIntentControlPill: View {
     @Binding public var selectedMode: AITaskMode
     public var historyItems: [AIHistoryRecordItem]
     public var quickActionTitle: String?
+    public var isTeachingActive: Bool
     public var onSelectMode: (AITaskMode) -> Void
     public var onRestoreHistoryItem: (UUID) -> Void
     public var onQuickAction: (() -> Void)?
+    public var onTeach: (() -> Void)?
 
     @Environment(\.noteAIConversationCoordinator) private var envConversationCoordinator
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var showingHistoryPopover = false
 
     public init(
         selectedMode: Binding<AITaskMode>,
         historyItems: [AIHistoryRecordItem],
         quickActionTitle: String? = nil,
+        isTeachingActive: Bool = false,
         onSelectMode: @escaping (AITaskMode) -> Void = { _ in },
         onRestoreHistoryItem: @escaping (UUID) -> Void = { _ in },
-        onQuickAction: (() -> Void)? = nil
+        onQuickAction: (() -> Void)? = nil,
+        onTeach: (() -> Void)? = nil
     ) {
         self._selectedMode = selectedMode
         self.historyItems = Array(historyItems.prefix(24))
         self.quickActionTitle = quickActionTitle
+        self.isTeachingActive = isTeachingActive
         self.onSelectMode = onSelectMode
         self.onRestoreHistoryItem = onRestoreHistoryItem
         self.onQuickAction = onQuickAction
+        self.onTeach = onTeach
     }
 
     init(
         selectedMode: Binding<AITaskMode>,
         history: [AIInkSessionResult],
         quickActionTitle: String? = nil,
+        isTeachingActive: Bool = false,
         onSelectMode: @escaping (AITaskMode) -> Void = { _ in },
         onRestoreHistory: @escaping (AIInkSessionResult) -> Void = { _ in },
-        onQuickAction: (() -> Void)? = nil
+        onQuickAction: (() -> Void)? = nil,
+        onTeach: (() -> Void)? = nil
     ) {
         let recent = Array(history.prefix(24))
         self._selectedMode = selectedMode
@@ -100,6 +109,7 @@ public struct AIIntentControlPill: View {
             )
         }
         self.quickActionTitle = quickActionTitle
+        self.isTeachingActive = isTeachingActive
         self.onSelectMode = onSelectMode
         self.onRestoreHistoryItem = { targetID in
             if let matched = recent.first(where: { $0.id == targetID }) {
@@ -107,16 +117,43 @@ public struct AIIntentControlPill: View {
             }
         }
         self.onQuickAction = onQuickAction
+        self.onTeach = onTeach
     }
 
     public var body: some View {
+        ViewThatFits(in: .horizontal) {
+            pillRow(foldTeachIntoMore: horizontalSizeClass == .compact, foldSecondaryModes: false)
+            pillRow(foldTeachIntoMore: true, foldSecondaryModes: false)
+            pillRow(foldTeachIntoMore: true, foldSecondaryModes: true)
+        }
+        .padding(.horizontal, 5)
+        .frame(height: 32)
+        .ibLiquidGlass(in: Capsule(style: .continuous), style: .clear, tint: nil, interactive: true)
+    }
+
+    @ViewBuilder
+    private func pillRow(foldTeachIntoMore: Bool, foldSecondaryModes: Bool) -> some View {
+        let visibleModes: [AITaskMode] = foldSecondaryModes
+            ? [.concise, .plotOnly, .detailed]
+            : AITaskMode.capsuleModes
+        let overflowModes: [AITaskMode] = foldSecondaryModes
+            ? AITaskMode.capsuleModes.filter { !visibleModes.contains($0) }
+            : []
+
         HStack(spacing: 3) {
             InkBridgeIcon(.aiSpark, size: 13.5, color: IBColor.aiCyan)
                 .padding(.leading, 4)
                 .padding(.trailing, 2)
 
-            ForEach(AITaskMode.capsuleModes, id: \.self) { mode in
+            ForEach(visibleModes, id: \.self) { mode in
                 modeButton(for: mode)
+                if mode == .detailed, !foldTeachIntoMore, let onTeach {
+                    teachButton(action: onTeach)
+                }
+            }
+
+            if (foldTeachIntoMore && onTeach != nil) || !overflowModes.isEmpty {
+                overflowMoreMenu(includeTeach: foldTeachIntoMore, overflowModes: overflowModes)
             }
 
             if let quickActionTitle, let onQuickAction {
@@ -143,59 +180,136 @@ public struct AIIntentControlPill: View {
                 .frame(width: 1, height: 14)
                 .padding(.horizontal, 2)
 
-            Button {
-                UISelectionFeedbackGenerator().selectionChanged()
-                if let coordinator = envConversationCoordinator, coordinator.boundNoteID != nil {
-                    if coordinator.isConversationDrawerOpen {
-                        coordinator.closeConversationDrawer()
-                    } else {
-                        coordinator.openConversationDrawer()
-                    }
-                } else {
-                    showingHistoryPopover.toggle()
-                }
-            } label: {
-                let boundCount = envConversationCoordinator?.conversations.count ?? 0
-                let badgeCount = max(historyItems.count, boundCount)
-                let isActive = showingHistoryPopover || (envConversationCoordinator?.isConversationDrawerOpen == true)
-                HStack(spacing: 3) {
-                    InkBridgeIcon(
-                        boundCount > 0 || envConversationCoordinator?.boundNoteID != nil ? .chat : .clock,
-                        size: 13.5,
-                        color: isActive
-                            ? IBColor.accent
-                            : (badgeCount == 0 ? IBColor.textTertiary : IBColor.textSecondary)
-                    )
-                    if badgeCount > 0 {
-                        Text("\(badgeCount)")
-                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(isActive ? IBColor.accent : IBColor.textTertiary)
-                    }
-                }
-                .padding(.horizontal, 6)
-                .frame(minWidth: 26)
-                .frame(height: 24)
-                .background(
-                    Capsule()
-                        .fill(isActive ? IBColor.accentSoft : .clear)
-                )
-            }
-            .buttonStyle(.plain)
-            .ibPencilHover(shape: Capsule(), prominent: true)
-            .accessibilityLabel("打开本笔记 AI 历史对话")
-            .popover(isPresented: $showingHistoryPopover, arrowEdge: .top) {
-                AIHistoryPopoverContent(
-                    items: historyItems,
-                    onSelect: { id in
-                        showingHistoryPopover = false
-                        onRestoreHistoryItem(id)
-                    }
-                )
-            }
+            historyToggleButton
         }
-        .padding(.horizontal, 5)
-        .frame(height: 32)
-        .ibLiquidGlass(in: Capsule(style: .continuous), style: .clear, tint: nil, interactive: true)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    /// 独立讲题入口（绝不修改 `selectedMode`、绝不替代 `onQuickAction`、绝不触发二次识别）。
+    private func teachButton(action: @escaping () -> Void) -> some View {
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            action()
+        } label: {
+            HStack(spacing: 3.5) {
+                InkBridgeIcon(
+                    .aiTutor,
+                    size: 12.5,
+                    color: isTeachingActive ? IBColor.accent : IBColor.textSecondary
+                )
+                Text("讲题")
+                    .font(.system(size: 12, weight: isTeachingActive ? .semibold : .medium))
+                    .foregroundStyle(isTeachingActive ? IBColor.accent : IBColor.textSecondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(
+                Capsule()
+                    .fill(isTeachingActive ? IBColor.accentSoft : .clear)
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isTeachingActive ? IBColor.accentRing.opacity(0.65) : .clear, lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .ibPencilHover(shape: Capsule(), prominent: true)
+        .accessibilityLabel("进入实时 AI 讲题")
+        .accessibilityIdentifier("ai.pill.teachButton")
+    }
+
+    private func overflowMoreMenu(includeTeach: Bool, overflowModes: [AITaskMode]) -> some View {
+        Menu {
+            if includeTeach, let onTeach {
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    onTeach()
+                } label: {
+                    Text(isTeachingActive ? "讲题（进行中）" : "讲题")
+                }
+            }
+            if !overflowModes.isEmpty {
+                if includeTeach && onTeach != nil {
+                    Divider()
+                }
+                ForEach(overflowModes, id: \.self) { mode in
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        selectedMode = mode
+                        onSelectMode(mode)
+                    } label: {
+                        Text(selectedMode == mode ? "✓ \(mode.capsuleLabel)" : mode.capsuleLabel)
+                    }
+                }
+            }
+        } label: {
+            InkBridgeIcon(
+                .more,
+                size: 13.5,
+                color: isTeachingActive ? IBColor.accent : IBColor.textSecondary
+            )
+            .frame(width: 24, height: 24)
+            .background(
+                Capsule()
+                    .fill(isTeachingActive ? IBColor.accentSoft : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .ibPencilHover(shape: Capsule(), prominent: true)
+        .accessibilityLabel("更多 AI 操作")
+    }
+
+    private var historyToggleButton: some View {
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            if let coordinator = envConversationCoordinator, coordinator.boundNoteID != nil {
+                if coordinator.isConversationDrawerOpen {
+                    coordinator.closeConversationDrawer()
+                } else {
+                    coordinator.openConversationDrawer()
+                }
+            } else {
+                showingHistoryPopover.toggle()
+            }
+        } label: {
+            let boundCount = envConversationCoordinator?.conversations.count ?? 0
+            let badgeCount = max(historyItems.count, boundCount)
+            let isActive = showingHistoryPopover || (envConversationCoordinator?.isConversationDrawerOpen == true)
+            HStack(spacing: 3) {
+                InkBridgeIcon(
+                    boundCount > 0 || envConversationCoordinator?.boundNoteID != nil ? .chat : .clock,
+                    size: 13.5,
+                    color: isActive
+                        ? IBColor.accent
+                        : (badgeCount == 0 ? IBColor.textTertiary : IBColor.textSecondary)
+                )
+                if badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(isActive ? IBColor.accent : IBColor.textTertiary)
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(minWidth: 26)
+            .frame(height: 24)
+            .background(
+                Capsule()
+                    .fill(isActive ? IBColor.accentSoft : .clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .ibPencilHover(shape: Capsule(), prominent: true)
+        .accessibilityLabel("打开本笔记 AI 历史对话")
+        .popover(isPresented: $showingHistoryPopover, arrowEdge: .top) {
+            AIHistoryPopoverContent(
+                items: historyItems,
+                onSelect: { id in
+                    showingHistoryPopover = false
+                    onRestoreHistoryItem(id)
+                }
+            )
+        }
     }
 
     private func modeButton(for mode: AITaskMode) -> some View {
@@ -494,6 +608,11 @@ public struct AIMathResultCardView: View {
     public var onFollowUp: (String) -> Void
     public var onSwitchModeReanalyze: (AITaskMode) -> Void
     public var onReplaceHandwritingWithFormula: (AIAnalysisResult, AIStandaloneAsset) -> Void
+    public var onTeachResult: ((AIAnalysisResult) -> Void)?
+    public var onTeachFromStep: ((AIAnalysisResult, Int) -> Void)?
+    public var onTeachAsset: ((AIAnalysisResult, AIStandaloneAsset) -> Void)?
+    public var onResumeHistoryLesson: ((UUID) -> Void)?
+    public var onTeachHistoryThread: ((NoteAIConversationThread) -> Void)?
     public var onRetry: () -> Void
     public var onClose: () -> Void
 
@@ -504,6 +623,7 @@ public struct AIMathResultCardView: View {
     @State private var prefs = InkBridgePreferencesStore.shared
     @State private var measuredWebHeight: CGFloat = 148
     @State private var liveParameterValues: [String: Double] = [:]
+    @State private var liveGeometryState: GeometryState?
     @State private var copiedFeedback = false
     @State private var showingFollowUpInput = false
     @State private var followUpText = ""
@@ -523,6 +643,11 @@ public struct AIMathResultCardView: View {
         onFollowUp: @escaping (String) -> Void = { _ in },
         onSwitchModeReanalyze: @escaping (AITaskMode) -> Void = { _ in },
         onReplaceHandwritingWithFormula: @escaping (AIAnalysisResult, AIStandaloneAsset) -> Void = { _, _ in },
+        onTeachResult: ((AIAnalysisResult) -> Void)? = nil,
+        onTeachFromStep: ((AIAnalysisResult, Int) -> Void)? = nil,
+        onTeachAsset: ((AIAnalysisResult, AIStandaloneAsset) -> Void)? = nil,
+        onResumeHistoryLesson: ((UUID) -> Void)? = nil,
+        onTeachHistoryThread: ((NoteAIConversationThread) -> Void)? = nil,
         onRetry: @escaping () -> Void = {},
         onClose: @escaping () -> Void = {}
     ) {
@@ -538,6 +663,11 @@ public struct AIMathResultCardView: View {
         self.onFollowUp = onFollowUp
         self.onSwitchModeReanalyze = onSwitchModeReanalyze
         self.onReplaceHandwritingWithFormula = onReplaceHandwritingWithFormula
+        self.onTeachResult = onTeachResult
+        self.onTeachFromStep = onTeachFromStep
+        self.onTeachAsset = onTeachAsset
+        self.onResumeHistoryLesson = onResumeHistoryLesson
+        self.onTeachHistoryThread = onTeachHistoryThread
         self.onRetry = onRetry
         self.onClose = onClose
         self.explicitCoordinator = nil
@@ -557,6 +687,11 @@ public struct AIMathResultCardView: View {
         onFollowUp: @escaping (String) -> Void = { _ in },
         onSwitchModeReanalyze: @escaping (AITaskMode) -> Void = { _ in },
         onReplaceHandwritingWithFormula: @escaping (AIAnalysisResult, AIStandaloneAsset) -> Void = { _, _ in },
+        onTeachResult: ((AIAnalysisResult) -> Void)? = nil,
+        onTeachFromStep: ((AIAnalysisResult, Int) -> Void)? = nil,
+        onTeachAsset: ((AIAnalysisResult, AIStandaloneAsset) -> Void)? = nil,
+        onResumeHistoryLesson: ((UUID) -> Void)? = nil,
+        onTeachHistoryThread: ((NoteAIConversationThread) -> Void)? = nil,
         onRetry: @escaping () -> Void = {},
         onClose: @escaping () -> Void = {}
     ) {
@@ -572,6 +707,11 @@ public struct AIMathResultCardView: View {
         self.onFollowUp = onFollowUp
         self.onSwitchModeReanalyze = onSwitchModeReanalyze
         self.onReplaceHandwritingWithFormula = onReplaceHandwritingWithFormula
+        self.onTeachResult = onTeachResult
+        self.onTeachFromStep = onTeachFromStep
+        self.onTeachAsset = onTeachAsset
+        self.onResumeHistoryLesson = onResumeHistoryLesson
+        self.onTeachHistoryThread = onTeachHistoryThread
         self.onRetry = onRetry
         self.onClose = onClose
         self.explicitCoordinator = conversationCoordinator
@@ -650,6 +790,8 @@ public struct AIMathResultCardView: View {
                         openCourseAuthoring: openCourseAuthoring,
                         compactMode: false,
                         maxHeight: drawerMaxHeight,
+                        onResumeHistoryLesson: onResumeHistoryLesson,
+                        onTeachHistoryThread: onTeachHistoryThread,
                         onDismissDrawer: { coordinator.closeConversationDrawer() }
                     )
                     .frame(width: drawerWidth)
@@ -668,6 +810,8 @@ public struct AIMathResultCardView: View {
                             openCourseAuthoring: openCourseAuthoring,
                             compactMode: true,
                             maxHeight: drawerMaxHeight,
+                            onResumeHistoryLesson: onResumeHistoryLesson,
+                            onTeachHistoryThread: onTeachHistoryThread,
                             onDismissDrawer: { coordinator.closeConversationDrawer() }
                         )
                     } else {
@@ -704,6 +848,7 @@ public struct AIMathResultCardView: View {
             .offset(x: offset.width, y: offset.height)
             .onChange(of: activeResult) { _, _ in
                 liveParameterValues = [:]
+                liveGeometryState = nil
                 measuredWebHeight = 148
                 showingFollowUpInput = false
             }
@@ -838,6 +983,8 @@ public struct AIMathResultCardView: View {
             baseURL: Bundle.main.resourceURL,
             strictOffline: prefs.offlineFirstMath,
             theme: cardTheme,
+            geometrySpec: result.plotSpec?.geometrySpec,
+            geometryCardID: coordinator?.activeTurnID?.uuidString ?? "floating-result-card",
             contentHeight: $measuredWebHeight,
             onPinAssetRequested: { assetID, bridgedParams in
                 handlePinAssetRequest(assetID: assetID, bridgedParams: bridgedParams, result: result)
@@ -847,6 +994,9 @@ public struct AIMathResultCardView: View {
             },
             onParameterValuesChanged: { values in
                 liveParameterValues = values
+            },
+            onGeometryStateChanged: { state in
+                liveGeometryState = state
             }
         )
         .frame(height: min(max(measuredWebHeight, 104), adaptiveWebUpperBound))
@@ -861,6 +1011,17 @@ public struct AIMathResultCardView: View {
                 assets: previewAssets,
                 onPinAsset: { previewAsset in
                     handlePinAssetRequest(assetID: previewAsset.id, bridgedParams: nil, result: result)
+                },
+                onTeachAsset: onTeachAsset.map { handler in
+                    { previewAsset in
+                        let updatedAssets = standaloneAssets(
+                            for: result,
+                            includeFormulaAsset: false,
+                            parameterValues: liveParameterValues.isEmpty ? nil : liveParameterValues
+                        )
+                        let resolved = updatedAssets.first(where: { $0.id == previewAsset.id }) ?? previewAsset
+                        handler(result, resolved)
+                    }
                 }
             )
         }
@@ -906,6 +1067,30 @@ public struct AIMathResultCardView: View {
             onToggleFollowUp: {
                 withAnimation(IBMotion.springBase) {
                     showingFollowUpInput.toggle()
+                }
+            },
+            onTeachResult: onTeachResult.map { handler in
+                {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    handler(result)
+                }
+            },
+            onTeachFromStep: onTeachFromStep.map { handler in
+                { stepIdx in
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    handler(result, stepIdx)
+                }
+            },
+            onTeachAsset: onTeachAsset.map { handler in
+                { asset in
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    let updatedAssets = standaloneAssets(
+                        for: result,
+                        includeFormulaAsset: false,
+                        parameterValues: liveParameterValues.isEmpty ? nil : liveParameterValues
+                    )
+                    let resolved = updatedAssets.first(where: { $0.id == asset.id }) ?? asset
+                    handler(result, resolved)
                 }
             }
         )
@@ -1101,6 +1286,9 @@ public struct AIMathResultCardView: View {
             case .solve:
                 return result.steps.isEmpty ? "极简结论" : "分步解答"
             case .plot:
+                if result.plotSpec?.geometrySpec != nil {
+                    return "动态几何"
+                }
                 let hasCurves = result.plotSpec?.curves.isEmpty == false
                 return hasCurves ? "函数图像" : "几何图示"
             case .both:
@@ -1255,11 +1443,7 @@ public struct AIMathResultCardView: View {
     }
 
     private var cardAssetPaths: AIMathCardAssetPaths {
-        AIMathCardAssetPaths(
-            katexCSSPath: "katex/katex.min.css",
-            katexJSPath: "katex/katex.min.js",
-            functionPlotJSPath: "function-plot/function-plot.js"
-        )
+        AIMathCardAssetPaths.appBundle
     }
 
     private func renderedHTML(
@@ -1286,7 +1470,8 @@ public struct AIMathResultCardView: View {
             assetPaths: cardAssetPaths,
             theme: cardTheme,
             includeFormulaAsset: includeFormulaAsset,
-            parameterValues: parameterValues
+            parameterValues: parameterValues,
+            geometryState: liveGeometryState
         )
     }
 }
@@ -1305,11 +1490,14 @@ private struct AIMathCardActionBar: View {
     let onCopyLatex: () -> Void
     let onSwitchMode: (AITaskMode) -> Void
     let onToggleFollowUp: () -> Void
+    var onTeachResult: (() -> Void)? = nil
+    var onTeachFromStep: ((Int) -> Void)? = nil
+    var onTeachAsset: ((AIStandaloneAsset) -> Void)? = nil
 
     private var hasSteps: Bool { !result.steps.isEmpty }
 
     private var primaryPlotAsset: AIStandaloneAsset? {
-        assets.first(where: { $0.kind == .functionPlot || $0.kind == .svgDiagram })
+        assets.first(where: { $0.kind == .geometry || $0.kind == .functionPlot || $0.kind == .svgDiagram })
     }
 
     private var singlePracticeAsset: AIStandaloneAsset? {
@@ -1321,13 +1509,25 @@ private struct AIMathCardActionBar: View {
             || !result.recognizedExpression.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    var body: some View {
-        HStack(spacing: 4) {
-            contextualButtons
-            Spacer(minLength: 0)
+    private func plotPinTitle(for asset: AIStandaloneAsset) -> String {
+        switch asset.kind {
+        case .geometry: return "单放动态图"
+        case .svgDiagram: return "单放几何图"
+        case .functionPlot: return "单放函数图"
+        case .table: return "单放表格"
+        case .formulaBlock: return "单放公式"
+        case .practiceCard: return "单放题卡"
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                contextualButtons
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+        }
         .background(IBColor.surfaceSunken)
         .overlay(alignment: .top) {
             Rectangle().fill(IBColor.line).frame(height: 1)
@@ -1340,20 +1540,27 @@ private struct AIMathCardActionBar: View {
             actionButton(title: "贴印刷公式", icon: .pasteCanvas, prominent: true, action: onPinFormula)
             actionButton(title: "替换手写", icon: .aiSpark, tint: IBColor.aiCyan, action: onReplaceHandwritingWithFormula)
             copyButton
+            teachActionControl
         } else if result.intent == .plot || (primaryPlotAsset != nil && !hasSteps && result.intent != .grade && result.intent != .practice) {
             if let plot = primaryPlotAsset {
                 actionButton(
-                    title: plot.kind == .svgDiagram ? "单放几何图" : "单放函数图",
+                    title: plotPinTitle(for: plot),
                     icon: .pasteCanvas,
                     prominent: true,
                     action: { onPinAssetID(plot.id) }
                 )
+                if let onTeachAsset {
+                    actionButton(title: "讲这张图", icon: .aiTutor, tint: IBColor.accent, action: { onTeachAsset(plot) })
+                }
+            } else {
+                teachActionControl
             }
             actionButton(title: "贴入完整卡", icon: .note, action: onPinFullCard)
             actionButton(title: "展开详解", icon: .aiSpark, action: { onSwitchMode(.detailed) })
             followUpButton
         } else if result.intent == .solve && !hasSteps && primaryPlotAsset == nil {
             actionButton(title: "展开详解", icon: .aiSpark, prominent: true, action: { onSwitchMode(.detailed) })
+            teachActionControl
             if hasFormula {
                 actionButton(title: "贴公式", icon: .pasteCanvas, action: onPinFormula)
             } else {
@@ -1369,17 +1576,20 @@ private struct AIMathCardActionBar: View {
                 actionButton(title: "贴入完整卡", icon: .pasteCanvas, prominent: true, action: onPinFullCard)
                 actionButton(title: "再出变式", icon: .plus, action: { onSwitchMode(.practice) })
             }
+            teachActionControl
             copyButton
             followUpButton
         } else if result.intent == .grade {
             actionButton(title: "贴入完整卡", icon: .pasteCanvas, prominent: true, action: onPinFullCard)
+            if let onTeachResult {
+                actionButton(title: "讲错因", icon: .aiTutor, tint: IBColor.accent, action: onTeachResult)
+            }
             actionButton(title: "展开详解", icon: .aiSpark, action: { onSwitchMode(.detailed) })
-            actionButton(title: "变式", icon: .plus, action: { onSwitchMode(.practice) })
             followUpButton
         } else {
             if let plot = primaryPlotAsset, assets.count == 1 {
                 actionButton(
-                    title: plot.kind == .svgDiagram ? "单放几何图" : "单放函数图",
+                    title: plotPinTitle(for: plot),
                     icon: .pasteCanvas,
                     prominent: true,
                     action: { onPinAssetID(plot.id) }
@@ -1389,12 +1599,63 @@ private struct AIMathCardActionBar: View {
                 actionButton(title: "贴入完整卡", icon: .pasteCanvas, prominent: true, action: onPinFullCard)
                 if hasFormula {
                     actionButton(title: "贴公式", icon: .text, action: onPinFormula)
-                } else {
-                    actionButton(title: "变式", icon: .plus, action: { onSwitchMode(.practice) })
                 }
             }
+            teachActionControl
             copyButton
             followUpButton
+        }
+    }
+
+    @ViewBuilder
+    private var teachActionControl: some View {
+        if result.steps.count > 1, let onTeachFromStep {
+            Menu {
+                if let onTeachResult {
+                    Button("讲这道题（从头）", action: onTeachResult)
+                }
+                if let plot = primaryPlotAsset, let onTeachAsset {
+                    Button("讲这张图") { onTeachAsset(plot) }
+                }
+                Divider()
+                ForEach(Array(result.steps.enumerated()), id: \.offset) { idx, step in
+                    let cleanTitle = AIMathPreviewSanitizer.clean(step.title)
+                    let label = cleanTitle.isEmpty ? "从第 \(idx + 1) 步讲" : "从第 \(idx + 1) 步讲 · \(cleanTitle)"
+                    Button(label) {
+                        onTeachFromStep(idx)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    InkBridgeIcon(.aiTutor, size: 13.5, color: IBColor.accent)
+                    Text("讲这道题")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(IBColor.accent)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(IBColor.accentSoft.opacity(0.65))
+                )
+            }
+            .buttonStyle(.plain)
+            .ibPencilHover(shape: RoundedRectangle(cornerRadius: 7, style: .continuous), prominent: true)
+        } else if let onTeachResult {
+            actionButton(
+                title: result.intent == .grade ? "讲错因" : "讲这道题",
+                icon: .aiTutor,
+                tint: IBColor.accent,
+                action: onTeachResult
+            )
+        } else if let plot = primaryPlotAsset, let onTeachAsset {
+            actionButton(
+                title: "讲这张图",
+                icon: .aiTutor,
+                tint: IBColor.accent,
+                action: { onTeachAsset(plot) }
+            )
         }
     }
 
@@ -1451,6 +1712,7 @@ private struct AIMathCardActionBar: View {
 private struct AIStandaloneAssetsQuickBar: View {
     let assets: [AIStandaloneAsset]
     let onPinAsset: (AIStandaloneAsset) -> Void
+    var onTeachAsset: ((AIStandaloneAsset) -> Void)? = nil
 
     var body: some View {
         let sameKindCounts = Dictionary(grouping: assets, by: \.kind).mapValues(\.count)
@@ -1481,6 +1743,26 @@ private struct AIStandaloneAssetsQuickBar: View {
                     .buttonStyle(.plain)
                     .ibPencilHover(shape: Capsule(), prominent: true)
                     .help("将「\(asset.title)」单独放到页面上")
+
+                    if let onTeachAsset,
+                       asset.kind == .geometry || asset.kind == .functionPlot || asset.kind == .svgDiagram {
+                        Button {
+                            onTeachAsset(asset)
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                InkBridgeIcon(.aiTutor, size: 11.5, color: IBColor.textSecondary)
+                                Text("讲这张图")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(IBColor.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .frame(height: 26)
+                            .background(Capsule().fill(IBColor.surfaceSunken))
+                        }
+                        .buttonStyle(.plain)
+                        .ibPencilHover(shape: Capsule(), prominent: true)
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -1497,6 +1779,7 @@ private struct AIStandaloneAssetsQuickBar: View {
         switch asset.kind {
         case .functionPlot: base = "单放函数图"
         case .svgDiagram: base = "单放几何图"
+        case .geometry: base = "单放动态图"
         case .table: base = "单放表格"
         case .formulaBlock: base = "单放公式"
         case .practiceCard: base = "单放题卡"
@@ -1772,38 +2055,50 @@ public struct AIMathCardWebView: UIViewRepresentable {
     public let baseURL: URL?
     public var strictOffline: Bool = true
     public var theme: AIMathCardTheme = .light
+    public var geometrySpec: GeometrySpec? = nil
+    public var geometryCardID: String = "floating-card"
     @Binding public var contentHeight: CGFloat
     public var onPinAssetRequested: ((String, [String: Double]?) -> Void)?
     public var onPinFormulaRequested: ((String, Bool) -> Void)?
     public var onParameterValuesChanged: (([String: Double]) -> Void)?
+    public var onGeometryStateChanged: ((GeometryState) -> Void)?
 
     public init(
         html: String,
         baseURL: URL?,
         strictOffline: Bool = true,
         theme: AIMathCardTheme = .light,
+        geometrySpec: GeometrySpec? = nil,
+        geometryCardID: String = "floating-card",
         contentHeight: Binding<CGFloat>,
         onPinAssetRequested: ((String, [String: Double]?) -> Void)? = nil,
         onPinFormulaRequested: ((String, Bool) -> Void)? = nil,
-        onParameterValuesChanged: (([String: Double]) -> Void)? = nil
+        onParameterValuesChanged: (([String: Double]) -> Void)? = nil,
+        onGeometryStateChanged: ((GeometryState) -> Void)? = nil
     ) {
         self.html = html
         self.baseURL = baseURL
         self.strictOffline = strictOffline
         self.theme = theme
+        self.geometrySpec = geometrySpec
+        self.geometryCardID = geometryCardID
         self._contentHeight = contentHeight
         self.onPinAssetRequested = onPinAssetRequested
         self.onPinFormulaRequested = onPinFormulaRequested
         self.onParameterValuesChanged = onParameterValuesChanged
+        self.onGeometryStateChanged = onGeometryStateChanged
     }
 
     public func makeCoordinator() -> Coordinator {
         Coordinator(
             contentHeight: $contentHeight,
             strictOffline: strictOffline,
+            geometrySpec: geometrySpec,
+            geometryCardID: geometryCardID,
             onPinAssetRequested: onPinAssetRequested,
             onPinFormulaRequested: onPinFormulaRequested,
-            onParameterValuesChanged: onParameterValuesChanged
+            onParameterValuesChanged: onParameterValuesChanged,
+            onGeometryStateChanged: onGeometryStateChanged
         )
     }
 
@@ -1812,6 +2107,7 @@ public struct AIMathCardWebView: UIViewRepresentable {
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         let weakHandler = WeakAICardScriptMessageHandler(coordinator: context.coordinator)
         config.userContentController.add(weakHandler, name: "inkBridgeAICard")
+        config.userContentController.add(weakHandler, name: LessonGeometryBridgeCoordinator.sharedMessageHandlerName)
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.overrideUserInterfaceStyle = (theme == .dark ? .dark : .light)
@@ -1824,9 +2120,11 @@ public struct AIMathCardWebView: UIViewRepresentable {
         webView.scrollView.bounces = true
         context.coordinator.webView = webView
         context.coordinator.strictOffline = strictOffline
+        context.coordinator.updateGeometryContext(spec: geometrySpec, cardID: geometryCardID)
         context.coordinator.onPinAssetRequested = onPinAssetRequested
         context.coordinator.onPinFormulaRequested = onPinFormulaRequested
         context.coordinator.onParameterValuesChanged = onParameterValuesChanged
+        context.coordinator.onGeometryStateChanged = onGeometryStateChanged
         context.coordinator.lastLoadedHTML = html
         webView.loadHTMLString(html, baseURL: baseURL)
         return webView
@@ -1839,47 +2137,108 @@ public struct AIMathCardWebView: UIViewRepresentable {
         }
         context.coordinator.webView = webView
         context.coordinator.strictOffline = strictOffline
+        context.coordinator.updateGeometryContext(spec: geometrySpec, cardID: geometryCardID)
         context.coordinator.onPinAssetRequested = onPinAssetRequested
         context.coordinator.onPinFormulaRequested = onPinFormulaRequested
         context.coordinator.onParameterValuesChanged = onParameterValuesChanged
+        context.coordinator.onGeometryStateChanged = onGeometryStateChanged
         guard context.coordinator.lastLoadedHTML != html else { return }
         context.coordinator.lastLoadedHTML = html
+        context.coordinator.resetGeometryBridgeSession()
         webView.loadHTMLString(html, baseURL: baseURL)
     }
 
     public static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.callAsyncJavaScript(
+            "if (typeof window.__inkBridgeGeometryDestroy === 'function') { window.__inkBridgeGeometryDestroy(); }",
+            arguments: [:],
+            in: nil,
+            in: .page
+        ) { _ in }
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "inkBridgeAICard")
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: LessonGeometryBridgeCoordinator.sharedMessageHandlerName)
     }
 
     public final class Coordinator: NSObject, WKNavigationDelegate {
         @Binding var contentHeight: CGFloat
         weak var webView: WKWebView?
         var strictOffline: Bool
+        var geometrySpec: GeometrySpec?
+        var geometryCardID: String
+        var geometryInstanceID: String = ""
+        var geometryConfirmedState: GeometryState?
+        var geometryLastEvaluation: GeometryEvaluationResult?
+        var geometryLastInboundSeq: Int = 0
         var onPinAssetRequested: ((String, [String: Double]?) -> Void)?
         var onPinFormulaRequested: ((String, Bool) -> Void)?
         var onParameterValuesChanged: (([String: Double]) -> Void)?
+        var onGeometryStateChanged: ((GeometryState) -> Void)?
         var lastLoadedHTML: String = ""
 
         init(
             contentHeight: Binding<CGFloat>,
             strictOffline: Bool,
+            geometrySpec: GeometrySpec?,
+            geometryCardID: String,
             onPinAssetRequested: ((String, [String: Double]?) -> Void)?,
             onPinFormulaRequested: ((String, Bool) -> Void)?,
-            onParameterValuesChanged: (([String: Double]) -> Void)?
+            onParameterValuesChanged: (([String: Double]) -> Void)?,
+            onGeometryStateChanged: ((GeometryState) -> Void)?
         ) {
             self._contentHeight = contentHeight
             self.strictOffline = strictOffline
+            self.geometrySpec = geometrySpec
+            self.geometryCardID = geometryCardID
             self.onPinAssetRequested = onPinAssetRequested
             self.onPinFormulaRequested = onPinFormulaRequested
             self.onParameterValuesChanged = onParameterValuesChanged
+            self.onGeometryStateChanged = onGeometryStateChanged
+            super.init()
+            updateGeometryContext(spec: geometrySpec, cardID: geometryCardID)
+        }
+
+        func updateGeometryContext(spec: GeometrySpec?, cardID: String) {
+            let changed = (geometrySpec != spec) || (geometryCardID != cardID)
+            geometrySpec = spec
+            geometryCardID = cardID
+            guard changed else { return }
+            resetGeometryBridgeSession()
+        }
+
+        func resetGeometryBridgeSession() {
+            geometryInstanceID = ""
+            geometryLastInboundSeq = 0
+            if let spec = geometrySpec, case .success(let eval) = GeometryEvaluator.evaluateInitial(spec: spec) {
+                geometryConfirmedState = eval.state
+                geometryLastEvaluation = eval
+            } else {
+                geometryConfirmedState = nil
+                geometryLastEvaluation = nil
+            }
         }
 
         func handleScriptMessage(_ message: WKScriptMessage) {
-            guard message.name == "inkBridgeAICard",
-                  let dict = message.body as? [String: Any],
-                  let action = dict["action"] as? String else {
+            guard let activeWebView = webView, message.webView === activeWebView, message.frameInfo.isMainFrame else {
                 return
             }
+
+            // 1. 接入 LessonGeometryCardBridge 共享桥接校验（支持离线 JSXGraph 动态二维几何双向消息）
+            if message.name == LessonGeometryBridgeCoordinator.sharedMessageHandlerName {
+                handleGeometryBridgeMessage(body: message.body)
+                return
+            }
+
+            guard message.name == "inkBridgeAICard",
+                  let dict = message.body as? [String: Any] else {
+                return
+            }
+
+            if (dict["source"] as? String) == "InkBridgeGeometry" {
+                handleGeometryBridgeMessage(body: dict)
+                return
+            }
+
+            guard let action = dict["action"] as? String else { return }
 
             switch action {
             case "paramStateChanged":
@@ -1921,7 +2280,7 @@ public struct AIMathCardWebView: UIViewRepresentable {
                     self.measureHeight(in: webView)
                 }
 
-            case "resizeSettled":
+            case "resizeSettled", "frameReady":
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let webView = self.webView else { return }
                     self.measureHeight(in: webView)
@@ -1930,6 +2289,115 @@ public struct AIMathCardWebView: UIViewRepresentable {
             default:
                 break
             }
+        }
+
+        private func handleGeometryBridgeMessage(body: Any) {
+            guard let spec = geometrySpec else { return }
+            let rawDict: [String: Any]? = {
+                if let d = body as? [String: Any] { return d }
+                if let s = body as? String, let data = s.data(using: .utf8) {
+                    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                }
+                return nil
+            }()
+            // 首次收到同源模板 ready/frameReady 时锁定该模板的 cardID / instanceID
+            let resolvedCardID: String = {
+                if let incomingCard = rawDict?["cardID"] as? String, !incomingCard.isEmpty {
+                    return incomingCard
+                }
+                return geometryCardID
+            }()
+            if geometryInstanceID.isEmpty,
+               let incomingInstance = rawDict?["instanceID"] as? String,
+               !incomingInstance.isEmpty {
+                geometryInstanceID = incomingInstance
+            }
+            let currentRev = geometryConfirmedState?.revision ?? 0
+            guard let parsed = LessonGeometryBridgeCoordinator.parseAndValidateBridgeMessage(
+                body: body,
+                expectedCardID: resolvedCardID,
+                expectedInstanceID: geometryInstanceID,
+                expectedSceneID: spec.sceneID,
+                currentRevision: currentRev,
+                lastAcceptedSeq: geometryLastInboundSeq
+            ) else {
+                return
+            }
+            geometryLastInboundSeq = parsed.seq
+
+            switch parsed.type {
+            case .ready, .layoutChanged, .frameReady:
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let webView = self.webView else { return }
+                    self.measureHeight(in: webView)
+                }
+
+            case .geometryStateChanged:
+                guard let proposed = parsed.payload?.state,
+                      let baseEval = geometryLastEvaluation else { return }
+                let outcome = GeometryEvaluator.applyTransition(
+                    spec: spec,
+                    lastValidResult: baseEval,
+                    proposedState: proposed,
+                    commitRevision: true
+                )
+                if outcome.accepted {
+                    geometryConfirmedState = outcome.committedState
+                    geometryLastEvaluation = outcome.evaluation
+                    let committed = outcome.committedState
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onGeometryStateChanged?(committed)
+                    }
+                } else {
+                    // 拒绝非法或退化状态并参数化回滚画板至最后有效态
+                    let rollback = GeometryBridgeMessage(
+                        schemaVersion: GeometryBridgeMessage.currentSchemaVersion,
+                        cardID: resolvedCardID,
+                        instanceID: geometryInstanceID,
+                        sceneID: spec.sceneID,
+                        baseRevision: baseEval.state.revision,
+                        type: .rollback,
+                        seq: geometryLastInboundSeq + 1,
+                        gestureID: parsed.gestureID,
+                        payload: GeometryBridgePayload(
+                            state: baseEval.state,
+                            viewport: baseEval.viewport,
+                            revision: baseEval.state.revision,
+                            sourceTag: "floatingCardRollback"
+                        )
+                    )
+                    sendParameterizedGeometryMessage(rollback, evaluation: baseEval)
+                }
+
+            default:
+                break
+            }
+        }
+
+        private func sendParameterizedGeometryMessage(
+            _ message: GeometryBridgeMessage,
+            evaluation: GeometryEvaluationResult
+        ) {
+            guard let webView,
+                  let msgData = try? JSONEncoder().encode(message),
+                  var msgDict = (try? JSONSerialization.jsonObject(with: msgData)) as? [String: Any] else {
+                return
+            }
+            let snapshot = GeometryRuntimeTemplate.buildRenderSnapshot(from: evaluation)
+            if let snapData = try? JSONEncoder().encode(snapshot),
+               let snapObj = try? JSONSerialization.jsonObject(with: snapData) {
+                var payloadDict = (msgDict["payload"] as? [String: Any]) ?? [:]
+                payloadDict["snapshot"] = snapObj
+                msgDict["payload"] = payloadDict
+            }
+            let js = "return (typeof window.__inkBridgeGeometryReceive === 'function') ? window.__inkBridgeGeometryReceive(message) : false;"
+            webView.callAsyncJavaScript(js, arguments: ["message": msgDict], in: nil, in: .page) { _ in }
+        }
+
+        public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard !lastLoadedHTML.isEmpty else { return }
+            resetGeometryBridgeSession()
+            webView.loadHTMLString(lastLoadedHTML, baseURL: Bundle.main.resourceURL)
         }
 
         private static func parseParameterMap(_ raw: Any?) -> [String: Double]? {
@@ -2016,6 +2484,8 @@ private struct NoteAIConversationDrawerView: View {
     let openCourseAuthoring: CourseAuthoringAction?
     let compactMode: Bool
     let maxHeight: CGFloat
+    var onResumeHistoryLesson: ((UUID) -> Void)? = nil
+    var onTeachHistoryThread: ((NoteAIConversationThread) -> Void)? = nil
     let onDismissDrawer: () -> Void
 
     @State private var searchQuery: String = ""
@@ -2238,6 +2708,26 @@ private struct NoteAIConversationDrawerView: View {
                                     .font(.system(size: 10, weight: .medium).monospacedDigit())
                                     .foregroundStyle(IBColor.textTertiary)
 
+                                if let lessonID = summary.latestLessonRecordID, let onResumeHistoryLesson {
+                                    Button {
+                                        UISelectionFeedbackGenerator().selectionChanged()
+                                        onDismissDrawer()
+                                        onResumeHistoryLesson(lessonID)
+                                    } label: {
+                                        HStack(spacing: 2) {
+                                            InkBridgeIcon(.aiTutor, size: 9.5, color: IBColor.accent)
+                                            Text("继续讲解")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(IBColor.accent)
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 5)
+                                        .frame(height: 17)
+                                        .background(Capsule().fill(IBColor.accentSoft))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+
                                 if let anchor = summary.anchor, let badge = anchor.displayBadge {
                                     Button {
                                         UISelectionFeedbackGenerator().selectionChanged()
@@ -2267,6 +2757,24 @@ private struct NoteAIConversationDrawerView: View {
                     .buttonStyle(.plain)
 
                     Menu {
+                        if let lessonID = summary.latestLessonRecordID, let onResumeHistoryLesson {
+                            Button {
+                                onDismissDrawer()
+                                onResumeHistoryLesson(lessonID)
+                            } label: {
+                                Text("继续讲解")
+                            }
+                        } else if let onTeachHistoryThread {
+                            Button {
+                                if let thread = coordinator.loadPersistedThread(id: summary.id) {
+                                    onDismissDrawer()
+                                    onTeachHistoryThread(thread)
+                                }
+                            } label: {
+                                Text("继续讲解")
+                            }
+                        }
+
                         Button {
                             coordinator.togglePinConversation(id: summary.id)
                         } label: {

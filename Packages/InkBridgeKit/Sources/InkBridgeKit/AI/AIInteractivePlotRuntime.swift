@@ -1892,8 +1892,40 @@ internal enum AIInteractivePlotRuntime: Sendable {
               }
             }
 
+            var frameRevision = 0;
+
+            function emitFrameReady(width, height, sourceTag) {
+              frameRevision += 1;
+              postBridgeMessage({
+                action: 'frameReady',
+                revision: frameRevision,
+                width: width,
+                height: height,
+                sourceTag: sourceTag || 'plot'
+              });
+            }
+
             function commitResize(targetW, targetH) {
-              if (!stage || !curveStates.length) return;
+              if (!stage || !curveStates.length) {
+                // 纯几何卡无函数曲线时不提前丢弃：委托独立几何 resize 或发出稳定尺寸与版本回执
+                if (typeof window.__inkBridgeGeometryCommitResize === 'function') {
+                  window.__inkBridgeGeometryCommitResize(targetW, targetH);
+                  return;
+                }
+                var fallbackHost = svgWrap || shell || document.body;
+                var rect = fallbackHost && fallbackHost.getBoundingClientRect
+                  ? fallbackHost.getBoundingClientRect()
+                  : { width: 0, height: 0 };
+                var fw = Math.max(Math.round((typeof targetW === 'number' && targetW > 0) ? targetW : (rect.width || window.innerWidth || 320)), 120);
+                var fh = Math.max(Math.round((typeof targetH === 'number' && targetH > 0) ? targetH : (rect.height || window.innerHeight || 220)), 120);
+                window.requestAnimationFrame(function () {
+                  window.requestAnimationFrame(function () {
+                    postBridgeMessage({ action: 'resizeSettled', width: fw, height: fh, revision: frameRevision });
+                    emitFrameReady(fw, fh, 'nonCurveResize');
+                  });
+                });
+                return;
+              }
               var w = computeSafeStageWidth(targetW);
               var h = computeSafeStageHeight(targetH);
               if (!chartInstance) {
@@ -1913,7 +1945,8 @@ internal enum AIInteractivePlotRuntime: Sendable {
               }
               window.requestAnimationFrame(function () {
                 window.requestAnimationFrame(function () {
-                  postBridgeMessage({ action: 'resizeSettled', width: w, height: h });
+                  postBridgeMessage({ action: 'resizeSettled', width: w, height: h, revision: frameRevision });
+                  emitFrameReady(w, h, 'resize');
                 });
               });
             }

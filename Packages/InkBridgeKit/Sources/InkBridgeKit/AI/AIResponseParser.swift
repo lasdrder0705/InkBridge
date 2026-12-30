@@ -399,7 +399,7 @@ public struct AIPlotAsymptote: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
-/// 函数绘图或几何 SVG 渲染规格。
+/// 函数绘图、几何 SVG 或动态二维几何渲染规格。
 public struct AIPlotSpec: Codable, Hashable, Sendable {
     public var title: String?
     public var curves: [AIPlotCurve]
@@ -412,6 +412,7 @@ public struct AIPlotSpec: Codable, Hashable, Sendable {
     public var svgParamBindings: [AISVGParamBinding]
     public var family: String?
     public var autoParameterized: Bool
+    public var geometrySpec: GeometrySpec?
 
     public init(
         title: String? = nil,
@@ -424,7 +425,8 @@ public struct AIPlotSpec: Codable, Hashable, Sendable {
         parameters: [AIPlotParameter] = [],
         svgParamBindings: [AISVGParamBinding] = [],
         family: String? = nil,
-        autoParameterized: Bool = false
+        autoParameterized: Bool = false,
+        geometrySpec: GeometrySpec? = nil
     ) {
         self.title = title
         self.curves = curves
@@ -437,11 +439,12 @@ public struct AIPlotSpec: Codable, Hashable, Sendable {
         self.svgParamBindings = svgParamBindings
         self.family = family
         self.autoParameterized = autoParameterized
+        self.geometrySpec = geometrySpec
     }
 
     private enum CodingKeys: String, CodingKey {
         case title, curves, xDomain, yDomain, keyPoints, asymptotes, svgMarkup
-        case parameters, svgParamBindings, family, autoParameterized
+        case parameters, svgParamBindings, family, autoParameterized, geometrySpec
     }
 
     public init(from decoder: Decoder) throws {
@@ -457,10 +460,13 @@ public struct AIPlotSpec: Codable, Hashable, Sendable {
         svgParamBindings = (try? c.decodeIfPresent([AISVGParamBinding].self, forKey: .svgParamBindings)) ?? []
         family = try c.decodeIfPresent(String.self, forKey: .family)
         autoParameterized = (try? c.decodeIfPresent(Bool.self, forKey: .autoParameterized)) ?? false
+        geometrySpec = try? c.decodeIfPresent(GeometrySpec.self, forKey: .geometrySpec)
     }
 
     public var hasRenderableContent: Bool {
-        !curves.isEmpty || !(svgMarkup?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        !curves.isEmpty
+            || !(svgMarkup?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || geometrySpec != nil
     }
 
     /// 以 `[参数名: 当前值]` 返回当前参数字典。
@@ -735,12 +741,13 @@ public struct AIMarkdownTable: Codable, Hashable, Sendable, Identifiable {
 public enum AIStandaloneAssetKind: String, Codable, Hashable, Sendable, CaseIterable {
     case functionPlot
     case svgDiagram
+    case geometry
     case table
     case formulaBlock
     case practiceCard
 }
 
-/// 可单独放置到画布页面的独立视觉资产（函数图像 / 矢量 SVG / 数据表格 / 透明印刷公式 / 演练变式卡）。
+/// 可单独放置到画布页面的独立视觉资产（函数图像 / 矢量 SVG / 动态二维几何 / 数据表格 / 透明印刷公式 / 演练变式卡）。
 public struct AIStandaloneAsset: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var kind: AIStandaloneAssetKind
@@ -751,6 +758,9 @@ public struct AIStandaloneAsset: Codable, Hashable, Sendable, Identifiable {
     public var plotSpec: AIPlotSpec?
     public var parameterValues: [String: Double]?
     public var sourceLatex: String?
+    public var geometrySpec: GeometrySpec?
+    public var geometryState: GeometryState?
+    public var geometryStaticSVG: String?
 
     public init(
         id: String,
@@ -761,7 +771,10 @@ public struct AIStandaloneAsset: Codable, Hashable, Sendable, Identifiable {
         preferredHeight: Double,
         plotSpec: AIPlotSpec? = nil,
         parameterValues: [String: Double]? = nil,
-        sourceLatex: String? = nil
+        sourceLatex: String? = nil,
+        geometrySpec: GeometrySpec? = nil,
+        geometryState: GeometryState? = nil,
+        geometryStaticSVG: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -772,11 +785,15 @@ public struct AIStandaloneAsset: Codable, Hashable, Sendable, Identifiable {
         self.plotSpec = plotSpec
         self.parameterValues = parameterValues
         self.sourceLatex = sourceLatex
+        self.geometrySpec = geometrySpec
+        self.geometryState = geometryState
+        self.geometryStaticSVG = geometryStaticSVG
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, title, renderedHTML, preferredWidth, preferredHeight
         case plotSpec, parameterValues, sourceLatex
+        case geometrySpec, geometryState, geometryStaticSVG
     }
 
     public init(from decoder: Decoder) throws {
@@ -790,6 +807,9 @@ public struct AIStandaloneAsset: Codable, Hashable, Sendable, Identifiable {
         plotSpec = try c.decodeIfPresent(AIPlotSpec.self, forKey: .plotSpec)
         parameterValues = try c.decodeIfPresent([String: Double].self, forKey: .parameterValues)
         sourceLatex = try c.decodeIfPresent(String.self, forKey: .sourceLatex)
+        geometrySpec = try? c.decodeIfPresent(GeometrySpec.self, forKey: .geometrySpec)
+        geometryState = try? c.decodeIfPresent(GeometryState.self, forKey: .geometryState)
+        geometryStaticSVG = try? c.decodeIfPresent(String.self, forKey: .geometryStaticSVG)
     }
 }
 
@@ -973,8 +993,24 @@ public enum AIResponseParser: Sendable {
             }
         }
 
+        var mergedPlotSpec = raw.plotSpec
+        if let topLevelGeo = raw.geometrySpec {
+            if mergedPlotSpec == nil {
+                mergedPlotSpec = AIPlotSpec(title: topLevelGeo.title, geometrySpec: topLevelGeo)
+            } else if mergedPlotSpec?.geometrySpec == nil {
+                mergedPlotSpec?.geometrySpec = topLevelGeo
+            }
+        }
+        // 几何解析失败仅降级该几何图，绝不连累已有文字、函数曲线与静态 SVG
+        if var spec = mergedPlotSpec, let geo = spec.geometrySpec {
+            if case .failure = GeometryEvaluator.evaluateInitial(spec: geo) {
+                spec.geometrySpec = nil
+            }
+            mergedPlotSpec = spec
+        }
+
         let resolvedPlot: AIPlotSpec?
-        if let spec = raw.plotSpec, spec.hasRenderableContent {
+        if let spec = mergedPlotSpec, spec.hasRenderableContent {
             resolvedPlot = AIPlotParameterizer.parameterize(spec)
         } else {
             resolvedPlot = nil
@@ -1256,6 +1292,7 @@ public enum AIResponseParser: Sendable {
         var steps: [AISolutionStep]
         var finalAnswerLatex: String
         var plotSpec: AIPlotSpec?
+        var geometrySpec: GeometrySpec?
         var tables: [AIMarkdownTable]
         var summary: String?
         var rawMarkdown: String?
@@ -1269,6 +1306,7 @@ public enum AIResponseParser: Sendable {
             case steps
             case finalAnswerLatex
             case plotSpec
+            case geometrySpec
             case tables
             case summary
             case rawMarkdown
@@ -1283,7 +1321,8 @@ public enum AIResponseParser: Sendable {
             recognizedExpression = try c.decodeIfPresent(String.self, forKey: .recognizedExpression) ?? ""
             steps = try c.decodeIfPresent([AISolutionStep].self, forKey: .steps) ?? []
             finalAnswerLatex = try c.decodeIfPresent(String.self, forKey: .finalAnswerLatex) ?? ""
-            plotSpec = try c.decodeIfPresent(AIPlotSpec.self, forKey: .plotSpec)
+            plotSpec = try? c.decodeIfPresent(AIPlotSpec.self, forKey: .plotSpec)
+            geometrySpec = try? c.decodeIfPresent(GeometrySpec.self, forKey: .geometrySpec)
             tables = try c.decodeIfPresent([AIMarkdownTable].self, forKey: .tables) ?? []
             summary = try c.decodeIfPresent(String.self, forKey: .summary)
             rawMarkdown = try c.decodeIfPresent(String.self, forKey: .rawMarkdown)

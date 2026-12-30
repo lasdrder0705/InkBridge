@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import CoreGraphics
 import Foundation
 
@@ -46,7 +47,7 @@ public struct RealtimeLaserContextMetadata: Codable, Hashable, Sendable {
         self.structuredSnippet = structuredSnippet
     }
 
-    public func toCompactPromptJSON() -> String {
+    public func toCompactPromptJSON(compact: Bool = false) -> String {
         var dict: [String: Any] = [
             "laser_kind": gestureKind.rawValue,
             "laser_box_1000": [
@@ -64,9 +65,9 @@ public struct RealtimeLaserContextMetadata: Codable, Hashable, Sendable {
         ]
         if let key = pageOrSceneKey, !key.isEmpty { dict["scene"] = key }
         if let snippet = structuredSnippet, !snippet.isEmpty {
-            dict["context"] = String(snippet.prefix(1200))
+            dict["context"] = RealtimePromptContext.snippet(snippet, compact: compact)
         }
-        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys, .withoutEscapingSlashes]),
               let str = String(data: data, encoding: .utf8) else {
             return "{}"
         }
@@ -339,8 +340,48 @@ public enum RealtimeTransportFactory {
         from store: UnifiedAIServiceStore,
         preferredProfileID: UUID? = nil
     ) -> [NeuralTTSCredential] {
-        let enabled = store.profiles.filter(\.isEnabled)
-        let pool = enabled.isEmpty ? store.profiles : enabled
+        collectCloudTTSCredentials(profiles: store.profiles, preferredProfileID: preferredProfileID) {
+            try? store.loadAPIKey(for: $0.id)
+        }
+    }
+
+    /// 讲题预合成须先确认付费授权。实时语音未显式绑定时，方案就绪检查也在后台完成。
+    @MainActor
+    public static func resolveLessonCloudTTSCredentials(
+        from store: UnifiedAIServiceStore
+    ) async -> [NeuralTTSCredential] {
+        guard store.bindings.realtimeVoice.allowPaidCloudTTS, !Task.isCancelled else { return [] }
+        let profiles = store.profiles
+        let selection = store.realtimeVoiceSelection()
+        return await store.withLessonKeychain { keychain in
+            // 只保存本次首选方案的读取结果。其余检查过的账户都没有密钥，无需在遍历时重读。
+            var checked = Set<UUID>()
+            var preferredKey: String?
+            let preferred = selection.candidates.first { profile in
+                guard !Task.isCancelled else { return false }
+                if profile.auth == .none { return true }
+                checked.insert(profile.id)
+                guard let key = try? keychain.loadAPIKey(for: profile.keychainAccount),
+                      !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+                preferredKey = key
+                return true
+            } ?? selection.fallback
+            guard !Task.isCancelled else { return nil }
+            return collectCloudTTSCredentials(profiles: profiles, preferredProfileID: preferred?.id) { profile in
+                guard !Task.isCancelled else { return nil }
+                if checked.contains(profile.id) { return profile.id == preferred?.id ? preferredKey : nil }
+                return try? keychain.loadAPIKey(for: profile.keychainAccount)
+            }
+        } ?? []
+    }
+
+    private static func collectCloudTTSCredentials(
+        profiles: [AIServiceProfile],
+        preferredProfileID: UUID?,
+        loadKey: (AIServiceProfile) -> String?
+    ) -> [NeuralTTSCredential] {
+        let enabled = profiles.filter(\.isEnabled)
+        let pool = enabled.isEmpty ? profiles : enabled
         var out: [NeuralTTSCredential] = []
         var seenKeys = Set<String>()
 
@@ -371,7 +412,7 @@ public enum RealtimeTransportFactory {
             if item.auth == .none {
                 key = ""
             } else {
-                let loaded = (try? store.loadAPIKey(for: item.id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let loaded = loadKey(item)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let allowLoopback = UnifiedAIServiceStore.isLoopbackURL(item.baseURL)
                 guard !loaded.isEmpty || allowLoopback else { continue }
                 key = loaded

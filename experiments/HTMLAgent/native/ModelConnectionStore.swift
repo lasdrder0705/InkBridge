@@ -108,7 +108,7 @@ final class WorkshopConnection {
         if let token = args["tokenField"] as? String, ["auto", "legacy", "completion"].contains(token) {
             result["tokenField"] = token
         }
-        if let output = args["output"] as? Int, [0,1024,2048,4096,8192,16384,32768].contains(output) {
+        if let output = args["output"] as? Int, [0,1024,2048,4096,8192,16384,32768,65536,131072].contains(output) {
             result["output"] = output
         }
         if let profileID = args["profileID"] as? String, !profileID.isEmpty, profileID.utf8.count <= 160 {

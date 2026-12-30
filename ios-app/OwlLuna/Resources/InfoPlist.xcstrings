@@ -44,25 +44,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna liest die heutigen Termine, um sie auf eine Seite zu drucken, wenn du darum bittest. Sie werden auf diesem Gerät gelesen und gehören nach dem Drucken zum Notizbuch."
+            "value" : "InkBridge liest die heutigen Termine, um sie auf eine Seite zu drucken, wenn du darum bittest. Sie werden auf diesem Gerät gelesen und gehören nach dem Drucken zum Notizbuch."
           }
         },
         "en" : {
           "stringUnit" : {
-            "state" : "new",
-            "value" : "OwlLuna reads today's events to print them on a page when you ask it to. They are read on this device, and once printed they are part of the notebook."
+            "state" : "translated",
+            "value" : "InkBridge reads today's events to print them on a page when you ask it to. They are read on this device, and once printed they are part of the notebook."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna lee los eventos de hoy para imprimirlos en una página cuando se lo pides. Se leen en este dispositivo y, una vez impresos, forman parte del cuaderno."
+            "value" : "InkBridge lee los eventos de hoy para imprimirlos en una página cuando se lo pides. Se leen en este dispositivo y, una vez impresos, forman parte del cuaderno."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna lit les événements du jour pour les imprimer sur une page lorsque vous le demandez. Ils sont lus sur cet appareil et, une fois imprimés, font partie du carnet."
+            "value" : "InkBridge lit les événements du jour pour les imprimer sur une page lorsque vous le demandez. Ils sont lus sur cet appareil et, une fois imprimés, font partie du carnet."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "墨页会在您主动请求时读取当日日历日程以排版到笔记页面中，仅在设备本地读取。"
           }
         }
       }
@@ -74,25 +80,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna verwendet die Kamera, um Papier zu scannen und Fotos für deine Notizbücher aufzunehmen."
+            "value" : "InkBridge verwendet die Kamera, um Papier zu scannen, Fotos für deine Notizbücher aufzunehmen und Aufgaben für KI-Nachhilfe und Foto-Fragen zu erfassen. Aufgenommene Aufgabenbilder werden erst nach deiner Bestätigung an den von dir konfigurierten KI-Dienst gesendet."
           }
         },
         "en" : {
           "stringUnit" : {
-            "state" : "new",
-            "value" : "OwlLuna uses the camera to scan paper and take photos for your notebooks."
+            "state" : "translated",
+            "value" : "InkBridge uses the camera to scan paper, take photos for your notebooks, and capture questions for real-time AI tutoring and photo problem solving. Captured question images are sent to your configured AI service only after you confirm."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna usa la cámara para escanear papel y hacer fotos para tus cuadernos."
+            "value" : "InkBridge usa la cámara para escanear papel, hacer fotos para tus cuadernos y fotografiar ejercicios para la tutoría con IA y resolución por foto. Las imágenes de preguntas solo se envían al servicio de IA que configures tras tu confirmación."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna utilise l’appareil photo pour numériser du papier et prendre des photos pour vos carnets."
+            "value" : "InkBridge utilise l’appareil photo pour numériser du papier, prendre des photos pour vos carnets et photographier des exercices pour le tutorat IA en temps réel. Les images de questions ne sont envoyées au service IA que vous configurez qu’après votre confirmation."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "墨页需要使用相机，用于扫描纸质讲义、拍摄笔记配图以及拍照提问与实时 AI 讲题。拍摄的题目图片仅在您确认后用于本地识别或发送至您配置的 AI 服务。"
           }
         }
       }
@@ -104,25 +116,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna verwendet Face ID, um die Notizbücher zu öffnen, die du gesperrt hast."
+            "value" : "InkBridge verwendet Face ID, um die Notizbücher zu öffnen, die du gesperrt hast."
           }
         },
         "en" : {
           "stringUnit" : {
-            "state" : "new",
-            "value" : "OwlLuna uses Face ID to open the notebooks you have locked."
+            "state" : "translated",
+            "value" : "InkBridge uses Face ID to open the notebooks you have locked."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna usa Face ID para abrir los cuadernos que has bloqueado."
+            "value" : "InkBridge usa Face ID para abrir los cuadernos que has bloqueado."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna utilise Face ID pour ouvrir les carnets que vous avez verrouillés."
+            "value" : "InkBridge utilise Face ID pour ouvrir les carnets que vous avez verrouillés."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "墨页需要使用面容 ID 解锁您已加密保护的笔记本。"
           }
         }
       }
@@ -134,25 +152,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna nimmt Audio parallel zu deinen Notizen auf, wenn du auf die Aufnahmetaste tippst."
+            "value" : "InkBridge verwendet das Mikrofon, um Audio parallel zu deinen Notizen aufzunehmen sowie für KI-Live-Nachhilfe und Sprachfragen. Die Aufnahme startet nur auf deine Aktion hin; Sprache kann je nach Einstellung auf dem Gerät erkannt oder an deinen konfigurierten KI-Dienst gesendet werden."
           }
         },
         "en" : {
           "stringUnit" : {
-            "state" : "new",
-            "value" : "OwlLuna records audio alongside your notes when you tap the record button."
+            "state" : "translated",
+            "value" : "InkBridge uses the microphone to record audio alongside your notes and to support real-time AI tutoring and spoken questions. Audio is captured only when you start recording or a voice session, and depending on your settings may be processed on this device or sent to your configured AI service."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna graba audio junto con tus notas cuando tocas el botón de grabar."
+            "value" : "InkBridge usa el micrófono para grabar audio junto con tus notas y para preguntas por voz en la tutoría con IA en tiempo real. El audio solo se captura cuando tú lo inicias y, según tus ajustes, puede procesarse en este dispositivo o enviarse al servicio de IA que configures."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna enregistre l’audio en même temps que vos notes lorsque vous touchez le bouton d’enregistrement."
+            "value" : "InkBridge utilise le microphone pour enregistrer l’audio avec vos notes et pour vos questions vocales lors du tutorat IA en temps réel. L’audio n’est capté qu’à votre demande et, selon vos réglages, peut être traité sur l’appareil ou envoyé au service IA que vous configurez."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "墨页需要使用麦克风，用于课堂随笔记录音以及实时 AI 讲题与连续语音提问。仅在您主动开启后采集音频，语音或转写内容可能按您的设置在本机识别或发送至您配置的 AI 服务。"
           }
         }
       }
@@ -164,25 +188,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna sichert die von dir exportierten Bilder und Videos in deiner Fotomediathek, wenn du das auswählst."
+            "value" : "InkBridge sichert die von dir exportierten Bilder, Tafelbilder und Videos in deiner Fotomediathek, wenn du das auswählst."
           }
         },
         "en" : {
           "stringUnit" : {
-            "state" : "new",
-            "value" : "OwlLuna saves the pictures and videos you export to your photo library when you choose to."
+            "state" : "translated",
+            "value" : "InkBridge saves the pictures, lesson diagrams, and videos you export to your photo library when you choose to."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna guarda en tu fototeca las imágenes y los vídeos que exportas cuando tú lo eliges."
+            "value" : "InkBridge guarda en tu fototeca las imágenes, diagramas y vídeos que exportas cuando tú lo eliges."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna enregistre dans votre photothèque les images et les vidéos que vous exportez lorsque vous le choisissez."
+            "value" : "InkBridge enregistre dans votre photothèque les images, schémas et vidéos que vous exportez lorsque vous le choisissez."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "墨页需要向相册写入权限，用于保存您主动导出的笔记图片、讲题画面与视频。"
           }
         }
       }
@@ -194,25 +224,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna fügt von dir ausgewählte Fotos als Seiten oder Bilder in deine Notizbücher ein."
+            "value" : "InkBridge fügt von dir ausgewählte Fotos in deine Notizbücher ein und ermöglicht das Auswählen von Aufgabenbildern für KI-Nachhilfe und Foto-Fragen. Ausgewählte Bilder werden erst nach deiner Bestätigung verarbeitet oder an deinen konfigurierten KI-Dienst gesendet."
           }
         },
         "en" : {
           "stringUnit" : {
-            "state" : "new",
-            "value" : "OwlLuna adds photos you pick as pages or pictures in your notebooks."
+            "state" : "translated",
+            "value" : "InkBridge accesses your photo library to insert images into your notebooks and select question photos for real-time AI tutoring and photo problem solving. Selected question images are processed or sent to your configured AI service only after you confirm."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna añade las fotos que eliges como páginas o imágenes en tus cuadernos."
+            "value" : "InkBridge accede a tu fototeca para añadir imágenes a tus cuadernos y elegir fotos de ejercicios para tutoría con IA y resolución por foto. Las imágenes seleccionadas solo se procesan o envían al servicio de IA que configures tras tu confirmación."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna ajoute les photos que vous choisissez comme pages ou images dans vos carnets."
+            "value" : "InkBridge accède à votre photothèque pour insérer des photos dans vos carnets et sélectionner des images d’exercices pour le tutorat IA en temps réel. Les images sélectionnées ne sont traitées ou envoyées au service IA que vous configurez qu’après votre confirmation."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "墨页需要访问相册，用于导入图片到笔记以及选取题目照片进行实时 AI 讲题与拍照答疑。您选中的题目图片仅在确认后用于本地识别或发送至您配置的 AI 服务。"
           }
         }
       }
@@ -224,25 +260,31 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna schreibt auf, was in einer Aufnahme gesagt wurde, wenn du darum bittest. Die Aufnahme wird auf diesem Gerät transkribiert."
+            "value" : "InkBridge verwendet Spracherkennung, um Aufnahmen zu transkribieren und deine Fragen während der KI-Live-Nachhilfe in Text umzuwandeln. In den Einstellungen kannst du reine Geräte-Erkennung erzwingen; andernfalls können Systemdiktat und dein konfigurierter KI-Dienst Daten über das Netzwerk verarbeiten."
           }
         },
         "en" : {
           "stringUnit" : {
-            "state" : "new",
-            "value" : "OwlLuna writes down what was said in a recording when you ask it to. The recording is transcribed on this device."
+            "state" : "translated",
+            "value" : "InkBridge uses speech recognition to transcribe recordings and convert your spoken questions during real-time AI tutoring. You can require on-device recognition in Settings; otherwise, system speech services and the AI services you configure may process requests over the network."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna pone por escrito lo que se dijo en una grabación cuando se lo pides. La grabación se transcribe en este dispositivo."
+            "value" : "InkBridge usa el reconocimiento de voz para transcribir grabaciones y convertir tus preguntas habladas durante la tutoría con IA en tiempo real. Puedes exigir reconocimiento solo en el dispositivo en Ajustes; de lo contrario, el dictado del sistema y el servicio de IA que configures pueden procesar solicitudes en la red."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "OwlLuna met par écrit ce qui a été dit dans un enregistrement lorsque vous le demandez. L’enregistrement est transcrit sur cet appareil."
+            "value" : "InkBridge utilise la reconnaissance vocale pour transcrire vos enregistrements et convertir vos questions orales pendant le tutorat IA en temps réel. Vous pouvez exiger la reconnaissance sur l’appareil dans les réglages ; sinon, les services vocaux du système et le service IA que vous configurez peuvent traiter les requêtes en ligne."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "墨页需要使用语音识别，用于课堂录音转写以及实时 AI 讲题中的连续语音提问。您可在设置中开启「仅端侧语音识别」；未开启时系统语音服务或您配置的 AI 模型可能通过网络处理相关内容。"
           }
         }
       }

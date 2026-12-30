@@ -5,7 +5,7 @@ import {blankHTML} from '../src/example.js';
 import {fromHTML} from '../src/project.js';
 import {chatCompletion,ChatResponseError} from '../src/dsh-go/chat-stream.js';
 import {runUsage} from '../src/dsh-go/run-info.js';
-import {configured,defaultPreferences,modelFeatures,preferenceKey} from '../src/runtime.js';
+import {configured,defaultPreferences,modelFeatures,preferenceKey,stepDownThinkingEffort,nextOutputAllowance} from '../src/runtime.js';
 import {editingTask} from '../src/jobs.js';
 import {newBook,active,isNewDocument,encodeBook,decodeBook} from '../src/revisions.js';
 import {attachWorkspace,syncWorkspace,generationRecovery} from '../src/workspaces.js';
@@ -38,8 +38,18 @@ test('Kimi Code 的自动预算、旧连接、协议和手动额度分开处理'
   assert.equal(current.output,32768);
   assert.equal(current.context,1048576);
   assert.equal(configured({...connection,output:0},prefs).output,32768);
-  for(const value of [1024,2048,4096,8192,16384,32768])
+  for(const value of [1024,2048,4096,8192,16384,32768,65536,131072])
     assert.equal(configured({...connection,output:value},prefs).output,value);
+  const maxPrefs={...defaultPreferences(),efforts:[{key:preferenceKey(connection),value:'max'}]};
+  assert.equal(configured(connection,maxPrefs).output,65536);
+  assert.equal(configured({provider:'google',model:'gemini-2.5-pro',baseURL:'https://generativelanguage.googleapis.com/v1beta'},{...defaultPreferences(),efforts:[{key:'google/gemini-2.5-pro',value:'high'}]}).output,65536);
+  assert.equal(configured({provider:'anthropic',model:'claude-sonnet-4-6',baseURL:'https://api.anthropic.com/v1'},defaultPreferences()).output,32768);
+  assert.equal(configured({provider:'openai',model:'gpt-5',baseURL:'https://api.openai.com/v1'},{...defaultPreferences(),efforts:[{key:'openai/gpt-5',value:'high'}]}).output,65536);
+  assert.equal(configured({provider:'deepseek',model:'deepseek-reasoner',baseURL:'https://api.deepseek.com/v1'},defaultPreferences()).output,32768);
+  assert.equal(stepDownThinkingEffort({...connection,effort:'max'}),'high');
+  assert.equal(stepDownThinkingEffort({...connection,effort:'high'}),'low');
+  assert.equal(nextOutputAllowance(32768,1048576,connection),65536);
+  assert.equal(nextOutputAllowance(65536,1048576,connection),65536);
   assert.equal(configured({...connection,info:{context:8192}},prefs).output,2048);
   assert.equal(configured({...connection,baseURL:'https://api.kimi.ai/coding/v1'},prefs).output,32768);
   for(const url of ['https://api.kimi.com.example.org/coding/v1','https://api.kimi.com/v1','https://api.moonshot.cn/v1'])
@@ -218,5 +228,84 @@ test('Ollama 结束异常、参数缺失或混合损坏工具时整批不执行'
     }),{reason});
     assert.equal(changed,0);
     assert.equal(requested,1);
+  }
+});
+
+test('autoRecoverLimit 遇到 length 截断时自动降档思考强度与升档额度，保留已写进度并严格限制最多重试 2 次',async()=>{
+  const maxPrefs={...defaultPreferences(),efforts:[{key:preferenceKey(connection),value:'max'}]};
+  const maxConfig=configured({...connection,output:32768},maxPrefs);
+  assert.equal(maxConfig.effort,'max');
+  assert.equal(maxConfig.output,32768);
+
+  // 场景 1：首轮 max + 32768 触发 length 截断 -> 自动降档至 high + 65536，二次仍截断 -> 降档至 low + 65536 后成功落盘
+  {
+    const b=blank();
+    const seen=[];
+    const steps=[];
+    const htmlWithPart=firstPage.replace('</main>','<section id="s1"><h2>焦点</h2></section></main>');
+    const batches=[
+      {tools:[['write_document',{html:firstPage}]]},
+      {tools:[['replace_text',{changes:[{before:'</main>',after:'<section id="s1"><h2>焦点</h2></section></main>'}]}]],end:'length',cut:true,used:32768},
+      {tools:[['replace_text',{changes:[{before:'</main>',after:'<section id="s1"><h2>焦点</h2></section></main>'}]}]],end:'length',cut:true,used:65536},
+      {tools:[['replace_text',{changes:[{before:'</main>',after:'<section id="s1"><h2>焦点</h2></section></main>'}]}]]},
+      {text:'已分步完成抛物线课件。'}
+    ];
+    let idx=0;
+    const res=await runTask({
+      project:active(b),canWrite:true,automatic:true,autoRecoverLimit:true,prompt,
+      config:maxConfig,harness:maxPrefs.harness,
+      transmit:(raw,signal)=>chatCompletion(async body=>{
+        const req=JSON.parse(body);
+        seen.push({effort:req.reasoning_effort,maxTokens:req.max_tokens,lastUser:req.messages.findLast(m=>m.role==='user')?.content||''});
+        return sse(batches[idx++],idx);
+      },raw,signal),
+      onChange:doc=>{b.current=doc},
+      onStep:s=>steps.push(s),
+      runTests:async(html,options)=>({...options,ok:true,checks:[]})
+    });
+    assert.equal(res.changed,true);
+    assert.equal(res.outputLimited,false);
+    assert.equal(res.limitRecoveries,2);
+    assert.equal(res.project.source,htmlWithPart);
+    assert.deepEqual(seen.map(s=>[s.effort,s.maxTokens]),[
+      ['max',32768],
+      ['max',32768],
+      ['high',65536],
+      ['low',65536],
+      ['low',65536]
+    ]);
+    assert.match(seen[2].lastUser,/第 1 次降档/);
+    assert.match(seen[2].lastUser,/保留已有成果/);
+    assert.match(seen[3].lastUser,/第 2 次降档/);
+    const recoverySteps=steps.filter(s=>s.name==='recover_limit');
+    assert.equal(recoverySteps.length,2);
+    assert.match(recoverySteps[0].detail,/最高 → 高/);
+    assert.match(recoverySteps[1].detail,/高 → 低/);
+  }
+
+  // 场景 2：连续 3 次 length 截断必须在第 2 次自动恢复失败后停止（严防无限循环），并携带恢复元信息
+  {
+    const b=blank();
+    let callsCount=0;
+    await assert.rejects(
+      runTask({
+        project:active(b),canWrite:true,automatic:true,autoRecoverLimit:true,prompt,
+        config:maxConfig,harness:maxPrefs.harness,
+        transmit:(raw,signal)=>chatCompletion(async()=>{
+          callsCount++;
+          return sse({tools:[['write_document',{html:firstPage}]],end:'length',cut:true,used:32768},callsCount);
+        },raw,signal),
+        runTests:async(html,options)=>({...options,ok:true,checks:[]})
+      }),
+      err=>{
+        assert.ok(err instanceof ChatResponseError);
+        assert.equal(err.reason,'limit');
+        assert.equal(err.limitRecoveries,2);
+        assert.equal(err.effectiveEffort,'low');
+        assert.equal(err.effectiveOutput,65536);
+        return true;
+      }
+    );
+    assert.equal(callsCount,3);
   }
 });

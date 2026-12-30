@@ -25,6 +25,9 @@ struct ModelEventStream {
     private var event: String?
     private var ended=false
     private var blocks=[Int:String]()
+    private var blockTools=[Int:String]()
+    private var chatToolNames=[Int:String]()
+    private var responseCallNames=[String:String]()
     private var finishedCandidates=Set<Int>()
     private var googleCalls=0
 
@@ -109,8 +112,22 @@ struct ModelEventStream {
             let id=String(choice["index"] as? Int ?? position)
             let delta=choice["delta"] as? [String:Any] ?? choice["message"] as? [String:Any] ?? [:]
             if id=="0" {
-                let reason=choice["finish_reason"] as? String
-                if reason == nil || reason=="stop" || reason=="tool_calls" {display?.consume(delta)}
+                // 部分 OpenAI 兼容网关在中间流式分片会发送空字符串 "" 作为 finish_reason，不能误判为流结束。
+                let rawReason=(choice["finish_reason"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
+                let reason=(rawReason?.isEmpty == false) ? rawReason : nil
+                if reason == nil || reason=="stop" || reason=="tool_calls" {
+                    display?.consume(delta)
+                    for (i,call) in (delta["tool_calls"] as? [[String:Any]] ?? []).enumerated() {
+                        let index=call["index"] as? Int ?? i
+                        let function=call["function"] as? [String:Any]
+                        if let frag=function?["name"] as? String,!frag.isEmpty {
+                            let existing=chatToolNames[index] ?? ""
+                            if existing != frag { chatToolNames[index]=existing+frag }
+                        }
+                        let argBytes=(function?["arguments"] as? String)?.utf8.count ?? 0
+                        display?.consume(tool:chatToolNames[index],argumentBytes:argBytes)
+                    }
+                }
                 if reason != nil {display?.stop()}
             }
             func add(_ channel:String,_ value:Any?,count:Bool=true) {
@@ -159,10 +176,17 @@ struct ModelEventStream {
             display?.consume(text:delta)
         case "response.output_item.added","response.output_item.done":
             guard item?["type"] as? String=="function_call" else {return}
-            display?.consume(tool:item?["name"])
-            if fields[key]==nil {record(key,item?["arguments"])}
+            let name=item?["name"] as? String
+            if let name,!name.isEmpty {responseCallNames[id]=name}
+            var argBytes=0
+            if fields[key]==nil,let rawArgs=item?["arguments"] as? String,!rawArgs.isEmpty {
+                record(key,rawArgs)
+                argBytes=rawArgs.utf8.count
+            }
+            display?.consume(tool:name ?? responseCallNames[id],argumentBytes:argBytes)
         case "response.function_call_arguments.delta":
             record(key,delta)
+            display?.consume(tool:responseCallNames[id],argumentBytes:(delta as? String)?.utf8.count ?? 0)
         case "response.function_call_arguments.done":
             if fields[key]==nil {record(key,packet["arguments"])}
         case "response.completed","response.failed","response.cancelled","response.incomplete":
@@ -192,8 +216,19 @@ struct ModelEventStream {
                 record("text",block["text"])
                 display?.consume(text:block["text"])
             case "tool_use","mcp_tool_use","server_tool_use":
-                if kind=="tool_use" {display?.consume(tool:block["name"])}
-                if let input=block["input"] as? Packet,!input.isEmpty {arguments(key,input)}
+                if kind=="tool_use" {
+                    let toolName=block["name"] as? String
+                    if let toolName,!toolName.isEmpty {blockTools[index]=toolName}
+                    var argBytes=0
+                    if let input=block["input"] as? Packet,!input.isEmpty,
+                       let data=try? JSONSerialization.data(withJSONObject:input,options:.withoutEscapingSlashes) {
+                        argBytes=data.count
+                        record(key+".arguments",String(decoding:data,as:UTF8.self))
+                    }
+                    display?.consume(tool:toolName,argumentBytes:argBytes)
+                } else if let input=block["input"] as? Packet,!input.isEmpty {
+                    arguments(key,input)
+                }
             default: break
             }
         case "content_block_delta":
@@ -205,13 +240,19 @@ struct ModelEventStream {
             case ("text","text_delta"):
                 record("text",delta["text"])
                 display?.consume(text:delta["text"])
-            case ("tool_use","input_json_delta"),("mcp_tool_use","input_json_delta"),("server_tool_use","input_json_delta"):
+            case ("tool_use","input_json_delta"):
+                let partial=delta["partial_json"] as? String
+                record(key+".arguments",partial)
+                display?.consume(tool:blockTools[index],argumentBytes:partial?.utf8.count ?? 0)
+            case ("mcp_tool_use","input_json_delta"),("server_tool_use","input_json_delta"):
                 record(key+".arguments",delta["partial_json"])
             case ("thinking","signature_delta"),("compaction","signature_delta"):
                 record(key+".signature",delta["signature"],count:false)
             default: break
             }
-        case "content_block_stop": blocks[index]=nil
+        case "content_block_stop":
+            blocks[index]=nil
+            blockTools[index]=nil
         default: break
         }
     }
@@ -230,11 +271,15 @@ struct ModelEventStream {
                   content["role"]==nil || content["role"] as? String=="model" else {continue}
             for part in content["parts"] as? [Packet] ?? [] {
                 if let call=part["functionCall"] as? Packet {
-                    if index==0 {display?.consume(tool:call["name"])}
+                    var argBytes=0
                     if let args=call["args"] as? Packet {
                         googleCalls+=1
-                        arguments("call\(googleCalls)",args)
+                        if let data=try? JSONSerialization.data(withJSONObject:args,options:.withoutEscapingSlashes) {
+                            argBytes=data.count
+                            record("call\(googleCalls).arguments",String(decoding:data,as:UTF8.self))
+                        }
                     }
+                    if index==0 {display?.consume(tool:call["name"],argumentBytes:argBytes)}
                 } else if let text=part["text"] as? String,
                           part["thought"]==nil || part["thought"] is Bool,
                           part.keys.allSatisfy({["text","thought","thoughtSignature","thought_signature"].contains($0)}) {

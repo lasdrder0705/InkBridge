@@ -68,12 +68,25 @@ enum EvenHighlights {
 
     private static func strength(alpha: CGFloat, breadth: CGFloat) -> CGFloat { min(max(alpha, 0), 1) * (1 - exp(-density(breadth))) }
 
+    /// 读取荧光笔真实有效不透明度：兼容原生 PencilKit（存于 `ink.color.alpha`）与程序化/Skydive 合成荧光笔（`ink.color.alpha == 1` 且存于 `PKStrokePoint.opacity`），同时严格保护 `UnseenInk`。
+    private static func effectiveAlpha(of stroke: PKStroke) -> CGFloat {
+        var alpha: CGFloat = 1
+        stroke.ink.color.getRed(nil, green: nil, blue: nil, alpha: &alpha)
+        if alpha > 0.99, !UnseenInk.isUnseen(stroke), let first = stroke.path.first, first.opacity > 0.01, first.opacity < 0.99 {
+            let count = stroke.path.count
+            let sum = stroke.path.reduce(CGFloat(0)) { $0 + $1.opacity }
+            let avg = sum / CGFloat(max(count, 1))
+            if avg > 0.01 && avg < 0.99 {
+                alpha *= min(1.0, avg * 1.35)
+            }
+        }
+        return alpha
+    }
+
     /// How much of its colour a stroke lays: one figure for the whole line, from its ink and its breadth alone, so two
     /// lines from one pen match wherever they meet.
     static func strength(of stroke: PKStroke) -> CGFloat {
-        var alpha: CGFloat = 1
-        stroke.ink.color.getRed(nil, green: nil, blue: nil, alpha: &alpha)
-        return strength(alpha: alpha, breadth: breadth(of: stroke))
+        strength(alpha: effectiveAlpha(of: stroke), breadth: breadth(of: stroke))
     }
 
     /// The solid colour a stroke's mark is filled with: on a light page its ink let down towards white by its strength, on
@@ -102,8 +115,7 @@ enum EvenHighlights {
         return strokes.compactMap { stroke in
             guard stroke.ink.inkType == .marker else { return nil }
             let ink = stroke.ink.color
-            var alpha: CGFloat = 1
-            ink.getRed(nil, green: nil, blue: nil, alpha: &alpha)
+            let alpha = effectiveAlpha(of: stroke)
             guard alpha > 0 else { return nil }
             let made = { () -> Kept.Made in
                 let breadth = breadth(of: stroke)

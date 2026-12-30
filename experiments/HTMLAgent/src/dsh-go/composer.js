@@ -79,8 +79,16 @@ export function renderDock({job,book,busy,plan,busySendMode='steer'}){
   if(!job)return;
   const answer=job.kind==='agent'?book.messages.at(-1):null;
   const current=answer?.steps?.at(-1);
+  const draft=job.live?.draft;
+  const snap=job.usage?.snapshot?.();
+  const liveCaption=draft?.text?'输出回复中'
+    :draft?.writing?'编写代码中'
+    :(draft?.toolArgsBytes>0||draft?.toolName)?'准备工具中'
+    :(draft?.thinkingBytes>0||draft?.thought?.text)?'深度思考中'
+    :snap?.waiting?'等待响应'
+    :'生成中';
   const caption=job.kind==='test'?'检查课件':current?.status==='busy'?current.title:
-    busy==='agent'?'生成中':'准备任务';
+    busy==='agent'?liveCaption:'准备任务';
   $('run-caption').textContent=caption;
   const progress=$('run-progress'),items=book.workspace.goal?.items;
   const count=answer?.steps?.length||job.checks?.length||0;

@@ -17,17 +17,24 @@ final class ModelGateway: NSObject {
     private var discoveryID:String?
     private let testProtocol: URLProtocol.Type?
     private let responseLimit: Int
+    private let firstOutputTimeout: TimeInterval
+    private let streamStallTimeout: TimeInterval
 
     override init() {
         testProtocol = nil
         responseLimit = 8 * 1024 * 1024
+        firstOutputTimeout = 120
+        streamStallTimeout = 60
         super.init()
     }
 
-    // 仅原生测试可传入拦截全部请求的模拟协议，不通过网页开放。
-    init(testProtocol: URLProtocol.Type, responseLimit: Int = 8 * 1024 * 1024) {
+    // 仅原生测试可传入拦截全部请求的模拟协议与自定义停滞超时，不通过网页开放。
+    init(testProtocol: URLProtocol.Type, responseLimit: Int = 8 * 1024 * 1024,
+         firstOutputTimeout: TimeInterval = 120, streamStallTimeout: TimeInterval = 60) {
         self.testProtocol = testProtocol
         self.responseLimit = responseLimit
+        self.firstOutputTimeout = firstOutputTimeout
+        self.streamStallTimeout = streamStallTimeout
         super.init()
     }
 
@@ -40,7 +47,10 @@ final class ModelGateway: NSObject {
     }
 
     func makeSibling() -> ModelGateway {
-        testProtocol.map { ModelGateway(testProtocol: $0, responseLimit: responseLimit) } ?? ModelGateway()
+        testProtocol.map {
+            ModelGateway(testProtocol: $0, responseLimit: responseLimit,
+                         firstOutputTimeout: firstOutputTimeout, streamStallTimeout: streamStallTimeout)
+        } ?? ModelGateway()
     }
 
     func configure(_ config:[String:Any], beforeCommit: (ModelConfiguration) throws -> Void = { _ in }) throws -> [String:Any] {
@@ -90,7 +100,10 @@ final class ModelGateway: NSObject {
                                                   testProtocol: testProtocol, limit: responseLimit,
                                                   provider: configuration.service.provider,
                                                   display: display, showThoughts: showThoughts,
-                                                  showAnswer: showAnswer, progress: trackedProgress)
+                                                  showAnswer: showAnswer,
+                                                  firstOutputTimeout: firstOutputTimeout,
+                                                  streamStallTimeout: streamStallTimeout,
+                                                  progress: trackedProgress)
             } catch {
                 if modelTransfers[key] === transfer { modelTransfers[key] = nil }
                 throw error
@@ -192,6 +205,7 @@ final class ModelTransfer {
                provider: ModelProvider = .openai,
                display: ModelDisplay? = nil, showThoughts: Bool = true, showAnswer: Bool = true,
                captureRedirects: Bool = false, allowBinary: Bool = false,
+               firstOutputTimeout: TimeInterval = 120, streamStallTimeout: TimeInterval = 60,
                progress: ModelProgress? = nil) async throws -> ModelReply {
         guard current==nil else {throw ModelGatewayError.busy}
         let id=UUID()
@@ -211,9 +225,15 @@ final class ModelTransfer {
                 let stream = request.httpMethod == "POST"
                 let receiver=ModelReplyReceiver(continuation,limit:limit,key:key,provider:provider,stream:stream,relay:relay,
                                                 showThoughts:showThoughts,showAnswer:showAnswer,
-                                                captureRedirects:captureRedirects,allowBinary:allowBinary,progress:report)
-                let session=URLSession(configuration:options,delegate:receiver,delegateQueue:nil)
+                                                captureRedirects:captureRedirects,allowBinary:allowBinary,
+                                                firstOutputTimeout:firstOutputTimeout,streamStallTimeout:streamStallTimeout,
+                                                progress:report)
+                let delegateQueue = OperationQueue()
+                delegateQueue.maxConcurrentOperationCount = 1
+                delegateQueue.name = "com.inkbridge.model-gateway.receiver"
+                let session=URLSession(configuration:options,delegate:receiver,delegateQueue:delegateQueue)
                 let task=session.dataTask(with:request)
+                receiver.attach(task: task, queue: delegateQueue)
                 current=(id,task,0,relay)
                 task.resume()
             }
@@ -255,6 +275,12 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
     private let started=ContinuousClock.now
     private var firstMS: Int?
     private var lastReport: ContinuousClock.Instant?
+    private let firstOutputTimeout: TimeInterval
+    private let streamStallTimeout: TimeInterval
+    private weak var activeTask: URLSessionDataTask?
+    private var watchdogQueue: OperationQueue?
+    private var watchdogTimer: DispatchSourceTimer?
+    private var completed = false
 
     // 逐个 token 的事件重复携带 JSON 结构。只放宽事件流传输开销，不放宽正文或普通请求。
     private var wireLimit: Int {
@@ -266,6 +292,7 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
     init(_ continuation: CheckedContinuation<ModelReply, Error>, limit: Int, key: String, provider:ModelProvider,
          stream: Bool, relay: ModelDisplayRelay?, showThoughts: Bool, showAnswer: Bool,
          captureRedirects: Bool = false, allowBinary: Bool = false,
+         firstOutputTimeout: TimeInterval = 120, streamStallTimeout: TimeInterval = 60,
          progress: @escaping ModelProgress) {
         self.continuation = continuation
         self.limit = limit
@@ -275,7 +302,40 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
         self.allowBinary = allowBinary
         let display=relay == nil ? nil : ModelStreamDisplay(key:key,showThoughts:showThoughts,showAnswer:showAnswer)
         self.stream=stream ? ModelEventStream(provider:provider,credential:credential,display:display) : nil
+        self.firstOutputTimeout = firstOutputTimeout
+        self.streamStallTimeout = streamStallTimeout
         self.progress=progress
+    }
+
+    // 必须在 task.resume() 前调用；此后所有看门狗重置/取消均严格在 URLSession 串行 delegateQueue 执行。
+    func attach(task: URLSessionDataTask, queue: OperationQueue) {
+        guard stream != nil, firstOutputTimeout > 0, streamStallTimeout > 0 else { return }
+        activeTask = task
+        watchdogQueue = queue
+        armWatchdog(after: firstOutputTimeout)
+    }
+
+    private func cancelWatchdog() {
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+    }
+
+    private func armWatchdog(after seconds: TimeInterval) {
+        cancelWatchdog()
+        guard !completed, failure == nil, seconds > 0, let queue = watchdogQueue else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let nanoseconds = Int(max(0.01, seconds) * 1_000_000_000)
+        timer.schedule(deadline: .now() + .nanoseconds(nanoseconds), leeway: .milliseconds(25))
+        timer.setEventHandler { [weak self, weak queue] in
+            queue?.addOperation { [weak self] in
+                guard let self, !self.completed, self.failure == nil else { return }
+                self.cancelWatchdog()
+                self.failure = .timeout
+                self.activeTask?.cancel()
+            }
+        }
+        watchdogTimer = timer
+        timer.resume()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -341,6 +401,12 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
             return
         }
         if (200...299).contains(status), let delta=stream?.display?.drain() {relay?.enqueue(delta)}
+        let isSSE = mime == "text/event-stream" || stream?.isEventStream == true
+        if count > before {
+            armWatchdog(after: streamStallTimeout)
+        } else if !isSSE, !data.isEmpty {
+            armWatchdog(after: streamStallTimeout)
+        }
         guard count>before else {return}
         let now=ContinuousClock.now
         if let lastReport, lastReport.duration(to:now) < .milliseconds(100) {return}
@@ -352,6 +418,9 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        completed = true
+        cancelWatchdog()
+        activeTask = nil
         defer { session.finishTasksAndInvalidate() }
         if captureRedirects, let redirectLocation, (300..<400).contains(status) {
             continuation.resume(returning: ModelReply(status: status, body: "", rawData: Data(), mime: mime,
@@ -432,7 +501,7 @@ enum ModelGatewayError: LocalizedError {
         case .requestSize: return "模型请求过大，请缩短上下文后重试。"
         case .busy: return "上一次模型请求尚未完成。"
         case .cancelled: return "模型请求已取消。"
-        case .timeout: return "模型请求超时，请稍后重试。"
+        case .timeout: return "模型请求超时或长时间无新输出，请稍后重试（若使用「最高」思考档位，建议适当降低思考强度）。"
         case .network: return "无法连接模型服务，请检查服务地址和网络。"
         case .redirect: return "已阻止模型服务重定向，请直接填写最终服务地址。"
         case .responseSize: return "模型返回内容过大，请缩小任务范围。"

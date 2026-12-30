@@ -16,6 +16,7 @@
 | **FlyingFox** | v0.29.0（Swift Package，`Packages/InkBridgeKit`） | iPad 局域网轻量异步 HTTP 服务器（无线传输讲义包） | https://github.com/swhitty/FlyingFox | MIT |
 | **KaTeX** | v0.19.1 | 离线 LaTeX 数学公式排版引擎与完整字体集（`vendor/katex/`） | https://github.com/KaTeX/KaTeX | MIT |
 | **function-plot** | v1.26.1 | 离线 2D 函数图像交互式绘制引擎（`vendor/function-plot/function-plot.js`） | https://github.com/mauriciopoppe/function-plot | MIT |
+| **JSXGraph** | v1.14.4 | 离线动态二维几何构造与交互式画板引擎（`vendor/jsxgraph/`） | https://github.com/jsxgraph/jsxgraph | MIT（双许可按 MIT 选项引入） |
 | **D3 模块集**（`d3-axis`, `d3-color`, `d3-format`, `d3-interpolate`, `d3-scale`, `d3-selection`, `d3-shape`, `d3-zoom`） | v3 / v4（内嵌于 `function-plot@1.26.1` UMD 包中） | `function-plot` 底层坐标轴、缩放与 SVG 渲染依赖 | https://github.com/d3 | ISC |
 | **Archivo / Bricolage Grotesque / Fraunces** | 随 OwlLuna 内置 | iPadOS 界面排版字体（`ios-app/OwlLuna/Resources/Fonts/`） | 见 `ios-app/OwlLuna/Resources/Fonts/OFL-*.txt` | SIL OFL 1.1 |
 
@@ -197,5 +198,48 @@ FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
 INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
 OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
 TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+```
+
+---
+
+### 7. JSXGraph v1.14.4（MIT License，双许可中按 MIT 选项引入）
+
+- 仓库地址：https://github.com/jsxgraph/jsxgraph
+- 版本发布页：https://github.com/jsxgraph/jsxgraph/releases/tag/v1.14.4
+- 发行包来源：https://registry.npmjs.org/jsxgraph/-/jsxgraph-1.14.4.tgz
+- 发行包完整性校验（SRI SHA-512）：`sha512-RefWP1eJxgbOdKXCXbEUnwb+t+CX9kzqg6zWblTSVPa9liBSCS805WdfY7XRxv0wnpdMMkJUGkXf/FJHa54Qxw==`
+- 本地目录与完整许可证：`vendor/jsxgraph/`、`vendor/jsxgraph/LICENSE.MIT`
+- 引入文件与 SHA-256 摘要：
+  - `vendor/jsxgraph/jsxgraphcore.js`（996,717 bytes）：`b45b9040a63b888f90eefb3514f47b25be94e0f785379452ccacffcf924e26b6`
+  - `vendor/jsxgraph/jsxgraph.css`（4,822 bytes）：`03899cf509a058c131b898f3ffaf01e99f26bd91c681515647c76ded470562ee`
+  - `vendor/jsxgraph/LICENSE.MIT`（1,201 bytes）：`43e325001487de7f09745fbe086b054bb1b70d4ab58060e87153849365b23ff1`
+
+```text
+Copyright (C) 2008-2012
+
+        Matthias Ehmann
+        Michael Gerhaeuser
+        Carsten Miller
+        Bianca Valentin
+        Alfred Wassermann
+        Peter Wilfahrt
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 ```

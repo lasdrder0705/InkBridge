@@ -4,7 +4,10 @@ import {
   runAgent,
   runTask,
   parseCriticVerdict,
-  isQAVerdictRejected
+  isQAVerdictRejected,
+  MAX_CRITIC_ROUNDS,
+  CRITIC_STEP_BUDGET,
+  CRITIC_BROWSER_BUDGET
 } from '../src/agent.js';
 import { estimateContextUsage, shouldPreTurnCompact } from '../src/compact.js';
 import { runUsage, displayUsage } from '../src/dsh-go/run-info.js';
@@ -458,8 +461,9 @@ test('验收子代理受步数预算收敛、并行 step ID 零碰撞、只读�
 
   assert.equal(res.criticPassed, true);
   assert.equal(steerStolen, false);
-  // 视觉验收官受 12 步预算约束强制收敛（不会失控跑 35-61 步）
-  assert.equal(visualCalls, 12);
+  // 视觉验收官受 5 步硬预算约束强制收敛（绝不会失控跑 32–61 步）
+  assert.equal(visualCalls, CRITIC_STEP_BUDGET['visual-critic']);
+  assert.equal(CRITIC_STEP_BUDGET['visual-critic'], 5);
   // 并行验收官的所有 step ID 严格唯一、无碰撞覆盖
   assert.equal(new Set(emittedStepIds).size, emittedStepIds.length, '所有工具步骤 ID 必须严格唯一');
   // 12 次只读 evaluate 探针全部归一回基础检查不复查，10 次交互检查 LRU 上限保留 8 条，再加上自动检查/门控截图
@@ -579,5 +583,236 @@ test('跨返工 sessionState 满窗时可正常折叠前序 priorSteps 执行 Ep
   assert.equal(res.criticRounds, 2, '实质相同打回（仅轮次号与小数分差异）应在第 2 轮语义去重收敛，不再无效进入第 3 轮');
   assert.equal(criticCalls, 2);
   assert.ok(compactEvents.length >= 1, '跨返工 sessionState 满窗时应正常触发 Epoch Compact');
+});
+
+test('防验收官失控硬上限：视觉(≤2次浏览器/≤5步)与交互(≤3次浏览器/≤6步)遇到连续刷屏 run_browser 时立刻截停收敛', async () => {
+  assert.equal(MAX_CRITIC_ROUNDS, 2);
+  assert.equal(CRITIC_BROWSER_BUDGET['visual-critic'], 2);
+  assert.equal(CRITIC_BROWSER_BUDGET['qa-verifier'], 3);
+
+  const h = normalizedHarness({ agent: 'builder', team: true, strictReview: true });
+  const project = fromHTML('鹈鹕.html', '<html><body><h1>鹈鹕</h1><button id="go">出发</button></body></html>');
+  let visualLLMCalls = 0;
+  let qaLLMCalls = 0;
+  let visualBrowserExecs = 0;
+  let qaBrowserExecs = 0;
+  let sawReviewHint = false;
+
+  const tx = async (raw, _s, agentName) => {
+    const req = JSON.parse(raw);
+    if (agentName === '交互验收官') {
+      qaLLMCalls++;
+      if (JSON.stringify(req.messages).includes('已通过')) sawReviewHint = true;
+      if (req.tool_choice === 'none') {
+        return makeChatResponse(req, '交互验收已达检查上限，全部核心交互正常，passed: true。', qaLLMCalls);
+      }
+      // 模拟失控 QA 在单步里狂发 4 个 run_browser 调用
+      return makeChatResponse(req, [
+        ['run_browser', { actions: [{ op: 'click', selector: '#go' }, { op: 'screenshot', label: 'qa-1' }] }],
+        ['run_browser', { actions: [{ op: 'visible', selector: 'h1' }, { op: 'screenshot', label: 'qa-2' }] }],
+        ['run_browser', { actions: [{ op: 'visible', selector: '#go' }, { op: 'screenshot', label: 'qa-3' }] }],
+        ['run_browser', { actions: [{ op: 'screenshot', label: 'qa-4-should-block' }] }]
+      ], qaLLMCalls);
+    }
+    if (!req.messages.some(m => m.role === 'tool')) {
+      return makeChatResponse(req, ['replace_text', { changes: [{ before: '<h1>鹈鹕</h1>', after: '<h1>鹈鹕骑行</h1>' }] }], 1);
+    }
+    return makeChatResponse(req, '鹈鹕骑自行车页面已制作完成。', 2);
+  };
+
+  const runawayVisualTx = async raw => {
+    const req = JSON.parse(raw);
+    visualLLMCalls++;
+    if (req.tool_choice === 'none') {
+      return makeChatResponse(req, '视觉精美\n```json\n{"score":9.4,"passed":true,"blockingIssues":[],"fixes":[]}\n```', visualLLMCalls);
+    }
+    // 模拟失控视觉验收官每步反复调用 3 次 run_browser 截屏
+    return makeChatResponse(req, [
+      ['run_browser', { actions: [{ op: 'screenshot', label: 'vc-1' }] }],
+      ['run_browser', { actions: [{ op: 'screenshot', label: 'vc-2' }] }],
+      ['run_browser', { actions: [{ op: 'screenshot', label: 'vc-3-should-block' }] }]
+    ], visualLLMCalls);
+  };
+
+  const res = await runTask({
+    project,
+    prompt: '制作一个鹈鹕骑自行车的 HTML 页面',
+    automatic: true,
+    criticGate: true,
+    harness: h,
+    config: { provider: 'openai', model: 'k3.2-flash', vision: true },
+    criticConfig: { provider: 'openai', model: 'k3.2-flash', vision: true },
+    criticTransmit: runawayVisualTx,
+    transmit: tx,
+    runTests: async (html, o) => {
+      const label = o.actions?.find(a => a.label)?.label || '';
+      if (label.startsWith('vc-')) visualBrowserExecs++;
+      if (label.startsWith('qa-')) qaBrowserExecs++;
+      return { ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [{ op: 'screenshot', ok: true, detail: 'ok' }], screenshot: tinyPng };
+    }
+  });
+
+  assert.equal(res.criticPassed, true);
+  assert.equal(res.criticRounds, 1, '第 1 轮验收无问题必须直接结束，绝不触发第 2 轮');
+  assert.equal(visualBrowserExecs, 2, '视觉验收官真实 run_browser 严格封顶 2 次，第 3 次起直接拦截');
+  assert.equal(qaBrowserExecs, 3, '交互验收官真实 run_browser 严格封顶 3 次，第 4 次起直接拦截');
+  assert.ok(visualLLMCalls <= 2, `视觉验收官触达浏览器上限后须立刻 toolChoice:none 收敛，实测 ${visualLLMCalls} 步`);
+  assert.ok(qaLLMCalls <= 2, `交互验收官触达浏览器上限后须立刻 toolChoice:none 收敛，实测 ${qaLLMCalls} 步`);
+  assert.equal(sawReviewHint, true, '首轮浏览器通过后应提示验收官尽快收尾');
+});
+
+test('三重铁护栏：同源码哈希去重（send/send_parallel 与自动门控互通）、未改代码不重验、硬上限 2 轮与截断/格式异常安全降级收敛', async () => {
+  const h = normalizedHarness({ agent: 'builder', team: true, strictReview: true });
+  const project = fromHTML('去重护栏.html', '<html><body><h1>初始</h1></body></html>');
+
+  // 1) 主代理手动 send_parallel 验收通过后，再试图重复 send 同一版本 -> 立即哈希短路；结束后自动门控也直接复用零重跑！
+  {
+    let visualCalls = 0;
+    let qaCalls = 0;
+    let builderStep = 0;
+    let secondManualSendReply = '';
+    const tx = async (raw, _s, agentName) => {
+      const req = JSON.parse(raw);
+      if (agentName === '交互验收官') {
+        qaCalls++;
+        if (qaCalls === 1) return makeChatResponse(req, ['run_browser', { actions: [{ op: 'visible', selector: 'h1' }] }], qaCalls);
+        return makeChatResponse(req, 'passed: true，全部通过。', qaCalls);
+      }
+      builderStep++;
+      if (builderStep === 1) {
+        return makeChatResponse(req, ['replace_text', { changes: [{ before: '初始', after: '完成稿' }] }], builderStep);
+      }
+      if (builderStep === 2) {
+        return makeChatResponse(req, ['send_parallel', {
+          tasks: [
+            { to: 'visual-critic', message: '验收视觉' },
+            { to: 'qa-verifier', message: '验收交互' }
+          ]
+        }], builderStep);
+      }
+      if (builderStep === 3) {
+        // 源码未改动，主代理再次错误地调用 send(visual-critic) -> 必须被哈希短路拦截！
+        return makeChatResponse(req, ['send', { to: 'visual-critic', message: '再验一次' }], builderStep);
+      }
+      const toolMsg = req.messages.findLast(m => m.role === 'tool');
+      secondManualSendReply = String(toolMsg?.content || '');
+      return makeChatResponse(req, '已验收完成，直接交付。', builderStep);
+    };
+
+    const res = await runTask({
+      project,
+      prompt: '优化标题',
+      automatic: true,
+      criticGate: true,
+      harness: h,
+      config: { provider: 'openai', model: 'main', vision: true },
+      criticConfig: { provider: 'openai', model: 'critic', vision: true },
+      criticTransmit: async raw => {
+        visualCalls++;
+        return makeChatResponse(JSON.parse(raw), '```json\n{"score":9.3,"passed":true,"blockingIssues":[],"fixes":[]}\n```', visualCalls);
+      },
+      transmit: tx,
+      runTests: async (html, o) => ({ ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [], screenshot: tinyPng })
+    });
+
+    assert.equal(res.criticPassed, true);
+    assert.equal(visualCalls, 1, '同一源码哈希全程仅允许触发 1 次视觉验收（重复 send 与自动门控全部短路复用）');
+    assert.equal(qaCalls, 2, '同一源码哈希全程仅允许触发 1 轮交互验收（2 步：run_browser + passed:true）');
+    const secondParsed = JSON.parse(JSON.parse(secondManualSendReply).text);
+    assert.equal(secondParsed.reused, true);
+    assert.equal(secondParsed.alreadyReviewed, true);
+    assert.match(secondParsed.summary, /未发生任何实质改动/);
+  }
+
+  // 2) 视觉验收官因 length 截断或返回无结构乱码 -> 绝不作为打回驱动返工重试，安全降级收敛在 1 轮内
+  {
+    let visualCalls = 0;
+    let qaCalls = 0;
+    let builderStep = 0;
+    const tx = async (raw, _s, agentName) => {
+      const req = JSON.parse(raw);
+      if (agentName === '交互验收官') {
+        qaCalls++;
+        if (qaCalls === 1) return makeChatResponse(req, ['run_browser', { actions: [{ op: 'visible', selector: 'h1' }] }], qaCalls);
+        return makeChatResponse(req, 'passed: true。', qaCalls);
+      }
+      builderStep++;
+      if (builderStep === 1) return makeChatResponse(req, ['replace_text', { changes: [{ before: '初始', after: '新稿' }] }], builderStep);
+      return makeChatResponse(req, '开发完成。', builderStep);
+    };
+
+    const truncatedCriticTx = async raw => {
+      const req = JSON.parse(raw);
+      visualCalls++;
+      return {
+        status: 200,
+        body: JSON.stringify({
+          id: 'vc-trunc', object: 'chat.completion', model: req.model || 'critic', created: 1,
+          choices: [{ index: 0, message: { role: 'assistant', content: '正在逐项分析顶部导航与整体配色层次……' }, finish_reason: 'length' }]
+        })
+      };
+    };
+
+    const res = await runTask({
+      project,
+      prompt: '优化标题',
+      automatic: true,
+      criticGate: true,
+      harness: h,
+      config: { provider: 'openai', model: 'main', vision: true },
+      criticConfig: { provider: 'openai', model: 'critic', vision: true },
+      criticTransmit: truncatedCriticTx,
+      transmit: tx,
+      runTests: async (html, o) => ({ ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [], screenshot: tinyPng })
+    });
+
+    assert.equal(visualCalls, 1, '验收官输出截断后不得触发第 2 轮重复验收');
+    assert.equal(builderStep, 2, '验收官输出截断不得驱使 Builder 盲目返工');
+    assert.equal(res.criticRounds, 1);
+    assert.equal(res.criticPassed, false);
+    assert.equal(res.criticDegraded, true);
+    assert.match((res.criticNotes || []).join('\n'), /截断/);
+  }
+
+  // 3) 即使两轮都存在互异真实缺陷且 Builder 每轮都改了源码，严格在 MAX_CRITIC_ROUNDS (2 轮) 强制收束绝不跑第 3 轮
+  {
+    let visualCalls = 0;
+    let qaCalls = 0;
+    let builderStep = 0;
+    const tx = async (raw, _s, agentName) => {
+      const req = JSON.parse(raw);
+      if (agentName === '交互验收官') {
+        qaCalls++;
+        if (qaCalls % 2 === 1) return makeChatResponse(req, ['run_browser', { actions: [{ op: 'visible', selector: 'h1' }] }], qaCalls);
+        return makeChatResponse(req, 'passed: true。', qaCalls);
+      }
+      builderStep++;
+      if (builderStep === 1) return makeChatResponse(req, ['replace_text', { changes: [{ before: '初始', after: '改版1' }] }], builderStep);
+      if (builderStep === 2) return makeChatResponse(req, '第 1 版完成。', builderStep);
+      if (builderStep === 3) return makeChatResponse(req, ['replace_text', { changes: [{ before: '改版1', after: '改版2' }] }], builderStep);
+      return makeChatResponse(req, '第 2 版完成。', builderStep);
+    };
+
+    const res = await runTask({
+      project,
+      prompt: '优化标题',
+      automatic: true,
+      criticGate: true,
+      harness: h,
+      config: { provider: 'openai', model: 'main', vision: true },
+      criticConfig: { provider: 'openai', model: 'critic', vision: true },
+      criticTransmit: async raw => {
+        visualCalls++;
+        const issue = visualCalls === 1 ? '缺陷A：字号偏小' : '缺陷B：边距偏窄';
+        return makeChatResponse(JSON.parse(raw), `不通过\n\`\`\`json\n{"score":7.2,"passed":false,"blockingIssues":["${issue}"],"fixes":[]}\n\`\`\``, visualCalls);
+      },
+      transmit: tx,
+      runTests: async (html, o) => ({ ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [], screenshot: tinyPng })
+    });
+
+    assert.equal(res.criticRounds, 2);
+    assert.equal(visualCalls, 2, '单回合验收硬上限为 2 轮，第 2 轮结束后强制收敛交付');
+    assert.equal(res.criticPassed, false);
+  }
 });
 

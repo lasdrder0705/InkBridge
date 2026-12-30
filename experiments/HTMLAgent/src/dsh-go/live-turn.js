@@ -106,7 +106,7 @@ export function liveTurn({showReasoning=true,showAnswer=true}={}){
         answer.text='正在继续处理…';
         renderedAnswer=false;
       }
-      draft={id,seq:0,agent,thought:{text:'',kind:'text',agent},text:'',writing:false,notes:[]};
+      draft={id,seq:0,agent,thought:{text:'',kind:'text',agent},text:'',writing:false,thinkingBytes:0,toolName:'',toolArgsBytes:0,notes:[]};
       return redraw;
     },
     receive(id,sequence,delta){
@@ -118,7 +118,16 @@ export function liveTurn({showReasoning=true,showAnswer=true}={}){
       }
       if(showAnswer)draft.text=append(draft.text,delta.text);
       draft.writing ||= delta.writing===true;
-      return !!(draft.thought.text||draft.text||draft.writing);
+      if(Number.isSafeInteger(delta.thinkingBytes)&&delta.thinkingBytes>0){
+        draft.thinkingBytes+=delta.thinkingBytes;
+      }
+      if(typeof delta.toolName==='string'&&delta.toolName){
+        draft.toolName=delta.toolName;
+      }
+      if(Number.isSafeInteger(delta.toolArgsBytes)&&delta.toolArgsBytes>0){
+        draft.toolArgsBytes+=delta.toolArgsBytes;
+      }
+      return !!(draft.thought.text||draft.text||draft.writing||draft.thinkingBytes>0||draft.toolArgsBytes>0||draft.toolName);
     },
     note(part){
       if(draft&&reasoningEnabled())draft.notes.push(part);

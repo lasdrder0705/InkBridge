@@ -498,7 +498,7 @@ log_info "安装成功！「墨页」已部署至 iPad「${DETECTED_NAME}」。"
 if [[ "${DO_LAUNCH}" -eq 1 ]]; then
   log_info "正在尝试在 iPad 上启动应用（${BUNDLE_ID}）..."
   set +e
-  LAUNCH_OUT="$(xcrun devicectl device process launch --device "${TARGET_UDID}" "${BUNDLE_ID}" 2>&1)"
+  LAUNCH_OUT="$(xcrun devicectl device process launch -e '{"MTL_HUD_ENABLED":"0","MTL_HUD_LOG_ENABLED":"0"}' --device "${TARGET_UDID}" "${BUNDLE_ID}" 2>&1)"
   LAUNCH_RC=$?
   set -e
   if [[ "${LAUNCH_RC}" -ne 0 ]]; then

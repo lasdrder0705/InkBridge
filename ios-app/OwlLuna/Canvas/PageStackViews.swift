@@ -198,8 +198,12 @@ final class PageCanvasView: PKCanvasView {
         for canvas in both {
             let (frame, offset) = canvas.window(frame, content: content, offset: offset, scale: scale, pinch: pinch)
             if canvas.zoomScale != scale || canvas.minimumZoomScale != scale || canvas.maximumZoomScale != scale {
-                // PencilKit tiles what the canvas shows at its old scale until it is laid out, so until then it is shown no more than before.
-                let kept = min(1, scale / canvas.zoomScale)
+                // 放大（scale > canvas.zoomScale）前先扩展 contentSize，防止 UIScrollView.setZoomScale 按旧小尺寸钳制大坐标白板/长页偏移；
+                // 缩小（scale <= canvas.zoomScale）时先收窄 frame 并降倍率，防止 PencilKit 按旧高倍率平铺整张白板。
+                if scale > canvas.zoomScale, canvas.contentSize != content {
+                    canvas.contentSize = content
+                }
+                let kept = min(1, scale / max(canvas.zoomScale, 0.001))
                 canvas.frame.size = CGSize(width: min(canvas.frame.width * kept, frame.width), height: min(canvas.frame.height * kept, frame.height))
                 canvas.minimumZoomScale = min(canvas.minimumZoomScale, scale)
                 canvas.maximumZoomScale = max(canvas.maximumZoomScale, scale)

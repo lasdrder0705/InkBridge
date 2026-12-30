@@ -12,6 +12,7 @@ import InkBridgeKit
 struct InkBridgeSettingsModalView: View {
     enum SectionTab: String, CaseIterable, Identifiable {
         case aiAssistant = "AI 助手"
+        case aiTeaching = "AI 讲题"
         case applePencil = "Apple Pencil"
         case projection = "投屏与演示"
         case lanTransfer = "局域网传输"
@@ -22,6 +23,7 @@ struct InkBridgeSettingsModalView: View {
         var iconName: InkBridgeIconName {
             switch self {
             case .aiAssistant: return .aiSpark
+            case .aiTeaching: return .aiTutor
             case .applePencil: return .squeeze
             case .projection: return .projector
             case .lanTransfer: return .lanPush
@@ -137,6 +139,14 @@ struct InkBridgeSettingsModalView: View {
                     switch selectedTab {
                     case .aiAssistant:
                         AISettingsView()
+                    case .aiTeaching:
+                        AITeachingSettingsView(
+                            onNavigateToModelSettings: {
+                                withAnimation(IBMotion.easeFast) {
+                                    selectedTab = .aiAssistant
+                                }
+                            }
+                        )
                     case .applePencil:
                         PencilSettingsView()
                     case .projection:

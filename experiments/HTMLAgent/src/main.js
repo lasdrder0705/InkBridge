@@ -25,7 +25,7 @@ import { listScaffolds, createScaffold } from './scaffolds.js';
 import { newBook, active, base, accept, reject, stage, restore, snapshotBook, decodeBook, isNewDocument, isUntouchedBlank } from './revisions.js';
 import { limit, differences } from './edits.js';
 import { demoTransport, demoConfig, demoPrompt, exampleHTML, blankHTML } from './example.js';
-import { runTask,rememberCheck } from './agent.js';
+import { runTask,rememberCheck,toolTitles } from './agent.js';
 import { session, drawModel, settings, dismissSettings } from './session.js';
 import { showChanges, showAssets, showChecks, historyRows } from './panels.js';
 import { createAttachments } from './attachments.js';
@@ -201,6 +201,7 @@ window.labDisplay=(run,request,sequence,delta)=>{
   const view=liveViews.get(job.answer);
   if(!view?.body.isConnected)return;
   paintLive(view,job.live.draft);
+  scheduleTaskTabs();
 };
 function applySplitHostUI(){
   const isSplit=!!(window.inkSplitPane||ink?.splitPane);
@@ -1530,7 +1531,7 @@ function streamStep(s){
     install_package:['folder','teal'],download_project:['folder','amber'],
     read_note_canvas:['eye','teal'],list_note_pages:['document','blue'],import_note_image:['image','teal'],
     run_browser:['window','teal'],run_plugin:['play','teal'],update_goal:['plan','teal'],list_files:['folder','blue'],
-    compact:['broom','teal'],
+    compact:['broom','teal'],recover_limit:['refresh','amber'],
     send:['chat','violet'],send_parallel:['chat','violet'],peers:['stars','violet'],load_skill:['presets','teal']
   };
   const [glyph,tint]=Object.hasOwn(types,s.name)?types[s.name]:['document','blue'];
@@ -1880,6 +1881,15 @@ function ensurePacers(view){
   }
 }
 
+function formatLiveKB(bytes){
+  const kb=bytes/1024;
+  return kb>=10?Math.round(kb)+' KB':kb.toFixed(1).replace(/\.0$/,'')+' KB';
+}
+function formatLiveTokens(bytes){
+  const tok=Math.max(1,Math.ceil(bytes/3));
+  return tok>=1000?(tok/1000).toFixed(tok>=10000?0:1).replace(/\.0$/,'')+'K tokens':tok+' tokens';
+}
+
 // 增量 DOM 补丁 + StreamPacer 逐帧平滑吐字；绝不重建 #thread，绝不在同步帧内强制读写 scrollHeight。
 function paintLive(view,draft){
   if(!view?.bubble?.isConnected||!draft)return;
@@ -1924,6 +1934,7 @@ function paintLive(view,draft){
     }
     view.thoughtPacer.update(note.text);
   }
+  const agentPrefix=draft.agent?'子任务 · '+draft.agent+'  ':'';
   if(draft.text){
     if(view.row?.classList.contains('streaming')||!view.streamWrap){
       threadFollow.runMutation(()=>{
@@ -1944,10 +1955,24 @@ function paintLive(view,draft){
       threadFollow.runMutation(()=>{
         collapseStreamingThought(view,note);
         if(!view.streamWrap){
-          const writingText=(draft.agent?'子任务 · '+draft.agent+'  ':'')+'正在编写课件代码…';
+          const sizeNote=draft.toolArgsBytes>=512?'（已生成 '+formatLiveKB(draft.toolArgsBytes)+'）':'';
+          const writingText=agentPrefix+'正在编写课件代码…'+sizeNote;
           if(body.textContent!==writingText)body.textContent=writingText;
         }
       });
+    }
+  }else if(draft.toolArgsBytes>0||draft.toolName){
+    if(!view.streamWrap&&(!view.row||draft.toolArgsBytes>=512)){
+      const label=toolTitles[draft.toolName]||draft.toolName||'工具调用';
+      const sizeNote=draft.toolArgsBytes>=512?'（'+formatLiveKB(draft.toolArgsBytes)+'）':'';
+      const toolText=agentPrefix+'正在准备「'+label+'」…'+sizeNote;
+      if(body.textContent!==toolText)body.textContent=toolText;
+    }
+  }else if(!options.prefs.harness.showReasoning&&draft.thinkingBytes>0){
+    if(!view.streamWrap){
+      const slowHint=draft.thinkingBytes>=24576?' · 深度思考耗时较长，可随时点停止或调低思考强度':'';
+      const thinkingText=agentPrefix+'正在深度思考…（已思考约 '+formatLiveTokens(draft.thinkingBytes)+'）'+slowHint;
+      if(body.textContent!==thinkingText)body.textContent=thinkingText;
     }
   }else if(view.row&&!view.streamWrap&&body.textContent){
     body.textContent='';
@@ -2543,7 +2568,12 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
     if (visible()) {
       const view = liveViews.get(answer);
       if (redraw || (view && (view.row || view.streamWrap || view.text))) patchBeginRequest(answer);
-      else drawUsage();
+      else if (view?.body?.isConnected && !view.streamWrap && !view.row && !live.hasAnswer && answer.steps.length > 0 && !agentName) {
+        const lastStep = answer.steps.at(-1);
+        const waitText = '第 ' + (lastStep?.step || 1) + ' 轮已完成 · 正在等待模型下一步响应…';
+        if (view.body.textContent !== waitText) view.body.textContent = waitText;
+      }
+      scheduleTaskTabs();
     }
     const send = body => native('model', {
       body,
@@ -2715,6 +2745,7 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
         }
       },
       goalRun,readOnly:access.readOnly,automatic:access.automatic,
+      autoRecoverLimit:!demo,
       criticGate:!demo&&access.automatic&&!planMode&&!!harness?.team&&harness?.strictReview!==false,
       criticConfig,criticTransmit,canvas:canvasBridge,
       peekSteer:()=>job.steerQueue.length>0,
@@ -2785,12 +2816,15 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
       }
       };
     };
-    let result,updatedSession=false;
+    let result,updatedSession=false,limitFailureMeta=null;
     for(let attempt=0;attempt<2;attempt++){
       try{
         result=await runTask(runTaskOptions());
         break;
       }catch(err){
+        if(err?.limitRecoveries>0||err?.effectiveOutput){
+          limitFailureMeta={recoveries:err.limitRecoveries||0,output:err.effectiveOutput||config.output};
+        }
         if(attempt===0&&!demo&&!token.signal.aborted&&isContextOverflowError(err)){
           answer.text='上下文超限，正在紧急压缩较早历史并自动重试…';
           if(visible())patchBeginRequest(answer);
@@ -2848,7 +2882,12 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
     const notices=[];
     if(result.incomplete)notices.push('有编辑或页面操作未成功执行，请查看工具记录。');
     if(result.stopped)notices.push(result.stopReason||'模型未完成响应。');
-    if(result.outputLimited)answer.failure='limit';
+    if(result.outputLimited){
+      answer.failure='limit';
+      if(result.limitRecoveries>0||result.effectiveOutput){
+        limitFailureMeta={recoveries:result.limitRecoveries||0,output:result.effectiveOutput||config.output};
+      }
+    }
     if(checks.some(r=>!r.ok||r.visualOk===false))notices.push('页面检查或视觉审计未通过，请先查看「检查」。');
     if(notices.length){
       if(answer.text?.trim()){
@@ -2949,7 +2988,14 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
           if(answer.status==='warn'){answer.notice=(answer.notice?answer.notice+'\n':'')+line}
           else answer.text+=line;
         };
-        if(answer.failure==='limit')appendNote(' 本次设置为 '+config.output.toLocaleString('zh-CN')+' tokens。');
+        if(answer.failure==='limit'){
+          const finalCap=(limitFailureMeta?.output||config.output).toLocaleString('zh-CN');
+          if(limitFailureMeta?.recoveries>0){
+            appendNote(` 已自动降档续写 ${limitFailureMeta.recoveries} 次仍触发单轮上限（当前上限 ${finalCap} tokens），建议调低思考强度或拆分为多步提问。`);
+          }else{
+            appendNote(' 本次设置为 '+finalCap+' tokens。');
+          }
+        }
         if(entry)appendNote('\n前面完成的修改已保留在版本 '+entry.n+'，请继续补全并检查。');
         else if(!edit.modified)appendNote('\n本次任务没有改动课件。');
       }

@@ -665,3 +665,177 @@ public struct AIConfigurationCatalog: Codable, Hashable, Sendable {
         activePresetID = id
     }
 }
+
+// MARK: - AI 讲题（一对一白板老师）配置枚举
+
+/// AI 讲题角色使用的模型跟随策略。
+public enum AITeachingModelFollowMode: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    /// 跟随「笔记识别与画图」角色当前配置。
+    case followRecognition
+    /// 跟随「实时语音协同」角色当前配置。
+    case followRealtimeVoice
+    /// 独立指定讲题专用服务商与模型。
+    case custom
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .followRecognition: return "跟随笔记识别模型"
+        case .followRealtimeVoice: return "跟随实时语音模型"
+        case .custom: return "独立指定模型"
+        }
+    }
+
+    public var shortDisplayName: String {
+        switch self {
+        case .followRecognition: return "随识别"
+        case .followRealtimeVoice: return "随语音"
+        case .custom: return "自定义"
+        }
+    }
+}
+
+/// AI 讲题输出协议偏好（工具调用或逐行 JSONL 流）。
+public enum AITeachingProtocolPreference: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    /// 按端点实际能力自动选择（优先工具调用，不支持时自动切换流式 JSONL）。
+    case auto
+    /// 优先使用 `board_step` 工具调用。
+    case toolCall
+    /// 优先使用逐行 JSONL 文本流。
+    case jsonlStream
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动适配"
+        case .toolCall: return "工具调用（board_step）"
+        case .jsonlStream: return "流式文本（JSONL）"
+        }
+    }
+
+    public var shortDisplayName: String {
+        switch self {
+        case .auto: return "自动"
+        case .toolCall: return "工具"
+        case .jsonlStream: return "JSONL"
+        }
+    }
+}
+
+/// AI 讲题默认授课风格。
+public enum AITeachingDefaultStyle: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    /// 正常精讲：完整思路、按步推导与边讲边画。
+    case detailed
+    /// 仅提示：讲到关键转折即停，等待学生思考作答。
+    case hintsOnly
+    /// 从错步讲：聚焦学生当前错因与关键订正。
+    case errorFocused
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .detailed: return "正常精讲"
+        case .hintsOnly: return "仅提示引导"
+        case .errorFocused: return "从错步讲"
+        }
+    }
+
+    public var shortDisplayName: String {
+        switch self {
+        case .detailed: return "精讲"
+        case .hintsOnly: return "提示"
+        case .errorFocused: return "纠错"
+        }
+    }
+}
+
+/// AI 独立讲题板默认版面排布模式。
+public enum AITeachingBoardLayoutMode: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    /// 按窗口宽高自适应（横屏左右并排，竖屏或窄分屏上下排布）。
+    case auto
+    /// 固定左右并排（左图右推导）。
+    case sideBySide
+    /// 固定上下排布（上图下推导）。
+    case stacked
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自适应排布"
+        case .sideBySide: return "左图右推导"
+        case .stacked: return "上图下推导"
+        }
+    }
+
+    public var shortDisplayName: String {
+        switch self {
+        case .auto: return "自适应"
+        case .sideBySide: return "左右"
+        case .stacked: return "上下"
+        }
+    }
+}
+
+/// AI 讲题默认学段（驱动三学段自适应教学法、口语节奏与板书风格）。
+public enum AITeachingGradeLevel: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    /// 根据题干内容自动判断学段。
+    case auto
+    /// 小学：具象线段图、生活化短句、慢节奏停顿。
+    case elementary
+    /// 初中：几何直观与逻辑推导并重、规范辅助线与因果链。
+    case middle
+    /// 高中：直击转化策略、高信息密度公式与常驻二级结论停靠区。
+    case high
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .auto: return "自动识别"
+        case .elementary: return "小学"
+        case .middle: return "初中"
+        case .high: return "高中"
+        }
+    }
+
+    public var shortDisplayName: String {
+        switch self {
+        case .auto: return "自动"
+        case .elementary: return "小学"
+        case .middle: return "初中"
+        case .high: return "高中"
+        }
+    }
+}
+
+/// AI 讲题画布护眼主题。
+public enum AITeachingCanvasTheme: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    /// 护眼米黄纸感画布（`#FAF6E9`）。
+    case warmIvory
+    /// 深色护眼黑板（`#121619`）。
+    case blackboardDark
+    /// 跟随系统浅色/深色外观。
+    case followSystem
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .warmIvory: return "护眼米黄"
+        case .blackboardDark: return "深黑板"
+        case .followSystem: return "跟随系统"
+        }
+    }
+
+    public var shortDisplayName: String {
+        switch self {
+        case .warmIvory: return "米黄"
+        case .blackboardDark: return "黑板"
+        case .followSystem: return "跟随"
+        }
+    }
+}

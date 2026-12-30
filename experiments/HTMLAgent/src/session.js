@@ -57,7 +57,7 @@ export function settings(modal,close,after,section,isRunning=false) {
   const mode=select({native:'原生工具调用',text:'文本兼容 · JSON'},old?.mode||'native');
   const generationPath=input(old?.generationPath||'','可选，如 /v1/chat/completions');
   const modelsPath=input(old?.modelsPath||'','可选，如 /v1/models');
-  const output=select({0:'自动',1024:'1,024',2048:'2,048',4096:'4,096',8192:'8,192',16384:'16,384',32768:'32,768'},String(old?.output||0));
+  const output=select({0:'自动',1024:'1,024',2048:'2,048',4096:'4,096',8192:'8,192',16384:'16,384',32768:'32,768',65536:'65,536',131072:'131,072'},String(old?.output||0));
   const tokenField=select({auto:'自动匹配',legacy:'max_tokens',completion:'max_completion_tokens'},old?.tokenField||'auto');
   const search=input('','搜索名称或 ID','search');
   for(const [id,node] of Object.entries({preset,provider,address,key,model,auth,mode,output,tokenField,generationPath,modelsPath,search})){

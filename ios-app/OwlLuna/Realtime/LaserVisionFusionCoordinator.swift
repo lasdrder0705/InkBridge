@@ -98,7 +98,10 @@ final class LaserVisionFusionCoordinator {
     private var cachedFrameAt: CFTimeInterval = 0
     private var cachedFrameSceneKey: String?
     private var cachedFrameGeometrySignature: String?
+    private var cachedCanvasGeometry: String?
     private var cachedStickyNotesSignature: String?
+    private var cacheVersion = 0
+    private var anchorGeometrySignature: String?
     private var isWarmingCache = false
     private var isCapturingFrame = false
     private var pendingLaserCaptureTask: Task<Void, Never>?
@@ -106,6 +109,8 @@ final class LaserVisionFusionCoordinator {
     private static let laserEndCaptureDebounceMs: UInt64 = 380
 
     /// 供宿主注入的纯画布异步截屏闭包（返回视口原始 `UIImage`，严禁在实时语音期间调用 `drawHierarchy` 引发闪屏）。
+    var viewportBoundsProvider: (@MainActor () -> CGRect?)?
+    var canvasGeometryProvider: (@MainActor (CGRect) -> String?)?
     var captureViewportImage: (@MainActor () async -> UIImage?)?
     /// 供宿主注入的当前页码/章节键（如 `"page:2"` 或 `"slide:3"`）。
     var currentSceneKeyProvider: (@MainActor () -> String?)?
@@ -154,6 +159,7 @@ final class LaserVisionFusionCoordinator {
 
     /// 当用户开口说出「写在这里/圈里」等指令时，结合最新口述意图与页面占用区即时重评现有激光圈策略。
     func reEvaluateLatestAnchor(withUtterance utterance: String) {
+        if anchorGeometrySignature != viewportGeometrySignatureProvider?() { clearAnchor() }
         guard let current = latestLaserAnchor, current.isFresh else { return }
         let safeBounds = safeContentBoundsProvider?(current.viewportBounds)
         let occupied = occupiedRectsProvider?() ?? []
@@ -184,6 +190,7 @@ final class LaserVisionFusionCoordinator {
     }
 
     func invalidateCachedFrame() {
+        cacheVersion &+= 1
         pendingLaserCaptureTask?.cancel()
         pendingLaserCaptureTask = nil
         pendingLaserRecaptureAfterInFlight = false
@@ -192,6 +199,7 @@ final class LaserVisionFusionCoordinator {
         cachedFrameAt = 0
         cachedFrameSceneKey = nil
         cachedFrameGeometrySignature = nil
+        cachedCanvasGeometry = nil
         cachedStickyNotesSignature = nil
     }
 
@@ -306,7 +314,8 @@ final class LaserVisionFusionCoordinator {
            cachedFrameSceneKey == currentKey,
            cachedFrameGeometrySignature == currentGeometrySig,
            cachedStickyNotesSignature == currentStickySig,
-           now - cachedFrameAt <= 6.0 {
+           now - cachedFrameAt <= 6.0,
+           canvasGeometryMatches(cached) {
             // 0ms 立即返回缓存帧，后台异步刷新以备下一句使用
             warmVisualFrameInBackground()
             return cached
@@ -318,7 +327,14 @@ final class LaserVisionFusionCoordinator {
             cachedFrameSceneKey = fresh.pageOrSceneKey
             return fresh
         }
-        return cachedFrame
+        // 抓帧期间滚动或落墨会使该帧作废，重抓一次。不能拿上一个页面的坐标凑数。
+        return await captureAndFuseFrame(force: true)
+    }
+
+    /// 用户可在不改变页码或缩放的情况下移动、撤销、删除图形，或滚动便签正文。
+    private func canvasGeometryMatches(_ frame: RealtimeVisualFrame) -> Bool {
+        let viewport = viewportBoundsProvider?() ?? CGRect(origin: .zero, size: frame.viewportSize)
+        return cachedCanvasGeometry == canvasGeometryProvider?(viewport)
     }
 
     /// 捕获并合成一帧发给实时多模态模型的画面关键帧（640px + 0.55 JPEG 压缩，大幅降低视觉 Token 与上传耗时）。
@@ -328,9 +344,20 @@ final class LaserVisionFusionCoordinator {
         if !force && now - lastFramePushTime < 0.9 {
             return nil
         }
-        guard !isCapturingFrame else {
-            return cachedFrame
+        if isCapturingFrame {
+            guard force else { return nil }
+            for _ in 0..<30 where isCapturingFrame && !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            if let cachedFrame, cachedFrameAt >= now, cachedFrameSceneKey == currentSceneKeyProvider?(),
+               cachedFrameGeometrySignature == viewportGeometrySignatureProvider?(),
+               canvasGeometryMatches(cachedFrame) { return cachedFrame }
+            guard !isCapturingFrame, !Task.isCancelled else { return nil }
         }
+        let version = cacheVersion
+        let signature = viewportGeometrySignatureProvider?()
+        let sceneKey = currentSceneKeyProvider?()
+        if anchorGeometrySignature != signature { clearAnchor() }
         isCapturingFrame = true
         defer { isCapturingFrame = false }
 
@@ -341,9 +368,9 @@ final class LaserVisionFusionCoordinator {
         lastFramePushTime = CACurrentMediaTime()
 
         let initialAnchor = (latestLaserAnchor?.isFresh == true) ? latestLaserAnchor : nil
-        let viewportSize = initialAnchor?.viewportBounds.size ?? rawImage.size
-        let viewportRect = CGRect(origin: .zero, size: viewportSize)
-        let sceneKey = currentSceneKeyProvider?()
+        // 压缩后的 640px 图片尺寸不是 UIKit 视口尺寸。
+        let viewportRect = viewportBoundsProvider?() ?? initialAnchor?.viewportBounds ?? CGRect(origin: .zero, size: rawImage.size)
+        let viewportSize = viewportRect.size
         let structuredSnippet = await structuredContextProvider?()
         let safeBounds = initialAnchor != nil ? safeContentBoundsProvider?(viewportRect) : nil
         let occupied = initialAnchor != nil ? (occupiedRectsProvider?() ?? []) : []
@@ -397,7 +424,10 @@ final class LaserVisionFusionCoordinator {
             )
         }.value
 
+        guard version == cacheVersion, sceneKey == currentSceneKeyProvider?(),
+              signature == viewportGeometrySignatureProvider?(), !Task.isCancelled else { return nil }
         cachedRawCGImage = artifacts.cachedRaw768
+        let geometry = canvasGeometryProvider?(viewportRect)
         let activeAnchor = artifacts.refreshedAnchor
         // 仅当期间没有被更新的激光笔轨迹覆盖时，才回写像素精修后的锚点
         if let refreshed = activeAnchor,
@@ -429,11 +459,12 @@ final class LaserVisionFusionCoordinator {
         if let activeAnchor {
             let anchorHint: String
             if activeAnchor.recommendedAnchorMode == .laserInside {
-                anchorHint = "[laser_anchor_hint: recommended_anchor_mode=laser_inside, 激光红圈内部为空白区域，所有文字（write_ink）、几何图形（draw_shape/draw_polyline）与坐标系图像（draw_axes_plot）均必须直接居中画在红圈内部 suggested_write_zone，严禁写或画到圈外]"
+                anchorHint = "[laser_anchor_hint: recommended_anchor_mode=laser_inside, 激光红圈内部为空白区域，新内容优先放在圈内。suggested_write_zone 是建议，补图对齐原图实际顶点。]"
             } else {
-                anchorHint = "[laser_anchor_hint: recommended_anchor_mode=\(activeAnchor.recommendedAnchorMode.rawValue), 激光红圈内包含已有内容，请避让写在圈外 suggested_write_zone 空白处]"
+                anchorHint = "[laser_anchor_hint: recommended_anchor_mode=\(activeAnchor.recommendedAnchorMode.rawValue), 激光红圈内包含已有内容，新内容可选附近空白处，补图或标注按实际目标位置。]"
             }
             var snippetParts = [anchorHint]
+            if let geometry { snippetParts.append(geometry) }
             if let landmarkDirective {
                 snippetParts.append(landmarkDirective)
             }
@@ -453,9 +484,10 @@ final class LaserVisionFusionCoordinator {
                 pageOrSceneKey: sceneKey,
                 structuredSnippet: snippetParts.joined(separator: "\n")
             )
-        } else if recentFigure != nil || !activeStickyNotes.isEmpty || (structuredSnippet?.isEmpty == false) {
+        } else if geometry != nil || recentFigure != nil || !activeStickyNotes.isEmpty || (structuredSnippet?.isEmpty == false) {
             // 无活跃激光圈时严禁伪造屏幕正中 (450,450,100,100) 假红框误导模型；置零 laserBox 并显式提供上一图形位置记忆、便签清单与页面锚点指引
-            var snippetParts = ["[no_active_laser: 当前无用户激光红圈，请勿使用默认屏幕中心坐标]"]
+            var snippetParts = ["[no_active_laser: 当前无用户激光圈，请自主选位]"]
+            if let geometry { snippetParts.append(geometry) }
             if let landmarkDirective {
                 snippetParts.append(landmarkDirective)
             }
@@ -471,7 +503,7 @@ final class LaserVisionFusionCoordinator {
             laserMeta = RealtimeLaserContextMetadata(
                 gestureKind: .point,
                 laserBox: RealtimeNormRect(x: 0, y: 0, width: 0, height: 0),
-                suggestedWriteZone: recentFigure?.normalizedBounds ?? RealtimeNormRect(x: 0.52, y: 0.25, width: 0.40, height: 0.42),
+                suggestedWriteZone: RealtimeNormRect(x: 0, y: 0, width: 0, height: 0),
                 pageOrSceneKey: sceneKey,
                 structuredSnippet: snippetParts.joined(separator: "\n")
             )
@@ -490,6 +522,7 @@ final class LaserVisionFusionCoordinator {
         cachedFrameAt = CACurrentMediaTime()
         cachedFrameSceneKey = sceneKey
         cachedFrameGeometrySignature = viewportGeometrySignatureProvider?()
+        cachedCanvasGeometry = geometry
         cachedStickyNotesSignature = Self.stickyNotesSignature(activeStickyNotes)
         return frame
     }
@@ -526,6 +559,7 @@ final class LaserVisionFusionCoordinator {
             utteranceHint: latestUtteranceHintProvider?()
         )
         latestLaserAnchor = anchor
+        anchorGeometrySignature = viewportGeometrySignatureProvider?()
 
         // 抬笔后施加 380ms 防抖（若用户马上继续画下一笔会自动取消）+ 单飞合并防重入
         pendingLaserCaptureTask?.cancel()

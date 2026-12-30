@@ -164,3 +164,25 @@ test('超长显示有界，过期片段和中断工具都不会进入正式记�
   assert.equal(actions,0);
   assert.deepEqual(answer,response());
 });
+
+test('关闭思考展示时仍透传安全阶段计数与代码写入字节数，不泄漏思考原文且不进入落盘存档',()=>{
+  const live=liveTurn({showReasoning:false}),answer=response();
+  const book=newBook(project,'空白课件',{blank:true});
+  attachWorkspace(book);
+  book.messages.push({role:'user',text:'做一个演示'},answer);
+  live.begin('req-hidden','',answer);
+  assert.ok(live.receive('req-hidden',1,{thinkingBytes:1200}));
+  assert.equal(live.draft.thought.text,'');
+  assert.equal(live.draft.thinkingBytes,1200);
+  assert.ok(live.receive('req-hidden',2,{thinkingBytes:2400,writing:true,toolName:'write_document',toolArgsBytes:4096}));
+  assert.equal(live.draft.thought.text,'');
+  assert.equal(live.draft.thinkingBytes,3600);
+  assert.equal(live.draft.writing,true);
+  assert.equal(live.draft.toolName,'write_document');
+  assert.equal(live.draft.toolArgsBytes,4096);
+  syncWorkspace(book);
+  assert.doesNotMatch(encodeBook(book),/req-hidden|thinkingBytes|toolArgsBytes/);
+  live.commit(answer,{text:'已完成',hasTools:false});
+  assert.deepEqual(answer.reasoning,[]);
+  assert.equal(answer.text,'已完成');
+});

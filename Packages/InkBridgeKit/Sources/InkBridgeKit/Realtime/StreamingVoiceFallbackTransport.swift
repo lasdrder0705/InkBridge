@@ -24,9 +24,15 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     private var ttsGeneration: Int = 0
     private var history: [(role: String, text: String)] = []
     private var isConnected = false
-    private var sessionDisablesVision = false
-    private var sessionDisablesThinkingHint = false
-    private var sessionDisablesTemperature = false
+    private struct RequestOptions: Sendable {
+        var allowImage = true
+        var allowThinkingHint = true
+        var allowTemperature = true
+        var compactContext = false
+    }
+
+    /// 只在修正请求确实收到有效输出后沿用，HTTP 400 本身不能证明模型不支持视觉。
+    private var sessionOptions = RequestOptions()
 
     public init(
         config: RealtimeSessionConfig,
@@ -59,16 +65,26 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
         history: [(role: String, text: String)],
         allowImage: Bool = true,
         allowThinkingDisable: Bool = true,
-        allowTemperature: Bool = true
+        allowTemperature: Bool = true,
+        compactContext: Bool = false
     ) throws -> URLRequest {
-        let directive = RealtimeToolSchemaRegistry.ndjsonFallbackDirective(
-            enableVoicePlayback: config.enableVoicePlayback
-        )
+        let directive = compactContext
+            ? """
+            仅输出 NDJSON，每行一个动作 JSON，第一行立即执行，禁止代码围栏。按系统规定选用工具。
+            例如 {"tool":"draw_shape","kind":"triangle","points":[{"x":200,"y":200},{"x":200,"y":400},{"x":350,"y":400}]}
+            {"tool":"draw_axes_plot","bounds":{"x":250,"y":300,"w":360,"h":260},"x_range":[-5,5],"y_range":[-4,4],"conics":[{"kind":"ellipse","a":3,"b":2}]}
+            {"tool":"write_ink","text":"a = 3","anchor":{"x":500,"y":550}}
+            \(config.enableVoicePlayback ? "可在末行用 speak 简短确认。" : "静默执行，禁止输出 speak。")
+            """
+            : RealtimeToolSchemaRegistry.ndjsonFallbackDirective(enableVoicePlayback: config.enableVoicePlayback)
         let systemText = config.systemInstruction + "\n\n" + directive
-        var userText = utterance
+        let boundedHistory = RealtimePromptContext.history(history, compact: compactContext)
+        let messagesToReplay = compactContext ? [] : boundedHistory
+        var userText = compactContext ? RealtimePromptContext.quotedHistory(boundedHistory) : ""
         if let meta = visualFrame?.laserMetadata {
-            userText = "[画面与锚点] \(meta.toCompactPromptJSON())\n指令：\(utterance)"
+            userText += "[画面与锚点] \(meta.toCompactPromptJSON(compact: compactContext))\n"
         }
+        userText += userText.isEmpty ? utterance : "指令：\(utterance)"
         let imageBase64 = (allowImage && visualFrame?.jpegData.isEmpty == false)
             ? visualFrame?.jpegData.base64EncodedString()
             : nil
@@ -89,7 +105,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             applyAuth(config: config, to: &request)
 
-            var messages: [[String: Any]] = history.suffix(6).map { item in
+            var messages: [[String: Any]] = messagesToReplay.map { item in
                 ["role": item.role, "content": item.text]
             }
             var contentBlocks: [[String: Any]] = []
@@ -144,7 +160,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
                     ]
                 ])
             }
-            var contents: [[String: Any]] = history.suffix(6).map { item in
+            var contents: [[String: Any]] = messagesToReplay.map { item in
                 [
                     "role": item.role == "assistant" ? "model" : "user",
                     "parts": [["text": item.text]]
@@ -190,7 +206,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
             var messages: [[String: Any]] = [
                 ["role": "system", "content": systemText]
             ]
-            for item in history.suffix(6) {
+            for item in messagesToReplay {
                 messages.append(["role": item.role, "content": item.text])
             }
             if let imageBase64, config.protocolKind != .deepseek {
@@ -283,11 +299,56 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
             || lower.contains("moonshot-v1-thinking")
     }
 
-    /// 解析 HTTP 非 2xx 错误体为清晰可读的中文提示（透出服务端真实 error.message）。
+    private enum InputIssue: String {
+        case length = "输入长度超出模型限制"
+        case history = "模型拒绝历史消息格式"
+        case temperature = "模型不接受温度参数"
+        case thinking = "模型不接受思考参数"
+        case unsupportedVision = "模型不支持图片输入"
+        case image = "当前画面未通过图片校验"
+        case unspecified = "服务端未说明原因"
+        case other = "服务端拒绝了请求参数"
+
+        static func classify(status: Int, body: String) -> Self {
+            // 不匹配服务端可能回显的原始请求，避免把正文里的 image、temperature 当成报错原因。
+            let detail = StreamingVoiceFallbackTransport.extractErrorDetail(from: body).lowercased()
+            var lower = detail
+            if let root = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any] {
+                let fields = root["error"] as? [String: Any] ?? root
+                for field in ["code", "type", "param", "status"] {
+                    if let value = fields[field] as? String { lower += " " + value.lowercased() }
+                }
+            }
+            func has(_ phrases: [String]) -> Bool { phrases.contains { lower.contains($0) } }
+            if status == 413 || has([
+                "context_length_exceeded", "context length", "context window", "context limit", "max_context",
+                "too many tokens", "token limit", "input token count", "prompt is too long", "prompt too long",
+                "input too long", "input is too long", "request too large", "payload too large", "messages too long",
+                "上下文过长", "超过上下文", "输入过长", "上下文长度"
+            ]) { return .length }
+            if has(["reasoning_content", "assistant message", "assistant role", "roles must alternate",
+                    "conversation history", "消息历史", "历史消息"]) { return .history }
+            if has(["temperature"]) { return .temperature }
+            if has(["reasoning_effort", "thinkingconfig", "thinking_config", "thinking_budget",
+                    "enable_thinking", "thinking.type", "unsupported thinking", "unknown field: thinking"]) { return .thinking }
+            if has(["image", "vision", "multimodal", "图片", "图像"]) {
+                return has(["not support", "not supported", "unsupported", "doesn't support", "text-only",
+                            "text only", "not allowed", "不支持"]) && !has(["mime", "format", "encoding", "size"])
+                    ? .unsupportedVision : .image
+            }
+            return ["", "400", "bad request", "400 bad request", "http 400", "invalid request",
+                    "invalid_request_error", "{}", "null"].contains(detail) ? .unspecified : .other
+        }
+    }
+
+    /// 部分服务将原始 messages、截图或认证参数回显在错误体里。参数类错误仅显示本地分类。
     public static func formatHTTPError(statusCode: Int, model: String, rawBody: String) -> String {
         let detail = extractErrorDetail(from: rawBody)
         let prefix: String
         switch statusCode {
+        case 400, 413, 415, 422:
+            let reason = InputIssue.classify(status: statusCode, body: rawBody)
+            return "模型服务返回 HTTP \(statusCode)（\(reason.rawValue)）"
         case 401, 403:
             prefix = "API 鉴权失败（HTTP \(statusCode)）"
         case 404:
@@ -379,6 +440,8 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
         let (frame, currentHistory) = stateLock.withLock { () -> (RealtimeVisualFrame?, [(String, String)]) in
             self.activeTask?.cancel()
             self.cancelAllTTSTasksLocked()
+            // 每次发话前宿主均发送本轮画面，失效或抓帧失败时不可沿用其他页面。
+            defer { self.latestVisualFrame = nil }
             return (self.latestVisualFrame, self.history)
         }
         continuation.yield(.userTranscript(text: trimmed, isFinal: true))
@@ -417,44 +480,19 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
 
     // MARK: - 内部流式执行（首字提速 + HTTP 错误透出 + 400 兼容自动重试 + 8 字首片抢跑 + DeepSeek 流式 TTS）
 
-    private enum AttemptOutcome {
-        case completed
-        case retryWithoutTemperature
-        case retryWithoutThinkingHint
-        case retryWithoutImage
-    }
-
     private func runStreamingTurn(
         utterance: String,
         frame: RealtimeVisualFrame?,
         history: [(role: String, text: String)]
     ) async {
-        var allowImage = stateLock.withLock { !self.sessionDisablesVision }
-            && frame?.jpegData.isEmpty == false
-            && config.protocolKind != .deepseek
-        var allowThinkingDisable = stateLock.withLock { !self.sessionDisablesThinkingHint }
-        var allowTemperature = stateLock.withLock { !self.sessionDisablesTemperature }
-
-        for _ in 0..<4 {
-            if Task.isCancelled { return }
-            let outcome = await executeSingleStreamingAttempt(
-                utterance: utterance,
-                frame: frame,
-                history: history,
-                allowImage: allowImage,
-                allowThinkingDisable: allowThinkingDisable,
-                allowTemperature: allowTemperature
-            )
-            switch outcome {
-            case .completed:
-                return
-            case .retryWithoutTemperature:
-                allowTemperature = false
-            case .retryWithoutThinkingHint:
-                allowThinkingDisable = false
-            case .retryWithoutImage:
-                allowImage = false
-            }
+        var options = stateLock.withLock { sessionOptions }
+        // 最多一次定向恢复。失败不再串联剥离图片、思考、温度，也不把失败请求写入历史。
+        for attempt in 0...1 {
+            guard !Task.isCancelled else { return }
+            guard let retry = await executeSingleStreamingAttempt(
+                utterance: utterance, frame: frame, history: history, options: options, mayRetry: attempt == 0
+            ) else { return }
+            options = retry
         }
     }
 
@@ -462,56 +500,69 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
         utterance: String,
         frame: RealtimeVisualFrame?,
         history: [(role: String, text: String)],
-        allowImage: Bool,
-        allowThinkingDisable: Bool,
-        allowTemperature: Bool
-    ) async -> AttemptOutcome {
+        options: RequestOptions,
+        mayRetry: Bool
+    ) async -> RequestOptions? {
         do {
             let request = try Self.buildStreamingRequest(
                 config: config,
                 utterance: utterance,
                 visualFrame: frame,
                 history: history,
-                allowImage: allowImage,
-                allowThinkingDisable: allowThinkingDisable,
-                allowTemperature: allowTemperature
+                allowImage: options.allowImage,
+                allowThinkingDisable: options.allowThinkingHint,
+                allowTemperature: options.allowTemperature,
+                compactContext: options.compactContext
             )
-            let (bytes, response) = try await session.bytes(for: request)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                let rawErrorBody = await readBoundedBodyText(from: bytes, maxBytes: 4096)
-                if [400, 415, 422].contains(http.statusCode) {
-                    let lowerErr = rawErrorBody.lowercased()
-                    // 若模型拒绝自定义 temperature（如 Kimi 仅允许 temperature=1），自动剥离 temperature 立即重试
-                    if allowTemperature && lowerErr.contains("temperature") {
-                        stateLock.withLock { self.sessionDisablesTemperature = true }
-                        return .retryWithoutTemperature
-                    }
-                    // 若端点不支持 thinking / thinkingConfig / reasoning_effort 参数，自动剥离重试一次
-                    let isThinkingUnsupported = allowThinkingDisable && (
-                        lowerErr.contains("thinking")
-                        || lowerErr.contains("reasoning")
-                        || lowerErr.contains("unknown field")
-                        || lowerErr.contains("extra_forbidden")
-                        || (!allowImage)
-                    )
-                    if isThinkingUnsupported {
-                        stateLock.withLock { self.sessionDisablesThinkingHint = true }
-                        return .retryWithoutThinkingHint
-                    }
-                    // 若纯文本/Coding 模型不接受 image_url，自动剥离图片重试一次
-                    if allowImage {
-                        stateLock.withLock { self.sessionDisablesVision = true }
-                        return .retryWithoutImage
+
+            func reject(status: Int, body: String, beganOutput: Bool = false) -> RequestOptions? {
+                guard !Task.isCancelled else { return nil }
+                if mayRetry, !beganOutput, [0, 400, 413, 415, 422].contains(status) {
+                    let issue = InputIssue.classify(status: status, body: body)
+                    var retry = options
+                    switch issue {
+                    case .length, .history, .unspecified:
+                        // Kimi 多轮若只有 400 状态而无详情，仅在确有历史时尝试新会话的消息结构。
+                        let bareKimi400 = issue == .unspecified && status == 400 &&
+                            Self.isKimiCodeFlash(baseURL: config.baseURL, model: config.model)
+                        if !options.compactContext && (issue == .length || (!history.isEmpty && (issue == .history || bareKimi400))) {
+                            retry.compactContext = true
+                            return retry
+                        }
+                    case .temperature, .thinking:
+                        // 只有请求里确实存在被拒参数，重试才会改变请求。
+                        let root = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                        let params = root?["generationConfig"] as? [String: Any] ?? root ?? [:]
+                        if issue == .temperature, params["temperature"] != nil {
+                            retry.allowTemperature = false
+                            return retry
+                        }
+                        if issue == .thinking, ["thinking", "thinkingConfig", "reasoning_effort", "enable_thinking"]
+                            .contains(where: { params[$0] != nil }) {
+                            retry.allowThinkingHint = false
+                            return retry
+                        }
+                    case .unsupportedVision:
+                        if options.allowImage, frame?.jpegData.isEmpty == false, config.protocolKind != .deepseek {
+                            retry.allowImage = false
+                            return retry
+                        }
+                    case .image, .other:
+                        break
                     }
                 }
-                let formatted = Self.formatHTTPError(
-                    statusCode: http.statusCode,
-                    model: config.model,
-                    rawBody: rawErrorBody
-                )
+                let formatted = status == 0
+                    ? "模型流返回错误（\(InputIssue.classify(status: status, body: body).rawValue)）"
+                    : Self.formatHTTPError(statusCode: status, model: config.model, rawBody: body)
                 continuation.yield(.error(formatted, isFatal: false))
                 continuation.yield(.stateChanged(.listening))
-                return .completed
+                return nil
+            }
+
+            let (bytes, response) = try await session.bytes(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                let body = await readBoundedBodyText(from: bytes, maxBytes: 4096)
+                return reject(status: http.statusCode, body: body)
             }
 
             var parser = RealtimeNDJSONActionParser()
@@ -557,12 +608,15 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
             }
 
             for try await rawLine in bytes.lines {
-                if Task.isCancelled { return .completed }
+                if Task.isCancelled { return nil }
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                 if line.isEmpty { continue }
                 if line.hasPrefix("data:") {
                     sawSSEDataLine = true
                     let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    if let status = Self.embeddedErrorStatus(in: payload) {
+                        return reject(status: status, body: payload, beganOutput: !fullAssistantRaw.isEmpty)
+                    }
                     guard let delta = Self.extractTextDelta(fromSSEData: payload, protocolKind: config.protocolKind) else {
                         continue
                     }
@@ -583,15 +637,18 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
                 }
             }
 
-            if Task.isCancelled { return .completed }
+            if Task.isCancelled { return nil }
 
             // 兼容某些中转忽略 stream:true 直接返回单包 JSON（无 data: 前缀）
             if !sawSSEDataLine && !nonSSELines.isEmpty {
                 let rawBody = nonSSELines.joined(separator: "\n")
+                if let status = Self.embeddedErrorStatus(in: rawBody) {
+                    return reject(status: status, body: rawBody)
+                }
                 if let extracted = Self.extractNonStreamingText(from: rawBody, protocolKind: config.protocolKind) {
                     fullAssistantRaw = extracted
                     emitParsedItems(parser.feed(extracted))
-                } else {
+                } else if !Self.isProviderEnvelope(rawBody) {
                     fullAssistantRaw = rawBody
                     emitParsedItems(parser.feed(rawBody))
                 }
@@ -604,6 +661,11 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
             }
 
             let cleaned = fullAssistantRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else {
+                continuation.yield(.error("模型未返回有效内容，请重试。", isFatal: false))
+                continuation.yield(.stateChanged(.listening))
+                return nil
+            }
             let humanReplyText: String = {
                 if !collectedSpokenPieces.isEmpty {
                     return collectedSpokenPieces.joined(separator: " ")
@@ -643,23 +705,23 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
                 }
             }
 
+            let nextHistory = RealtimePromptContext.history(history + [("user", utterance), ("assistant", cleaned)])
             stateLock.withLock {
-                self.history.append((role: "user", text: utterance))
-                self.history.append((role: "assistant", text: String(cleaned.prefix(600))))
-                if self.history.count > 12 {
-                    self.history.removeFirst(self.history.count - 12)
-                }
+                guard !Task.isCancelled else { return }
+                self.history = nextHistory
+                self.sessionOptions = options
             }
+            guard !Task.isCancelled else { return nil }
             continuation.yield(.stateChanged(.listening))
-            return .completed
+            return nil
         } catch is CancellationError {
-            return .completed
+            return nil
         } catch {
             if !Task.isCancelled {
                 continuation.yield(.error("流式协同请求失败：\(error.localizedDescription)", isFatal: false))
                 continuation.yield(.stateChanged(.listening))
             }
-            return .completed
+            return nil
         }
     }
 
@@ -862,7 +924,26 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
         } catch {
             // 读取错误体失败时返回已收集到的片段即可
         }
-        return String(data: collected, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return String(decoding: collected, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 若只有思考块或空的 choices，不要将整个服务端响应注入下轮历史。
+    private static func isProviderEnvelope(_ body: String) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any] else { return false }
+        return root["choices"] != nil || root["candidates"] != nil || root["type"] as? String == "message"
+    }
+
+    /// 中转可能先返回 200，再用 SSE 或普通 JSON 报错。不可把错误体当作模型回复触发本地工具。
+    private static func embeddedErrorStatus(in payload: String) -> Int? {
+        guard payload.contains(#""error""#),
+              let root = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+              let error = root["error"], !(error is NSNull) else { return nil }
+        let fields = error as? [String: Any]
+        for value in [fields?["status"], fields?["code"], root["status"], root["code"]] {
+            if let number = value as? Int ?? (value as? String).flatMap(Int.init),
+               (400...599).contains(number) { return number }
+        }
+        return 0
     }
 
     private static func extractErrorDetail(from rawBody: String) -> String {

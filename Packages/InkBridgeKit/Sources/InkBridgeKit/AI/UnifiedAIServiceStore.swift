@@ -232,7 +232,7 @@ public struct AIAuthoringRoleBinding: Codable, Hashable, Sendable {
     public var tokenField: String?
     public var info: AIModelCapabilityInfo?
 
-    public static let validOutputLimits: Set<Int> = [0, 1024, 2048, 4096, 8192, 16384, 32768]
+    public static let validOutputLimits: Set<Int> = [0, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072]
 
     public init(
         profileID: UUID? = nil,
@@ -442,27 +442,206 @@ public struct AIRealtimeVoiceRoleBinding: Codable, Hashable, Sendable {
     }
 }
 
-/// 统一 AI 角色绑定结构（保留既有 3 槽位并无破坏性扩展可选第 4 槽位 `realtimeVoice`）。
+/// AI 讲题（一对一白板老师）角色槽位绑定（第 5 槽位，100% 向下兼容旧版 3/4 槽位存档）。
+public struct AITeachingRoleBinding: Codable, Hashable, Sendable {
+    public static let supportedSpeechRates: [Double] = [0.8, 1.0, 1.25, 1.5]
+    public static let defaultSpeechRate: Double = 1.0
+    public static let minSilenceCommitSeconds: Double = 0.4
+    public static let maxSilenceCommitSeconds: Double = 2.5
+    public static let defaultSilenceCommitSeconds: Double = 0.8
+    public static let minBargeInSensitivity: Double = 0.1
+    public static let maxBargeInSensitivity: Double = 1.0
+    public static let defaultBargeInSensitivity: Double = 0.55
+
+    /// 讲题功能总开关（关闭时编辑器完全回到既有普通助手行为）。
+    public var isEnabled: Bool
+    /// 二期动态二维几何总开关（关闭时自动退回静态图卡）。
+    public var isDynamicGeometryEnabled: Bool
+    /// 模型跟随策略（跟随识别、跟随实时语音或独立自定义）。
+    public var followMode: AITeachingModelFollowMode
+    /// 当 `followMode == .custom` 时绑定的服务商 ID。
+    public var profileID: UUID?
+    /// 可选模型覆写（空字符串自动归一化为 `nil`）。
+    public var modelOverride: String?
+    /// 输出协议偏好（自动 / 工具调用 / JSONL 流）。
+    public var protocolPreference: AITeachingProtocolPreference
+    /// 默认讲题风格（精讲 / 仅提示 / 从错步讲）。
+    public var defaultStyle: AITeachingDefaultStyle
+    /// 播放倍速（仅允许 0.8、1.0、1.25、1.5，默认 1.0）。
+    public var speechRate: Double
+    /// 首选端侧中文系统音色标识（默认 `nil` 自动优选高品中文人声，绝不写死 macOS Tingting）。
+    public var preferredLocalVoiceID: String?
+    /// 仅使用本机端侧语音识别（开启后严格检查 `supportsOnDeviceRecognition`，不可用则报错回退键盘，绝不偷走云端）。
+    public var onDeviceSpeechRecognitionOnly: Bool
+    /// 连续对话静音自动断句秒数（范围 `0.4...2.5`，默认 `0.8`）。
+    public var silenceCommitSeconds: Double
+    /// 播音期间免按键语音插话打断总开关（默认 `true`）。
+    public var handsFreeBargeInEnabled: Bool
+    /// 免按键插话灵敏度（范围 `0.1...1.0`，默认 `0.55`）。
+    public var bargeInSensitivity: Double
+    /// 追问分支结束后是否自动回到主线继续讲解（默认 `false`，交给学生决定）。
+    public var autoContinueAfterBranch: Bool
+    /// 外接学生屏是否展示已公开字幕（默认 `true`）。
+    public var showSubtitlesOnExternalDisplay: Bool
+    /// 套索/取材后是否先进入核对条确认再发送给模型（默认 `true`）。
+    public var confirmMaterialBeforeSend: Bool
+    /// 独立讲题板默认布局（自适应 / 左右并排 / 上下排布）。
+    public var defaultBoardLayout: AITeachingBoardLayoutMode
+    /// 默认学段（自动 / 小学 / 初中 / 高中，默认 `.auto`）。
+    public var defaultGradeLevel: AITeachingGradeLevel
+    /// 讲题画布护眼主题（护眼米黄 / 深黑板 / 跟随系统，默认 `.warmIvory`）。
+    public var canvasTheme: AITeachingCanvasTheme
+    /// 讲题独立思考强度（默认 `.auto`，自动启用低延迟快速思考以缩短首字等待时间）。
+    public var thinkingEffort: AIThinkingEffortLevel
+
+    public init(
+        isEnabled: Bool = true,
+        isDynamicGeometryEnabled: Bool = true,
+        followMode: AITeachingModelFollowMode = .followRecognition,
+        profileID: UUID? = nil,
+        modelOverride: String? = nil,
+        protocolPreference: AITeachingProtocolPreference = .auto,
+        defaultStyle: AITeachingDefaultStyle = .detailed,
+        speechRate: Double = AITeachingRoleBinding.defaultSpeechRate,
+        preferredLocalVoiceID: String? = nil,
+        onDeviceSpeechRecognitionOnly: Bool = false,
+        silenceCommitSeconds: Double = AITeachingRoleBinding.defaultSilenceCommitSeconds,
+        handsFreeBargeInEnabled: Bool = true,
+        bargeInSensitivity: Double = AITeachingRoleBinding.defaultBargeInSensitivity,
+        autoContinueAfterBranch: Bool = false,
+        showSubtitlesOnExternalDisplay: Bool = true,
+        confirmMaterialBeforeSend: Bool = true,
+        defaultBoardLayout: AITeachingBoardLayoutMode = .auto,
+        defaultGradeLevel: AITeachingGradeLevel = .auto,
+        canvasTheme: AITeachingCanvasTheme = .warmIvory,
+        thinkingEffort: AIThinkingEffortLevel = .auto
+    ) {
+        self.isEnabled = isEnabled
+        self.isDynamicGeometryEnabled = isDynamicGeometryEnabled
+        self.followMode = followMode
+        self.profileID = profileID
+        let trimmedModel = modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.modelOverride = (trimmedModel?.isEmpty == false) ? trimmedModel : nil
+        self.protocolPreference = protocolPreference
+        self.defaultStyle = defaultStyle
+        self.speechRate = Self.normalizedSpeechRate(speechRate)
+        let trimmedVoice = preferredLocalVoiceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preferredLocalVoiceID = (trimmedVoice?.isEmpty == false) ? trimmedVoice : nil
+        self.onDeviceSpeechRecognitionOnly = onDeviceSpeechRecognitionOnly
+        self.silenceCommitSeconds = Self.clampSilenceCommitSeconds(silenceCommitSeconds)
+        self.handsFreeBargeInEnabled = handsFreeBargeInEnabled
+        self.bargeInSensitivity = Self.clampBargeInSensitivity(bargeInSensitivity)
+        self.autoContinueAfterBranch = autoContinueAfterBranch
+        self.showSubtitlesOnExternalDisplay = showSubtitlesOnExternalDisplay
+        self.confirmMaterialBeforeSend = confirmMaterialBeforeSend
+        self.defaultBoardLayout = defaultBoardLayout
+        self.defaultGradeLevel = defaultGradeLevel
+        self.canvasTheme = canvasTheme
+        self.thinkingEffort = thinkingEffort
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case isDynamicGeometryEnabled
+        case followMode
+        case profileID
+        case modelOverride
+        case protocolPreference
+        case defaultStyle
+        case speechRate
+        case preferredLocalVoiceID
+        case onDeviceSpeechRecognitionOnly
+        case silenceCommitSeconds
+        case handsFreeBargeInEnabled
+        case bargeInSensitivity
+        case autoContinueAfterBranch
+        case showSubtitlesOnExternalDisplay
+        case confirmMaterialBeforeSend
+        case defaultBoardLayout
+        case defaultGradeLevel
+        case canvasTheme
+        case thinkingEffort
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isEnabled)) ?? true
+        isDynamicGeometryEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .isDynamicGeometryEnabled)) ?? true
+        followMode = (try? c.decodeIfPresent(AITeachingModelFollowMode.self, forKey: .followMode)) ?? .followRecognition
+        profileID = try? c.decodeIfPresent(UUID.self, forKey: .profileID)
+        let rawModel = (try? c.decodeIfPresent(String.self, forKey: .modelOverride))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        modelOverride = (rawModel?.isEmpty == false) ? rawModel : nil
+        protocolPreference = (try? c.decodeIfPresent(AITeachingProtocolPreference.self, forKey: .protocolPreference)) ?? .auto
+        defaultStyle = (try? c.decodeIfPresent(AITeachingDefaultStyle.self, forKey: .defaultStyle)) ?? .detailed
+        let rawRate = (try? c.decodeIfPresent(Double.self, forKey: .speechRate)) ?? Self.defaultSpeechRate
+        speechRate = Self.normalizedSpeechRate(rawRate)
+        let rawVoice = (try? c.decodeIfPresent(String.self, forKey: .preferredLocalVoiceID))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        preferredLocalVoiceID = (rawVoice?.isEmpty == false) ? rawVoice : nil
+        onDeviceSpeechRecognitionOnly = (try? c.decodeIfPresent(Bool.self, forKey: .onDeviceSpeechRecognitionOnly)) ?? false
+        let rawSilence = (try? c.decodeIfPresent(Double.self, forKey: .silenceCommitSeconds)) ?? Self.defaultSilenceCommitSeconds
+        silenceCommitSeconds = Self.clampSilenceCommitSeconds(rawSilence)
+        handsFreeBargeInEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .handsFreeBargeInEnabled)) ?? true
+        let rawSensitivity = (try? c.decodeIfPresent(Double.self, forKey: .bargeInSensitivity)) ?? Self.defaultBargeInSensitivity
+        bargeInSensitivity = Self.clampBargeInSensitivity(rawSensitivity)
+        autoContinueAfterBranch = (try? c.decodeIfPresent(Bool.self, forKey: .autoContinueAfterBranch)) ?? false
+        showSubtitlesOnExternalDisplay = (try? c.decodeIfPresent(Bool.self, forKey: .showSubtitlesOnExternalDisplay)) ?? true
+        confirmMaterialBeforeSend = (try? c.decodeIfPresent(Bool.self, forKey: .confirmMaterialBeforeSend)) ?? true
+        defaultBoardLayout = (try? c.decodeIfPresent(AITeachingBoardLayoutMode.self, forKey: .defaultBoardLayout)) ?? .auto
+        defaultGradeLevel = (try? c.decodeIfPresent(AITeachingGradeLevel.self, forKey: .defaultGradeLevel)) ?? .auto
+        canvasTheme = (try? c.decodeIfPresent(AITeachingCanvasTheme.self, forKey: .canvasTheme)) ?? .warmIvory
+        thinkingEffort = (try? c.decodeIfPresent(AIThinkingEffortLevel.self, forKey: .thinkingEffort)) ?? .auto
+    }
+
+    /// 将任意输入语速钳位并吸附到受支持的 4 档倍速（`0.8, 1.0, 1.25, 1.5`）。
+    public static func normalizedSpeechRate(_ value: Double) -> Double {
+        if value.isNaN { return defaultSpeechRate }
+        if value == .infinity { return supportedSpeechRates.last ?? defaultSpeechRate }
+        if value == -.infinity { return supportedSpeechRates.first ?? defaultSpeechRate }
+        let clamped = min(max(value, supportedSpeechRates.first ?? 0.8), supportedSpeechRates.last ?? 1.5)
+        return supportedSpeechRates.min { abs($0 - clamped) < abs($1 - clamped) } ?? defaultSpeechRate
+    }
+
+    /// 将静音自动断句秒数严格钳位在 `0.4...2.5` 范围内。
+    public static func clampSilenceCommitSeconds(_ value: Double) -> Double {
+        if value.isNaN { return defaultSilenceCommitSeconds }
+        if value == .infinity { return maxSilenceCommitSeconds }
+        if value == -.infinity { return minSilenceCommitSeconds }
+        return min(max(value, minSilenceCommitSeconds), maxSilenceCommitSeconds)
+    }
+
+    /// 将免按键插话灵敏度严格钳位在 `0.1...1.0` 范围内。
+    public static func clampBargeInSensitivity(_ value: Double) -> Double {
+        if value.isNaN { return defaultBargeInSensitivity }
+        if value == .infinity { return maxBargeInSensitivity }
+        if value == -.infinity { return minBargeInSensitivity }
+        return min(max(value, minBargeInSensitivity), maxBargeInSensitivity)
+    }
+}
+
+/// 统一 AI 角色绑定结构（保留既有 4 槽位并无破坏性扩展第 5 槽位 `teaching`）。
 public struct AIRoleBindings: Codable, Hashable, Sendable {
     public var recognition: AIRecognitionRoleBinding
     public var authoring: AIAuthoringRoleBinding
     public var critic: AICriticRoleBinding
     public var realtimeVoice: AIRealtimeVoiceRoleBinding
+    public var teaching: AITeachingRoleBinding
 
     public init(
         recognition: AIRecognitionRoleBinding = AIRecognitionRoleBinding(),
         authoring: AIAuthoringRoleBinding = AIAuthoringRoleBinding(),
         critic: AICriticRoleBinding = AICriticRoleBinding(),
-        realtimeVoice: AIRealtimeVoiceRoleBinding = AIRealtimeVoiceRoleBinding()
+        realtimeVoice: AIRealtimeVoiceRoleBinding = AIRealtimeVoiceRoleBinding(),
+        teaching: AITeachingRoleBinding = AITeachingRoleBinding()
     ) {
         self.recognition = recognition
         self.authoring = authoring
         self.critic = critic
         self.realtimeVoice = realtimeVoice
+        self.teaching = teaching
     }
 
     private enum CodingKeys: String, CodingKey {
-        case recognition, authoring, critic, realtimeVoice
+        case recognition, authoring, critic, realtimeVoice, teaching
     }
 
     public init(from decoder: Decoder) throws {
@@ -471,8 +650,12 @@ public struct AIRoleBindings: Codable, Hashable, Sendable {
         authoring = (try? c.decodeIfPresent(AIAuthoringRoleBinding.self, forKey: .authoring)) ?? AIAuthoringRoleBinding()
         critic = (try? c.decodeIfPresent(AICriticRoleBinding.self, forKey: .critic)) ?? AICriticRoleBinding()
         realtimeVoice = (try? c.decodeIfPresent(AIRealtimeVoiceRoleBinding.self, forKey: .realtimeVoice)) ?? AIRealtimeVoiceRoleBinding()
+        teaching = (try? c.decodeIfPresent(AITeachingRoleBinding.self, forKey: .teaching)) ?? AITeachingRoleBinding()
     }
 }
+
+/// 统一 AI 角色绑定别名（便于讲题与外部模块按统一语义引用）。
+public typealias UnifiedAIRoleBindings = AIRoleBindings
 
 /// 幂等无损迁移标记（按桶独立记录，绝不因锁屏误标完成）。
 public struct AIMigrationState: Codable, Hashable, Sendable {
@@ -657,8 +840,14 @@ public final class UnifiedAIServiceStore {
 
     // MARK: 可观察公开状态
 
-    public private(set) var profiles: [AIServiceProfile] = []
-    public private(set) var bindings: AIRoleBindings = AIRoleBindings()
+    // 读取密钥期间即使切换方案后又切回，也不能提交旧请求。
+    @ObservationIgnored private var teachingAccessRevision: UInt64 = 0
+    public private(set) var profiles: [AIServiceProfile] = [] {
+        didSet { teachingAccessRevision &+= 1 }
+    }
+    public private(set) var bindings: AIRoleBindings = AIRoleBindings() {
+        didSet { teachingAccessRevision &+= 1 }
+    }
     public private(set) var migrationState: AIMigrationState = AIMigrationState()
     public private(set) var lastMigrationWarning: String?
     public private(set) var recoveredLegacyRecognitionIDs: Set<UUID> = []
@@ -670,6 +859,7 @@ public final class UnifiedAIServiceStore {
     @ObservationIgnored public var onRecognitionBindingChanged: (@MainActor (AIConfigurationCatalog) -> Void)?
     @ObservationIgnored public var onAuthoringOrCriticBindingChanged: (@MainActor () -> Void)?
     @ObservationIgnored public var onRealtimeVoiceBindingChanged: (@MainActor () -> Void)?
+    @ObservationIgnored public var onTeachingBindingChanged: (@MainActor () -> Void)?
 
     // MARK: 内部依赖
 
@@ -1177,6 +1367,10 @@ public final class UnifiedAIServiceStore {
         let affectedAuthoring = bindings.authoring.profileID == id
         let affectedCritic = bindings.critic.profileID == id
         let affectedRealtimeVoice = bindings.realtimeVoice.profileID == id
+        let affectedTeachingDirect = bindings.teaching.profileID == id
+        let affectedTeaching = affectedTeachingDirect
+            || (bindings.teaching.followMode == .followRecognition && affectedRecognition)
+            || (bindings.teaching.followMode == .followRealtimeVoice && affectedRealtimeVoice)
 
         profiles.remove(at: index)
         let fallbackID = profiles.first?.id
@@ -1195,11 +1389,19 @@ public final class UnifiedAIServiceStore {
             bindings.realtimeVoice.profileID = nil
             bindings.realtimeVoice.modelOverride = nil
         }
+        if affectedTeachingDirect {
+            bindings.teaching.profileID = nil
+            bindings.teaching.modelOverride = nil
+            if bindings.teaching.followMode == .custom {
+                bindings.teaching.followMode = .followRecognition
+            }
+        }
 
         persistToDisk()
         if affectedRecognition { notifyRecognitionChanged() }
         if affectedAuthoring || affectedCritic { notifyAuthoringOrCriticChanged() }
         if affectedRealtimeVoice { notifyRealtimeVoiceChanged() }
+        if affectedTeaching { notifyTeachingChanged() }
     }
 
     public func updateCachedModels(_ models: [String], for profileID: UUID) {
@@ -1278,6 +1480,9 @@ public final class UnifiedAIServiceStore {
         }
         persistToDisk()
         notifyRecognitionChanged()
+        if bindings.teaching.followMode == .followRecognition {
+            notifyTeachingChanged()
+        }
     }
 
     public func updateAuthoringBinding(_ mutate: (inout AIAuthoringRoleBinding) -> Void) {
@@ -1324,13 +1529,39 @@ public final class UnifiedAIServiceStore {
         }
         guard next != bindings.realtimeVoice else { return }
         bindings.realtimeVoice = next
-        if let id = next.profileID ?? resolvedRealtimeVoiceProfile()?.id,
-           let override = next.modelOverride,
+        if let override = next.modelOverride,
+           let id = next.profileID ?? resolvedRealtimeVoiceProfile()?.id,
            let idx = profiles.firstIndex(where: { $0.id == id }) {
             profiles[idx].rememberModel(override)
         }
         persistToDisk()
         notifyRealtimeVoiceChanged()
+        if bindings.teaching.followMode == .followRealtimeVoice {
+            notifyTeachingChanged()
+        }
+    }
+
+    public func updateTeachingBinding(_ mutate: (inout AITeachingRoleBinding) -> Void) {
+        var next = bindings.teaching
+        mutate(&next)
+        next.speechRate = AITeachingRoleBinding.normalizedSpeechRate(next.speechRate)
+        next.silenceCommitSeconds = AITeachingRoleBinding.clampSilenceCommitSeconds(next.silenceCommitSeconds)
+        next.bargeInSensitivity = AITeachingRoleBinding.clampBargeInSensitivity(next.bargeInSensitivity)
+        if let rawModel = next.modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            next.modelOverride = rawModel.isEmpty ? nil : rawModel
+        }
+        if let rawVoice = next.preferredLocalVoiceID?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            next.preferredLocalVoiceID = rawVoice.isEmpty ? nil : rawVoice
+        }
+        guard next != bindings.teaching else { return }
+        bindings.teaching = next
+        if let override = next.modelOverride,
+           let id = next.profileID ?? resolvedTeachingProfile()?.id,
+           let idx = profiles.firstIndex(where: { $0.id == id }) {
+            profiles[idx].rememberModel(override)
+        }
+        persistToDisk()
+        notifyTeachingChanged()
     }
 
     public var isRecognitionSharingAuthoringProfile: Bool {
@@ -1448,34 +1679,31 @@ public final class UnifiedAIServiceStore {
     /// 2. 未显式指定时，优先选用池中已就绪且默认模型本身即为原生实时模型的服务商；
     /// 3. 否则优先复用当前已就绪的识别方案 / 开发方案，再回退池中首个已就绪服务商（完全尊重用户配置，不强迫切去未配置模型）。
     public func resolvedRealtimeVoiceProfile() -> AIServiceProfile? {
+        resolvedProfile(for: realtimeVoiceSelection())
+    }
+
+    /// 仅根据配置排列候选方案。同步设置页和异步讲题请求使用同一优先级，密钥留给调用方检查。
+    typealias ProfileSelection = (candidates: [AIServiceProfile], fallback: AIServiceProfile?)
+
+    private func resolvedProfile(for selection: ProfileSelection) -> AIServiceProfile? {
+        selection.candidates.first { $0.auth == .none || hasAPIKey(for: $0.id) } ?? selection.fallback
+    }
+
+    func realtimeVoiceSelection() -> ProfileSelection {
         if let explicitID = bindings.realtimeVoice.profileID, let matched = profile(id: explicitID) {
-            return matched
+            return ([], matched)
         }
         let enabledProfiles = profiles.filter(\.isEnabled)
         let pool = enabledProfiles.isEmpty ? profiles : enabledProfiles
-        let isReady: (AIServiceProfile) -> Bool = { [self] item in
-            self.hasAPIKey(for: item.id) || item.auth == .none
-        }
-
-        // 若某已就绪方案的默认模型就是原生实时音频模型且主机支持原生实时，优先命中
-        if let nativeModelReady = pool.first(where: { item in
-            isReady(item)
-                && Self.supportsAutoNativeRealtime(profile: item)
+        let native = pool.filter { item in
+            Self.supportsAutoNativeRealtime(profile: item)
                 && Self.isNativeRealtimeModel(item.defaultModel, provider: item.provider)
-        }) {
-            return nativeModelReady
         }
-        // 其次优先跟随用户当前已就绪的识别模型或开发模型（确保与用户主力可用配置一致）
-        if let rec = resolvedRecognitionProfile(), rec.isEnabled, isReady(rec) {
-            return rec
-        }
-        if let auth = resolvedAuthoringProfile(), auth.isEnabled, isReady(auth) {
-            return auth
-        }
-        if let anyReady = pool.first(where: isReady) {
-            return anyReady
-        }
-        return resolvedRecognitionProfile() ?? profiles.first
+        let recognition = resolvedRecognitionProfile()
+        let preferred = [recognition, resolvedAuthoringProfile()].compactMap { $0 }.filter(\.isEnabled)
+        var seen = Set<UUID>()
+        let candidates = (native + preferred + pool).filter { seen.insert($0.id).inserted }
+        return (candidates, recognition ?? profiles.first)
     }
 
     /// 判定某服务商的主机是否支持原生 WebSocket 实时音频通道（屏蔽第三方中转误连原生 WS）。
@@ -1639,6 +1867,141 @@ public final class UnifiedAIServiceStore {
         )
     }
 
+    /// 解析当前「AI 讲题」角色生效的服务商方案：
+    /// - `.followRecognition`：跟随笔记识别模型；
+    /// - `.followRealtimeVoice`：跟随实时语音模型；
+    /// - `.custom`：优先使用显式绑定的 `bindings.teaching.profileID`，缺失时安全回退至识别方案或池中首个方案（绝不悄悄串用开发/验收模型）。
+    public func resolvedTeachingProfile() -> AIServiceProfile? {
+        resolvedProfile(for: teachingSelection())
+    }
+
+    private func teachingSelection() -> ProfileSelection {
+        switch bindings.teaching.followMode {
+        case .followRecognition:
+            return ([], resolvedRecognitionProfile())
+        case .followRealtimeVoice:
+            return realtimeVoiceSelection()
+        case .custom:
+            return ([], profile(id: bindings.teaching.profileID) ?? resolvedRecognitionProfile() ?? profiles.first)
+        }
+    }
+
+    /// 只在提交讲题请求时调用。后台读取注入的钥匙串，不把密钥保存在服务池中。
+    public func resolveTeachingAccess() async -> (profile: AIServiceProfile, apiKey: String)? {
+        let selection = teachingSelection()
+        guard let fallback = selection.fallback else { return nil }
+        return await withLessonKeychain { unifiedKeychain in
+            // 自动模式中 fallback 已在候选池内时，不能在回退时再次读它的密钥。
+            var candidates = selection.candidates
+            if !candidates.contains(where: { $0.id == fallback.id }) { candidates.append(fallback) }
+            for profile in candidates where profile.isEnabled {
+                guard !Task.isCancelled else { return nil }
+                if profile.auth == .none { return (profile, "") }
+                let key = (try? unifiedKeychain.loadAPIKey(for: profile.keychainAccount)) ?? ""
+                if !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return (profile, key)
+                }
+            }
+            // 本地服务允许不填密钥，但空密钥不能改变自动选择的优先级。
+            guard fallback.isEnabled, Self.isLoopbackURL(fallback.baseURL) else { return nil }
+            return (fallback, "")
+        }
+    }
+
+    /// 讲题与朗读共用同一套取消和配置版本校验，避免把旧密钥传给新端点。
+    func withLessonKeychain<Value: Sendable>(
+        _ read: @escaping @Sendable (any AIKeychainStoring) -> Value?
+    ) async -> Value? {
+        guard !Task.isCancelled, bindings.teaching.isEnabled else { return nil }
+        let revision = teachingAccessRevision
+        let lookup = Task.detached(priority: .userInitiated) { [unifiedKeychain] () -> Value? in
+            guard !Task.isCancelled else { return nil }
+            return read(unifiedKeychain)
+        }
+        let access = await withTaskCancellationHandler {
+            await lookup.value
+        } onCancel: {
+            lookup.cancel()
+        }
+        guard !Task.isCancelled, revision == teachingAccessRevision else { return nil }
+        return access
+    }
+
+    /// 解析当前「AI 讲题」生效模型 ID。
+    public func resolvedTeachingModel(for targetProfile: AIServiceProfile? = nil) -> String {
+        if let override = bindings.teaching.modelOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
+        }
+        if let explicit = targetProfile {
+            let trimmedDefault = explicit.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDefault.isEmpty {
+                return trimmedDefault
+            }
+            if let firstCached = explicit.cachedModels.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                return firstCached
+            }
+            return explicit.provider.defaultModel
+        }
+        switch bindings.teaching.followMode {
+        case .followRecognition:
+            return resolvedRecognitionModel()
+        case .followRealtimeVoice:
+            return resolvedRealtimeVoiceModel()
+        case .custom:
+            guard let resolved = resolvedTeachingProfile() else {
+                return resolvedRecognitionModel()
+            }
+            let trimmedDefault = resolved.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedDefault.isEmpty {
+                return trimmedDefault
+            }
+            if let firstCached = resolved.cachedModels.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                return firstCached
+            }
+            return resolved.provider.defaultModel
+        }
+    }
+
+    /// 返回当前生效的「AI 讲题」模型所支持的思考能力画像。
+    public func resolvedTeachingThinkingProfile() -> AIModelThinkingProfile {
+        guard let profile = resolvedTeachingProfile() else {
+            return AIModelThinkingProfile(supportsThinkingControl: false, supportedLevels: [], wireStrategy: .unsupported)
+        }
+        let model = resolvedTeachingModel()
+        return AIModelThinkingCapabilities.resolve(
+            provider: profile.provider,
+            baseURL: profile.baseURL,
+            model: model
+        )
+    }
+
+    /// 返回当前生效的「AI 讲题」`AIConfiguration`（包含讲题开关、协议、端点、认证、独立思考强度与解析后模型）。
+    public func effectiveTeachingConfiguration() -> AIConfiguration? {
+        guard let target = resolvedTeachingProfile() else { return nil }
+        let model = resolvedTeachingModel()
+        return AIConfiguration(
+            id: target.id,
+            presetName: target.name,
+            provider: target.provider.legacyProvider,
+            baseURL: target.baseURL,
+            model: model,
+            triggerMode: .manualOnly,
+            autoTriggerDelaySeconds: bindings.recognition.autoTriggerDelaySeconds,
+            systemPrompt: AIConfiguration.defaultSystemPrompt,
+            timeoutSeconds: bindings.recognition.timeoutSeconds,
+            isEnabled: bindings.teaching.isEnabled && target.isEnabled,
+            defaultTaskMode: .detailed,
+            authMode: target.auth,
+            protocolKind: target.provider,
+            generationPath: target.generationPath,
+            modelsPath: target.modelsPath,
+            useRootPath: target.root,
+            unifiedProfileID: target.id,
+            thinkingEffort: bindings.teaching.thinkingEffort
+        )
+    }
+
     /// 投影为向下兼容的 `AIConfigurationCatalog`，供 `AIInkCaptureCoordinator` 实时同步生效。
     public func projectedRecognitionCatalog() -> AIConfigurationCatalog {
         let activeID = resolvedRecognitionProfile()?.id
@@ -1749,6 +2112,26 @@ public final class UnifiedAIServiceStore {
             return [:]
         }
 
+        if (normalizedRole == "teaching" || normalizedRole == "tutor" || normalizedRole == "lesson") {
+            let lowerID = trimmedID.lowercased()
+            if lowerID.isEmpty || lowerID == "follow" || lowerID == "follow-recognition" || lowerID == "recognition" {
+                bindings.teaching.followMode = .followRecognition
+                bindings.teaching.profileID = nil
+                bindings.teaching.modelOverride = normalizedModel
+                persistToDisk()
+                notifyTeachingChanged()
+                return [:]
+            }
+            if lowerID == "follow-realtime" || lowerID == "realtime" {
+                bindings.teaching.followMode = .followRealtimeVoice
+                bindings.teaching.profileID = nil
+                bindings.teaching.modelOverride = normalizedModel
+                persistToDisk()
+                notifyTeachingChanged()
+                return [:]
+            }
+        }
+
         guard let uuid = UUID(uuidString: trimmedID) else {
             throw UnifiedAIServiceError.invalidProfileID(profileID)
         }
@@ -1788,6 +2171,9 @@ public final class UnifiedAIServiceStore {
             bindings.recognition.modelOverride = (normalizedModel == target.defaultModel) ? nil : normalizedModel
             persistToDisk()
             notifyRecognitionChanged()
+            if bindings.teaching.followMode == .followRecognition {
+                notifyTeachingChanged()
+            }
             return [
                 "profileID": target.id.uuidString,
                 "provider": target.provider.rawValue,
@@ -1801,12 +2187,30 @@ public final class UnifiedAIServiceStore {
             bindings.realtimeVoice.modelOverride = normalizedModel
             persistToDisk()
             notifyRealtimeVoiceChanged()
+            if bindings.teaching.followMode == .followRealtimeVoice {
+                notifyTeachingChanged()
+            }
             return [
                 "profileID": target.id.uuidString,
                 "provider": target.provider.rawValue,
                 "baseURL": target.baseURL,
                 "model": resolvedRealtimeVoiceModel(for: target),
                 "transport": resolvedRealtimeVoiceTransport(for: target).rawValue,
+                "hasKey": hasAPIKey(for: target.id)
+            ]
+
+        case "teaching", "tutor", "lesson":
+            bindings.teaching.followMode = .custom
+            bindings.teaching.profileID = target.id
+            bindings.teaching.modelOverride = (normalizedModel == target.defaultModel) ? nil : normalizedModel
+            persistToDisk()
+            notifyTeachingChanged()
+            return [
+                "profileID": target.id.uuidString,
+                "provider": target.provider.rawValue,
+                "baseURL": target.baseURL,
+                "model": resolvedTeachingModel(for: target),
+                "followMode": bindings.teaching.followMode.rawValue,
                 "hasKey": hasAPIKey(for: target.id)
             ]
 
@@ -2090,6 +2494,13 @@ public final class UnifiedAIServiceStore {
         if bindings.realtimeVoice.profileID == profileID || bindings.realtimeVoice.profileID == nil {
             notifyRealtimeVoiceChanged()
         }
+        // 自动跟随时，候选方案的可用性可能已改变。通知刷新无需在主线程判定哪把密钥可用。
+        let selection = teachingSelection()
+        if bindings.teaching.profileID == profileID
+            || selection.fallback?.id == profileID
+            || selection.candidates.contains(where: { $0.id == profileID }) {
+            notifyTeachingChanged()
+        }
     }
 
     private func notifyRecognitionChanged() {
@@ -2102,5 +2513,9 @@ public final class UnifiedAIServiceStore {
 
     private func notifyRealtimeVoiceChanged() {
         onRealtimeVoiceBindingChanged?()
+    }
+
+    private func notifyTeachingChanged() {
+        onTeachingBindingChanged?()
     }
 }

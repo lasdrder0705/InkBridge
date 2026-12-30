@@ -62,6 +62,8 @@ public enum InkBridgeIconName: String, CaseIterable, Hashable, Sendable {
     case hover = "hover"
     case fullscreen = "fullscreen"
     case exitFullscreen = "exit-fullscreen"
+    case aiTutor = "ai-tutor"
+    case qaDesk = "qa-desk"
 
     /// 原始 `design/design-tokens.json` 中完全一致的 SVG `path d` 数组（viewBox `0 0 24 24`）。
     public var svgPathStrings: [String] {
@@ -389,6 +391,24 @@ public enum InkBridgeIconName: String, CaseIterable, Hashable, Sendable {
                 "M14.75 4.25v5h5",
                 "M14.75 19.75v-5h5",
                 "M9.25 19.75v-5h-5"
+            ]
+        case .aiTutor:
+            // 白板讲题 / 粉笔讲台线性图标（左几何示意 + 右推导短线 + 讲台支架）
+            return [
+                "M4.75 4.25h14.5a1.5 1.5 0 0 1 1.5 1.5v8.75a1.5 1.5 0 0 1-1.5 1.5H4.75a1.5 1.5 0 0 1-1.5-1.5V5.75a1.5 1.5 0 0 1 1.5-1.5z",
+                "M6.5 13l2.25-4.75L11 13z",
+                "M13.75 9h4",
+                "M13.75 12.25h3",
+                "M8.75 19.75L11 16",
+                "M15.25 19.75L13 16"
+            ]
+        case .qaDesk:
+            // 问答对话气泡 + 画笔线性图标
+            return [
+                "M19.25 10.75V6.25a1.5 1.5 0 0 0-1.5-1.5h-12a1.5 1.5 0 0 0-1.5 1.5v8.25a1.5 1.5 0 0 0 1.5 1.5h1.25v3.25l3.75-3.25h1",
+                "M7.5 8.75h6.5",
+                "M7.5 11.75h3.75",
+                "M18.2 12.8a1.45 1.45 0 0 1 2.05 2.05l-4.4 4.4-2.85.55.55-2.85z"
             ]
         }
     }

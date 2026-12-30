@@ -171,9 +171,10 @@ public enum AIPlotParameterizer: Sendable {
         return result
     }
 
-    /// 对 `AIPlotSpec` 执行参数清洗、多曲线全员自动补参与可读视域归一化（保证零破坏原 `curve.fn` 与 5 点数值等价性）。
+    /// 对 `AIPlotSpec` 执行参数清洗、多曲线全员自动补参与可读视域归一化（保证零破坏原 `curve.fn`、完整保留 `geometrySpec` 与 5 点数值等价性）。
     public static func parameterize(_ spec: AIPlotSpec) -> AIPlotSpec {
         var result = normalizeReadableDomains(for: spec)
+        result.geometrySpec = spec.geometrySpec
         result.svgParamBindings = spec.svgParamBindings.filter { $0.isSafeAttribute }
 
         // 情况 A：模型已经显式输出了顶层 parameters

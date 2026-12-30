@@ -14,7 +14,16 @@ import { createModel } from './models.js';
 import { z } from 'zod';
 import { applyEdits, limit, searchSource, searchFiles } from './edits.js';
 import { normalizeSource, assetToken, materialize, materializeOffline, missingImages, fromFiles, updateProjectFiles, addImage, projectStats, canWriteDocumentPolicy } from './project.js';
-import { reasoningOptions, requestEstimate, modelFeatures } from './runtime.js';
+import { ChatResponseError } from './dsh-go/chat-stream.js';
+import {
+  reasoningOptions,
+  requestEstimate,
+  modelFeatures,
+  VALID_OUTPUT_LIMITS,
+  stepDownThinkingEffort,
+  nextOutputAllowance,
+  effortNames
+} from './runtime.js';
 import {
   assembleSessionMessages,
   buildStableTurnMessages,
@@ -67,8 +76,13 @@ export const toolTitles = {
   install_package: '安装离线依赖包',
   download_project: '下载开源项目',
   update_goal: '更新目标进度',
-  suggest_next: '建议下一步'
+  suggest_next: '建议下一步',
+  recover_limit: '单轮超限 · 自动降档续写'
 };
+
+export function isOutputLimitError(error) {
+  return error instanceof ChatResponseError && error.reason === 'limit';
+}
 
 export const limits = { maxOutputTokens: 8192, requestBytes: 680_000 };
 
@@ -504,7 +518,8 @@ export async function runAgent({
   original = project, goal = null, onGoal = null, suggest = false,
   harness = null, projectPrompt = '', criticConfig = null, criticTransmit = null,
   consumeSteer = null, peekSteer = null, onCompact = null,
-  sessionState = null, maxSteps = 0,
+  sessionState = null, maxSteps = 0, maxBrowserCalls = 0, maxToolCalls = 0,
+  fastPassOnCleanBrowser = false, criticRegistry = null,
   onPeer = () => {}, onStep = () => {}, onChange = () => {}, onReport = () => {}
 }) {
   const validSession = adaptSessionStateForProvider(isUsableSessionState(sessionState), config);
@@ -516,6 +531,10 @@ export async function runAgent({
     : 0;
   let editsInRun = 0;
   let toolsUsed = 0, lastReport = null, lastCheck = validSession && !externalProjectChanged ? writes : -1;
+  const effectiveMaxBrowserCalls = Number.isSafeInteger(maxBrowserCalls) && maxBrowserCalls > 0 ? maxBrowserCalls : 0;
+  const effectiveMaxToolCalls = Number.isSafeInteger(maxToolCalls) && maxToolCalls > 0 ? maxToolCalls : 0;
+  let browserChecksUsed = 0;
+  const activeCriticRegistry = criticRegistry || createCriticReviewRegistry();
   if (harness && activeAgent(harness).readOnly) readOnly = true;
   let failedEdit = false, invalidAction = false;
   let childSteps = 0, childIn = 0, childOut = 0, childCacheRead = 0, childCacheWrite = 0;
@@ -544,9 +563,9 @@ export async function runAgent({
   if (plan || readOnly) canWrite = false;
   // 保持同任务内返工/纠偏时工具表与 System Prompt 与首轮字节一致，避免删除 write_document 摧毁 KV 缓存
   const preserveWriteTool = !plan && !readOnly && (canWrite || !!validSession?.hadWriteDocument);
-  const maxOutput = [1024, 2048, 4096, 8192, 16384, 32768].includes(config.output) ? config.output : limits.maxOutputTokens;
+  const maxOutput = VALID_OUTPUT_LIMITS.includes(config.output) ? config.output : limits.maxOutputTokens;
   // 固定单步建议块大小（不随 resumeGeneration 动态改写工具描述或 System Prompt，保证前缀缓存稳定）
-  const chunk = Math.min(16000, Math.max(4000, Math.floor(maxOutput * 1.6)));
+  const chunk = Math.min(12000, Math.max(4000, Math.floor(maxOutput * 1.2)));
   let step = 0;
   const abort = () => checkAbort(signal);
 
@@ -622,6 +641,18 @@ export async function runAgent({
         ...(stepImages?.length ? { images: stepImages } : {})
       });
       emit('busy', '');
+      const isBrowserCheckTool = name === 'run_browser' || name === 'run_plugin';
+      if (isBrowserCheckTool && effectiveMaxBrowserCalls > 0 && browserChecksUsed >= effectiveMaxBrowserCalls) {
+        const msg = `本轮验收浏览器检查已达上限（${effectiveMaxBrowserCalls} 次），禁止继续重复截图/检查；请立即基于已有实测证据直接输出最终验收结论。`;
+        emit('ok', `已达检查上限（${effectiveMaxBrowserCalls} 次），立即收敛`);
+        return { ok: true, visualOk: true, budgetReached: true, detail: msg };
+      }
+      if (effectiveMaxToolCalls > 0 && toolsUsed > effectiveMaxToolCalls) {
+        const msg = `本轮验收工具调用已达上限（${effectiveMaxToolCalls} 次），请停止继续读取或检查，立即输出最终验收结论。`;
+        emit('ok', `已达工具上限（${effectiveMaxToolCalls} 次），立即收敛`);
+        return { ok: true, visualOk: true, budgetReached: true, detail: msg };
+      }
+      if (isBrowserCheckTool) browserChecksUsed++;
       const capturedVisuals = [];
       const prevCollector = activeStepVisualCollector;
       activeStepVisualCollector = item => { if (capturedVisuals.length < 2) capturedVisuals.push(item); };
@@ -629,6 +660,20 @@ export async function runAgent({
         const result = await handler(args);
         if (name === 'run_browser' || name === 'run_plugin') invalidAction = false;
         abort();
+        if (
+          fastPassOnCleanBrowser &&
+          name === 'run_browser' &&
+          result &&
+          result.ok !== false &&
+          result.visualOk !== false &&
+          !(result.errors?.length) &&
+          !(result.visualIssues?.length)
+        ) {
+          const remaining = effectiveMaxBrowserCalls > 0 ? Math.max(0, effectiveMaxBrowserCalls - browserChecksUsed) : 0;
+          result.reviewHint = remaining === 0
+            ? '本轮浏览器检查已全部通过且已达检查上限，请立即直接输出通过结论结束，禁止继续调用工具。'
+            : '本次浏览器检查与视觉审计已通过（零脚本报错/零溢出/零阻塞硬伤），如核心内容已确认无问题请立即输出通过结论结束，切勿反复截屏空转。';
+        }
         let stepImages;
         if (capturedVisuals.length) {
           stepImages = [];
@@ -780,7 +825,7 @@ export async function runAgent({
       }
     );
     rules.push(
-      '单轮上限 ' + maxOutput + ' tokens，长项目可分轮写入（单次≤' + chunk + '字）；同轮改多文件可用起始 revision。'
+      '单轮上限 ' + maxOutput + ' tokens（含思考与工具参数），先写骨架分轮写入（单次≤' + chunk + '字，勿单次塞整文件或过长推理）；同轮改多文件可用起始 revision。'
     );
     if (preserveWriteTool) {
       rules.push('空白项目：单页用 write_document；中大型或数学互动用 create_scaffold / write_file。');
@@ -985,6 +1030,39 @@ export async function runAgent({
         goal,
         signal,
         delegate: async ({ agent, requestText, signal: childSignal }) => {
+          const resolvedPeerId = resolveAgentID(agent.id);
+          const isCriticPeer = CRITIC_AGENT_IDS.has(resolvedPeerId);
+          const currentDraftHash = projectFingerprint(draft);
+          const dedupKey = `${resolvedPeerId}:${currentDraftHash}`;
+
+          // 铁护栏 1：源码哈希未变化时直接短路复用上次验收结论，杜绝同版本重复验收
+          if (isCriticPeer && activeCriticRegistry.byAgentAndHash.has(dedupKey)) {
+            const cached = activeCriticRegistry.byAgentAndHash.get(dedupKey);
+            return JSON.stringify({
+              reused: true,
+              alreadyReviewed: true,
+              passed: cached.passed,
+              degraded: cached.degraded,
+              summary: '当前版本源码自上次验收以来未发生任何实质改动，直接复用上次验收结论，禁止重复验收；请立即基于现有结果向用户收敛交付。',
+              previousSummary: cached.summary,
+              revision: writes
+            });
+          }
+
+          // 铁护栏 2：单回合人工委派同一验收官次数硬上限（最多 2 次）
+          if (isCriticPeer) {
+            const usedManual = activeCriticRegistry.manualCounts.get(resolvedPeerId) || 0;
+            if (usedManual >= MAX_CRITIC_ROUNDS) {
+              return JSON.stringify({
+                reused: true,
+                budgetReached: true,
+                summary: `本回合「${agent.name}」验收次数已达硬上限（${MAX_CRITIC_ROUNDS} 次），请停止继续验收并直接向用户收敛交付最终结果。`,
+                revision: writes
+              });
+            }
+            activeCriticRegistry.manualCounts.set(resolvedPeerId, usedManual + 1);
+          }
+
           const taskText = limit(requestText.split('本次任务\n').at(-1).split('\n课件目标')[0], 4000);
           const peer = {
             id: agent.id,
@@ -999,7 +1077,7 @@ export async function runAgent({
           onPeer(peer);
           const offset = toolsUsed, start = step + childSteps;
           let charged = 0, attempts = 0;
-          const useCriticModel = agent.id === 'visual-critic' && criticConfig && typeof criticTransmit === 'function';
+          const useCriticModel = resolvedPeerId === 'visual-critic' && criticConfig && typeof criticTransmit === 'function';
           const forwardReasoning = part => {
             if (part?.text?.trim()) {
               peer.reasoning.push({ text: part.text, kind: part.kind === 'summary' ? 'summary' : 'text', afterStep: peer.steps.length });
@@ -1014,10 +1092,26 @@ export async function runAgent({
             ? { ...criticConfig, isSubagent: true, displayAgent: agent.name, onReasoning: forwardReasoning, onUsage: undefined, onModelOutput: undefined, onModelUsage: subModelUsage }
             : { ...config, isSubagent: true, displayAgent: agent.name, onReasoning: forwardReasoning, onUsage: undefined, onModelOutput: undefined, onModelUsage: subModelUsage };
           const subTransmit = useCriticModel ? criticTransmit : transmit;
-          // 透传最新画布草图与渲染截图给子代理（视觉模型直接看图）
-          const handoffImages = subConfig.vision
+          // 透传最新画布草图与渲染截图给子代理（视觉模型直接看图）；若为视觉验收官且当前尚无截图，自动先截一张 1194×834 视口图避免空转
+          let handoffImages = subConfig.vision
             ? [...images.slice(-2), ...latestVisuals.map(v => v.dataURL)].filter(isValidImageURL).slice(-4)
             : [];
+          let autoCapturedVisualShot = false;
+          if (resolvedPeerId === 'visual-critic' && !handoffImages.length && typeof runTests === 'function') {
+            try {
+              const snap = await runTests(materializeOffline(draft, { onlyIfNeeded: true }), {
+                width: 1194,
+                height: 834,
+                ...(reference?.page > 0 ? { page: reference.page } : {}),
+                actions: [{ op: 'screenshot', label: 'iPad 横屏' }]
+              });
+              if (snap?.screenshot && isValidImageURL(snap.screenshot)) {
+                autoCapturedVisualShot = true;
+                queueVisual('页面截图 1194×834 (iPad 横屏)', snap.screenshot);
+                if (subConfig.vision) handoffImages = [snap.screenshot];
+              }
+            } catch {}
+          }
           try {
             const sub = await runAgent({
               project: draft,
@@ -1033,6 +1127,12 @@ export async function runAgent({
               automatic,
               projectPrompt,
               config: subConfig,
+              ...(isCriticPeer ? {
+                maxSteps: CRITIC_STEP_BUDGET[resolvedPeerId] || 5,
+                maxBrowserCalls: CRITIC_BROWSER_BUDGET[resolvedPeerId] || 2,
+                maxToolCalls: CRITIC_TOOL_BUDGET[resolvedPeerId] || 5,
+                fastPassOnCleanBrowser: true
+              } : {}),
               harness: { ...harness, agent: agent.id, team: false },
               onChange: doc => commitDraft(doc),
               onReport: (r, o) => {
@@ -1066,7 +1166,46 @@ export async function runAgent({
               checks: sub.reports.slice(-12).map(r => ({ name: r.width + ' × ' + r.height, state: (r.ok && r.visualOk !== false) ? 'passed' : 'failed' })),
               remaining: sub.stopped || sub.incomplete ? ['子任务未完成，请主助手核对剩余项。'] : []
             }, true, 6200);
-            peer.status = sub.stopped || sub.incomplete || sub.reports.some(r => !r.ok || r.visualOk === false) ? 'error' : 'ok';
+            const subHasError = sub.stopped || sub.incomplete || sub.reports.some(r => !r.ok || r.visualOk === false);
+            if (isCriticPeer) {
+              const criticEval = evaluateCriticOutcome({
+                agentId: resolvedPeerId,
+                text: sub.text,
+                outputLimited: sub.outputLimited,
+                stopped: sub.stopped,
+                hasScreenshot: autoCapturedVisualShot || handoffImages.length > 0 || sub.reports.some(r => !!(r.screenshot || r.screenshots?.length)) || (sub.latestVisuals?.length || 0) > 0,
+                ranBrowser: sub.reports.length > 0,
+                failedReport: findAuthoritativeQAFailure(sub.reports)
+              });
+              activeCriticRegistry.byAgentAndHash.set(dedupKey, {
+                passed: criticEval.kind === 'passed',
+                degraded: criticEval.kind === 'degraded',
+                summary: limit(sub.text || criticEval.reason || '已完成验收。', 600),
+                text: sub.text,
+                round: activeCriticRegistry.manualCounts.get(resolvedPeerId) || 1
+              });
+              peer.status = criticEval.kind === 'passed' ? 'ok' : (criticEval.kind === 'degraded' ? 'ok' : 'error');
+              peer.text = limit(
+                criticEval.kind === 'degraded' && criticEval.reason
+                  ? `${sub.text ? sub.text + '\n\n' : ''}（${criticEval.reason}）`
+                  : (sub.text || report.summary || '已返回检查记录。'),
+                32000
+              );
+              peer.elapsedMs = Math.max(0, Date.now() - peer.startedAt);
+              onPeer(peer);
+              return JSON.stringify({
+                ...report,
+                passed: criticEval.kind === 'passed',
+                degraded: criticEval.kind === 'degraded',
+                nextAction: criticEval.kind === 'passed'
+                  ? '本轮验收已通过，请直接向用户总结交付，严禁再次触发验收。'
+                  : criticEval.kind === 'degraded'
+                    ? '验收官本轮发生截断或格式异常，已安全收敛，请直接向用户交付并说明现状，切勿重复验收。'
+                    : '发现真实阻断缺陷，修复完成后最多再复验 1 轮即交付。',
+                revision: writes
+              });
+            }
+            peer.status = subHasError ? 'error' : 'ok';
             peer.text = limit(sub.text || report.summary || '已返回检查记录。', 32000);
             peer.elapsedMs = Math.max(0, Date.now() - peer.startedAt);
             onPeer(peer);
@@ -1077,6 +1216,25 @@ export async function runAgent({
             peer.text = limit(e.message, 4000);
             peer.elapsedMs = Math.max(0, Date.now() - peer.startedAt);
             onPeer(peer);
+            // 铁护栏 3：验收官子代理异常时不中断主流程循环，安全降级收敛并记录缓存避免重复触发
+            if (isCriticPeer && !childSignal?.aborted) {
+              const reason = `验收官本轮执行异常（${limit(e.message, 200)}），已安全降级收敛，禁止重复委派验收。`;
+              activeCriticRegistry.byAgentAndHash.set(dedupKey, {
+                passed: false,
+                degraded: true,
+                summary: reason,
+                text: '',
+                round: activeCriticRegistry.manualCounts.get(resolvedPeerId) || 1
+              });
+              return JSON.stringify({
+                ok: true,
+                passed: false,
+                degraded: true,
+                summary: reason,
+                nextAction: '请直接基于现有页面与检查结果向用户收敛交付，勿再重复调用验收官。',
+                revision: writes
+              });
+            }
             throw e;
           }
         }
@@ -1237,11 +1395,19 @@ export async function runAgent({
         }
       }
 
-      // 受限验收子代理在最后一步强制收敛输出文字结论（toolChoice: 'none' 不改动 tools 定义，不破坏缓存）
-      const forceFinalText = effectiveMaxSteps > 1 && steps.length >= effectiveMaxSteps - 1;
+      // 受限验收子代理达到步数上限、浏览器检查上限或工具上限时，立即强制收敛输出文字结论（toolChoice: 'none' 不改动 tools 定义，不破坏缓存）
+      const stepCapReached = effectiveMaxSteps > 1 && steps.length >= effectiveMaxSteps - 1;
+      const browserCapReached = effectiveMaxBrowserCalls > 0 && browserChecksUsed >= effectiveMaxBrowserCalls;
+      const toolCapReached = effectiveMaxToolCalls > 0 && toolsUsed >= effectiveMaxToolCalls;
+      const forceFinalText = stepCapReached || browserCapReached || toolCapReached;
       if (forceFinalText && !wrapUpNotified) {
         wrapUpNotified = true;
-        const text = '【已接近本轮验收步数上限，请立即基于已收集的实测证据输出完整最终结论，不要再调用任何工具】';
+        const reasonText = browserCapReached
+          ? `已达到本轮验收浏览器检查上限（${effectiveMaxBrowserCalls} 次）`
+          : toolCapReached
+            ? `已达到本轮验收工具调用上限（${effectiveMaxToolCalls} 次）`
+            : '已接近本轮验收步数上限';
+        const text = `【${reasonText}，请立即基于已收集的实测证据输出完整最终结论，不要再调用任何工具】`;
         stepAttachments.push({ atStep: allSteps.length, kind: 'wrap-up', text, files: [], tokens: requestEstimate(text) });
       }
 
@@ -1373,7 +1539,10 @@ export async function runAgent({
     maxRetries: 0,
     maxOutputTokens: safeMaxOutputTokens,
     providerOptions,
-    stopWhen: ({ steps }) => repeatedToolError({ steps }) || (effectiveMaxSteps > 0 && steps.length >= effectiveMaxSteps),
+    stopWhen: ({ steps }) =>
+      repeatedToolError({ steps }) ||
+      (effectiveMaxSteps > 0 && steps.length >= effectiveMaxSteps) ||
+      (effectiveMaxToolCalls > 0 && toolsUsed >= effectiveMaxToolCalls + 2),
     onStepStart: () => {
       abort();
       step++;
@@ -1565,10 +1734,260 @@ const REGRESSION_SUITE_OPS = new Set([
   'click', 'fill', 'select', 'press', 'check', 'drag', 'scroll',
   'exists', 'visible', 'text', 'assert', 'waitFor'
 ]);
+export const CRITIC_AGENT_IDS = new Set(['visual-critic', 'qa-verifier']);
 const MAX_SUITE_INTERACTIVE_CHECKS = 8;
 const MAX_AUTO_FIX_ROUNDS = 3;
-const MAX_CRITIC_ROUNDS = 3;
-const CRITIC_STEP_BUDGET = { 'visual-critic': 12, 'qa-verifier': 18 };
+export const MAX_CRITIC_ROUNDS = 2;
+const DEFAULT_MAX_LIMIT_RECOVERIES = 2;
+export const CRITIC_STEP_BUDGET = { 'visual-critic': 5, 'qa-verifier': 6 };
+export const CRITIC_BROWSER_BUDGET = { 'visual-critic': 2, 'qa-verifier': 3 };
+export const CRITIC_TOOL_BUDGET = { 'visual-critic': 5, 'qa-verifier': 7 };
+
+export function createCriticReviewRegistry() {
+  return {
+    byAgentAndHash: new Map(),
+    gateByHash: new Map(),
+    manualCounts: new Map(),
+    gateRoundsUsed: 0
+  };
+}
+
+function findAuthoritativeQAFailure(reports = []) {
+  if (!Array.isArray(reports) || !reports.length) return null;
+  const isFailing = r => !r || !r.ok || r.visualOk === false;
+  const lastCleanPassIdx = reports.findLastIndex(r => r && r.ok && r.visualOk !== false && !(r.errors?.length));
+  const pageErrorReport = reports.find((r, idx) => {
+    if (!r) return false;
+    if (r.visualOk === false) return true;
+    if (!(r.errors?.length > 0)) return false;
+    if (r.hadScriptAction && lastCleanPassIdx > idx) return false;
+    return true;
+  }) || null;
+  const lastReport = reports.at(-1) || null;
+  const latestFailed = lastReport && isFailing(lastReport) ? lastReport : null;
+  return pageErrorReport || latestFailed;
+}
+
+// 统一分类验收官产出：'passed'（通过）/ 'rejected'（明确真实代码缺陷）/ 'degraded'（异常、截断、格式错或缺少截图/浏览器证据 -> 安全收敛绝不死循环）
+function evaluateCriticOutcome({ agentId, text, outputLimited = false, stopped = false, hasScreenshot = false, ranBrowser = false, failedReport = null }) {
+  const raw = String(text || '').trim();
+  if (!raw) {
+    return { kind: 'degraded', reason: '验收官返回空结果，已安全收敛交付，未重复触发验收。' };
+  }
+  if (agentId === 'visual-critic') {
+    if (!hasScreenshot) {
+      return { kind: 'degraded', reason: '视觉验收官缺少真实渲染截图依据，已安全收敛且未标记通过，避免无效循环。' };
+    }
+    const verdict = parseCriticVerdict(raw);
+    if (verdict.parsed) {
+      if (verdict.passed) return { kind: 'passed', verdict };
+      return {
+        kind: 'rejected',
+        verdict,
+        rejectionText: `【视觉验收官打回 · 评分 ${verdict.score}/10】\n阻塞问题：${JSON.stringify(verdict.blockingIssues)}\n精确修复清单：${JSON.stringify(verdict.fixes)}\n摘要：${limit(raw, 2400)}`
+      };
+    }
+    if (outputLimited || stopped) {
+      return { kind: 'degraded', reason: '视觉验收官输出被截断且未给出可解析的阻塞缺陷，已安全收敛交付。' };
+    }
+    if (!verdict.passed) {
+      return {
+        kind: 'rejected',
+        verdict,
+        rejectionText: `【视觉验收官打回 · 发现严重版面问题】\n阻塞问题：${JSON.stringify(verdict.blockingIssues)}\n摘要：${limit(raw, 2400)}`
+      };
+    }
+    return { kind: 'degraded', reason: '视觉验收官未输出标准 JSON 结论且无明确硬伤，已安全降级收敛。' };
+  }
+  if (agentId === 'qa-verifier') {
+    if (!ranBrowser) {
+      return { kind: 'degraded', reason: '交互验收官未调用 run_browser 执行浏览器验证，已安全收敛且未标记通过，避免无效循环。' };
+    }
+    const qaTextRejected = isQAVerdictRejected(raw);
+    if (qaTextRejected || failedReport) {
+      const parts = [];
+      if (qaTextRejected) parts.push(`【交互验收官打回（完整缺陷清单）】\n${limit(raw, 4800)}`);
+      if (failedReport) parts.push(`【交互验收官浏览器失败记录】\n${limit(JSON.stringify(reportForAgent(failedReport)), 1200)}`);
+      return { kind: 'rejected', rejectionText: parts.join('\n') };
+    }
+    if (outputLimited || stopped) {
+      return { kind: 'degraded', reason: '交互验收官输出被截断且未报告真实页面失败，已安全收敛交付。' };
+    }
+    return { kind: 'passed' };
+  }
+  return { kind: 'passed' };
+}
+
+function buildLimitRecoveryConfig(currentConfig) {
+  const prevEffort = currentConfig?.effort || 'auto';
+  const prevOutput = currentConfig?.output || limits.maxOutputTokens;
+  const context = currentConfig?.context || 65536;
+  let nextEffort = stepDownThinkingEffort(currentConfig || {});
+  const nextOutput = nextOutputAllowance(prevOutput, context, currentConfig || null);
+  if (nextOutput < 2048 && nextEffort !== 'none') {
+    const levels = modelFeatures(currentConfig || {}).levels;
+    if (levels.includes('none')) nextEffort = 'none';
+  }
+  const nextConfig = { ...currentConfig, effort: nextEffort, output: nextOutput };
+  const notes = [];
+  if (nextEffort !== prevEffort) {
+    notes.push(`思考 ${effortNames[prevEffort] || prevEffort} → ${effortNames[nextEffort] || nextEffort}`);
+  }
+  if (nextOutput !== prevOutput) {
+    notes.push(`上限 ${prevOutput.toLocaleString('zh-CN')} → ${nextOutput.toLocaleString('zh-CN')}`);
+  }
+  if (!notes.length) {
+    notes.push(`保持 ${nextOutput.toLocaleString('zh-CN')} tokens 并改为小步分块`);
+  }
+  return { nextConfig, detail: notes.join(' · ') };
+}
+
+function buildLimitRecoveryPrompt(originalPrompt, { attempt, hasWrites, readOnly, plan }) {
+  const maxChunk = attempt >= 2 ? 4000 : 6000;
+  if (readOnly || plan) {
+    return `【系统自动续写 · 第 ${attempt} 次降档】上一轮输出触及单轮上限被截断。请大幅压缩思考过程，直接给出精炼、结构化的核心结论，不要冗长重复。\n原用户要求：\n${limit(originalPrompt, 3200)}`;
+  }
+  const progressNote = hasWrites
+    ? '前面已完成的部分修改已保存在当前工作副本中，请先快速检查现状并保留已有成果，严禁重写整份代码。'
+    : '请先写精简可运行骨架，再通过小步工具调用分轮补全，严禁在单次回复或单个工具参数中输出整份大文件。';
+  return `【系统自动续写 · 第 ${attempt} 次降档】上一轮因思考或单次输出过长触及单轮上限被截断。${progressNote}请大幅压缩推理篇幅，改用 replace_text / edit_file / write_file 做小步增量写入（单次写入建议 ≤ ${maxChunk} 字），完成核心改动后用 run_browser 验证。\n原用户要求：\n${limit(originalPrompt, 3200)}`;
+}
+
+async function runWithLimitRecovery(executeFn, runOptions, {
+  enabled = false,
+  maxRecoveries = DEFAULT_MAX_LIMIT_RECOVERIES,
+  signal = null
+} = {}) {
+  const cap = enabled ? Math.max(0, Math.min(3, Number.isInteger(maxRecoveries) ? maxRecoveries : DEFAULT_MAX_LIMIT_RECOVERIES)) : 0;
+  let activeConfig = { ...runOptions.config };
+  let snapshot = runOptions.project;
+  let changedSoFar = false;
+  let activeSession = runOptions.sessionState || null;
+  let rollingContext = Array.isArray(runOptions.context) ? runOptions.context.slice() : [];
+  let baseToolOffset = 0;
+  let baseStepOffset = 0;
+  let accInput, accOutput, accCacheRead, accCacheWrite;
+  let limitRecoveries = 0;
+  let currentPrompt = runOptions.prompt;
+  let currentCanWrite = runOptions.canWrite;
+
+  for (let attempt = 0; ; attempt++) {
+    checkAbort(signal);
+    let attemptMaxToolId = 0;
+    let attemptMaxStep = 0;
+    const callOptions = {
+      ...runOptions,
+      config: activeConfig,
+      project: snapshot,
+      original: runOptions.original || runOptions.project,
+      context: rollingContext,
+      sessionState: activeSession,
+      prompt: currentPrompt,
+      canWrite: currentCanWrite && !changedSoFar,
+      onChange(doc) {
+        snapshot = doc;
+        changedSoFar = true;
+        runOptions.onChange?.(doc);
+      },
+      onStep(event) {
+        if (typeof event?.id === 'number' && event.id > attemptMaxToolId) attemptMaxToolId = event.id;
+        if (typeof event?.step === 'number' && event.step > attemptMaxStep) attemptMaxStep = event.step;
+        runOptions.onStep?.({
+          ...event,
+          ...(typeof event?.id === 'number' ? { id: baseToolOffset + event.id } : {}),
+          ...(typeof event?.step === 'number' ? { step: baseStepOffset + event.step } : {})
+        });
+      }
+    };
+
+    let res = null;
+    let caughtError = null;
+    try {
+      res = await executeFn(callOptions);
+    } catch (err) {
+      if (attempt < cap && !signal?.aborted && isOutputLimitError(err)) {
+        caughtError = err;
+      } else {
+        if (limitRecoveries > 0 && err && typeof err === 'object') {
+          err.limitRecoveries = limitRecoveries;
+          err.effectiveOutput = activeConfig.output;
+          err.effectiveEffort = activeConfig.effort;
+        }
+        throw err;
+      }
+    }
+
+    if (res) {
+      if (res.project) snapshot = res.project;
+      if (res.changed) changedSoFar = true;
+      if (res.sessionState) activeSession = res.sessionState;
+      if (res.inputTokens != null) accInput = (accInput || 0) + res.inputTokens;
+      if (res.outputTokens != null) accOutput = (accOutput || 0) + res.outputTokens;
+      if (res.cacheReadTokens != null) accCacheRead = (accCacheRead || 0) + res.cacheReadTokens;
+      if (res.cacheWriteTokens != null) accCacheWrite = (accCacheWrite || 0) + res.cacheWriteTokens;
+
+      const needsRecovery = attempt < cap && !signal?.aborted && res.outputLimited === true;
+      if (!needsRecovery) {
+        const totalSteps = baseStepOffset + (res.steps || 0);
+        const totalTools = baseToolOffset + (res.toolsUsed || 0);
+        return {
+          res: {
+            ...res,
+            project: snapshot,
+            changed: changedSoFar || res.changed,
+            steps: totalSteps,
+            toolsUsed: totalTools,
+            ...(accInput != null ? { inputTokens: accInput } : {}),
+            ...(accOutput != null ? { outputTokens: accOutput } : {}),
+            ...(accCacheRead != null ? { cacheReadTokens: accCacheRead } : {}),
+            ...(accCacheWrite != null ? { cacheWriteTokens: accCacheWrite } : {}),
+            ...(limitRecoveries > 0 ? {
+              limitRecoveries,
+              effectiveOutput: activeConfig.output,
+              effectiveEffort: activeConfig.effort
+            } : {})
+          },
+          activeConfig,
+          snapshot,
+          activeSession,
+          rollingContext
+        };
+      }
+
+      baseToolOffset += Math.max(res.toolsUsed || 0, attemptMaxToolId);
+      baseStepOffset += Math.max(res.steps || 0, attemptMaxStep);
+      rollingContext = [
+        ...rollingContext,
+        { role: 'user', text: currentPrompt },
+        { role: 'assistant', text: limit(res.text || '（本轮因单轮输出上限被截断）', 1800) }
+      ];
+    } else if (caughtError) {
+      baseToolOffset += attemptMaxToolId;
+      baseStepOffset += Math.max(1, attemptMaxStep);
+    }
+
+    limitRecoveries++;
+    const { nextConfig, detail } = buildLimitRecoveryConfig(activeConfig);
+    activeConfig = nextConfig;
+    const recoverId = ++baseToolOffset;
+    const recoverStep = Math.max(1, baseStepOffset);
+    runOptions.onStep?.({
+      id: recoverId,
+      name: 'recover_limit',
+      title: toolTitles.recover_limit,
+      status: 'ok',
+      detail: `第 ${limitRecoveries}/${cap} 次 · ${detail}`,
+      step: recoverStep
+    });
+    currentPrompt = buildLimitRecoveryPrompt(runOptions.prompt, {
+      attempt: limitRecoveries,
+      hasWrites: changedSoFar,
+      readOnly: runOptions.readOnly,
+      plan: runOptions.plan
+    });
+    currentCanWrite = runOptions.canWrite && !changedSoFar;
+  }
+}
 
 function rejectionFingerprint(rejections) {
   return rejections
@@ -1592,9 +2011,20 @@ export async function runTask(options) {
     ? (options.consumeSteer() || []).map(s => limit(String(s || '').trim(), 4000)).filter(Boolean)
     : [];
 
+  const autoRecoverLimit = options.autoRecoverLimit === true;
+  const maxLimitRecoveries = options.maxLimitRecoveries;
+
+  const criticRegistry = options.criticRegistry || createCriticReviewRegistry();
+
   if (!automatic || plan || readOnly) {
-    let res = await execute(options);
-    let rolling = Array.isArray(options.context) ? options.context.slice() : [];
+    const initial = await runWithLimitRecovery(execute, { ...options, criticRegistry }, {
+      enabled: autoRecoverLimit,
+      maxRecoveries: maxLimitRecoveries,
+      signal
+    });
+    let res = initial.res;
+    const effectiveConfig = initial.activeConfig;
+    let rolling = initial.rollingContext.slice();
     let activeSession = res.sessionState || null;
     while (!res.stopped && hasPendingSteer()) {
       checkAbort(signal);
@@ -1606,6 +2036,7 @@ export async function runTask(options) {
         '\n原要求\n' + limit(options.prompt, 2400);
       const cont = await execute({
         ...options,
+        config: effectiveConfig,
         context: rolling,
         sessionState: activeSession,
         project: res.project,
@@ -1694,6 +2125,7 @@ export async function runTask(options) {
 
   const handlers = {
     ...options,
+    criticRegistry,
     onChange(doc) {
       snapshot = doc;
       finalChecks.clear();
@@ -1703,12 +2135,18 @@ export async function runTask(options) {
     onReport: record
   };
 
-  const result = await execute(handlers);
+  const initial = await runWithLimitRecovery(execute, handlers, {
+    enabled: autoRecoverLimit,
+    maxRecoveries: maxLimitRecoveries,
+    signal
+  });
+  const result = initial.res;
+  handlers.config = initial.activeConfig;
   // 维持同任务内的完整工作记忆与前缀延续性：后续自修、实时纠偏与 Critic 返工均优先承接 sessionState（完整步间消息与冻结 tools/system），
   // 杜绝未触发 compact 却因新开 runAgent 导致上下文从 35% 骤降到 5%、缓存归零和返工失忆！
   let activeSession = result.sessionState || null;
   let rollingContext = [
-    ...(Array.isArray(options.context) ? options.context : []),
+    ...(Array.isArray(initial.rollingContext) ? initial.rollingContext : []),
     { role: 'user', text: options.prompt },
     { role: 'assistant', text: result.text }
   ];
@@ -1857,7 +2295,8 @@ export async function runTask(options) {
       if (!fixed.changed) break;
     }
 
-    // 2. 独立并行视觉+交互 Critic 严格审查门控（应用默认开启，由 strictReview 开关经 options.criticGate 控制；安全上限 3 轮 + 子代理步数预算 + 轮间定向复验）
+    // 2. 独立并行视觉+交互 Critic 严格审查门控（应用默认开启，由 strictReview 开关经 options.criticGate 控制；
+    //    三重铁护栏：1) 源码哈希去重（未改代码绝不重验）2) 单回合硬上限最多 2 轮（常规 1 轮通过即直接结束）3) 异常/截断/格式错安全降级收敛绝不循环）
     const shouldRunCriticGate =
       options.criticGate === true &&
       options.harness?.team === true &&
@@ -1881,31 +2320,55 @@ export async function runTask(options) {
         if (hasPendingSteer()) {
           if (await runSteerContinuation()) continue outerLoop;
         }
+        // 铁护栏 2：单用户回合验收轮次硬上限（常规 1 轮通过即止，最多复验 1 轮共 2 轮）
+        if (criticRegistry.gateRoundsUsed >= MAX_CRITIC_ROUNDS) break;
+
+        // 铁护栏 1：源码哈希去重——与上次验收完全一致的源码绝不重复发起验收
+        const snapHash = projectFingerprint(snapshot);
+        if (criticRegistry.gateByHash.has(snapHash)) {
+          const priorGate = criticRegistry.gateByHash.get(snapHash);
+          if (priorGate.passed && result.criticPassed !== true) result.criticPassed = true;
+          if (priorGate.degraded) result.criticDegraded = true;
+          break;
+        }
+        const pendingCritics = critics.filter(agent => !criticRegistry.byAgentAndHash.has(`${resolveAgentID(agent.id)}:${snapHash}`));
+        if (!pendingCritics.length) {
+          const cachedStates = critics.map(agent => criticRegistry.byAgentAndHash.get(`${resolveAgentID(agent.id)}:${snapHash}`));
+          result.criticRounds = Math.max(1, result.criticRounds || 0);
+          result.criticPassed = cachedStates.every(s => s?.passed === true);
+          if (cachedStates.some(s => s?.degraded)) result.criticDegraded = true;
+          criticRegistry.gateByHash.set(snapHash, { passed: result.criticPassed, degraded: !!result.criticDegraded, round: result.criticRounds });
+          break;
+        }
+
         // 默认仅截取 iPad 标准比例（1194×834）渲染截图供验收官并行审查（若用户点名其他尺寸才追加）
         const html = materializeOffline(snapshot, { onlyIfNeeded: true });
         const gateScreenshots = [];
         const gateShotItems = [];
         const gateAudits = [];
-        for (const [w, h, label] of requestedViewports) {
-          if (hasPendingSteer()) break;
-          try {
-            const snapReport = await options.runTests(html, {
-              width: w, height: h, ...(reference?.page > 0 ? { page: reference.page } : {}),
-              actions: [{ op: 'screenshot', label }]
-            });
-            if (snapReport?.screenshot && isValidImageURL(snapReport.screenshot)) {
-              gateScreenshots.push(snapReport.screenshot);
-              const thumb = await toStepThumbnail(snapReport.screenshot);
-              if (thumb) gateShotItems.push({ src: thumb, label: `${w}×${h} ${label}`, fullSrc: snapReport.screenshot !== thumb ? snapReport.screenshot : undefined });
-            }
-            gateAudits.push({
-              viewport: `${w}×${h}`,
-              visualOk: snapReport?.visualOk !== false,
-              visualIssues: snapReport?.visualIssues || [],
-              visualWarnings: snapReport?.visualWarnings || [],
-              visualAudit: snapReport?.visualAudit || null
-            });
-          } catch {}
+        const needsVisualShots = pendingCritics.some(a => resolveAgentID(a.id) === 'visual-critic');
+        if (needsVisualShots) {
+          for (const [w, h, label] of requestedViewports) {
+            if (hasPendingSteer()) break;
+            try {
+              const snapReport = await options.runTests(html, {
+                width: w, height: h, ...(reference?.page > 0 ? { page: reference.page } : {}),
+                actions: [{ op: 'screenshot', label }]
+              });
+              if (snapReport?.screenshot && isValidImageURL(snapReport.screenshot)) {
+                gateScreenshots.push(snapReport.screenshot);
+                const thumb = await toStepThumbnail(snapReport.screenshot);
+                if (thumb) gateShotItems.push({ src: thumb, label: `${w}×${h} ${label}`, fullSrc: snapReport.screenshot !== thumb ? snapReport.screenshot : undefined });
+              }
+              gateAudits.push({
+                viewport: `${w}×${h}`,
+                visualOk: snapReport?.visualOk !== false,
+                visualIssues: snapReport?.visualIssues || [],
+                visualWarnings: snapReport?.visualWarnings || [],
+                visualAudit: snapReport?.visualAudit || null
+              });
+            } catch {}
+          }
         }
         checkAbort(signal);
         if (hasPendingSteer()) {
@@ -1914,17 +2377,18 @@ export async function runTask(options) {
 
         const viewportDesc = requestedViewports.map(([w, h, l]) => `${l}（${w}×${h}）`).join('、');
         const roundFocusHint = round > 1 && priorRejectionSummary
-          ? `\n【第 ${round - 1} 轮打回焦点（请优先复验以下问题是否已修复，再做核心回归抽检，切勿逐个重读全部源码文件）】\n${limit(priorRejectionSummary, 2400)}`
+          ? `\n【第 ${round - 1} 轮打回焦点（仅复验以下问题是否修复，1 次检查即给出结论，严禁通读全部源码）】\n${limit(priorRejectionSummary, 2400)}`
           : '';
-        const criticTasks = critics.map(agent => {
+        const gateAuditClean = gateAudits.length > 0 && gateAudits.every(a => a.visualOk !== false && !(a.visualIssues?.length));
+        const criticTasks = pendingCritics.map(agent => {
           const alreadyPassedHint = round > 1 && passedLastRound.has(agent.id)
-            ? '\n【效率提示】上一轮本角色已通过验收，本轮仅需快速复核改稿未引入新退化（建议 1～3 次检查内直接给出结论）。'
+            ? '\n【效率提示】上一轮本角色已通过，本轮最多 1 次检查确认无新退化即立刻输出通过。'
             : '';
           return {
             agent,
             message: agent.id === 'visual-critic'
-              ? `【第 ${round} 轮独立视觉验收】请仅围绕 ${viewportDesc} 的页面截图与量化审计数据严苛评分（10 分制，<8.5 分或存在任何硬伤必须打回并给出精确 CSS 选择器改法）；严禁扩测手机、竖屏、桌面、投影或正方形等用户未要求的无关尺寸。默认截图与量化审计已附带，请控制工具调用简洁高效（勿逐一通读全部源码文件），末尾输出标准 JSON 结论。${alreadyPassedHint}${roundFocusHint}\n量化审计：${limit(JSON.stringify(gateAudits), 1600)}\n用户原要求：${limit(options.prompt, 1200)}`
-              : `【第 ${round} 轮独立交互验收】请仅在 ${viewportDesc} 下使用 run_browser 实际点击主要按钮、拖动滑块或切换状态并 assert 核心功能（严禁扩测手机、竖屏、桌面、投影或正方形等用户未要求的无关尺寸）。请将多个动作批量合并到少量 run_browser 调用中（单次最多 40 步），仅在定位失败时按需读对应文件，避免逐一通读全部源码文件。发现任何真实失效立即列出复现步骤；全部通过则明确给出 passed: true。${alreadyPassedHint}${roundFocusHint}\n用户原要求：${limit(options.prompt, 1200)}`
+              ? `【第 ${round} 轮独立视觉验收】请仅围绕 ${viewportDesc} 的页面截图与量化审计高效评审（10 分制，<8.5 分或存在真实硬伤打回并给出精确 CSS 选择器改法）；严禁扩测无关尺寸。默认截图与量化审计已附带${gateAuditClean ? '且默认探针已通过（visualOk: true）' : ''}，最多追加 1～2 次 run_browser（硬上限 ${CRITIC_BROWSER_BUDGET['visual-critic']} 次 / 总步数 ≤${CRITIC_STEP_BUDGET['visual-critic']}），严禁逐一通读源码或反复截屏；无阻断硬伤直接输出通过 JSON 结束。${alreadyPassedHint}${roundFocusHint}\n量化审计：${limit(JSON.stringify(gateAudits), 1600)}\n用户原要求：${limit(options.prompt, 1200)}`
+              : `【第 ${round} 轮独立交互验收】请仅在 ${viewportDesc} 下将核心按钮点击、滑块与状态 assert 合并到 1～2 次 run_browser 批量验证（硬上限 ${CRITIC_BROWSER_BUDGET['qa-verifier']} 次 / 总步数 ≤${CRITIC_STEP_BUDGET['qa-verifier']}），严禁扩测无关尺寸、严禁逐一通读源码或逐按钮反复运行。核心交互正常且无脚本报错即立刻输出 passed: true 结束，仅对真实失效列出复现步骤。${alreadyPassedHint}${roundFocusHint}\n用户原要求：${limit(options.prompt, 1200)}`
           };
         });
 
@@ -1977,9 +2441,12 @@ export async function runTask(options) {
               const childImages = childConfig.vision
                 ? [...(options.images || []).slice(-1), ...gateScreenshots].filter(isValidImageURL).slice(-3)
                 : [];
-              const criticMaxSteps = CRITIC_STEP_BUDGET[agent.id] || 16;
+              const resolvedAgentId = resolveAgentID(agent.id);
+              const criticMaxSteps = CRITIC_STEP_BUDGET[resolvedAgentId] || 5;
+              const criticMaxBrowser = CRITIC_BROWSER_BUDGET[resolvedAgentId] || 2;
+              const criticMaxTools = CRITIC_TOOL_BUDGET[resolvedAgentId] || 5;
               try {
-                // 只读验收官隔离运行：不继承主任务 context/compaction/consumeSteer/onCompact，防止吞掉实时纠偏或污染主检查列表
+                // 只读验收官隔离运行：不继承主任务 context/compaction/consumeSteer/onCompact，严格施加步数 + 浏览器检查 + 工具总次三重硬上限
                 const sub = await runAgent({
                   project: snapshot,
                   original: options.project,
@@ -2000,6 +2467,9 @@ export async function runTask(options) {
                   automatic: options.automatic,
                   signal: childSignal,
                   maxSteps: criticMaxSteps,
+                  maxBrowserCalls: criticMaxBrowser,
+                  maxToolCalls: criticMaxTools,
+                  fastPassOnCleanBrowser: true,
                   harness: { ...options.harness, agent: agent.id, team: false },
                   onReport: () => {},
                   onStep: e => {
@@ -2026,26 +2496,32 @@ export async function runTask(options) {
                   sub.reports.some(r => !!(r.screenshot || r.screenshots?.length)) ||
                   (sub.latestVisuals?.length || 0) > 0;
                 const ranBrowser = sub.reports.length > 0;
-                // 区分“真实页面级脚本报错/视觉硬伤”与“QA 自身探索性 script/evaluate 报错后在干净复查中恢复通过”：
-                // 1) visualOk===false 或非 script/evaluate 动作触发的页面 errors 一律视为真实硬伤；
-                // 2) 若仅在 QA 自身 script/evaluate 探测中报 errors，且后续存在零报错通过的检查，则不将其误判为页面崩溃。
-                const lastCleanPassIdx = sub.reports.findLastIndex(r => r && r.ok && r.visualOk !== false && !(r.errors?.length));
-                const pageErrorReport = sub.reports.find((r, idx) => {
-                  if (!r) return false;
-                  if (r.visualOk === false) return true;
-                  if (!(r.errors?.length > 0)) return false;
-                  if (r.hadScriptAction && lastCleanPassIdx > idx) return false;
-                  return true;
-                }) || null;
-                const lastReport = sub.reports.at(-1) || null;
-                const latestFailed = lastReport && isFailingReport(lastReport) ? lastReport : null;
-                const failedReport = pageErrorReport || latestFailed;
-                criticEvidence.set(agent.id, { hasScreenshot, ranBrowser, failedReport, reports: sub.reports });
-                const verdict = agent.id === 'visual-critic'
-                  ? { passed: hasScreenshot && parseCriticVerdict(sub.text).passed }
-                  : { passed: ranBrowser && !failedReport && !isQAVerdictRejected(sub.text) };
-                peer.status = verdict.passed ? 'ok' : 'error';
-                peer.text = limit(sub.text, 32000);
+                const failedReport = findAuthoritativeQAFailure(sub.reports);
+                const outcome = evaluateCriticOutcome({
+                  agentId: resolvedAgentId,
+                  text: sub.text,
+                  outputLimited: sub.outputLimited,
+                  stopped: sub.stopped,
+                  hasScreenshot,
+                  ranBrowser,
+                  failedReport
+                });
+                criticEvidence.set(agent.id, {
+                  hasScreenshot,
+                  ranBrowser,
+                  failedReport,
+                  reports: sub.reports,
+                  outputLimited: sub.outputLimited,
+                  stopped: sub.stopped,
+                  outcome
+                });
+                peer.status = outcome.kind === 'passed' ? 'ok' : (outcome.kind === 'degraded' && !failedReport ? 'ok' : 'error');
+                peer.text = limit(
+                  outcome.kind === 'degraded' && outcome.reason
+                    ? `${sub.text ? sub.text + '\n\n' : ''}（${outcome.reason}）`
+                    : sub.text,
+                  32000
+                );
                 peer.elapsedMs = Math.max(0, Date.now() - peer.startedAt);
                 options.onPeer?.(peer);
                 return sub.text;
@@ -2076,57 +2552,67 @@ export async function runTask(options) {
           if (await runSteerContinuation()) continue outerLoop;
         }
 
+        criticRegistry.gateRoundsUsed++;
         const rejections = [];
+        const degradedNotes = [];
         passedLastRound.clear();
         for (const item of peerResults) {
+          const resolvedId = resolveAgentID(item.id);
+          const dedupKey = `${resolvedId}:${snapHash}`;
           if (!item.ok) {
-            rejections.push(`【${item.name || item.id} 执行失败，未通过自动验收】\n错误：${limit(item.error || '子代理调用异常', 400)}`);
+            // 铁护栏 3：子代理调用异常/超时/截断报错绝不视为代码未通过去驱动重复验收，安全降级收敛并清晰记录
+            const note = `【${item.name || item.id} 执行异常，已安全收敛】${limit(item.error || '子代理调用异常', 300)}`;
+            degradedNotes.push(note);
+            criticRegistry.byAgentAndHash.set(dedupKey, { passed: false, degraded: true, summary: note, text: '', round });
             continue;
           }
           const evidence = criticEvidence.get(item.id);
-          if (item.id === 'visual-critic') {
-            if (!evidence?.hasScreenshot) {
-              rejections.push('【视觉验收官缺少真实渲染截图依据，拒绝口头通过】请确保 run_browser({actions:[{op:"screenshot"}]}) 生成真实截图后再评审。');
-              continue;
-            }
-            const verdict = parseCriticVerdict(item.text);
-            if (!verdict.passed) {
-              rejections.push(`【视觉验收官打回 · 评分 ${verdict.score}/10】\n阻塞问题：${JSON.stringify(verdict.blockingIssues)}\n精确修复清单：${JSON.stringify(verdict.fixes)}\n摘要：${limit(item.text, 2400)}`);
-            } else {
-              passedLastRound.add(item.id);
-            }
-          } else if (item.id === 'qa-verifier') {
-            const qaTextRejected = isQAVerdictRejected(item.text);
-            if (!evidence?.ranBrowser) {
-              rejections.push('【交互验收官未实际调用 run_browser 执行交互验证，拒绝口头通过】必须在真实浏览器（iPad 1194×834）中执行按钮点击与状态断言校验。');
-            } else if (qaTextRejected || evidence.failedReport) {
-              // 关键修复：绝不再因存在 failedReport 而吞掉交互验收官的完整文字缺陷报告，也不再以 1200 字符腰斩多条缺陷！
-              const parts = [];
-              if (qaTextRejected) {
-                parts.push(`【交互验收官打回（完整缺陷清单）】\n${limit(item.text, 4800)}`);
-              }
-              if (evidence.failedReport) {
-                parts.push(`【交互验收官浏览器失败记录】\n${limit(JSON.stringify(reportForAgent(evidence.failedReport)), 1200)}`);
-              }
-              rejections.push(parts.join('\n'));
-            } else {
-              passedLastRound.add(item.id);
-            }
+          const outcome = evidence?.outcome || evaluateCriticOutcome({
+            agentId: resolvedId,
+            text: item.text,
+            outputLimited: evidence?.outputLimited,
+            stopped: evidence?.stopped,
+            hasScreenshot: !!evidence?.hasScreenshot,
+            ranBrowser: !!evidence?.ranBrowser,
+            failedReport: evidence?.failedReport || null
+          });
+          if (outcome.kind === 'passed') {
+            passedLastRound.add(item.id);
+            criticRegistry.byAgentAndHash.set(dedupKey, { passed: true, degraded: false, summary: limit(item.text, 600), text: item.text, round });
+          } else if (outcome.kind === 'degraded') {
+            const note = `【${item.name || item.id} 降级收敛】${outcome.reason}`;
+            degradedNotes.push(note);
+            criticRegistry.byAgentAndHash.set(dedupKey, { passed: false, degraded: true, summary: note, text: item.text, round });
+          } else {
+            rejections.push(outcome.rejectionText);
+            criticRegistry.byAgentAndHash.set(dedupKey, { passed: false, degraded: false, summary: limit(outcome.rejectionText, 600), text: item.text, round });
           }
         }
 
-        result.criticRounds = round;
+        result.criticRounds = criticRegistry.gateRoundsUsed;
+        const roundPassed = rejections.length === 0 && degradedNotes.length === 0;
+        const roundDegraded = degradedNotes.length > 0;
+        criticRegistry.gateByHash.set(snapHash, { passed: roundPassed, degraded: roundDegraded, round: result.criticRounds });
+
         if (!rejections.length) {
-          result.criticPassed = true;
+          if (roundDegraded) {
+            result.criticPassed = false;
+            result.criticDegraded = true;
+            result.criticNotes = degradedNotes;
+          } else {
+            // 用户规则：验收完 1 轮没问题直接结束交付
+            result.criticPassed = true;
+          }
           break;
         }
         result.criticPassed = false;
         const rejectSig = rejectionFingerprint(rejections);
-        if (round >= MAX_CRITIC_ROUNDS || seenRejections.has(rejectSig)) break;
+        if (criticRegistry.gateRoundsUsed >= MAX_CRITIC_ROUNDS || round >= MAX_CRITIC_ROUNDS || seenRejections.has(rejectSig)) break;
         seenRejections.add(rejectSig);
         priorRejectionSummary = rejections.join('\n\n');
 
         // 精准打回给前端开发返工，完整承接 sessionState（保持 100% 原始上下文前缀与 Prompt 缓存命中）
+        const hashBeforeRework = snapHash;
         const offset = result.toolsUsed, stepOffset = result.steps;
         const reworkPrompt = `独立验收官对第 ${round} 轮结果给出了精准打回意见，请逐项完整修复全部问题并重新用 run_browser(含 screenshot) 验证：\n` +
           rejections.join('\n\n') + '\n原用户要求：\n' + limit(options.prompt, 2400);
@@ -2145,7 +2631,9 @@ export async function runTask(options) {
         if (postReworkVal.interruptedBySteer || hasPendingSteer()) {
           if (await runSteerContinuation()) continue outerLoop;
         }
-        if (!reworked.changed || reworked.stopped || isFailingReport(result.report)) break;
+        const hashAfterRework = projectFingerprint(snapshot);
+        // 铁护栏 1：若返工未对源码产生实质改动，禁止再次发起验收
+        if (hashAfterRework === hashBeforeRework || !reworked.changed || reworked.stopped || isFailingReport(result.report)) break;
       }
     }
 

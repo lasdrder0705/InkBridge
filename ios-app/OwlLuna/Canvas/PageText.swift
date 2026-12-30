@@ -1,4 +1,5 @@
 import UIKit
+import InkBridgeKit
 
 extension TextBox.Tint {
     var displayName: String {
@@ -193,7 +194,7 @@ extension TextBox {
             words[.paragraphStyle] = paragraph
             let text = NSMutableAttributedString(string: string, attributes: words)
             if words.count > 3 { Self.plainNewlines(in: text) }
-            return Typeset(text: text, font: font, formulas: setsMath ? Self.setMath(in: text, font: font, room: width) : [])
+            return Typeset(text: text, font: font, formulas: setsMath ? setMath(in: text, font: font, room: width) : [])
         }
         let lines = (string as NSString).components(separatedBy: "\n"), numbers = Self.numbers(of: lines)
         let side = Self.checkSide(font), gap = font.pointSize * 0.4
@@ -235,7 +236,7 @@ extension TextBox {
             let written = NSMutableAttributedString(string: index < lines.count - 1 ? line + "\n" : line, attributes: look)
             if setsMath {
                 let start = text.length
-                formulas += Self.setMath(in: written, font: font, room: width.map { $0 - indent }).map { formula in
+                formulas += setMath(in: written, font: font, room: width.map { $0 - indent }).map { formula in
                     var formula = formula
                     formula.location += start
                     return formula
@@ -248,8 +249,8 @@ extension TextBox {
     }
 
     /// Stands each formula in for an attachment its size and shows `\$` as `$`; one that can't be set stays as typed.
-    private static func setMath(in text: NSMutableAttributedString, font: UIFont, room: CGFloat?) -> [Formula] {
-        let runs = MathRun.find(in: text.string as NSString)
+    private func setMath(in text: NSMutableAttributedString, font: UIFont, room: CGFloat?) -> [Formula] {
+        let runs = mathRuns(in: text.string)
         guard !runs.isEmpty else { return [] }
         let size = MathFormula.size(beside: font)
         var formulas: [Formula] = [], shift = 0
@@ -391,6 +392,81 @@ extension TextBox {
     /// points that many times larger.
     func checkboxes(width: CGFloat, scale: CGFloat = 1) -> [(line: Int, rect: CGRect)] {
         checkboxes(typeset(string, color: .black, scale: scale, width: width), width: width).map { ($0.line, $0.box) }
+    }
+}
+
+extension TextBox {
+    /// Keep the original UTF-16 ranges for TextKit. A failed TeX parse then leaves precisely what was typed.
+    func mathRuns(in text: String) -> [MathRun] {
+        let raw = text as NSString
+        let marked = MathRun.find(in: raw)
+        guard automaticMath, text.contains(where: { "/／∕⁄=\\".contains($0) }),
+              let expression = Self.expression else { return marked }
+        var runs = marked
+        for i in runs.indices where !runs[i].isEscape {
+            if let source = Self.stackedFractions(runs[i].source) { runs[i].source = Self.texScripts(source) }
+        }
+        var offset = 0
+        for line in raw.components(separatedBy: "\n") {
+            let range = NSRange(location: offset, length: line.utf16.count)
+            offset = NSMaxRange(range) + 1
+            guard !line.isEmpty, !line.contains("://") else { continue }
+            let parts = LessonMathTextFormatter.tokenizeLine(line)
+            let fractions = parts.compactMap { part -> Int? in
+                if case .fraction(let top, _) = part { return top.utf16Start }
+                return nil
+            }
+            guard !fractions.isEmpty || line.contains("=") else { continue }
+            // Keep surrounding labels and prose as text. The lesson tokenizer sees the full line, so it can
+            // distinguish a mathematical ratio from page numbers, units, and ordinary slash-separated text.
+            for match in expression.matches(in: line, range: NSRange(location: 0, length: range.length)) {
+                let span = NSRange(location: range.location + match.range.location, length: match.range.length)
+                guard !marked.contains(where: { NSIntersectionRange($0.range, span).length > 0 }) else { continue }
+                let candidate = (line as NSString).substring(with: match.range)
+                let hasFraction = fractions.contains { NSLocationInRange($0, match.range) }
+                guard hasFraction || candidate.contains("=") && candidate.contains(where: \.isNumber) else { continue }
+                let source = Self.stackedFractions(candidate, parts: candidate == line ? parts : nil) ?? candidate
+                runs.append(MathRun(range: span, source: Self.texScripts(source), display: true))
+            }
+        }
+        return runs.sorted { $0.range.location < $1.range.location }
+    }
+
+    private static let expression: NSRegularExpression? = {
+        let term = #"[a-zA-Zα-ωΑ-Ω0-9⁰-₉¹²³ⁿⁱ.+−\-*/／∕⁄=×÷±√^_′'()（）{}\[\]\\]+"#
+        return try? NSRegularExpression(pattern: #"\#(term)(?:\h+\#(term))*"#)
+    }()
+
+    private static func stackedFractions(_ text: String, parts: [LessonMathTextFormatter.Segment]? = nil) -> String? {
+        guard !text.contains("\\"), text.contains(where: { "/／∕⁄".contains($0) }) else { return nil }
+        var source = "", found = false
+        for segment in parts ?? LessonMathTextFormatter.tokenizeLine(text) {
+            switch segment {
+            case .text(let part): source += part.text
+            case .fraction(let top, let bottom):
+                source += "\\frac{\(top.text)}{\(bottom.text)}"
+                found = true
+            }
+        }
+        return found ? source : nil
+    }
+
+    /// The lesson formatter emits Unicode scripts. Give the native typesetter their TeX equivalents
+    /// so a power above a fraction follows the same font metrics as an explicitly written exponent.
+    private static func texScripts(_ source: String) -> String {
+        var result = "", script: Character?
+        for character in source {
+            let marker: Character? = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁽⁾ⁿⁱ".contains(character) ? "^" :
+                                     "₀₁₂₃₄₅₆₇₈₉₊₋₍₎".contains(character) ? "_" : nil
+            if marker != script {
+                if script != nil { result += "}" }
+                if let marker { result += "\(marker){" }
+                script = marker
+            }
+            result += marker == nil ? String(character) : String(character).precomposedStringWithCompatibilityMapping
+        }
+        if script != nil { result += "}" }
+        return result
     }
 }
 

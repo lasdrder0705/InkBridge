@@ -2,23 +2,39 @@ import Foundation
 
 // MARK: - 离线静态资源相对路径配置
 
-/// 离线 KaTeX 与 function-plot 本地资源相对路径（供 WKWebView 与 Mac 浏览器测试版无缝复用）。
+/// 离线 KaTeX、function-plot 与 JSXGraph 本地资源相对路径（清晰区分 Swift 包默认路径与 iPad App Bundle 路径）。
 public struct AIMathCardAssetPaths: Hashable, Sendable {
     public var katexCSSPath: String
     public var katexJSPath: String
     public var functionPlotJSPath: String
+    public var jsxGraphJSPath: String
+    public var jsxGraphCSSPath: String
 
     public init(
         katexCSSPath: String = "vendor/katex/katex.min.css",
         katexJSPath: String = "vendor/katex/katex.min.js",
-        functionPlotJSPath: String = "vendor/function-plot/function-plot.js"
+        functionPlotJSPath: String = "vendor/function-plot/function-plot.js",
+        jsxGraphJSPath: String = "vendor/jsxgraph/jsxgraphcore.js",
+        jsxGraphCSSPath: String = "vendor/jsxgraph/jsxgraph.css"
     ) {
         self.katexCSSPath = katexCSSPath
         self.katexJSPath = katexJSPath
         self.functionPlotJSPath = functionPlotJSPath
+        self.jsxGraphJSPath = jsxGraphJSPath
+        self.jsxGraphCSSPath = jsxGraphCSSPath
     }
 
+    /// Swift 包与桌面预览默认路径（含 `vendor/` 前缀）。
     public static let standard = AIMathCardAssetPaths()
+
+    /// iPad App 主包资源路径（相对 `Bundle.main.resourceURL`，无 `vendor/` 前缀）。
+    public static let appBundle = AIMathCardAssetPaths(
+        katexCSSPath: "katex/katex.min.css",
+        katexJSPath: "katex/katex.min.js",
+        functionPlotJSPath: "function-plot/function-plot.js",
+        jsxGraphJSPath: "jsxgraph/jsxgraphcore.js",
+        jsxGraphCSSPath: "jsxgraph/jsxgraph.css"
+    )
 }
 
 /// 卡片视觉主题。
@@ -48,19 +64,21 @@ public enum AIMathCardRenderer: Sendable {
     /// 稳定独立的资产标识常量（与 `renderHTML` 中「放到页面」按钮的 `assetId` 一一对应）。
     public static let functionPlotAssetID = "asset-function-plot"
     public static let svgDiagramAssetID = "asset-svg-diagram"
+    public static let geometryAssetID = "asset-geometry"
     public static let formulaBlockAssetID = "asset-formula-block"
 
     public static func practiceCardAssetID(index: Int) -> String {
         "asset-practice-\(index + 1)"
     }
 
-    /// 从 `AIAnalysisResult` 中提取全部可单独放上页面的纯净视觉资产（函数图 / 矢量 SVG / 对比表格 / 演练变式卡 / 可选透明印刷公式）。
+    /// 从 `AIAnalysisResult` 中提取全部可单独放上页面的纯净视觉资产（函数图 / 动态二维几何 / 矢量 SVG / 对比表格 / 演练变式卡 / 可选透明印刷公式）。
     public static func extractStandaloneAssets(
         from result: AIAnalysisResult,
         assetPaths: AIMathCardAssetPaths = .standard,
         theme: AIMathCardTheme = .light,
         includeFormulaAsset: Bool = false,
-        parameterValues: [String: Double]? = nil
+        parameterValues: [String: Double]? = nil,
+        geometryState: GeometryState? = nil
     ) -> [AIStandaloneAsset] {
         var assets: [AIStandaloneAsset] = []
 
@@ -89,7 +107,42 @@ public enum AIMathCardRenderer: Sendable {
             ))
         }
 
-        if let rawSVG = result.plotSpec?.svgMarkup {
+        // 动态二维几何资产（成功抽取后，不再把同一 plotSpec 内的备用 svgMarkup 抽为第二张重复图）
+        var extractedGeometryAsset = false
+        if let rawPlotSpec = result.plotSpec, let geoSpec = rawPlotSpec.geometrySpec {
+            let targetState = geometryState ?? geoSpec.makeInitialState()
+            let evalResult = GeometryEvaluator.evaluate(spec: geoSpec, state: targetState)
+            if case .success(let evaluation) = evalResult {
+                let title = normalizedTitle(rawPlotSpec.title ?? geoSpec.title, fallback: "动态几何图")
+                let staticSVG = GeometryStaticSVGRenderer.renderSVG(
+                    evaluation: evaluation,
+                    width: 440,
+                    height: 320,
+                    theme: theme
+                )
+                let html = GeometryRuntimeTemplate.renderStandaloneHTML(
+                    evaluation: evaluation,
+                    title: title,
+                    assetPaths: assetPaths,
+                    theme: theme
+                )
+                assets.append(AIStandaloneAsset(
+                    id: geometryAssetID,
+                    kind: .geometry,
+                    title: title,
+                    renderedHTML: html,
+                    preferredWidth: 440,
+                    preferredHeight: 320,
+                    plotSpec: rawPlotSpec,
+                    geometrySpec: geoSpec,
+                    geometryState: evaluation.state,
+                    geometryStaticSVG: staticSVG
+                ))
+                extractedGeometryAsset = true
+            }
+        }
+
+        if !extractedGeometryAsset, let rawSVG = result.plotSpec?.svgMarkup {
             let sanitizedSVG = sanitizeSVGMarkup(rawSVG)
             if !sanitizedSVG.isEmpty {
                 let effectiveSpec = result.plotSpec?.applyingParameterValues(parameterValues)
@@ -207,7 +260,8 @@ public enum AIMathCardRenderer: Sendable {
         theme: AIMathCardTheme = .light,
         includeActionBar: Bool = true,
         includeCardHeader: Bool = true,
-        initialParameterValues: [String: Double]? = nil
+        initialParameterValues: [String: Double]? = nil,
+        initialGeometryState: GeometryState? = nil
     ) -> String {
         var effectiveResult = result
         if let rawSpec = result.plotSpec, rawSpec.hasRenderableContent {
@@ -217,12 +271,23 @@ public enum AIMathCardRenderer: Sendable {
             effectiveResult.plotSpec = parameterized.applyingParameterValues(initialParameterValues)
         }
 
+        let geometryEvaluation: GeometryEvaluationResult? = {
+            guard let geoSpec = effectiveResult.plotSpec?.geometrySpec else { return nil }
+            let targetState = initialGeometryState ?? geoSpec.makeInitialState()
+            if case .success(let evaluated) = GeometryEvaluator.evaluate(spec: geoSpec, state: targetState) {
+                return evaluated
+            }
+            return nil
+        }()
+
         let encodedPayload = encodeResultForScript(effectiveResult)
         let intentLabel = intentDisplayLabel(effectiveResult.intent)
         let hasCurves = effectiveResult.plotSpec?.curves.isEmpty == false
+        let hasGeometry = geometryEvaluation != nil
         let hasSVG = !(effectiveResult.plotSpec?.svgMarkup?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let sanitizedSVG = hasSVG ? sanitizeSVGMarkup(effectiveResult.plotSpec?.svgMarkup ?? "") : ""
-        let hasPlot = hasCurves || !sanitizedSVG.isEmpty
+        let showFallbackSVGPanel = !hasGeometry && !sanitizedSVG.isEmpty
+        let hasPlot = hasCurves || hasGeometry || showFallbackSVGPanel
         let hasParams = effectiveResult.plotSpec?.parameters.isEmpty == false ||
             (effectiveResult.plotSpec?.curves.contains { !$0.parameters.isEmpty } ?? false)
         let tables = resolvedTables(from: effectiveResult)
@@ -367,8 +432,33 @@ public enum AIMathCardRenderer: Sendable {
                 curvePanel = ""
             }
 
+            let geometryPanel: String
+            if let geoEval = geometryEvaluation {
+                let fallbackSVG = GeometryStaticSVGRenderer.renderSVG(
+                    evaluation: geoEval,
+                    width: 420,
+                    height: 248,
+                    theme: theme
+                )
+                geometryPanel = """
+                <div class="asset-block">
+                  <div class="asset-block-bar">
+                    <span class="asset-block-label">动态二维几何</span>
+                    <button type="button" class="pin-asset-btn" data-action="pinAsset" data-asset-id="\(geometryAssetID)">放到页面</button>
+                  </div>
+                  <div id="inkbridge-geometry-shell" class="ib-geo-shell">
+                    <div id="inkbridge-geometry-stage" class="ib-geo-stage" aria-label="动态二维几何画板"></div>
+                    <div id="inkbridge-geometry-fallback" class="ib-geo-fallback">\(fallbackSVG)</div>
+                    <div id="inkbridge-geometry-status" class="ib-geo-status" aria-live="polite"></div>
+                  </div>
+                </div>
+                """
+            } else {
+                geometryPanel = ""
+            }
+
             let svgPanel: String
-            if !sanitizedSVG.isEmpty {
+            if showFallbackSVGPanel {
                 let svgParamHost = (!hasCurves && hasParams) ? paramHostHTML : ""
                 svgPanel = """
                 <div class="asset-block">
@@ -390,6 +480,7 @@ public enum AIMathCardRenderer: Sendable {
                 <h2 class="section-heading">\(plotTitle)</h2>
               </div>
               \(curvePanel)
+              \(geometryPanel)
               \(svgPanel)
               \(keyPointsBadges)
             </section>
@@ -433,6 +524,40 @@ public enum AIMathCardRenderer: Sendable {
             """
             : ""
 
+        let jsxGraphHeadLink = hasGeometry
+            ? "\n          <link rel=\"stylesheet\" href=\"\(escapeHTMLAttribute(assetPaths.jsxGraphCSSPath))\" />"
+            : ""
+        let jsxGraphCSS = hasGeometry ? "\n            \(GeometryRuntimeTemplate.sharedCSS)" : ""
+        let jsxGraphScriptTag = hasGeometry
+            ? "\n          <script src=\"\(escapeHTMLAttribute(assetPaths.jsxGraphJSPath))\"></script>"
+            : ""
+        let jsxGraphBootstrapScript: String
+        if let geoEval = geometryEvaluation {
+            let bootJSON = GeometryRuntimeTemplate.encodeBootstrapPayload(
+                evaluation: geoEval,
+                isStandalone: false
+            )
+            jsxGraphBootstrapScript = """
+              var geometryBootstrap = \(bootJSON);
+              \(GeometryRuntimeTemplate.runtimeScriptSource())
+              function initInteractiveGeometry() {
+                var shell = document.getElementById('inkbridge-geometry-shell');
+                var stage = document.getElementById('inkbridge-geometry-stage');
+                if (!shell || !stage) return;
+                InkBridgeGeometryRuntime.mount({
+                  bootstrap: geometryBootstrap,
+                  shell: shell,
+                  stage: stage,
+                  fallback: document.getElementById('inkbridge-geometry-fallback'),
+                  statusEl: document.getElementById('inkbridge-geometry-status'),
+                  isStandalone: false
+                });
+              }
+            """
+        } else {
+            jsxGraphBootstrapScript = "function initInteractiveGeometry() {}"
+        }
+
         return """
         <!DOCTYPE html>
         <html lang="zh-CN" data-theme="\(theme.rawValue)">
@@ -440,7 +565,7 @@ public enum AIMathCardRenderer: Sendable {
           <meta charset="UTF-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
           <title>墨页 · AI 数学解析卡片</title>
-          <link rel="stylesheet" href="\(escapeHTMLAttribute(assetPaths.katexCSSPath))" />
+          <link rel="stylesheet" href="\(escapeHTMLAttribute(assetPaths.katexCSSPath))" />\(jsxGraphHeadLink)
           <style>
             :root {
               --bg: #FBFBF9;
@@ -928,7 +1053,7 @@ public enum AIMathCardRenderer: Sendable {
             .m-frac > .m-den {
               padding: 0.08em 0.22em 0;
             }
-            \(AIInteractivePlotRuntime.sharedCSS)
+            \(AIInteractivePlotRuntime.sharedCSS)\(jsxGraphCSS)
           </style>
         </head>
         <body class="\(bodyLayoutClass)">
@@ -946,12 +1071,13 @@ public enum AIMathCardRenderer: Sendable {
           </article>
 
           <script src="\(escapeHTMLAttribute(assetPaths.katexJSPath))"></script>
-          <script src="\(escapeHTMLAttribute(assetPaths.functionPlotJSPath))"></script>
+          <script src="\(escapeHTMLAttribute(assetPaths.functionPlotJSPath))"></script>\(jsxGraphScriptTag)
           <script>
             (function () {
               'use strict';
               var payload = \(encodedPayload);
               \(AIInteractivePlotRuntime.runtimeScriptSource())
+              \(jsxGraphBootstrapScript)
 
               function renderKatexNodes() {
                 if (typeof window.katex === 'undefined' || typeof window.katex.render !== 'function') {
@@ -1050,6 +1176,7 @@ public enum AIMathCardRenderer: Sendable {
 
               renderKatexNodes();
               initInteractivePlot();
+              initInteractiveGeometry();
               bindPracticeToggles();
               bindActions();
               InkBridgePlotRuntime.emitContentHeight();

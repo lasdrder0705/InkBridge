@@ -4232,6 +4232,676 @@ final class RealtimeSkydiveTests: XCTestCase {
         XCTAssertTrue(overlayStrokes.allSatisfy { $0.colorHex == "#E0453A" })
     }
 
+    // MARK: - 录屏 Bug 专项回归：多边形（三角形/正方形/八边形）干净直边 + 纸张/PDF/白板视口页内坐标映射
+
+    /// 提取 `SnappedShape` 风格笔迹中的三重角点序列与边段校验：验证角点严格为 3 重叠且全部中间采样点严格共线落在直边上。
+    private static func extractSnappedPolygonEdges(from stroke: SynthesizedStroke) -> (corners: [CGPoint], maxEdgeDeviation: CGFloat, monotonicTime: Bool) {
+        let pts = stroke.points
+        guard pts.count >= 6 else { return ([], .infinity, false) }
+        var monotonic = true
+        for i in 1..<pts.count {
+            if pts[i].timeOffset <= pts[i - 1].timeOffset {
+                monotonic = false
+                break
+            }
+        }
+        var runs: [(pt: CGPoint, count: Int)] = []
+        for p in pts {
+            if let last = runs.last, hypot(last.pt.x - p.location.x, last.pt.y - p.location.y) <= 0.05 {
+                runs[runs.count - 1].count += 1
+            } else {
+                runs.append((p.location, 1))
+            }
+        }
+        var corners: [CGPoint] = []
+        var between: [CGPoint] = []
+        var maxDev: CGFloat = 0
+        for run in runs {
+            if run.count == 3 {
+                if let from = corners.last {
+                    let to = run.pt
+                    let len = max(hypot(to.x - from.x, to.y - from.y), 1e-6)
+                    for mid in between {
+                        let cross = abs((to.y - from.y) * mid.x - (to.x - from.x) * mid.y + to.x * from.y - to.y * from.x)
+                        maxDev = max(maxDev, cross / len)
+                    }
+                }
+                corners.append(run.pt)
+                between.removeAll()
+            } else if run.count == 1 {
+                between.append(run.pt)
+            } else {
+                // 非法重复点堆积（例如旧 bug 闭合时写出 7 重叠点）
+                return ([], .infinity, monotonic)
+            }
+        }
+        // 闭合多边形首尾重合：去掉闭合终点返回唯一顶点数（即边数 N）
+        if corners.count >= 4,
+           hypot(corners.first!.x - corners.last!.x, corners.first!.y - corners.last!.y) <= 0.05 {
+            corners.removeLast()
+        }
+        return (corners, maxDev, monotonic)
+    }
+
+    func testRecordedVideoTrianglePolylineRendersExactThreeStraightEdgesWithoutCornerChopping() {
+        let viewport = CGRect(x: 0, y: 0, width: 1376, height: 1032)
+        let ctx = StrokeSynthesisAnchorContext(viewportBounds: viewport)
+
+        // 1) 复现录屏 00:24.467：模型通过 draw_polyline 发出 4 点闭合三角形 [P0, P1, P2, P0]（起点为顶角或左下角）
+        let topStartTriangle = RealtimeCanvasAction.drawPolyline(DrawPolylineCommand(
+            points: [
+                RealtimeNormPoint(x: 500, y: 240),
+                RealtimeNormPoint(x: 640, y: 520),
+                RealtimeNormPoint(x: 360, y: 520),
+                RealtimeNormPoint(x: 500, y: 240)
+            ],
+            tool: .pen,
+            colorHex: "#1E4FB8",
+            lineWidth: 2.6
+        ))
+        let polyStrokes = StrokeSynthesizer.synthesize(action: topStartTriangle, context: ctx)
+        XCTAssertEqual(polyStrokes.count, 1, "闭合三角形应合成为 1 条干净闭合直边笔迹，严禁多笔叠加")
+        XCTAssertTrue(polyStrokes[0].isSnappedShape, "闭合三角形 polyline 必须升级为直边多边形，严禁 smoothPolyline 切角变形")
+        let triCheck = Self.extractSnappedPolygonEdges(from: polyStrokes[0])
+        XCTAssertEqual(triCheck.corners.count, 3, "三角形必须严格只有 3 个顶点与 3 条直线边")
+        XCTAssertLessThan(triCheck.maxEdgeDeviation, 0.05, "三角形全部采样点必须严格落在 3 条直线边上，零曲线圆角偏移")
+        XCTAssertTrue(triCheck.monotonicTime, "控制点 timeOffset 必须严格单调递增防止 PencilKit 吞并角点")
+
+        // 2) draw_shape(kind: "triangle") 即使误传了重复闭合终点与边中点共线冗余点，也必须严格输出 3 条直线边
+        let parsed = RealtimeToolSchemaRegistry.parseAction(
+            toolName: "draw_shape",
+            arguments: [
+                "kind": "triangle",
+                "points": [
+                    ["x": 400, "y": 550],
+                    ["x": 500, "y": 550], // 共线多余中点
+                    ["x": 600, "y": 550],
+                    ["x": 400, "y": 350],
+                    ["x": 400, "y": 550]  // 重复闭合起点
+                ],
+                "color": "#1E4FB8"
+            ]
+        )
+        XCTAssertNotNil(parsed)
+        let shapeStrokes = StrokeSynthesizer.synthesize(action: parsed!, context: ctx)
+        XCTAssertEqual(shapeStrokes.count, 1)
+        let shapeCheck = Self.extractSnappedPolygonEdges(from: shapeStrokes[0])
+        XCTAssertEqual(shapeCheck.corners.count, 3, "带冗余闭合点与共线中点的三角形也必须收敛为严格 3 条直边")
+        XCTAssertLessThan(shapeCheck.maxEdgeDeviation, 0.05)
+    }
+
+    func testPolygonsTriangleSquareOctagonHexagonParseAndRenderExactCleanEdges() {
+        let viewport = CGRect(x: 0, y: 0, width: 1376, height: 1032)
+        let ctx = StrokeSynthesisAnchorContext(viewportBounds: viewport)
+
+        // 1) 正三角形 / 正方形 / 正六边形 / 正八边形（含中英文 kind 与 center+radius+sides 参数）
+        let cases: [(kind: String, expectedSides: Int)] = [
+            ("triangle", 3),
+            ("三角形", 3),
+            ("square", 4),
+            ("正方形", 4),
+            ("pentagon", 5),
+            ("hexagon", 6),
+            ("octagon", 8),
+            ("八边形", 8)
+        ]
+        for item in cases {
+            let action = RealtimeToolSchemaRegistry.parseAction(
+                toolName: "draw_shape",
+                arguments: [
+                    "kind": item.kind,
+                    "center": ["x": 500, "y": 460],
+                    "radius": 130,
+                    "color": "#1E4FB8"
+                ]
+            )
+            XCTAssertNotNil(action, "必须支持解析多边形类别 \(item.kind)")
+            let strokes = StrokeSynthesizer.synthesize(action: action!, context: ctx)
+            XCTAssertEqual(strokes.count, 1, "\(item.kind) 应输出单一干净直边图形")
+            XCTAssertTrue(strokes[0].isSnappedShape)
+            let check = Self.extractSnappedPolygonEdges(from: strokes[0])
+            XCTAssertEqual(check.corners.count, item.expectedSides, "\(item.kind) 必须严格为 \(item.expectedSides) 条边")
+            XCTAssertLessThan(check.maxEdgeDeviation, 0.05, "\(item.kind) 所有边必须为精确直线")
+            XCTAssertTrue(check.monotonicTime)
+
+            // 验证等边长（宽屏 iPad 下按 min(w, h) 计算半径，不得被压成扁椭圆）
+            var edgeLengths: [CGFloat] = []
+            for i in 0..<check.corners.count {
+                let a = check.corners[i]
+                let b = check.corners[(i + 1) % check.corners.count]
+                edgeLengths.append(hypot(b.x - a.x, b.y - a.y))
+            }
+            let minEdge = edgeLengths.min() ?? 0
+            let maxEdge = edgeLengths.max() ?? 0
+            XCTAssertGreaterThan(minEdge, 25, "\(item.kind) 边长必须清晰可见")
+            XCTAssertLessThan(maxEdge - minEdge, 0.5, "\(item.kind) 在 4:3 iPad 视口中各边长必须严格相等")
+        }
+
+        // 2) draw_shape(kind: "rect") 传入 4 顶点数组 [TL, TR, BR, BL] 时，绝不能因只取前两点而坍塌成高度为 0 的水平线！
+        let rect4Action = RealtimeToolSchemaRegistry.parseAction(
+            toolName: "draw_shape",
+            arguments: [
+                "kind": "rect",
+                "points": [
+                    ["x": 300, "y": 280],
+                    ["x": 520, "y": 280],
+                    ["x": 520, "y": 500],
+                    ["x": 300, "y": 500]
+                ]
+            ]
+        )!
+        let rect4Strokes = StrokeSynthesizer.synthesize(action: rect4Action, context: ctx)
+        XCTAssertEqual(rect4Strokes.count, 1)
+        let rect4Check = Self.extractSnappedPolygonEdges(from: rect4Strokes[0])
+        XCTAssertEqual(rect4Check.corners.count, 4, "4 顶点 rect/正方形必须严格保留 4 条边")
+        XCTAssertGreaterThan(rect4Strokes[0].boundingRect.height, 150, "4 顶点 rect 绝不得压扁成水平线")
+
+        // 3) draw_polyline 传入 9 点闭合八边形 [P0..P7, P0]：同样升级为严格 8 条直边（无顶部尖角 + 底部碎线变形）
+        var octPts: [RealtimeNormPoint] = []
+        for i in 0..<8 {
+            let a = Double(i) * (2.0 * .pi / 8.0) - .pi / 2.0
+            octPts.append(RealtimeNormPoint(x: 500 + cos(a) * 140, y: 450 + sin(a) * 140))
+        }
+        octPts.append(octPts[0])
+        let octPolyStrokes = StrokeSynthesizer.synthesize(
+            action: .drawPolyline(DrawPolylineCommand(points: octPts)),
+            context: ctx
+        )
+        XCTAssertEqual(octPolyStrokes.count, 1)
+        XCTAssertTrue(octPolyStrokes[0].isSnappedShape)
+        let octCheck = Self.extractSnappedPolygonEdges(from: octPolyStrokes[0])
+        XCTAssertEqual(octCheck.corners.count, 8, "闭合 9 点八边形 polyline 必须严格渲染为 8 条直边")
+        XCTAssertLessThan(octCheck.maxEdgeDeviation, 0.05)
+
+        // 4) 回归保护：36 点光滑红圈标注仍保持光滑自由路径，不被误折成多边形
+        let circlePts = (0...36).map { i -> RealtimeNormPoint in
+            let a = Double(i) / 36.0 * 2.0 * .pi
+            return RealtimeNormPoint(x: 500 + cos(a) * 100, y: 450 + sin(a) * 60)
+        }
+        let circlePolyStrokes = StrokeSynthesizer.synthesize(
+            action: .drawPolyline(DrawPolylineCommand(points: circlePts, annotateExisting: true)),
+            context: ctx
+        )
+        XCTAssertEqual(circlePolyStrokes.count, 1)
+        XCTAssertFalse(circlePolyStrokes[0].isSnappedShape, "36 点光滑标注红圈应保留平滑曲线")
+    }
+
+    func testTurnLayoutDeduplicatesRedundantPolygonEdgesPreservesSimilarTrianglesAndVertexLabels() {
+        let viewport = CGRect(x: 0, y: 0, width: 1376, height: 1032)
+        let directive = SpatialLayoutDirective(
+            placementMode: .blankCanvas,
+            writeRegion1000: [80, 120, 420, 620],
+            plotRegion1000: [440, 420, 900, 820]
+        )
+        let ctx = StrokeSynthesisAnchorContext(
+            viewportBounds: viewport,
+            layoutDirective: directive
+        )
+        var coord = RealtimeTurnLayoutCoordinator()
+        coord.beginTurn(utterance: "画一组相似三角形并介绍相似三角形的定义", sceneKey: "page:2", activeLaserBox: nil)
+
+        // 左侧大三角形 △ABC
+        let tri1 = RealtimeCanvasAction.drawPolyline(DrawPolylineCommand(
+            points: [
+                RealtimeNormPoint(x: 320, y: 460),
+                RealtimeNormPoint(x: 240, y: 660),
+                RealtimeNormPoint(x: 420, y: 660),
+                RealtimeNormPoint(x: 320, y: 460)
+            ]
+        ))
+        let s1 = coord.synthesizeNext(action: tri1, baseContext: ctx, sceneKey: "page:2")
+        XCTAssertEqual(s1.count, 1)
+        let r1 = s1[0].boundingRect
+
+        // 模型冗余补发一条与 △ABC 底边完全重合的直线：必须被同轮去重拦截，绝不叠画！
+        let dupEdge = RealtimeCanvasAction.drawShape(DrawShapeCommand(
+            kind: .line,
+            points: [RealtimeNormPoint(x: 240, y: 660), RealtimeNormPoint(x: 420, y: 660)]
+        ))
+        let sDup = coord.synthesizeNext(action: dupEdge, baseContext: ctx, sceneKey: "page:2")
+        XCTAssertTrue(sDup.isEmpty, "与已画三角形边重合的冗余线段必须被去重跳过")
+
+        // 右侧小三角形 △DEF（原坐标与 △ABC 左右并排，相距 > 160pt）
+        let tri2 = RealtimeCanvasAction.drawPolyline(DrawPolylineCommand(
+            points: [
+                RealtimeNormPoint(x: 620, y: 540),
+                RealtimeNormPoint(x: 580, y: 640),
+                RealtimeNormPoint(x: 670, y: 640),
+                RealtimeNormPoint(x: 620, y: 540)
+            ]
+        ))
+        let s2 = coord.synthesizeNext(action: tri2, baseContext: ctx, sceneKey: "page:2")
+        XCTAssertEqual(s2.count, 1)
+        let r2 = s2[0].boundingRect
+
+        // 两个相似三角形必须保持左右并排，绝不能被堆叠到同一中心！
+        XCTAssertGreaterThan(r2.midX - r1.midX, 180, "第二个相似三角形不得叠画到第一个三角形中心")
+
+        // 顶点标签 A / B 必须跟随对应三角形保留在图旁，绝不飞去左上角 writeRegion！
+        let labelA = RealtimeCanvasAction.writeInk(WriteInkCommand(
+            text: "A",
+            anchor: RealtimeNormPoint(x: 320, y: 430),
+            anchorMode: .viewport
+        ))
+        let sA = coord.synthesizeNext(action: labelA, baseContext: ctx, sceneKey: "page:2")
+        let rA = sA.reduce(CGRect.null) { $0.union($1.boundingRect) }
+        XCTAssertGreaterThan(rA.midY, 260, "顶点标签 A 必须紧随三角形，绝不飞去左上角文字区")
+        XCTAssertLessThan(hypot(rA.midX - r1.midX, rA.minY - r1.minY), 180)
+
+        // 超高多边形落入较矮安全边界时，必须等比缩放入框，绝不得把底边压扁成水平堆叠线！
+        let narrowBounds = CGRect(x: 100, y: 200, width: 320, height: 140)
+        let tallOct = StrokeSynthesizer.synthesize(
+            action: .drawShape(DrawShapeCommand(
+                kind: .polygon,
+                center: RealtimeNormPoint(x: 500, y: 500),
+                radius: 0.42,
+                sides: 8
+            )),
+            context: StrokeSynthesisAnchorContext(
+                viewportBounds: viewport,
+                safeContentBounds: narrowBounds,
+                allowOverlayOnExistingContent: true,
+                canvasClipBounds: narrowBounds
+            )
+        )
+        XCTAssertEqual(tallOct.count, 1)
+        let clampedCheck = Self.extractSnappedPolygonEdges(from: tallOct[0])
+        XCTAssertEqual(clampedCheck.corners.count, 8, "缩放入窄边界的八边形必须完整保留 8 个锐利顶点，严禁底部压扁")
+        XCTAssertGreaterThanOrEqual(tallOct[0].boundingRect.minY, narrowBounds.minY - 1.0)
+        XCTAssertLessThanOrEqual(tallOct[0].boundingRect.maxY, narrowBounds.maxY + 1.0)
+    }
+
+    func testPaperPDFAndWhiteboardViewportToPageCoordinateMappingMatchesVisibleCanvas() {
+        // 1) 普通空白纸页（Letter 612×792，13 寸 iPad 横屏 bakedScale = 2.25，向下滚动 420pt）
+        let blankPageFrame = CGRect(x: 16, y: 16, width: 612, height: 792)
+        let blankScale: CGFloat = 2.25
+        let scrollOffsetY: CGFloat = 420
+        // 视口点 (688, 516) 在 contentView 中为 (688, 516 + 420) = (688, 936)
+        let blankInContent = CGPoint(x: 688, y: 516 + scrollOffsetY)
+        let blankPagePt = PaperViewportCoordinateMapper.contentPointToPagePoint(
+            blankInContent,
+            pageFrameInPagePoints: blankPageFrame,
+            bakedScale: blankScale
+        )
+        XCTAssertEqual(blankPagePt.x, (688 - 16 * 2.25) / 2.25, accuracy: 0.001)
+        XCTAssertEqual(blankPagePt.y, (936 - 16 * 2.25) / 2.25, accuracy: 0.001)
+        // 验证页内坐标严格落在 612×792 页面可视区内（旧代码未除 bakedScale 会落到 (652, 900) 彻底越出 612×792 被裁切消失！）
+        XCTAssertGreaterThan(blankPagePt.x, 0)
+        XCTAssertLessThan(blankPagePt.x, blankPageFrame.width)
+        XCTAssertGreaterThan(blankPagePt.y, 0)
+        XCTAssertLessThan(blankPagePt.y, blankPageFrame.height)
+        let roundTripBlank = PaperViewportCoordinateMapper.pagePointToContentPoint(
+            blankPagePt,
+            pageFrameInPagePoints: blankPageFrame,
+            bakedScale: blankScale
+        )
+        XCTAssertEqual(roundTripBlank.x, blankInContent.x, accuracy: 0.001)
+        XCTAssertEqual(roundTripBlank.y, blankInContent.y, accuracy: 0.001)
+        XCTAssertEqual(
+            PaperViewportCoordinateMapper.strokeWidthScale(bakedScale: blankScale),
+            1.0 / blankScale,
+            accuracy: 0.001
+        )
+
+        // 2) 多页 PDF 第 2 页（595×842，第 2 页 frame.minY = 874，bakedScale = 2.14，已滚至第 2 页中部）
+        let pdfPage2Frame = CGRect(x: 16, y: 874, width: 595, height: 842)
+        let pdfScale: CGFloat = 2.14
+        let pdf2OriginInContentY = pdfPage2Frame.minY * pdfScale
+        let pdf2InContent = CGPoint(x: 420, y: pdf2OriginInContentY + 520)
+        let pdf2PagePt = PaperViewportCoordinateMapper.contentPointToPagePoint(
+            pdf2InContent,
+            pageFrameInPagePoints: pdfPage2Frame,
+            bakedScale: pdfScale
+        )
+        XCTAssertGreaterThan(pdf2PagePt.x, 0)
+        XCTAssertLessThan(pdf2PagePt.x, pdfPage2Frame.width)
+        XCTAssertGreaterThan(pdf2PagePt.y, 0)
+        XCTAssertLessThan(pdf2PagePt.y, pdfPage2Frame.height)
+        XCTAssertEqual(pdf2PagePt.y, 520 / pdfScale, accuracy: 0.001)
+
+        // 3) 无限白板（40,000×40,000 居中在 (20,000, 20,000)，bakedScale = 2.14）
+        // 复现录屏 2/2 点阵白板：旧代码未除 bakedScale 落到 (~42,800, ~42,800) 直接飞出 40,000×40,000 白板边界外！
+        let boardFrame = CGRect(x: 0, y: 0, width: 40_000, height: 40_000)
+        let boardScale: CGFloat = 2.14
+        let boardCenterInContent = CGPoint(x: 20_000 * boardScale, y: 20_000 * boardScale)
+        let mappedBoardPt = PaperViewportCoordinateMapper.contentPointToPagePoint(
+            boardCenterInContent,
+            pageFrameInPagePoints: boardFrame,
+            bakedScale: boardScale
+        )
+        XCTAssertEqual(mappedBoardPt.x, 20_000, accuracy: 0.001, "无限白板视口中心必须精确落回 (20000, 20000)")
+        XCTAssertEqual(mappedBoardPt.y, 20_000, accuracy: 0.001)
+
+        // 双指缩放中途（livePinchZoomScale = 1.5）：笔宽缩放应精确除以 bakedScale * pinchZoom
+        XCTAssertEqual(
+            PaperViewportCoordinateMapper.strokeWidthScale(bakedScale: 2.0, livePinchZoomScale: 1.5),
+            1.0 / 3.0,
+            accuracy: 0.001
+        )
+    }
+
+    // MARK: 15. Skydive 画布操控增强（lasso_rotate / lasso_scale / erase_ink(target: "ai_all") 与用户手写保护）
+
+    func testLassoRotateScaleAndEraseAIAllParsingAndToolDeclarations() throws {
+        var parser = RealtimeNDJSONActionParser()
+        let stream = """
+        {"tool":"erase_ink","scope":"ai_all","target":"ai_all"}
+        {"tool":"erase_ink","scope":"all","target":"ai_all"}
+        {"tool":"clear_ai_ink"}
+        {"tool":"toolbox_action","op":"lasso_rotate","bounds":{"x":200,"y":200,"w":240,"h":180},"angle_deg":90,"pivot":{"x":320,"y":290}}
+        {"tool":"toolbox_action","op":"lasso_scale","bounds":{"x":200,"y":200,"w":240,"h":180},"scale_factor":0.65,"center":{"x":320,"y":290}}
+        {"tool":"lasso_rotate","angle":-45,"bounds":{"x":100,"y":100,"w":200,"h":200}}
+        {"tool":"lasso_scale","scale":9.5,"bounds":{"x":100,"y":100,"w":200,"h":200}}
+        {"tool":"lasso_scale","scale_factor":0.01,"bounds":{"x":100,"y":100,"w":200,"h":200}}
+        """
+        let items = parser.feed(stream)
+        XCTAssertEqual(items.count, 8)
+
+        // 1) erase_ink(target: "ai_all") 与 scope="all" + target="ai_all" 均必须收拢为 .aiAll 且默认不删用户胶带/文本框
+        for idx in 0..<3 {
+            if case .eraseInk(let cmd)? = items[idx].action {
+                XCTAssertEqual(cmd.scope, .aiAll, "第 \(idx) 条应解析为 .aiAll")
+                XCTAssertEqual(cmd.target, "ai_all")
+                XCTAssertFalse(cmd.includeItems, "ai_all 默认不应误删用户胶带/文本框")
+            } else {
+                XCTFail("第 \(idx) 条应解析为 .eraseInk(.aiAll)")
+            }
+        }
+
+        // 2) toolbox_action lasso_rotate 与 pivot 兼容解析
+        if case .toolboxAction(let rot)? = items[3].action {
+            XCTAssertEqual(rot.op, .lassoRotate)
+            XCTAssertEqual(rot.angleDeg ?? 0, 90, accuracy: 0.001)
+            XCTAssertNotNil(rot.bounds)
+            XCTAssertEqual(rot.point?.x ?? -1, 0.32, accuracy: 0.001)
+            XCTAssertEqual(rot.point?.y ?? -1, 0.29, accuracy: 0.001)
+        } else {
+            XCTFail("应解析为 toolbox_action.lassoRotate")
+        }
+
+        // 3) toolbox_action lasso_scale 与 center 兼容解析
+        if case .toolboxAction(let sc)? = items[4].action {
+            XCTAssertEqual(sc.op, .lassoScale)
+            XCTAssertEqual(sc.scaleFactor ?? 0, 0.65, accuracy: 0.001)
+            XCTAssertEqual(sc.point?.x ?? -1, 0.32, accuracy: 0.001)
+            XCTAssertEqual(sc.point?.y ?? -1, 0.29, accuracy: 0.001)
+        } else {
+            XCTFail("应解析为 toolbox_action.lassoScale")
+        }
+
+        // 4) 顶层简写 lasso_rotate / lasso_scale 及倍率安全钳制 [0.2, 4.0]
+        if case .toolboxAction(let shortRot)? = items[5].action {
+            XCTAssertEqual(shortRot.op, .lassoRotate)
+            XCTAssertEqual(shortRot.angleDeg ?? 0, -45, accuracy: 0.001)
+        } else {
+            XCTFail("顶层 lasso_rotate 应解析成功")
+        }
+        if case .toolboxAction(let maxScale)? = items[6].action {
+            XCTAssertEqual(maxScale.op, .lassoScale)
+            XCTAssertEqual(maxScale.scaleFactor ?? 0, 4.0, accuracy: 0.001, "过大缩放倍率必须钳制到 4.0")
+        } else {
+            XCTFail("顶层 lasso_scale 应解析成功")
+        }
+        if case .toolboxAction(let minScale)? = items[7].action {
+            XCTAssertEqual(minScale.op, .lassoScale)
+            XCTAssertEqual(minScale.scaleFactor ?? 0, 0.2, accuracy: 0.001, "过小缩放倍率必须钳制到 0.2")
+        } else {
+            XCTFail("顶层极小 lasso_scale 应解析成功")
+        }
+
+        // 5) Codable 往返与旧版 JSON 缺字段向后兼容
+        let encodedErase = try JSONEncoder().encode(EraseInkCommand(scope: .aiAll, target: "ai_all", includeItems: false))
+        let decodedErase = try JSONDecoder().decode(EraseInkCommand.self, from: encodedErase)
+        XCTAssertEqual(decodedErase.scope, .aiAll)
+        XCTAssertEqual(decodedErase.target, "ai_all")
+        XCTAssertFalse(decodedErase.includeItems)
+
+        let legacyEraseJSON = Data(#"{"id":"e1","scope":"last","points":[],"radius":26,"includeItems":true}"#.utf8)
+        let decodedLegacyErase = try JSONDecoder().decode(EraseInkCommand.self, from: legacyEraseJSON)
+        XCTAssertEqual(decodedLegacyErase.scope, .last)
+        XCTAssertNil(decodedLegacyErase.target)
+
+        let encodedScale = try JSONEncoder().encode(ToolboxActionCommand(op: .lassoScale, scaleFactor: 0.75))
+        let decodedScale = try JSONDecoder().decode(ToolboxActionCommand.self, from: encodedScale)
+        XCTAssertEqual(decodedScale.op, .lassoScale)
+        XCTAssertEqual(decodedScale.scaleFactor ?? 0, 0.75, accuracy: 0.001)
+
+        // 6) 工具声明、系统提示词与 NDJSON 协议均已完整暴露新能力与防重叠规则
+        let sysPrompt = RealtimeToolSchemaRegistry.systemInstruction(includeCoursewareTools: false)
+        XCTAssertTrue(sysPrompt.contains("lasso_rotate"))
+        XCTAssertTrue(sysPrompt.contains("lasso_scale"))
+        XCTAssertTrue(sysPrompt.contains("ai_all"))
+
+        let ndjsonPrompt = RealtimeToolSchemaRegistry.ndjsonFallbackDirective(enableVoicePlayback: false)
+        XCTAssertTrue(ndjsonPrompt.contains("lasso_rotate"))
+        XCTAssertTrue(ndjsonPrompt.contains("lasso_scale"))
+        XCTAssertTrue(ndjsonPrompt.contains("ai_all"))
+
+        let decls = RealtimeToolSchemaRegistry.openAIToolDeclarations(includeCoursewareTools: false)
+        let eraseDecl = try XCTUnwrap(decls.first(where: { ($0["name"] as? String) == "erase_ink" }))
+        let eraseProps = try XCTUnwrap((eraseDecl["parameters"] as? [String: Any])?["properties"] as? [String: Any])
+        let eraseScopeEnum = try XCTUnwrap((eraseProps["scope"] as? [String: Any])?["enum"] as? [String])
+        XCTAssertTrue(eraseScopeEnum.contains("ai_all"))
+        XCTAssertNotNil(eraseProps["target"])
+
+        let toolboxDecl = try XCTUnwrap(decls.first(where: { ($0["name"] as? String) == "toolbox_action" }))
+        let toolboxProps = try XCTUnwrap((toolboxDecl["parameters"] as? [String: Any])?["properties"] as? [String: Any])
+        let opEnum = try XCTUnwrap((toolboxProps["op"] as? [String: Any])?["enum"] as? [String])
+        XCTAssertTrue(opEnum.contains("lasso_rotate"))
+        XCTAssertTrue(opEnum.contains("lasso_scale"))
+        XCTAssertNotNil(toolboxProps["angle_deg"])
+        XCTAssertNotNil(toolboxProps["scale_factor"])
+
+        // 7) 中文语音兜底识别
+        let fbClearAI = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "把你画的清掉，保留我写的",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        if case .eraseInk(let cmd)? = fbClearAI.action {
+            XCTAssertEqual(cmd.scope, .aiAll)
+            XCTAssertEqual(cmd.target, "ai_all")
+            XCTAssertFalse(cmd.includeItems)
+        } else {
+            XCTFail("「把你画的清掉」应兜底推导为 erase_ink(ai_all)")
+        }
+
+        let fbScale = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "把刚画的缩小一半",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        if case .toolboxAction(let cmd)? = fbScale.action {
+            XCTAssertEqual(cmd.op, .lassoScale)
+            XCTAssertEqual(cmd.scaleFactor ?? 0, 0.5, accuracy: 0.001)
+        } else {
+            XCTFail("「把刚画的缩小一半」应兜底推导为 lasso_scale(0.5)")
+        }
+
+        let fbRotate = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "把图形逆时针旋转90度",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        if case .toolboxAction(let cmd)? = fbRotate.action {
+            XCTAssertEqual(cmd.op, .lassoRotate)
+            XCTAssertEqual(cmd.angleDeg ?? 0, -90, accuracy: 0.001)
+        } else {
+            XCTFail("「把图形逆时针旋转90度」应兜底推导为 lasso_rotate(-90)")
+        }
+    }
+
+    func testLassoTransformMathAndAIOnlyStrokeFiltering() {
+        let pivot = CGPoint(x: 300, y: 200)
+
+        // 1) 顺时针旋转 90°（CoreGraphics Y 轴向下：(100, 0) -> (0, 100)），中心点不动
+        let rot90 = RealtimeLassoTransformMath.rotationTransform(angleDeg: 90, around: pivot)
+        let pivotAfterRot = pivot.applying(rot90)
+        XCTAssertEqual(pivotAfterRot.x, pivot.x, accuracy: 0.001)
+        XCTAssertEqual(pivotAfterRot.y, pivot.y, accuracy: 0.001)
+        let eastAfterRot = CGPoint(x: pivot.x + 100, y: pivot.y).applying(rot90)
+        XCTAssertEqual(eastAfterRot.x, pivot.x, accuracy: 0.001)
+        XCTAssertEqual(eastAfterRot.y, pivot.y + 100, accuracy: 0.001)
+
+        // 逆时针 90° 与 180°
+        let rotNeg90 = RealtimeLassoTransformMath.rotationTransform(angleDeg: -90, around: pivot)
+        let eastCCW = CGPoint(x: pivot.x + 100, y: pivot.y).applying(rotNeg90)
+        XCTAssertEqual(eastCCW.x, pivot.x, accuracy: 0.001)
+        XCTAssertEqual(eastCCW.y, pivot.y - 100, accuracy: 0.001)
+
+        let rot180 = RealtimeLassoTransformMath.rotationTransform(angleDeg: 180, around: pivot)
+        let diagAfter180 = CGPoint(x: pivot.x + 60, y: pivot.y - 40).applying(rot180)
+        XCTAssertEqual(diagAfter180.x, pivot.x - 60, accuracy: 0.001)
+        XCTAssertEqual(diagAfter180.y, pivot.y + 40, accuracy: 0.001)
+
+        // 2) 等比缩放：中心点不动、半径精确缩放、异常倍率安全钳制
+        let halfScale = RealtimeLassoTransformMath.scaleTransform(factor: 0.5, around: pivot)
+        XCTAssertEqual(pivot.applying(halfScale).x, pivot.x, accuracy: 0.001)
+        XCTAssertEqual(pivot.applying(halfScale).y, pivot.y, accuracy: 0.001)
+        let scaledPt = CGPoint(x: pivot.x + 80, y: pivot.y - 40).applying(halfScale)
+        XCTAssertEqual(scaledPt.x, pivot.x + 40, accuracy: 0.001)
+        XCTAssertEqual(scaledPt.y, pivot.y - 20, accuracy: 0.001)
+
+        XCTAssertEqual(RealtimeLassoTransformMath.clampedScaleFactor(0.01), 0.2, accuracy: 0.001)
+        XCTAssertEqual(RealtimeLassoTransformMath.clampedScaleFactor(9.0), 4.0, accuracy: 0.001)
+        XCTAssertEqual(RealtimeLassoTransformMath.clampedScaleFactor(-2.0), 1.0, accuracy: 0.001)
+        XCTAssertEqual(RealtimeLassoTransformMath.clampedScaleFactor(.nan), 1.0, accuracy: 0.001)
+
+        // 3) 锚点解析优先级：显式点 > 选中笔迹外框中心 > 选区中心
+        let explicit = CGPoint(x: 123, y: 456)
+        let unionRect = CGRect(x: 100, y: 100, width: 80, height: 60)
+        let fallbackRect = CGRect(x: 0, y: 0, width: 400, height: 400)
+        XCTAssertEqual(
+            RealtimeLassoTransformMath.resolvePivot(explicitPoint: explicit, selectionUnionRect: unionRect, fallbackRect: fallbackRect),
+            explicit
+        )
+        XCTAssertEqual(
+            RealtimeLassoTransformMath.resolvePivot(explicitPoint: nil, selectionUnionRect: unionRect, fallbackRect: fallbackRect),
+            CGPoint(x: 140, y: 130)
+        )
+        XCTAssertEqual(
+            RealtimeLassoTransformMath.resolvePivot(explicitPoint: nil, selectionUnionRect: .null, fallbackRect: fallbackRect),
+            CGPoint(x: 200, y: 200)
+        )
+
+        // 4) AI 专属笔迹筛选：交叉穿插的用户笔迹与 AI 笔迹，erase_ink(ai_all) 必须 100% 保留全部用户手写！
+        struct FakeStroke: Equatable {
+            let label: String
+            let createdAt: Date
+        }
+        let t0 = Date(timeIntervalSinceReferenceDate: 1_000_000.0)
+        let user1 = FakeStroke(label: "user1", createdAt: t0)
+        let ai1 = FakeStroke(label: "ai1", createdAt: t0.addingTimeInterval(1.001))
+        let user2 = FakeStroke(label: "user2", createdAt: t0.addingTimeInterval(2.500))
+        let ai2 = FakeStroke(label: "ai2", createdAt: t0.addingTimeInterval(3.001))
+        let ai3 = FakeStroke(label: "ai3", createdAt: t0.addingTimeInterval(3.002))
+        let user3 = FakeStroke(label: "user3", createdAt: t0.addingTimeInterval(4.200))
+        let allStrokes = [user1, ai1, user2, ai2, ai3, user3]
+        let aiTokens: Set<Date> = [ai1.createdAt, ai2.createdAt, ai3.createdAt]
+
+        let filtered = RealtimeLassoTransformMath.filterRemovingAIStrokes(
+            allStrokes,
+            aiTokens: aiTokens,
+            tokenOf: \.createdAt
+        )
+        XCTAssertEqual(filtered.removedCount, 3)
+        XCTAssertEqual(filtered.kept, [user1, user2, user3], "erase_ink(target: ai_all) 必须仅删除 AI 临时笔迹，100% 保留用户手写")
+
+        // 空 AI 指纹集合：绝不误删任何用户笔迹
+        let emptyGuard = RealtimeLassoTransformMath.filterRemovingAIStrokes(
+            [user1, user2, user3],
+            aiTokens: [],
+            tokenOf: \.createdAt
+        )
+        XCTAssertEqual(emptyGuard.removedCount, 0)
+        XCTAssertEqual(emptyGuard.kept, [user1, user2, user3])
+    }
+
+    /// 回归测试：Skydive 便签手写（中英数、项目符号、宽分式/根号、行尾标点折行、极窄便签、多轮 append 续写及缩放内边距）
+    /// 必须严格保留清晰安全的左侧留白与右侧留白，绝不因右溢钳制把每行首字推破左边距，也绝不在 append 时向上回跳叠字。
+    func testStickyNoteInkGuaranteedLeftSafeMarginAcrossChineseEnglishMathNarrowAndAppend() {
+        let cases: [(label: String, text: String, width: CGFloat, fontSize: CGFloat, insets: (CGFloat, CGFloat, CGFloat, CGFloat)?)] = [
+            ("cn-multiline-300", "解：由已知条件得\n第一步：设 x = 2，代入原式\n第二步：y = \\frac{x^2 + 1}{2} = \\frac{5}{2}\n答：最终结果为 5/2。", 300, 21, nil),
+            ("narrow-176", "解：由已知条件得，因为三角形ABC是等腰直角三角形，所以AB=BC。\n1. 设高为 h\n2. 面积 S = \\frac{1}{2}ah", 176, 21, nil),
+            ("wide-formula-176", "公式：x = \\frac{-b ± \\sqrt{b^2 - 4ac}}{2a}\n代入得 x_1 = 3, x_2 = -1", 176, 21, nil),
+            ("trailing-punct-210", "这是一个刚好在行尾带有逗号和句号的测试句子，后面还有继续推导，最后得出结论。", 210, 21, nil),
+            ("english-240", "Step 1: Define f(x) = x^2 + 2x + 1\nStep 2: Factor (x + 1)^2 = 0\nAnswer: x = -1", 240, 21, nil),
+            ("zoomed-out-insets-480", "解：缩放视图下左边距按倍率换算\n第二行：焦距 2c = 6", 480, 32, (28, 44, 36, 40))
+        ]
+
+        for item in cases {
+            let noteRect = CGRect(x: 0, y: 0, width: item.width, height: 200)
+            let synth: StickyNoteInkSynthesisResult
+            if let ins = item.insets {
+                synth = StrokeSynthesizer.synthesizeStickyNoteInk(
+                    text: item.text,
+                    noteRect: noteRect,
+                    headerHeight: 0,
+                    contentInsets: ins,
+                    fontSizePt: item.fontSize,
+                    maxNoteHeight: StickyNoteAnnotation.maxHeight - StickyNoteAnnotation.headerHeight
+                )
+            } else {
+                synth = StrokeSynthesizer.synthesizeStickyNoteInk(
+                    text: item.text,
+                    noteRect: noteRect,
+                    headerHeight: 0,
+                    fontSizePt: item.fontSize,
+                    maxNoteHeight: StickyNoteAnnotation.maxHeight - StickyNoteAnnotation.headerHeight
+                )
+            }
+
+            let expectedLeft = item.insets?.1 ?? 22.0
+            let expectedRight = item.insets?.3 ?? 20.0
+            XCTAssertFalse(synth.strokes.isEmpty, "[\(item.label)] 应生成有效手写笔迹")
+            XCTAssertFalse(synth.inkBounds.isNull, "[\(item.label)] 包围盒不得为空")
+
+            var globalMinX = CGFloat.greatestFiniteMagnitude
+            var globalMaxX = -CGFloat.greatestFiniteMagnitude
+            for stroke in synth.strokes {
+                for pt in stroke.points {
+                    globalMinX = min(globalMinX, pt.location.x)
+                    globalMaxX = max(globalMaxX, pt.location.x)
+                }
+            }
+            XCTAssertGreaterThanOrEqual(
+                globalMinX,
+                expectedLeft - 0.5,
+                "[\(item.label)] 每行首字左侧留白必须 >= \(expectedLeft)pt，实际 minX=\(globalMinX)"
+            )
+            XCTAssertLessThanOrEqual(
+                globalMaxX,
+                item.width - expectedRight + 0.5,
+                "[\(item.label)] 笔迹右侧不得突破安全右边距，实际 maxX=\(globalMaxX), limit=\(item.width - expectedRight)"
+            )
+            XCTAssertGreaterThanOrEqual(synth.inkBounds.minY, 8.0, "[\(item.label)] 首行不得侵入顶栏")
+            XCTAssertLessThanOrEqual(synth.inkBounds.maxY, synth.finalNoteRect.height, "[\(item.label)] 末行不得越出便签底边")
+        }
+
+        // 多轮 append 续写（含触发水平缩放的宽分式）：必须严格保持左边距 >= 22pt 且 Y 坐标紧接 startYOffset 下方，严禁被居中拉回旧内容上叠字
+        let firstRound = StrokeSynthesizer.synthesizeStickyNoteInk(
+            text: "第一步：设 a = 5, b = 4\n第二步：c = \\sqrt{a^2 - b^2} = 3",
+            noteRect: CGRect(x: 0, y: 0, width: 190, height: 180),
+            headerHeight: 0,
+            fontSizePt: 21,
+            maxNoteHeight: 928
+        )
+        let startY = firstRound.inkBounds.maxY + 14.0
+        let secondRound = StrokeSynthesizer.synthesizeStickyNoteInk(
+            text: "续写：x = \\frac{-b ± \\sqrt{b^2 - 4ac}}{2a}\n答：离心率 e = \\frac{3}{5}",
+            noteRect: CGRect(x: 0, y: 0, width: 190, height: firstRound.finalNoteRect.height),
+            headerHeight: 0,
+            startYOffset: startY,
+            fontSizePt: 21,
+            maxNoteHeight: 928
+        )
+        XCTAssertFalse(secondRound.strokes.isEmpty)
+        XCTAssertGreaterThanOrEqual(secondRound.inkBounds.minX, 21.5, "append 续写首字左侧留白必须 >= 22pt")
+        XCTAssertLessThanOrEqual(secondRound.inkBounds.maxX, 190.0 - 19.5, "append 续写右侧不得越界")
+        XCTAssertGreaterThanOrEqual(secondRound.inkBounds.minY, startY - 0.5, "append 续写触发宽公式缩放时严禁向上回跳覆盖首轮笔迹")
+        XCTAssertGreaterThan(secondRound.inkBounds.minY, firstRound.inkBounds.maxY + 4.0)
+    }
+
     private static func parseHexRGB(_ hex: String) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
         let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
         guard cleaned.count >= 6, let val = UInt32(cleaned.prefix(6), radix: 16) else {

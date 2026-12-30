@@ -180,12 +180,8 @@ final class AIInkCaptureCoordinator {
 
     private static let enabledDefaultsKey = "inkbridge.ai.switchEnabled.v1"
 
-    /// `Bundle.main` 中已打包的离线前端资源路径（与 `base-setup` #9 产物严格对齐）。
-    static let bundledAssetPaths = AIMathCardAssetPaths(
-        katexCSSPath: "katex/katex.min.css",
-        katexJSPath: "katex/katex.min.js",
-        functionPlotJSPath: "function-plot/function-plot.js"
-    )
+    /// `Bundle.main` 中已打包的离线前端资源路径（收敛统一至 `AIMathCardAssetPaths.appBundle`，含 KaTeX / function-plot / JSXGraph）。
+    static let bundledAssetPaths = AIMathCardAssetPaths.appBundle
 
     // MARK: 可观察公开状态（供 ios-ui 直接绑定）
 
@@ -1318,12 +1314,89 @@ final class AIInkCaptureCoordinator {
         state = .idle
     }
 
+    // MARK: - 仅取材不触发二次识别辅助（供实时讲题核对与多图取材复用）
+
+    /// 供实时讲题核对使用的纯取材结果（不改动当前分析状态机、不触发 `reanalyzeLatest` 或二次识别计费）。
+    struct CapturedTeachingMaterial: Sendable {
+        var imageData: Data?
+        var captureRectInViewport: CGRect
+        var captureRectInContent: CGRect
+        var surroundingContext: String?
+        var structuredContext: String?
+        var anchor: NoteAIConversationAnchor?
+        var inkSources: [AIInkSource]
+        var cardTheme: AIMathCardTheme
+    }
+
+    /// 仅抓取指定视口区域的图像、笔迹来源与上下文，绝不触发 `.reanalyzeLatest`、不改写 `state` 或产生网络计费。
+    func captureMaterialOnly(
+        viewportRect: CGRect,
+        highlightPolygon: [CGPoint]? = nil,
+        includeStructuredContext: Bool = true
+    ) async -> CapturedTeachingMaterial {
+        let contentRect = viewportToContentRectConverter?(viewportRect) ?? viewportRect
+        let sources = sourceProvider?(contentRect).map { [$0] } ?? []
+        let surrounding = surroundingContextProvider?()
+        let anchor = currentAnchorProvider?()
+        let resolvedTheme = resolveTheme(forCaptureRect: viewportRect, kind: .manualSelection)
+        let structured: String?
+        if includeStructuredContext, let provider = structuredContextProvider {
+            structured = await provider(viewportRect)
+        } else {
+            structured = nil
+        }
+        let imageData: Data?
+        if let provider = snapshotProvider {
+            imageData = await provider(viewportRect, highlightPolygon)
+        } else {
+            imageData = nil
+        }
+        return CapturedTeachingMaterial(
+            imageData: imageData,
+            captureRectInViewport: viewportRect,
+            captureRectInContent: contentRect,
+            surroundingContext: surrounding,
+            structuredContext: structured,
+            anchor: anchor,
+            inkSources: sources,
+            cardTheme: resolvedTheme
+        )
+    }
+
+    /// 读取已持久化的单条历史对话线程（供历史抽屉触发「继续讲解」时直接复用，不重新识别）。
+    func loadPersistedThread(id: UUID) -> NoteAIConversationThread? {
+        conversationStore?.loadThread(id: id)
+    }
+
+    /// 读取某历史轮次对应的压缩截图二进制数据（不触发二次截图）。
+    func loadPersistedSnapshotData(for turn: NoteAIConversationTurn) -> Data? {
+        guard let file = turn.snapshotFileName else { return nil }
+        return conversationStore?.loadSnapshotData(relativeFileName: file)
+    }
+
+    /// 将实时讲题检查点关联写入当前笔记对话线程，供历史抽屉直接「继续讲解」。
+    func attachLessonCheckpointToActiveThread(recordID: UUID, summary: String?) {
+        guard let store = conversationStore, let threadID = activeThreadID else { return }
+        if let updated = try? store.attachLessonCheckpoint(
+            recordID: recordID,
+            summary: summary,
+            toThreadID: threadID,
+            turnID: activeTurnID
+        ) {
+            conversations = updated
+            if let reloaded = store.loadThread(id: threadID) {
+                activeThread = reloaded
+            }
+        }
+    }
+
     // MARK: - 一键贴回画布（PinnedAICard 生成）
 
-    /// 将 `AIInkSessionResult` 转换为可持久化并随页面/章节锚定的 `PinnedAICard`。
+    /// 将 `AIInkSessionResult` 转换为可持久化并随页面/章节锚定的 `PinnedAICard`（完整保留动态二维几何规格、状态与静态 SVG 兜底）。
     func makePinnedAICard(
         from sessionResult: AIInkSessionResult,
-        preferredContentRect: CGRect? = nil
+        preferredContentRect: CGRect? = nil,
+        geometryState: GeometryState? = nil
     ) -> PinnedAICard {
         let cardWidth: CGFloat = 360
         let hasPlot = sessionResult.analysisResult.plotSpec?.hasRenderableContent == true
@@ -1342,6 +1415,22 @@ final class AIInkCaptureCoordinator {
             )
         }
 
+        let resolvedGeoSpec = sessionResult.analysisResult.plotSpec?.geometrySpec
+        let resolvedGeoState = geometryState ?? resolvedGeoSpec?.makeInitialState()
+        let resolvedGeoStaticSVG: String? = {
+            guard let spec = resolvedGeoSpec else { return nil }
+            let state = resolvedGeoState ?? spec.makeInitialState()
+            if case .success(let evaluation) = GeometryEvaluator.evaluate(spec: spec, state: state) {
+                return GeometryStaticSVGRenderer.renderSVG(
+                    evaluation: evaluation,
+                    width: max(Double(targetRect.width), 240),
+                    height: max(Double(min(targetRect.height, 340)), 180),
+                    theme: sessionResult.cardTheme
+                )
+            }
+            return sessionResult.analysisResult.plotSpec?.svgMarkup
+        }()
+
         return PinnedAICard(
             id: UUID(),
             rect: targetRect,
@@ -1351,7 +1440,12 @@ final class AIInkCaptureCoordinator {
             renderedHTML: sessionResult.renderedPinHTML,
             isCollapsed: false,
             createdAt: sessionResult.createdAt,
-            cardTheme: sessionResult.cardTheme
+            plotSpec: sessionResult.analysisResult.plotSpec,
+            parameterValues: sessionResult.analysisResult.plotSpec?.defaultParameterValues,
+            cardTheme: sessionResult.cardTheme,
+            geometrySpec: resolvedGeoSpec,
+            geometryState: resolvedGeoState,
+            geometryStaticSVG: resolvedGeoStaticSVG
         )
     }
 
@@ -1359,20 +1453,26 @@ final class AIInkCaptureCoordinator {
     @discardableResult
     func pinToCanvas(
         _ sessionResult: AIInkSessionResult,
-        preferredContentRect: CGRect? = nil
+        preferredContentRect: CGRect? = nil,
+        geometryState: GeometryState? = nil
     ) -> PinnedAICard {
-        let card = makePinnedAICard(from: sessionResult, preferredContentRect: preferredContentRect)
+        let card = makePinnedAICard(
+            from: sessionResult,
+            preferredContentRect: preferredContentRect,
+            geometryState: geometryState
+        )
         if sessionResult.ownerSessionID == nil || sessionResult.ownerSessionID == sessionID {
             onPinCardRequested?(card)
         }
         return card
     }
 
-    /// 将 AI 生成的独立图像 / SVG 图示 / 表格 / 透明印刷公式 / 变式卡封装为轻量 `PinnedAICard`（`displayMode == .standaloneAsset`），完整透传 `plotSpec` 与当前已调参数值。
+    /// 将 AI 生成的独立图像 / 动态二维几何 / SVG 图示 / 表格 / 透明印刷公式 / 变式卡封装为轻量 `PinnedAICard`（`displayMode == .standaloneAsset`），完整透传 `plotSpec`、参数值与动态几何 `geometrySpec`/`geometryState`/`geometryStaticSVG`。
     func makeStandalonePinnedAICard(
         from sessionResult: AIInkSessionResult,
         asset: AIStandaloneAsset,
-        preferredContentRect: CGRect? = nil
+        preferredContentRect: CGRect? = nil,
+        geometryState: GeometryState? = nil
     ) -> PinnedAICard {
         let minW: Double = (asset.kind == .formulaBlock) ? 140 : 220
         let minH: Double = (asset.kind == .formulaBlock) ? 64 : 140
@@ -1392,6 +1492,26 @@ final class AIInkCaptureCoordinator {
             )
         }
 
+        let resolvedGeoSpec = asset.geometrySpec ?? asset.plotSpec?.geometrySpec
+        let resolvedGeoState = geometryState ?? asset.geometryState ?? resolvedGeoSpec?.makeInitialState()
+        let resolvedGeoStaticSVG: String? = {
+            if let existing = asset.geometryStaticSVG?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !existing.isEmpty {
+                return existing
+            }
+            guard let spec = resolvedGeoSpec else { return nil }
+            let state = resolvedGeoState ?? spec.makeInitialState()
+            if case .success(let evaluation) = GeometryEvaluator.evaluate(spec: spec, state: state) {
+                return GeometryStaticSVGRenderer.renderSVG(
+                    evaluation: evaluation,
+                    width: max(Double(width), 240),
+                    height: max(Double(height), 180),
+                    theme: sessionResult.cardTheme
+                )
+            }
+            return nil
+        }()
+
         let resolvedTitle = asset.title.trimmingCharacters(in: .whitespacesAndNewlines)
         return PinnedAICard(
             id: UUID(),
@@ -1406,21 +1526,26 @@ final class AIInkCaptureCoordinator {
             assetKind: asset.kind.rawValue,
             plotSpec: asset.plotSpec,
             parameterValues: asset.parameterValues ?? asset.plotSpec?.defaultParameterValues,
-            cardTheme: sessionResult.cardTheme
+            cardTheme: sessionResult.cardTheme,
+            geometrySpec: resolvedGeoSpec,
+            geometryState: resolvedGeoState,
+            geometryStaticSVG: resolvedGeoStaticSVG
         )
     }
 
-    /// 将指定独立 AI 资产（函数图像 / SVG / 表格）单独放置到当前画布（严格校验会话归属）。
+    /// 将指定独立 AI 资产（函数图像 / 动态二维几何 / SVG / 表格）单独放置到当前画布（严格校验会话归属）。
     @discardableResult
     func pinStandaloneAssetToCanvas(
         _ asset: AIStandaloneAsset,
         from sessionResult: AIInkSessionResult,
-        preferredContentRect: CGRect? = nil
+        preferredContentRect: CGRect? = nil,
+        geometryState: GeometryState? = nil
     ) -> PinnedAICard {
         let card = makeStandalonePinnedAICard(
             from: sessionResult,
             asset: asset,
-            preferredContentRect: preferredContentRect
+            preferredContentRect: preferredContentRect,
+            geometryState: geometryState
         )
         if sessionResult.ownerSessionID == nil || sessionResult.ownerSessionID == sessionID {
             onPinCardRequested?(card)
@@ -1954,11 +2079,14 @@ final class AIInkCaptureCoordinator {
         return composed.pngData()
     }
 
-    /// 离线将独立 AI 函数图像 / SVG 图示 / 表格 HTML 光栅化为高清 `UIImage`（供纸张/PDF 编辑器直接贴入页面）。
+    /// 离线将独立 AI 函数图像 / 动态二维几何 / SVG 图示 / 表格 HTML 光栅化为高清 `UIImage`（供纸张/PDF 编辑器直接贴入页面；几何卡等待同版 `frameReady` 并支持静态兜底绝不贴白图）。
     func renderHTMLToImage(
         html: String,
         targetWidth: CGFloat = 380,
-        maxHeight: CGFloat = 680
+        maxHeight: CGFloat = 680,
+        geometrySpec: GeometrySpec? = nil,
+        geometryState: GeometryState? = nil,
+        theme: AIMathCardTheme? = nil
     ) async -> UIImage? {
         let rasterizer = AICardSnapshotRasterizer()
         return await rasterizer.renderToImage(
@@ -1966,15 +2094,31 @@ final class AIInkCaptureCoordinator {
             baseURL: Bundle.main.resourceURL,
             width: max(targetWidth, 220),
             maxHeight: max(maxHeight, 160),
-            timeoutSeconds: 6.0
+            timeoutSeconds: 6.0,
+            expectedGeometryRevision: geometryState?.revision ?? (geometrySpec != nil ? 0 : nil),
+            fallbackGeometrySpec: geometrySpec,
+            fallbackGeometryState: geometryState,
+            theme: theme ?? activeCardTheme
         )
     }
 }
 
-// MARK: - 离线 AI 卡片高清光栅化器（将离线 KaTeX / function-plot HTML 渲染为高清 UIImage）
+// MARK: - 离线 AI 卡片高清光栅化器（将离线 KaTeX / function-plot / JSXGraph HTML 渲染为高清 UIImage）
 
-/// 离屏渲染 `AIMathCardRenderer` 生成的离线 HTML 为高清 Retina `UIImage`（供贴入 PDF/纸张笔记或导出使用）。
-/// 每次调用均分配独立单次会话（支持安全并发/重入），并内置 5 秒超时兜底、Task 取消清理与 WebContent 进程崩溃保护，绝不泄漏或永久挂起 continuation。
+private final class WeakRasterScriptMessageProxy: NSObject, WKScriptMessageHandler {
+    private weak var target: (any WKScriptMessageHandler)?
+
+    init(target: any WKScriptMessageHandler) {
+        self.target = target
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// 离屏渲染 `AIMathCardRenderer` / `GeometryRuntimeTemplate` 生成的离线 HTML 为高清 Retina `UIImage`（供贴入 PDF/纸张笔记或导出使用）。
+/// 每次调用均分配独立单次会话（支持安全并发/重入），对动态二维几何卡严格等待同版本 `frameReady` 后再截帧，并在超时/进程退出/离线资源缺失时回退静态矢量渲染，绝不贴白图。
 @MainActor
 final class AICardSnapshotRasterizer: NSObject {
     private var activeSessions: [UUID: SingleCardRasterSession] = [:]
@@ -1984,13 +2128,21 @@ final class AICardSnapshotRasterizer: NSObject {
         baseURL: URL? = Bundle.main.resourceURL,
         width: CGFloat = 360,
         maxHeight: CGFloat = 1400,
-        timeoutSeconds: TimeInterval = 5.0
+        timeoutSeconds: TimeInterval = 5.0,
+        expectedGeometryRevision: Int? = nil,
+        fallbackGeometrySpec: GeometrySpec? = nil,
+        fallbackGeometryState: GeometryState? = nil,
+        theme: AIMathCardTheme = .light
     ) async -> UIImage? {
         let sessionID = UUID()
         let session = SingleCardRasterSession(
             width: max(width, 220),
             maxHeight: max(maxHeight, 160),
-            timeoutSeconds: max(timeoutSeconds, 1.0)
+            timeoutSeconds: max(timeoutSeconds, 1.0),
+            expectedGeometryRevision: expectedGeometryRevision,
+            fallbackGeometrySpec: fallbackGeometrySpec,
+            fallbackGeometryState: fallbackGeometryState,
+            theme: theme
         )
         activeSessions[sessionID] = session
         defer { activeSessions.removeValue(forKey: sessionID) }
@@ -2006,25 +2158,61 @@ final class AICardSnapshotRasterizer: NSObject {
 }
 
 @MainActor
-private final class SingleCardRasterSession: NSObject, WKNavigationDelegate {
+private final class SingleCardRasterSession: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    private static let aiCardHandlerName = "inkBridgeAICard"
+
     private let targetWidth: CGFloat
     private let maxHeight: CGFloat
     private let timeoutSeconds: TimeInterval
+    private let expectedGeometryRevision: Int?
+    private let fallbackGeometrySpec: GeometrySpec?
+    private let fallbackGeometryState: GeometryState?
+    private let theme: AIMathCardTheme
+
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<UIImage?, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var settleTask: Task<Void, Never>?
     private var didFinish = false
+    private var expectsGeometryFrameReady = false
+    private var hasReceivedGeometryFrameReady = false
+    private var latestGeometryFrameRevision: Int = -1
+    private var frameReadyWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var hasRegisteredHandlers = false
 
-    init(width: CGFloat, maxHeight: CGFloat = 1400, timeoutSeconds: TimeInterval) {
+    init(
+        width: CGFloat,
+        maxHeight: CGFloat = 1400,
+        timeoutSeconds: TimeInterval,
+        expectedGeometryRevision: Int? = nil,
+        fallbackGeometrySpec: GeometrySpec? = nil,
+        fallbackGeometryState: GeometryState? = nil,
+        theme: AIMathCardTheme = .light
+    ) {
         self.targetWidth = width
         self.maxHeight = maxHeight
         self.timeoutSeconds = timeoutSeconds
+        self.expectedGeometryRevision = expectedGeometryRevision
+        self.fallbackGeometrySpec = fallbackGeometrySpec
+        self.fallbackGeometryState = fallbackGeometryState
+        self.theme = theme
         super.init()
     }
 
     func run(html: String, baseURL: URL?) async -> UIImage? {
         if Task.isCancelled { return nil }
+        expectsGeometryFrameReady = fallbackGeometrySpec != nil
+            || expectedGeometryRevision != nil
+            || html.contains("InkBridgeGeometryRuntime")
+            || html.contains("inkBridgeGeometry")
+
+        // 若为几何卡且离线 JSXGraph 资源缺失，直接静态矢量兜底渲染，绝不访问 CDN 或贴白图
+        if expectsGeometryFrameReady,
+           !LessonGeometryBridgeCoordinator.hasBundledJSXGraphAssets(),
+           let fallback = makeStaticGeometryFallbackImage() {
+            return fallback
+        }
+
         return await withCheckedContinuation { continuation in
             if didFinish {
                 continuation.resume(returning: nil)
@@ -2033,8 +2221,16 @@ private final class SingleCardRasterSession: NSObject, WKNavigationDelegate {
             self.continuation = continuation
 
             let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            config.defaultWebpagePreferences.allowsContentJavaScript = true
+            let proxy = WeakRasterScriptMessageProxy(target: self)
+            config.userContentController.add(proxy, name: Self.aiCardHandlerName)
+            config.userContentController.add(proxy, name: LessonGeometryBridgeCoordinator.sharedMessageHandlerName)
+            hasRegisteredHandlers = true
+
             let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: targetWidth, height: min(600, maxHeight)), configuration: config)
             wv.navigationDelegate = self
+            wv.overrideUserInterfaceStyle = (theme == .dark ? .dark : .light)
             wv.isOpaque = false
             wv.backgroundColor = .clear
             self.webView = wv
@@ -2042,8 +2238,8 @@ private final class SingleCardRasterSession: NSObject, WKNavigationDelegate {
             let timeoutMs = Int(timeoutSeconds * 1000)
             timeoutTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(timeoutMs))
-                guard !Task.isCancelled else { return }
-                self?.finish(with: nil)
+                guard !Task.isCancelled, let self else { return }
+                self.finish(with: self.makeStaticGeometryFallbackImage())
             }
 
             wv.loadHTMLString(html, baseURL: baseURL)
@@ -2054,39 +2250,170 @@ private final class SingleCardRasterSession: NSObject, WKNavigationDelegate {
         finish(with: nil)
     }
 
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let activeWebView = webView, message.webView === activeWebView, message.frameInfo.isMainFrame else {
+            return
+        }
+        if message.name == LessonGeometryBridgeCoordinator.sharedMessageHandlerName {
+            handleGeometryBridgeMessage(body: message.body)
+            return
+        }
+        guard message.name == Self.aiCardHandlerName, let dict = message.body as? [String: Any] else { return }
+        if (dict["source"] as? String) == "InkBridgeGeometry" {
+            handleGeometryBridgeMessage(body: dict)
+            return
+        }
+        let action = (dict["action"] as? String) ?? ""
+        if action == "frameReady" || action == "resizeSettled" {
+            let rev = (dict["revision"] as? NSNumber)?.intValue ?? latestGeometryFrameRevision
+            markFrameReady(revision: rev)
+        }
+    }
+
+    private func handleGeometryBridgeMessage(body: Any) {
+        let dict: [String: Any]
+        if let rawDict = body as? [String: Any] {
+            dict = rawDict
+        } else if let str = body as? String,
+                  let data = str.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            dict = obj
+        } else {
+            return
+        }
+        let msgType = (dict["type"] as? String) ?? ""
+        guard msgType == GeometryBridgeMessageType.frameReady.rawValue else { return }
+        let payload = dict["payload"] as? [String: Any]
+        let rev = (payload?["revision"] as? NSNumber)?.intValue
+            ?? (dict["baseRevision"] as? NSNumber)?.intValue
+            ?? 0
+        markFrameReady(revision: rev)
+    }
+
+    private func markFrameReady(revision: Int) {
+        let requiredRevision = expectedGeometryRevision ?? 0
+        guard revision >= requiredRevision else { return }
+        latestGeometryFrameRevision = max(latestGeometryFrameRevision, revision)
+        hasReceivedGeometryFrameReady = true
+        let waiters = frameReadyWaiters
+        frameReadyWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: true)
+        }
+    }
+
+    private func waitForGeometryFrameReady(timeoutMs: Int) async -> Bool {
+        if hasReceivedGeometryFrameReady {
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            frameReadyWaiters.append(continuation)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                guard let self else { return }
+                let waiters = self.frameReadyWaiters
+                self.frameReadyWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume(returning: self.hasReceivedGeometryFrameReady)
+                }
+            }
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        guard let url = navigationAction.request.url else { return .cancel }
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "file" || scheme == "about" || scheme == "data" || scheme == "blob" {
+            return .allow
+        }
+        return .cancel
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !didFinish else { return }
         settleTask?.cancel()
         settleTask = Task { @MainActor [weak self] in
-            // 留出 180ms 给离线 KaTeX 与 function-plot SVG 排版渲染完成
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled, let self, !self.didFinish, let wv = self.webView else { return }
+            guard let self, let wv = self.webView else { return }
+            if self.expectsGeometryFrameReady {
+                // 动态几何卡：等待首次同版 frameReady（最多 1.8s）
+                _ = await self.waitForGeometryFrameReady(timeoutMs: 1800)
+            } else {
+                // 留出 180ms 给离线 KaTeX 与 function-plot SVG 排版渲染完成
+                try? await Task.sleep(for: .milliseconds(180))
+            }
+            guard !Task.isCancelled, !self.didFinish else { return }
+
             let rawHeight = (try? await wv.evaluateJavaScript("Math.ceil(Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))") as? Double) ?? 320
             guard !Task.isCancelled, !self.didFinish else { return }
-            let height = CGFloat(min(max(rawHeight, 120), Double(self.maxHeight)))
+            let height = CGFloat(min(max(rawHeight, 140), Double(self.maxHeight)))
             wv.frame = CGRect(x: 0, y: 0, width: self.targetWidth, height: height)
             wv.layoutIfNeeded()
-            _ = try? await wv.evaluateJavaScript("window.dispatchEvent(new Event('resize'));")
-            try? await Task.sleep(for: .milliseconds(40))
-            guard !Task.isCancelled, !self.didFinish else { return }
+
+            if self.expectsGeometryFrameReady {
+                // 调整到最终尺寸后重置 frameReady 标记，等待同一版本二次重排完成再截图
+                self.hasReceivedGeometryFrameReady = false
+                let resizeArgs: [String: Any] = ["w": Int(self.targetWidth.rounded()), "h": Int(height.rounded())]
+                let resizeScript = """
+                if (typeof window.__inkBridgeGeometryCommitResize === 'function') {
+                  window.__inkBridgeGeometryCommitResize(w, h);
+                } else if (typeof window.__inkBridgePlotCommitResize === 'function') {
+                  window.__inkBridgePlotCommitResize(w, h);
+                } else {
+                  window.dispatchEvent(new Event('resize'));
+                }
+                """
+                wv.callAsyncJavaScript(resizeScript, arguments: resizeArgs, in: nil, in: .page, completionHandler: nil)
+                let frameConfirmed = await self.waitForGeometryFrameReady(timeoutMs: 1400)
+                guard !Task.isCancelled, !self.didFinish else { return }
+                if !frameConfirmed, let fallback = self.makeStaticGeometryFallbackImage(height: height) {
+                    self.finish(with: fallback)
+                    return
+                }
+            } else {
+                _ = try? await wv.evaluateJavaScript("window.dispatchEvent(new Event('resize'));")
+                try? await Task.sleep(for: .milliseconds(40))
+                guard !Task.isCancelled, !self.didFinish else { return }
+            }
+
             let snapConfig = WKSnapshotConfiguration()
             snapConfig.rect = CGRect(x: 0, y: 0, width: self.targetWidth, height: height)
             snapConfig.snapshotWidth = NSNumber(value: Double(self.targetWidth * 2.0))
+            snapConfig.afterScreenUpdates = true
             let image = try? await wv.takeSnapshot(configuration: snapConfig)
-            self.finish(with: image)
+            if let image, image.size.width > 1, image.size.height > 1 {
+                self.finish(with: image)
+            } else {
+                self.finish(with: self.makeStaticGeometryFallbackImage(height: height))
+            }
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        finish(with: nil)
+        finish(with: makeStaticGeometryFallbackImage())
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        finish(with: nil)
+        finish(with: makeStaticGeometryFallbackImage())
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        finish(with: nil)
+        finish(with: makeStaticGeometryFallbackImage())
+    }
+
+    private func makeStaticGeometryFallbackImage(height: CGFloat? = nil) -> UIImage? {
+        guard let spec = fallbackGeometrySpec,
+              let bridge = LessonGeometryBridgeCoordinator(
+                cardID: "raster-fallback",
+                spec: spec,
+                initialState: fallbackGeometryState
+              ) else {
+            return nil
+        }
+        let h = min(max(height ?? 320, 180), maxHeight)
+        return bridge.renderStaticFallbackImage(size: CGSize(width: targetWidth, height: h), theme: theme)
     }
 
     private func finish(with image: UIImage?) {
@@ -2096,8 +2423,26 @@ private final class SingleCardRasterSession: NSObject, WKNavigationDelegate {
         timeoutTask = nil
         settleTask?.cancel()
         settleTask = nil
-        webView?.stopLoading()
-        webView?.navigationDelegate = nil
+        let waiters = frameReadyWaiters
+        frameReadyWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(returning: false)
+        }
+        if let wv = webView {
+            wv.callAsyncJavaScript(
+                "if (typeof window.__inkBridgeGeometryDestroy === 'function') { window.__inkBridgeGeometryDestroy(); }",
+                arguments: [:],
+                in: nil,
+                in: .page
+            ) { _ in }
+            if hasRegisteredHandlers {
+                hasRegisteredHandlers = false
+                wv.configuration.userContentController.removeScriptMessageHandler(forName: Self.aiCardHandlerName)
+                wv.configuration.userContentController.removeScriptMessageHandler(forName: LessonGeometryBridgeCoordinator.sharedMessageHandlerName)
+            }
+            wv.stopLoading()
+            wv.navigationDelegate = nil
+        }
         webView = nil
         let cont = continuation
         continuation = nil

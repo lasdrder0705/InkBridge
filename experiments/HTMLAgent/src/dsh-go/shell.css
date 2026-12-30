@@ -267,17 +267,55 @@ html,body{overflow:clip}
 /* DSHGo 液态玻璃风格 HTML 项目文件夹树（1 个 HTML = 1 个文件夹 + 专属多对话群） */
 #app.folder-tree-mode .drawer-project{display:none}
 #app #sidebar .side-list .folder-section{margin-bottom:10px}
-#app #sidebar .side-list .folder-section-head{display:flex;align-items:center;justify-content:space-between;padding:8px 6px 5px 10px;gap:6px}
+#app #sidebar .side-list .folder-section-head{position:relative;display:flex;align-items:center;justify-content:space-between;padding:8px 6px 5px 10px;gap:6px}
 #app #sidebar .side-list .folder-section-head h3{margin:0;font-size:12.5px;font-weight:600;color:var(--sub);letter-spacing:.01em}
 #app #sidebar .side-list .folder-section-action{
   display:inline-flex;align-items:center;justify-content:center;flex:none;
   width:auto;height:26px;min-height:26px;padding:0 10px 0 8px;gap:4px;
   border-radius:13px;font-size:12px;font-weight:600;color:var(--blue);
   background:color-mix(in srgb,var(--blue) 9%,transparent);
+  transition:background-color .14s ease,color .14s ease;
 }
 #app #sidebar .side-list .folder-section-action .icon{width:13px;height:13px;margin:0;vertical-align:0;color:currentColor;stroke-width:2.1}
 #app #sidebar .side-list .folder-section-action:hover{background-color:color-mix(in srgb,var(--blue) 15%,transparent)}
 #app #sidebar .side-list .folder-section-action:active{background-color:color-mix(in srgb,var(--blue) 21%,transparent)}
+#app #sidebar .side-list .folder-sort-wrap{position:relative;flex:none;display:inline-flex;align-items:center}
+#app #sidebar .side-list .folder-sort-btn{padding:0 7px 0 8px;gap:4px}
+#app #sidebar .side-list .folder-sort-btn.custom,
+#app #sidebar .side-list .folder-sort-wrap.open .folder-sort-btn{
+  background:color-mix(in srgb,var(--blue) 15%,transparent);
+}
+#app #sidebar .side-list .folder-sort-caret{display:inline-flex;align-items:center;justify-content:center;opacity:.78;transition:transform .16s cubic-bezier(.2,.8,.2,1)}
+#app #sidebar .side-list .folder-sort-caret .icon{width:11px;height:11px;stroke-width:2.2}
+#app #sidebar .side-list .folder-sort-wrap.open .folder-sort-caret{transform:rotate(180deg)}
+#app #sidebar .side-list .folder-sort-menu{
+  position:absolute;top:calc(100% + 6px);right:0;z-index:20;
+  min-width:156px;padding:5px;border-radius:14px;
+  background:var(--glass);
+  border:1px solid var(--glass-border);
+  border-bottom-color:var(--dsh-edge);
+  -webkit-backdrop-filter:blur(26px) saturate(1.35);
+  backdrop-filter:blur(26px) saturate(1.35);
+  box-shadow:0 2px 6px var(--dsh-edge),0 12px 28px var(--dsh-raised);
+  display:flex;flex-direction:column;gap:2px;
+}
+:root[data-theme=dark] #app #sidebar .side-list .folder-sort-menu{
+  background:rgb(36 42 54/.96);
+  border-color:var(--glass-border);
+}
+#app #sidebar .side-list .folder-sort-option{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  width:100%;height:34px;min-height:34px;padding:0 10px;border-radius:10px;
+  font-size:13px;font-weight:500;color:var(--ink);background:transparent;
+  text-align:left;white-space:nowrap;
+  transition:background-color .12s ease,color .12s ease;
+}
+#app #sidebar .side-list .folder-sort-option:hover{background:var(--glass-key)}
+#app #sidebar .side-list .folder-sort-option:active{background:var(--dsh-active)}
+#app #sidebar .side-list .folder-sort-option.selected{background:var(--dsh-active);color:var(--blue);font-weight:600}
+#app #sidebar .side-list .folder-sort-option-label{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#app #sidebar .side-list .folder-sort-check{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--blue)}
+#app #sidebar .side-list .folder-sort-check .icon{width:14px;height:14px;margin:0;vertical-align:0;stroke-width:2.3;color:currentColor}
 #app #sidebar .side-list .folder-group{margin-bottom:3px}
 #app #sidebar .side-list .folder-row{
   display:flex;align-items:center;gap:2px;width:100%;min-width:0;

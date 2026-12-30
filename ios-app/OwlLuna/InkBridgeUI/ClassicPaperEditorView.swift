@@ -57,6 +57,7 @@ struct ClassicPaperEditorView: View {
     @State private var showPageDrawer = false
     @State private var showProjectionBubble = false
     @State private var showSettingsSheet = false
+    @State private var settingsInitialTab: InkBridgeSettingsModalView.SectionTab = .aiAssistant
     @State private var showInsertDialog = false
     @State private var importingPDF = false
     @State private var pdfImport: PDFImportRun?
@@ -71,9 +72,15 @@ struct ClassicPaperEditorView: View {
     @State private var userDismissedScreenSharing = false
     @State private var isPreviewProjectionOn = false
 
-    // AI 光栅化贴入状态与实时语音看屏协同（Skydive）
+    // AI 光栅化贴入状态、实时语音看屏协同（Skydive）与每窗口独立实时讲题控制器
     @State private var isPinningAICard = false
-    @State private var liveVoice = LiveVoiceSessionController()
+    @StateObject private var lessonOwner = LessonSessionOwner(windowID: "paper-\(UUID().uuidString)")
+    private var liveVoice: LiveVoiceSessionController { lessonOwner.liveVoice }
+    private var lessonController: LessonSessionController { lessonOwner.controller }
+    @State private var isLessonBoardExpanded = true
+    @State private var lessonPanelOffset: CGSize = .zero
+    @GestureState private var lessonPanelLiveDrag: CGSize = .zero
+    @State private var lessonSourceRevisionCounter: Int = 1
 
     // 右侧嵌入式分屏 AI 开发工坊状态（宽度 420–620pt，默认 460pt，支持一键全屏展开零重建 WKWebView）
     private struct CanvasSplitMutationPayload: Sendable {
@@ -152,7 +159,7 @@ struct ClassicPaperEditorView: View {
                     .appModels()
             }
             .sheet(isPresented: $showSettingsSheet) {
-                InkBridgeSettingsModalView()
+                InkBridgeSettingsModalView(initialTab: settingsInitialTab)
                     .presentationSizing(.page)
             }
             .alert("操作提示", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
@@ -291,22 +298,35 @@ struct ClassicPaperEditorView: View {
         editorCoreLayout
             .onAppear(perform: handleOnAppear)
             .onDisappear {
-                liveVoice.stop()
+                session.onInteractivePlacementCompleted = nil
+                lessonOwner.detachHost()
                 teardownSplitAuthoringForExit()
                 aiCoordinator.resetForDocumentSwitch()
                 session.recorder.shutdown()
             }
             .onChange(of: isCovered) { _, covered in
-                if covered { liveVoice.stop() }
+                if covered {
+                    lessonController.pause()
+                    liveVoice.stop()
+                }
             }
             .onChange(of: document.id) { _, _ in
+                lessonController.endSession()
                 liveVoice.stop()
                 bindPaperAIConversationDocument()
                 attachLiveVoicePaperSurface()
+                bindPaperLessonCallbacks()
             }
             .onChange(of: session.currentPage) { _, _ in
                 aiCoordinator.invalidatePendingViewport()
                 enqueueCurrentPageCanvasUpdate()
+                if lessonController.isSessionActive,
+                   let targetPageID = lessonController.state.source.pageID,
+                   targetPageID != session.shownPage?.id {
+                    lessonController.pause()
+                    LessonExternalProjectionHub.shared.clear(windowID: lessonController.windowID)
+                    externalDisplay.clearLessonProjectionOverlay()
+                }
             }
             .onChange(of: window?.beside?.id) { _, newBesideID in
                 if let newBesideID, newBesideID != document.id, splitAuthoringSession != nil {
@@ -353,7 +373,19 @@ struct ClassicPaperEditorView: View {
                 guard tool != activeTool else { return }
                 openStylePopoverTool = nil
                 session.canvas?.setLaserModeActive(false)
+                session.canvas?.setPaperInteractiveToolMode(.none)
                 activeTool = tool
+            }
+            .onChange(of: session.isEditingText) { _, isEditing in
+                if !isEditing && activeTool == .text {
+                    pushWritingStyleToToolbox()
+                }
+            }
+            .onChange(of: activeTopChromeHeight) { _, newInset in
+                session.topFloatingChromeInset = newInset
+            }
+            .onChange(of: prefs.stickyNoteStyle) { _, newStyle in
+                session.canvas?.setStickyNoteToolStyle(newStyle)
             }
             .onChange(of: externalDisplay.isConnected) { _, _ in
                 syncSystemScreenSharingState()
@@ -447,14 +479,30 @@ struct ClassicPaperEditorView: View {
                 .ignoresSafeArea(Device.isPad ? .keyboard : .all, edges: projectedCanvasSize != nil ? [] : (isFullscreen ? .all : .bottom))
 
             AIStagingStrokeOverlayRepresentable(stagingView: liveVoice.committer.stagingOverlayView)
+                .ignoresSafeArea(Device.isPad ? .keyboard : .all, edges: projectedCanvasSize != nil ? [] : (isFullscreen ? .all : .bottom))
                 .allowsHitTesting(false)
                 .zIndex(17)
+
+            if lessonController.isSessionActive && shouldShowPaperCanvasLessonOverlay && !isCovered {
+                LessonCanvasOverlayView(controller: lessonController)
+                    .ignoresSafeArea(Device.isPad ? .keyboard : .all, edges: projectedCanvasSize != nil ? [] : (isFullscreen ? .all : .bottom))
+                    .allowsHitTesting(false)
+                    .zIndex(17.5)
+            }
 
             projectionFrameLayer
             favoritesBarLayer
             notabilityFloatingChromeLayer
             fullscreenToolboxLayer
             aiFloatingLayers
+            if lessonController.isPresented && !isCovered {
+                embeddedPaperLessonBoardLayer
+                    .zIndex(27)
+            }
+            if projectedCanvasSize != nil && lessonController.isSessionActive && !isCovered {
+                teacherExternalProjectionLessonControls
+                    .zIndex(35)
+            }
             paperLassoActionBarLayer
             pageDrawerLayer
             projectionBubbleLayer
@@ -576,15 +624,20 @@ struct ClassicPaperEditorView: View {
                 },
                 onSelectTapeStyle: { style in
                     prefs.tapeStyle = style
+                    session.canvas?.setTapeToolConfiguration(style: style, bandWidth: CGFloat(tapeState.bandWidth))
                     session.applyTapeStyle(style, bandWidth: tapeState.bandWidth)
                 },
                 onRevealAllTapes: { revealAllTapesOnCurrentPage() },
                 onCoverAllTapes: { session.coverAllTapes() },
                 onSelectStickyNoteStyle: { style in
                     prefs.stickyNoteStyle = style
+                    session.canvas?.setStickyNoteToolStyle(style)
                 },
                 onAddStickyNote: {
                     _ = session.addStickyNote(style: prefs.stickyNoteStyle)
+                    if activeTool == .stickyNote {
+                        pushWritingStyleToToolbox()
+                    }
                 },
                 onPeelAllStickyNotes: { session.setAllStickyNotesPeeled(true) },
                 onUnpeelAllStickyNotes: { session.setAllStickyNotesPeeled(false) },
@@ -717,15 +770,20 @@ struct ClassicPaperEditorView: View {
                 },
                 onSelectTapeStyle: { style in
                     prefs.tapeStyle = style
+                    session.canvas?.setTapeToolConfiguration(style: style, bandWidth: CGFloat(tapeState.bandWidth))
                     session.applyTapeStyle(style, bandWidth: tapeState.bandWidth)
                 },
                 onRevealAllTapes: { revealAllTapesOnCurrentPage() },
                 onCoverAllTapes: { session.coverAllTapes() },
                 onSelectStickyNoteStyle: { style in
                     prefs.stickyNoteStyle = style
+                    session.canvas?.setStickyNoteToolStyle(style)
                 },
                 onAddStickyNote: {
                     _ = session.addStickyNote(style: prefs.stickyNoteStyle)
+                    if activeTool == .stickyNote {
+                        pushWritingStyleToToolbox()
+                    }
                 },
                 onPeelAllStickyNotes: { session.setAllStickyNotesPeeled(true) },
                 onUnpeelAllStickyNotes: { session.setAllStickyNotesPeeled(false) },
@@ -863,6 +921,7 @@ struct ClassicPaperEditorView: View {
                         ),
                         history: aiCoordinator.history,
                         quickActionTitle: quickTitle,
+                        isTeachingActive: lessonController.isSessionActive,
                         onSelectMode: { mode in
                             if case .completed = aiCoordinator.state,
                                aiCoordinator.latestResult?.analysisResult.taskMode != mode {
@@ -872,7 +931,10 @@ struct ClassicPaperEditorView: View {
                         onRestoreHistory: { item in
                             aiCoordinator.restoreFromHistory(item)
                         },
-                        onQuickAction: quickHandler
+                        onQuickAction: quickHandler,
+                        onTeach: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? {
+                            startTeachingFromPaperPill()
+                        } : nil
                     )
                 }
 
@@ -936,6 +998,23 @@ struct ClassicPaperEditorView: View {
                 onReplaceHandwritingWithFormula: { _, asset in
                     replaceHandwritingWithFormulaInPaper(asset)
                 },
+                onTeachResult: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { result in
+                    startTeachingFromPaperAnalysisResult(result, startStepIndex: 0)
+                } : nil,
+                onTeachFromStep: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { result, stepIdx in
+                    startTeachingFromPaperAnalysisResult(result, startStepIndex: stepIdx)
+                } : nil,
+                onTeachAsset: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { result, asset in
+                    startTeachingFromPaperAsset(result: result, asset: asset)
+                } : nil,
+                onResumeHistoryLesson: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { recordID in
+                    closeAICard()
+                    isLessonBoardExpanded = true
+                    lessonController.restoreFromHistory(recordID: recordID)
+                } : nil,
+                onTeachHistoryThread: UnifiedAIServiceStore.shared.bindings.teaching.isEnabled ? { thread in
+                    startTeachingFromPaperHistoryThread(thread)
+                } : nil,
                 onRetry: {
                     if aiCoordinator.canRetryLastAnalysis {
                         aiCoordinator.retryLastAnalysis()
@@ -954,8 +1033,18 @@ struct ClassicPaperEditorView: View {
 
     @ViewBuilder
     private var paperLassoActionBarLayer: some View {
-        if session.inkSelectionCount > 0 && !isCovered {
+        if session.inkSelectionCount > 0,
+           !isCovered,
+           let selRect = session.inkSelectionViewportRect {
             let quickTints: [UInt32] = [0x1416_1AFF, 0x1E4F_B8FF, 0xD93F_3BFF, 0x248A_4EFF]
+            let safeW = max(stageWidth, 360)
+            let safeH = max(stageHeight, 360)
+            let minTopY = max(activeTopChromeHeight + 30, 56)
+            let preferAboveY = selRect.minY - 30
+            let fallbackBelowY = min(safeH - 76, selRect.maxY + 32)
+            let barCenterY = (preferAboveY >= minTopY) ? preferAboveY : max(minTopY, fallbackBelowY)
+            let halfEstimatedW: CGFloat = min(230, safeW * 0.46)
+            let barCenterX = min(max(selRect.midX, halfEstimatedW + 14), max(halfEstimatedW + 14, safeW - halfEstimatedW - 14))
             HStack(spacing: 6) {
                 Text("已选中 \(session.inkSelectionCount) 笔")
                     .font(IBFont.caption)
@@ -1018,6 +1107,31 @@ struct ClassicPaperEditorView: View {
                 .foregroundStyle(IBColor.accent)
                 .buttonStyle(.plain)
 
+                if UnifiedAIServiceStore.shared.bindings.teaching.isEnabled {
+                    Rectangle().fill(IBColor.line).frame(width: 1, height: 14)
+
+                    Button("讲手写") {
+                        startTeachingFromPaperLasso(preferredMode: .inkOnly)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(IBColor.textPrimary)
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("paper.lasso.teachInkOnly")
+
+                    Button {
+                        startTeachingFromPaperLasso(preferredMode: .composite)
+                    } label: {
+                        HStack(spacing: 3) {
+                            InkBridgeIcon(.aiTutor, size: 12, color: IBColor.accent)
+                            Text("连底图讲")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(IBColor.accent)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("paper.lasso.teachWithBackdrop")
+                }
+
                 Button("删除") {
                     session.canvas?.deleteInkSelection()
                 }
@@ -1038,9 +1152,8 @@ struct ClassicPaperEditorView: View {
             .padding(.horizontal, 10)
             .frame(height: 36)
             .ibLiquidGlass(in: Capsule())
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .padding(.bottom, 22)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .position(x: barCenterX, y: barCenterY)
+            .transition(.opacity.combined(with: .scale(scale: 0.96)))
             .zIndex(24)
         }
     }
@@ -1220,6 +1333,7 @@ struct ClassicPaperEditorView: View {
                             get: { tapeState },
                             set: { next in
                                 tapeState = next
+                                session.canvas?.setTapeToolConfiguration(style: next.style, bandWidth: CGFloat(next.bandWidth))
                                 session.applyTapeStyle(next.style, bandWidth: next.bandWidth)
                             }
                         ),
@@ -1239,6 +1353,9 @@ struct ClassicPaperEditorView: View {
                         onAddStickyNote: {
                             openStylePopoverTool = nil
                             _ = session.addStickyNote(style: prefs.stickyNoteStyle)
+                            if activeTool == .stickyNote {
+                                pushWritingStyleToToolbox()
+                            }
                         },
                         onPeelAllStickyNotes: { session.setAllStickyNotesPeeled(true) },
                         onUnpeelAllStickyNotes: { session.setAllStickyNotesPeeled(false) }
@@ -1273,13 +1390,20 @@ struct ClassicPaperEditorView: View {
 
     private func handleOnAppear() {
         writingStyle = prefs.initialWritingStyle(favorites: coursewareStore.favoriteToolBar)
+        session.topFloatingChromeInset = activeTopChromeHeight
+        session.onInteractivePlacementCompleted = {
+            pushWritingStyleToToolbox()
+        }
         pushWritingStyleToToolbox()
         session.canvas?.setLaserStyle(prefs.laserSettings)
+        session.canvas?.setTapeToolConfiguration(style: tapeState.style, bandWidth: CGFloat(tapeState.bandWidth))
+        session.canvas?.setStickyNoteToolStyle(prefs.stickyNoteStyle)
         session.canvas?.setActiveDashStyle(writingStyle.dashStyle)
         syncSystemScreenSharingState()
         bindPaperAIConversationDocument()
         attachNativeAISnapshotProvider()
         attachLiveVoicePaperSurface()
+        bindPaperLessonCallbacks()
         document.noteCurrentPage(session.currentPage)
         session.refreshUndoState()
     }
@@ -1376,6 +1500,10 @@ struct ClassicPaperEditorView: View {
                 return true
             }
         )
+        liveVoice.onRequestEnterTeachingMode = { utterance, laserRect in
+            guard UnifiedAIServiceStore.shared.bindings.teaching.isEnabled else { return }
+            startTeachingFromPaperVoiceHandoff(utterance: utterance, laserRect: laserRect)
+        }
     }
 
     private func bindPaperAIConversationDocument() {
@@ -1385,12 +1513,690 @@ struct ClassicPaperEditorView: View {
             kind: .paperNotebook,
             storageDirectory: storageDir,
             onNavigateToAnchor: { [weak session, weak document] anchor in
-                guard let session, let document,
-                      let pageIndex = anchor.pageIndex,
-                      document.pages.indices.contains(pageIndex) else { return }
-                session.go(to: pageIndex, animated: true)
+                guard let session, let document else { return }
+                if let pageUUID = anchor.pageUUID, let idx = document.index(of: pageUUID) {
+                    session.go(to: idx, animated: true)
+                    return
+                }
+                if let pageIndex = anchor.pageIndex, document.pages.indices.contains(pageIndex) {
+                    session.go(to: pageIndex, animated: true)
+                }
             }
         )
+    }
+
+    // MARK: - 原生纸张 / PDF / 白板实时 AI 讲题集成
+
+    private var shouldShowPaperCanvasLessonOverlay: Bool {
+        let src = lessonController.state.source
+        if src.kind == .blank { return true }
+        guard src.documentID == document.id.uuidString else { return false }
+        if let expectedPageID = src.pageID {
+            return expectedPageID == session.shownPage?.id
+        }
+        return true
+    }
+
+    @ViewBuilder
+    private var embeddedPaperLessonBoardLayer: some View {
+        let panelWidth = min(max(stageWidth * 0.64, 340), min(stageWidth - 28, 780))
+        let panelHeight = min(max(stageHeight * 0.66, 360), min(stageHeight - activeTopChromeHeight - 36, 620))
+
+        if isLessonBoardExpanded {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Capsule()
+                        .fill(IBColor.lineStrong)
+                        .frame(width: 34, height: 4)
+                    Spacer()
+                    Button {
+                        withAnimation(IBMotion.springBase) {
+                            isLessonBoardExpanded = false
+                        }
+                    } label: {
+                        Text("收起面板")
+                            .font(IBFont.caption2)
+                            .foregroundStyle(IBColor.textSecondary)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(Capsule().fill(IBColor.surfaceSunken))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(IBColor.surfaceRaised)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                        .updating($lessonPanelLiveDrag) { value, state, _ in
+                            state = value.translation
+                        }
+                        .onEnded { value in
+                            lessonPanelOffset = CGSize(
+                                width: min(max(lessonPanelOffset.width + value.translation.width, -stageWidth * 0.45), stageWidth * 0.45),
+                                height: min(max(lessonPanelOffset.height + value.translation.height, -120), stageHeight * 0.45)
+                            )
+                        }
+                )
+
+                LessonBoardView(
+                    controller: lessonController,
+                    presentationMode: .embeddedPanel,
+                    onClose: {
+                        aiCoordinator.attachLessonCheckpointToActiveThread(
+                            recordID: lessonController.activeRecordID,
+                            summary: lessonController.state.source.summary
+                        )
+                        lessonController.endSession()
+                        lessonPanelOffset = .zero
+                    }
+                )
+            }
+            .frame(width: panelWidth, height: panelHeight)
+            .clipShape(RoundedRectangle(cornerRadius: IBRadius.xl, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: IBRadius.xl, style: .continuous)
+                    .stroke(IBColor.lineHairline, lineWidth: 1)
+            )
+            .ibShadow(.popover)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .padding(.trailing, (showPageDrawer && stageWidth >= 740) ? 316 : 16)
+            .padding(.bottom, 16)
+            .offset(
+                x: lessonPanelOffset.width + lessonPanelLiveDrag.width,
+                y: lessonPanelOffset.height + lessonPanelLiveDrag.height
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else {
+            HStack(spacing: 8) {
+                InkBridgeIcon(.aiTutor, size: 14, color: IBColor.accent)
+                Text(lessonController.statusMessage)
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textPrimary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 180, alignment: .leading)
+
+                Button {
+                    if lessonController.state.phase == .playing {
+                        lessonController.pause()
+                    } else {
+                        lessonController.resume()
+                    }
+                } label: {
+                    Text(lessonController.state.phase == .playing ? "暂停" : "继续")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(IBColor.accent)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Capsule().fill(IBColor.accentSoft))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(IBMotion.springBase) {
+                        isLessonBoardExpanded = true
+                    }
+                } label: {
+                    Text("展开讲题板")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(IBColor.onAccent)
+                        .padding(.horizontal, 9)
+                        .frame(height: 24)
+                        .background(Capsule().fill(IBColor.accent))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    lessonController.endSession()
+                } label: {
+                    InkBridgeIcon(.close, size: 12, color: IBColor.textTertiary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .ibLiquidGlass(in: Capsule())
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .padding(.trailing, 18)
+            .padding(.bottom, 50)
+        }
+    }
+
+    private var teacherExternalProjectionLessonControls: some View {
+        HStack(spacing: 8) {
+            InkBridgeIcon(.aiTutor, size: 13.5, color: IBColor.accent)
+            Text("学生屏演示中")
+                .font(IBFont.caption)
+                .foregroundStyle(IBColor.textSecondary)
+
+            Button {
+                if lessonController.state.phase == .playing {
+                    lessonController.pause()
+                } else {
+                    lessonController.resume()
+                }
+            } label: {
+                Text(lessonController.state.phase == .playing ? "暂停" : "继续")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(IBColor.accent)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(Capsule().fill(IBColor.accentSoft))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                lessonController.endSession()
+                externalDisplay.clearLessonProjectionOverlay()
+            } label: {
+                Text("结束讲题")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(IBColor.danger)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(Capsule().fill(IBColor.dangerSoft))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .ibLiquidGlass(in: Capsule())
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(.top, 12)
+        .padding(.trailing, 14)
+    }
+
+    private func bindPaperLessonCallbacks() {
+        lessonController.onOpenAISettings = { [tab = $settingsInitialTab, show = $showSettingsSheet] in
+            tab.wrappedValue = .aiTeaching
+            show.wrappedValue = true
+        }
+        let windowID = lessonController.windowID
+        lessonController.onSessionActiveChanged = { [weak liveVoice, weak externalDisplay] active in
+            if active {
+                liveVoice?.suspendForTeachingSession(windowID: windowID)
+            } else {
+                liveVoice?.resumeAfterTeachingSession(windowID: windowID)
+                externalDisplay?.clearLessonProjectionOverlay()
+            }
+        }
+        lessonController.onCommitSave = { [weak session] payload in
+            guard let session else { return .failure(CancellationError()) }
+            return await Self.commitPaperLessonSave(payload, session: session)
+        }
+    }
+
+    private func startTeachingFromPaperPill() {
+        bindPaperLessonCallbacks()
+        if session.inkSelectionCount > 0 {
+            startTeachingFromPaperLasso(preferredMode: .composite)
+            return
+        }
+        Task { @MainActor in
+            let draft = await capturePaperTeachingMaterial(preferredMode: .fullViewport, overrideViewportRect: nil, initialQuestion: nil)
+            isLessonBoardExpanded = true
+            lessonController.prepare(material: draft)
+        }
+    }
+
+    private func startTeachingFromPaperLasso(preferredMode: LessonMaterialAttachMode) {
+        bindPaperLessonCallbacks()
+        Task { @MainActor in
+            let draft = await capturePaperTeachingMaterial(preferredMode: preferredMode, overrideViewportRect: nil, initialQuestion: nil)
+            isLessonBoardExpanded = true
+            lessonController.prepare(material: draft)
+        }
+    }
+
+    private func startTeachingFromPaperVoiceHandoff(utterance: String, laserRect: CGRect?) {
+        bindPaperLessonCallbacks()
+        Task { @MainActor in
+            let mode: LessonMaterialAttachMode = (session.inkSelectionCount > 0 || laserRect != nil) ? .composite : .fullViewport
+            let draft = await capturePaperTeachingMaterial(preferredMode: mode, overrideViewportRect: laserRect, initialQuestion: utterance)
+            isLessonBoardExpanded = true
+            lessonController.prepare(material: draft)
+        }
+    }
+
+    private func startTeachingFromPaperAnalysisResult(_ result: AIAnalysisResult, startStepIndex: Int) {
+        bindPaperLessonCallbacks()
+        let latest = aiCoordinator.latestResult
+        let steps = buildReusablePaperSteps(from: result, startStepIndex: startStepIndex)
+        let summary = buildReusablePaperSummary(from: result)
+        let pageID = session.shownPage?.id
+        let source = LessonSource(
+            kind: .history,
+            documentID: document.id.uuidString,
+            pageID: pageID,
+            summary: summary,
+            sourceImagePosition: LessonRect(x: 24, y: 24, width: 502, height: 500),
+            isReadOnly: document.isReadOnly
+        )
+        let initialQ: String? = (result.intent == .grade && steps.isEmpty)
+            ? "请结合批改反馈讲解这道题的错因与正确做法。"
+            : nil
+        let draft = LessonMaterialDraft(
+            source: source,
+            compositeImageData: latest?.snapshotPNGData,
+            preferredMode: .composite,
+            existingResultSteps: steps,
+            existingSummary: summary,
+            initialQuestion: initialQ,
+            initialGeometrySpec: result.plotSpec?.geometrySpec
+        )
+        closeAICard()
+        isLessonBoardExpanded = true
+        lessonController.prepare(material: draft, skipConfirmation: !steps.isEmpty)
+    }
+
+    private func startTeachingFromPaperAsset(result: AIAnalysisResult, asset: AIStandaloneAsset) {
+        bindPaperLessonCallbacks()
+        let latest = aiCoordinator.latestResult
+        let summary = asset.title.isEmpty ? buildReusablePaperSummary(from: result) : asset.title
+        let source = LessonSource(
+            kind: .pinnedCard,
+            documentID: document.id.uuidString,
+            pageID: session.shownPage?.id,
+            cardID: asset.id,
+            summary: summary,
+            sourceImagePosition: LessonRect(x: 24, y: 24, width: 502, height: 500),
+            isReadOnly: document.isReadOnly
+        )
+        let draft = LessonMaterialDraft(
+            source: source,
+            compositeImageData: latest?.snapshotPNGData,
+            preferredMode: .composite,
+            existingResultSteps: result.steps,
+            existingSummary: summary,
+            initialQuestion: "请结合这张图讲解关键结论与推理过程。",
+            initialGeometrySpec: asset.geometrySpec ?? result.plotSpec?.geometrySpec
+        )
+        closeAICard()
+        isLessonBoardExpanded = true
+        lessonController.prepare(material: draft, skipConfirmation: !result.steps.isEmpty)
+    }
+
+    private func startTeachingFromPaperHistoryThread(_ thread: NoteAIConversationThread) {
+        bindPaperLessonCallbacks()
+        guard let turn = thread.turns.last else { return }
+        if let recordID = turn.lessonRecordID {
+            closeAICard()
+            isLessonBoardExpanded = true
+            lessonController.restoreFromHistory(recordID: recordID)
+            return
+        }
+        let snapshotData = aiCoordinator.loadPersistedSnapshotData(for: turn)
+        let steps = buildReusablePaperSteps(from: turn.analysisResult, startStepIndex: 0)
+        let summary = buildReusablePaperSummary(from: turn.analysisResult)
+        let source = LessonSource(
+            kind: .history,
+            documentID: document.id.uuidString,
+            pageID: turn.anchor?.pageUUID ?? session.shownPage?.id,
+            summary: summary,
+            sourceImagePosition: LessonRect(x: 24, y: 24, width: 502, height: 500),
+            isReadOnly: document.isReadOnly
+        )
+        let draft = LessonMaterialDraft(
+            source: source,
+            compositeImageData: snapshotData,
+            preferredMode: .composite,
+            existingResultSteps: steps,
+            existingSummary: summary,
+            initialGeometrySpec: turn.analysisResult.plotSpec?.geometrySpec
+        )
+        closeAICard()
+        isLessonBoardExpanded = true
+        lessonController.prepare(material: draft, skipConfirmation: !steps.isEmpty)
+    }
+
+    /// 纸张 / PDF / 白板多模态取材：同时抓取选中手写 `captureSelectedInkForAI()`、原页纯净区域截图与完整视口图，并冻结可逆 `LessonTransform`。
+    private func capturePaperTeachingMaterial(
+        preferredMode: LessonMaterialAttachMode,
+        overrideViewportRect: CGRect?,
+        initialQuestion: String?
+    ) async -> LessonMaterialDraft {
+        let pageStack = session.canvas as? PageStackController
+        let canvasBounds = pageStack?.canvasViewportBounds ?? CGRect(x: 0, y: 0, width: max(stageWidth, 360), height: max(stageHeight, 480))
+        let pageIndex = min(max(session.currentPage, 0), max(document.pages.count - 1, 0))
+        let page = document.pages.indices.contains(pageIndex) ? document.pages[pageIndex] : nil
+        let pageID = page?.id
+
+        let lassoCapture = (session.inkSelectionCount > 0) ? pageStack?.captureSelectedInkForAI() : nil
+        let inkOnlyData = lassoCapture?.imageData()
+
+        let regionViewportRect: CGRect
+        if let lassoBox = lassoCapture?.viewportRect, !lassoBox.isEmpty {
+            let expanded = lassoBox.insetBy(dx: -36, dy: -28).intersection(canvasBounds)
+            regionViewportRect = (expanded.isNull || expanded.width < 40 || expanded.height < 40) ? canvasBounds : expanded
+        } else if let overrideViewportRect, !overrideViewportRect.isEmpty {
+            let expanded = overrideViewportRect.insetBy(dx: -32, dy: -24).intersection(canvasBounds)
+            regionViewportRect = (expanded.isNull || expanded.width < 40 || expanded.height < 40) ? canvasBounds : expanded
+        } else {
+            regionViewportRect = canvasBounds
+        }
+
+        // 纯净区域截图（不含工具栏、浮条与选框）
+        let compositeData = pageStack?.capturePureCanvasSnapshot(viewportRect: regionViewportRect, highlightPolygon: nil)
+        let fullViewportImage = await pageStack?.captureFlashFreeViewportImage(maxLongEdge: 1400)
+        let fullViewportData = fullViewportImage?.pngData() ?? pageStack?.capturePureCanvasSnapshot(viewportRect: canvasBounds, highlightPolygon: nil)
+
+        // 构造精确可逆 pagePoint <-> viewportPoint <-> board550 变换（使用 page.size 与 convertViewportRectToPage / convertPageRectToViewport，兼容空白纸、PDF、任意缩放与 40,000×40,000 无限白板）
+        let pageRect: CGRect
+        let pageToViewport: LessonAffineTransform2D
+        if let page,
+           let pageStack,
+           page.size.width > 1,
+           page.size.height > 1,
+           let unitMapped = pageStack.convertPageRectToViewport(
+               CGRect(x: 0, y: 0, width: 100, height: 100),
+               pageIndex: pageIndex
+           ),
+           unitMapped.width > 0.001,
+           unitMapped.height > 0.001 {
+            let sx = Double(unitMapped.width / 100.0)
+            let sy = Double(unitMapped.height / 100.0)
+            let tx = Double(unitMapped.minX)
+            let ty = Double(unitMapped.minY)
+            pageToViewport = LessonAffineTransform2D(a: sx, b: 0, c: 0, d: sy, tx: tx, ty: ty)
+            let fullPageBounds = CGRect(origin: .zero, size: page.size)
+            let rawPageRect = pageStack.convertViewportRectToPage(regionViewportRect, pageIndex: pageIndex)
+                ?? pageStack.visibleRect(ofPage: pageIndex)
+                ?? fullPageBounds
+            let clamped = rawPageRect.intersection(fullPageBounds)
+            pageRect = (clamped.isNull || clamped.width < 12 || clamped.height < 12)
+                ? (pageStack.visibleRect(ofPage: pageIndex) ?? fullPageBounds)
+                : clamped
+        } else {
+            let fallbackSize = page?.size ?? CGSize(width: 612, height: 792)
+            pageRect = CGRect(origin: .zero, size: fallbackSize)
+            pageToViewport = LessonAffineTransform2D(
+                a: Double(canvasBounds.width / max(fallbackSize.width, 1)),
+                b: 0, c: 0,
+                d: Double(canvasBounds.height / max(fallbackSize.height, 1)),
+                tx: Double(canvasBounds.minX),
+                ty: Double(canvasBounds.minY)
+            )
+        }
+
+        lessonSourceRevisionCounter += 1
+        let rev = pageID.map { Self.stableRevisionToken(document.canvasRevision(for: $0), fallback: lessonSourceRevisionCounter) }
+            ?? lessonSourceRevisionCounter
+        let pageLessonRect = LessonRect(
+            x: Double(pageRect.minX),
+            y: Double(pageRect.minY),
+            width: Double(pageRect.width),
+            height: Double(pageRect.height)
+        )
+        let imgSize: LessonSize = {
+            if let data = compositeData ?? fullViewportData, let img = UIImage(data: data), img.size.width > 1, img.size.height > 1 {
+                return LessonSize(width: Double(img.size.width), height: Double(img.size.height))
+            }
+            return LessonSize(width: max(1, Double(regionViewportRect.width)), height: max(1, Double(regionViewportRect.height)))
+        }()
+        let boardContentFrame = LessonRect(x: 24, y: 24, width: 502, height: 500)
+        let letterbox = LessonLetterboxMapping(imageSize: imgSize, contentFrame: boardContentFrame)
+        let transform = LessonTransform(
+            sourceRevision: rev,
+            sourceSpace: .pagePoint,
+            sourceCropRect: pageLessonRect,
+            sourcePlacementTransform: .identity,
+            boardLetterbox: letterbox,
+            sourceToViewport: pageToViewport,
+            pageID: pageID
+        )
+
+        let titleName = document.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = "\(titleName.isEmpty ? "未命名笔记" : titleName) · 第 \(pageIndex + 1) 页"
+        let source = LessonSource(
+            kind: lassoCapture != nil ? .paperSelection : .paperRegion,
+            documentID: document.id.uuidString,
+            pageID: pageID,
+            crop: pageLessonRect,
+            transform: transform,
+            sourceRevision: rev,
+            summary: summary,
+            sourceImagePosition: letterbox.fittedImageRect,
+            isReadOnly: document.isReadOnly
+        )
+
+        return LessonMaterialDraft(
+            source: source,
+            compositeImageData: compositeData,
+            inkOnlyImageData: inkOnlyData,
+            backdropImageData: compositeData,
+            fullViewportImageData: fullViewportData,
+            preferredMode: preferredMode,
+            existingSummary: summary,
+            initialQuestion: initialQuestion
+        )
+    }
+
+    private func buildReusablePaperSteps(from result: AIAnalysisResult, startStepIndex: Int) -> [AISolutionStep] {
+        if !result.steps.isEmpty {
+            let safeStart = max(0, min(startStepIndex, result.steps.count - 1))
+            return Array(result.steps[safeStart...])
+        }
+        if result.intent == .grade, let grading = result.grading, !grading.lineChecks.isEmpty {
+            let errorFirst = grading.lineChecks.filter { $0.status != .correct }
+            let targetLines = errorFirst.isEmpty ? grading.lineChecks : errorFirst
+            return targetLines.prefix(6).map { line in
+                let exp = line.diagnosis.isEmpty ? "检查第 \(line.stepIndex) 步推导过程。" : line.diagnosis
+                let latex = line.correctionLatex.isEmpty ? line.originalLatex : line.correctionLatex
+                return AISolutionStep(title: "第 \(line.stepIndex) 步错因", latex: latex, explanation: exp)
+            }
+        }
+        return []
+    }
+
+    private func buildReusablePaperSummary(from result: AIAnalysisResult) -> String {
+        let sum = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sum.isEmpty { return sum }
+        let rec = result.recognizedExpression.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rec.isEmpty { return rec }
+        return document.title.isEmpty ? "未命名笔记" : document.title
+    }
+
+    /// 协调等待纸页编辑空闲（不挤掉 `CanvasRest` 已有等待槽，规范第 12.2 节）。
+    private static func waitForPaperCanvasAtRest(pageIndex: Int, session: EditorSession) async {
+        guard let pageStack = session.canvas as? PageStackController,
+              let canvas = pageStack.canvas(forPage: pageIndex) else {
+            return
+        }
+        // 若已有系统抬笔回调在等待槽中，礼让轮询至空闲，绝不覆盖现有回调
+        for _ in 0..<40 {
+            if !canvas.isInUse && !canvas.canvasRest.isTouched && !canvas.canvasRest.isWaiting {
+                break
+            }
+            if !canvas.canvasRest.isWaiting && (canvas.isInUse || canvas.canvasRest.isTouched) {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    canvas.canvasRest.whenAtRest {
+                        continuation.resume()
+                    }
+                }
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// 纸页讲题「保留」落盘：可编辑笔迹走 Append-Only 原子单次撤销；画面走 `updateItems(onPage:)` 按预览精确变换不自动偏移。
+    private static func commitPaperLessonSave(
+        _ payload: LessonSavePayload, session: EditorSession
+    ) async -> Result<String, Error> {
+        let document = session.document
+        let aiCoordinator = session.aiCoordinator
+        guard !document.isReadOnly else {
+            return .failure(NSError(domain: "InkBridge.LessonSave", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前笔记为只读状态，无法写入。"]))
+        }
+        let targetSource = payload.targetSource
+        if let expectedDoc = targetSource.documentID, expectedDoc != document.id.uuidString {
+            return .failure(NSError(domain: "InkBridge.LessonSave", code: 2, userInfo: [NSLocalizedDescriptionKey: "文档已切换，已拒绝写入旧讲题内容。"]))
+        }
+
+        let targetPageID = targetSource.pageID ?? session.shownPage?.id
+        guard let targetPageID, let pageIndex = document.index(of: targetPageID) else {
+            return .failure(NSError(domain: "InkBridge.LessonSave", code: 3, userInfo: [NSLocalizedDescriptionKey: "原目标页面已不存在，无法写入。"]))
+        }
+
+        switch payload.mode {
+        case .editableInk:
+            guard !payload.boardStrokes.isEmpty else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 4, userInfo: [NSLocalizedDescriptionKey: "当前没有可保留的新增讲题笔迹。"]))
+            }
+            await waitForPaperCanvasAtRest(pageIndex: pageIndex, session: session)
+            // 编辑空闲后再次校验目标页面仍然存在且文档可写
+            guard !document.isReadOnly, let recheckedIndex = document.index(of: targetPageID) else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 5, userInfo: [NSLocalizedDescriptionKey: "等待编辑空闲后目标页已变更，已安全取消保存。"]))
+            }
+            let targetPage = document.pages[recheckedIndex]
+            let pageSize = targetPage.size
+            let pageStack = session.canvas as? PageStackController
+            let visibleBase = pageStack?.visibleRect(ofPage: recheckedIndex) ?? CGRect(origin: .zero, size: pageSize)
+            let transform = targetSource.transform
+            let fallbackRect = CGRect(
+                x: visibleBase.minX + visibleBase.width * 0.08,
+                y: visibleBase.minY + visibleBase.height * 0.12,
+                width: visibleBase.width * 0.84,
+                height: visibleBase.height * 0.72
+            )
+            let strokePageWidth = max(0.8, min(5.0, 2.4 * (pageStack?.viewportToPagePointScale ?? 0.6)))
+            let pageIsDark = targetPage.isDark(night: pageStack?.isNightActive ?? false)
+            let forceLightInk = pageIsDark && (targetPage.inkAppearance(night: pageStack?.isNightActive ?? false) == .light)
+            let newStrokes = Self.buildPaperPKStrokes(
+                polylines: payload.boardStrokes,
+                colorsHex: payload.strokeColorsHex,
+                strokeWidth: strokePageWidth,
+                forceLightInkOnDarkPaper: forceLightInk,
+                mapPoint: { boardPt in
+                    if let t = transform,
+                       let pagePt = t.convert(LessonPoint(x: Double(boardPt.x), y: Double(boardPt.y)), from: .board550, to: .pagePoint) {
+                        return CGPoint(x: pagePt.x, y: pagePt.y)
+                    }
+                    let u = boardPt.x / 550.0
+                    let v = boardPt.y / 548.0
+                    return CGPoint(x: fallbackRect.minX + u * fallbackRect.width, y: fallbackRect.minY + v * fallbackRect.height)
+                }
+            )
+            guard !newStrokes.isEmpty else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 6, userInfo: [NSLocalizedDescriptionKey: "无法生成有效的页内笔迹。"]))
+            }
+            // 读取最新笔迹并仅追加本次新增笔迹，单次原子提交（一次撤销绝不动教师原有笔迹）
+            let latestDrawing = await document.ink(targetPageID)
+            let merged = PKDrawing(strokes: latestDrawing.strokes + newStrokes)
+            let committed = document.updateInk([targetPageID: merged], actionName: "保留 AI 讲题笔迹")
+            session.refreshUndoState()
+            return committed
+                ? .success("已保留 \(newStrokes.count) 条可编辑笔迹至第 \(recheckedIndex + 1) 页（一次撤销仅撤本次）")
+                : .failure(NSError(domain: "InkBridge.LessonSave", code: 7, userInfo: [NSLocalizedDescriptionKey: "提交笔迹事务失败，请重试。"]))
+
+        case .boardSnapshotImage, .pinnedDynamicGeometry, .newNotebook:
+            let snapshotImage: UIImage? = {
+                if let data = payload.snapshotPNGData, let img = UIImage(data: data) {
+                    return img
+                }
+                if let spec = payload.geometrySpec,
+                   let bridge = LessonGeometryBridgeCoordinator(cardID: payload.saveID.uuidString, spec: spec, initialState: payload.geometryState) {
+                    return bridge.renderStaticFallbackImage(size: CGSize(width: 660, height: 480), theme: aiCoordinator.activeCardTheme)
+                }
+                return nil
+            }()
+            guard let snapshotImage else {
+                return .failure(NSError(domain: "InkBridge.LessonSave", code: 8, userInfo: [NSLocalizedDescriptionKey: "生成讲题静态画面失败，请重试。"]))
+            }
+            do {
+                let picture = try await Task.detached(priority: .userInitiated) { try PhotoImport.picture(snapshotImage) }.value
+                let file = try await document.package.writeAsset(picture.data, ext: picture.ext)
+                guard !document.isReadOnly, let recheckedIndex = document.index(of: targetPageID) else {
+                    return .failure(NSError(domain: "InkBridge.LessonSave", code: 9, userInfo: [NSLocalizedDescriptionKey: "写入前目标页已变更，已取消插入。"]))
+                }
+                let targetPage = document.pages[recheckedIndex]
+                let pageSize = targetPage.size
+                let visibleBase = (session.canvas as? PageStackController)?.visibleRect(ofPage: recheckedIndex)
+                    ?? CGRect(origin: .zero, size: pageSize)
+                // 与原图重合时按预览精确变换直接写入指定 pageID（禁用 session.addItem 的自动避让偏移）
+                let targetFrame: CGRect
+                if let crop = targetSource.crop, crop.isValidPositive {
+                    let cropW = CGFloat(crop.width)
+                    let cropH = CGFloat(crop.height)
+                    let fit = min(cropW / max(picture.size.width, 1), cropH / max(picture.size.height, 1))
+                    let w = min(pageSize.width * 0.92, max(120, picture.size.width * fit))
+                    let h = min(pageSize.height * 0.85, max(90, picture.size.height * fit))
+                    let cx = min(max(CGFloat(crop.midX), w * 0.5 + 8), max(w * 0.5 + 8, pageSize.width - w * 0.5 - 8))
+                    let cy = min(max(CGFloat(crop.midY), h * 0.5 + 8), max(h * 0.5 + 8, pageSize.height - h * 0.5 - 8))
+                    targetFrame = CGRect(x: cx - w * 0.5, y: cy - h * 0.5, width: w, height: h)
+                } else {
+                    let fit = min(visibleBase.width * 0.65 / max(picture.size.width, 1), visibleBase.height * 0.48 / max(picture.size.height, 1))
+                    let w = picture.size.width * fit
+                    let h = picture.size.height * fit
+                    targetFrame = CGRect(x: visibleBase.midX - w * 0.5, y: visibleBase.midY - h * 0.5, width: w, height: h)
+                }
+                let item = PageItem(
+                    content: .image(file: file),
+                    center: CGPoint(x: targetFrame.midX, y: targetFrame.midY),
+                    size: targetFrame.size
+                )
+                document.updateItems(onPage: targetPageID, actionName: "保留 AI 讲题画面") { items in
+                    items.append(item)
+                }
+                session.refreshUndoState()
+                let hint = payload.geometrySpec != nil
+                    ? "已将当前静态图写入第 \(recheckedIndex + 1) 页（纸面为静态图，可从讲解历史重新打开动态图）"
+                    : "已将当前讲题静态画面写入第 \(recheckedIndex + 1) 页"
+                return .success(hint)
+            } catch {
+                return .failure(error)
+            }
+        }
+    }
+
+    private static func stableRevisionToken(_ raw: String, fallback: Int) -> Int {
+        var h = 5381
+        for b in raw.utf8 {
+            h = ((h << 5) &+ h) &+ Int(b)
+        }
+        return h == 0 ? fallback : abs(h)
+    }
+
+    private static func buildPaperPKStrokes(
+        polylines: [[CGPoint]],
+        colorsHex: [String],
+        strokeWidth: CGFloat = 2.0,
+        forceLightInkOnDarkPaper: Bool = false,
+        mapPoint: (CGPoint) -> CGPoint
+    ) -> [PKStroke] {
+        var result: [PKStroke] = []
+        let now = Date()
+        for (idx, poly) in polylines.enumerated() where poly.count >= 2 {
+            let colorHex = colorsHex.indices.contains(idx) ? colorsHex[idx] : "#315FE7"
+            let rawColor = LessonSavePayloadBuilder.uiColor(hex: colorHex)
+            let color = forceLightInkOnDarkPaper
+                ? AIStagingStrokeOverlayView.adaptInkColorForDarkCanvasIfNeeded(rawColor, isHighlighter: false)
+                : rawColor
+            let ink = PKInk(.pen, color: color)
+            var controlPoints: [PKStrokePoint] = []
+            for (ptIdx, rawPt) in poly.enumerated() {
+                let mapped = mapPoint(rawPt)
+                guard mapped.x.isFinite && mapped.y.isFinite else { continue }
+                controlPoints.append(PKStrokePoint(
+                    location: mapped,
+                    timeOffset: TimeInterval(ptIdx) * 0.012,
+                    size: CGSize(width: strokeWidth, height: strokeWidth),
+                    opacity: 1.0,
+                    force: 1.0,
+                    azimuth: 0,
+                    altitude: .pi / 2
+                ))
+            }
+            guard controlPoints.count >= 2 else { continue }
+            let path = PKStrokePath(
+                controlPoints: controlPoints,
+                creationDate: now.addingTimeInterval(Double(idx) * 0.001)
+            )
+            result.append(PKStroke(ink: ink, path: path))
+        }
+        return result
     }
 
     // MARK: - 右侧分屏 AI 开发工坊（空白纸张 / 无限白板画线框建站）
@@ -1687,10 +2493,15 @@ struct ClassicPaperEditorView: View {
         }
 
         if tool == .text {
+            let alreadyText = (activeTool == .text)
             openStylePopoverTool = nil
-            activeTool = .text
             session.canvas?.setLaserModeActive(false)
-            session.addText()
+            if alreadyText && togglePopoverIfSame {
+                pushWritingStyleToToolbox()
+                return
+            }
+            activeTool = .text
+            session.canvas?.setPaperInteractiveToolMode(.text)
             return
         }
 
@@ -1698,11 +2509,12 @@ struct ClassicPaperEditorView: View {
             let alreadyTape = (activeTool == .tape)
             activeTool = .tape
             session.canvas?.setLaserModeActive(false)
+            session.canvas?.setTapeToolConfiguration(style: tapeState.style, bandWidth: CGFloat(tapeState.bandWidth))
+            session.canvas?.setPaperInteractiveToolMode(.tape)
             if alreadyTape && togglePopoverIfSame {
                 openStylePopoverTool = (openStylePopoverTool == .tape) ? nil : .tape
             } else {
                 openStylePopoverTool = nil
-                session.addTape(style: tapeState.style, bandWidth: tapeState.bandWidth)
             }
             return
         }
@@ -1711,11 +2523,12 @@ struct ClassicPaperEditorView: View {
             let alreadySticky = (activeTool == .stickyNote)
             activeTool = .stickyNote
             session.canvas?.setLaserModeActive(false)
+            session.canvas?.setStickyNoteToolStyle(prefs.stickyNoteStyle)
+            session.canvas?.setPaperInteractiveToolMode(.stickyNote)
             if alreadySticky && togglePopoverIfSame {
                 openStylePopoverTool = (openStylePopoverTool == .stickyNote) ? nil : .stickyNote
             } else {
                 openStylePopoverTool = nil
-                _ = session.addStickyNote(style: prefs.stickyNoteStyle)
             }
             return
         }
@@ -1728,13 +2541,15 @@ struct ClassicPaperEditorView: View {
             }
             openStylePopoverTool = nil
             activeTool = .laser
+            session.canvas?.setPaperInteractiveToolMode(.none)
             session.canvas?.setLaserStyle(prefs.laserSettings)
             session.canvas?.setLaserModeActive(true)
             return
         }
 
-        // 退出激光笔工具态返回书写态，但保持外接投屏镜像持续不断开！
+        // 退出激光笔与交互式点放工具态返回书写/擦除/套索态，但保持外接投屏镜像持续不断开！
         session.canvas?.setLaserModeActive(false)
+        session.canvas?.setPaperInteractiveToolMode(.none)
 
         let alreadyActive = (activeTool == tool)
         if alreadyActive && togglePopoverIfSame && tool.supportsStylePopover {
@@ -1761,11 +2576,13 @@ struct ClassicPaperEditorView: View {
 
     private func applyFavoriteSlot(_ slot: FavoriteToolSlot) {
         session.canvas?.setLaserModeActive(false)
+        session.canvas?.setPaperInteractiveToolMode(.none)
         writingStyle = IBWritingStyleState(slot: slot)
         pushWritingStyleToToolbox()
     }
 
     private func pushWritingStyleToToolbox() {
+        session.canvas?.setPaperInteractiveToolMode(.none)
         activeTool = writingStyle.toolbarTool
         prefs.rememberWritingStyle(writingStyle)
         let pressureOff = !writingStyle.isPressureSensitive || prefs.pressureCurve == .off
@@ -1820,15 +2637,26 @@ struct ClassicPaperEditorView: View {
                 highlightPolygon: highlightPolygon
             )
         }
-        aiCoordinator.viewportToContentRectConverter = { viewportRect in
-            viewportRect
+        aiCoordinator.viewportToContentRectConverter = { [weak session] viewportRect in
+            guard let session,
+                  let pageStack = session.canvas as? PageStackController else {
+                return viewportRect
+            }
+            let hitCenter = CGPoint(x: viewportRect.midX, y: viewportRect.midY)
+            let targetIdx = pageStack.liveVoiceTargetPageIndex(
+                forViewportPoint: hitCenter,
+                fallbackPageIndex: session.currentPage
+            ) ?? session.currentPage
+            return pageStack.convertViewportRectToPage(viewportRect, pageIndex: targetIdx) ?? viewportRect
         }
         aiCoordinator.surroundingContextProvider = { [weak document, weak session] in
             guard let document, let session else { return nil }
             return "纸张/PDF 笔记：《\(document.title)》，第 \(session.currentPage + 1) / \(document.pages.count) 页"
         }
-        aiCoordinator.currentAnchorProvider = { [weak session] in
-            NoteAIConversationAnchor(sceneKey: nil, pageIndex: session?.currentPage)
+        aiCoordinator.currentAnchorProvider = { [weak session, weak document] in
+            let idx = session?.currentPage
+            let uuid = idx.flatMap { document?.pages.indices.contains($0) == true ? document?.pages[$0].id : nil }
+            return NoteAIConversationAnchor(sceneKey: nil, pageIndex: idx, pageUUID: uuid, layerKey: nil)
         }
         aiCoordinator.structuredContextProvider = { _ in
             await contextProvider.extractStructuredContextForVisionAI()
@@ -1871,11 +2699,24 @@ struct ClassicPaperEditorView: View {
     }
 
     private func pinStandaloneAIAssetToPaperPage(_ asset: AIStandaloneAsset) {
-        putAIImageOnPaper(html: asset.renderedHTML, width: max(240, CGFloat(asset.preferredWidth)),
-                          height: max(240, CGFloat(asset.preferredHeight) + 120), replacing: false)
+        putAIImageOnPaper(
+            html: asset.renderedHTML,
+            width: max(240, CGFloat(asset.preferredWidth)),
+            height: max(240, CGFloat(asset.preferredHeight) + 120),
+            replacing: false,
+            geometrySpec: asset.geometrySpec ?? asset.plotSpec?.geometrySpec,
+            geometryState: asset.geometryState
+        )
     }
 
-    private func putAIImageOnPaper(html: String, width: CGFloat, height: CGFloat, replacing: Bool) {
+    private func putAIImageOnPaper(
+        html: String,
+        width: CGFloat,
+        height: CGFloat,
+        replacing: Bool,
+        geometrySpec: GeometrySpec? = nil,
+        geometryState: GeometryState? = nil
+    ) {
         guard !isPinningAICard, let canvas = session.canvas as? PageStackController,
               document.pages.indices.contains(session.currentPage),
               let result = aiCoordinator.latestResult, result.ownerSessionID == aiCoordinator.sessionID else { return }
@@ -1888,7 +2729,15 @@ struct ClassicPaperEditorView: View {
         isPinningAICard = true
         Task { @MainActor in
             defer { isPinningAICard = false }
-            guard let image = await aiCoordinator.renderHTMLToImage(html: html, targetWidth: width, maxHeight: height) else {
+            let resolvedSpec = geometrySpec ?? result.analysisResult.plotSpec?.geometrySpec
+            guard let image = await aiCoordinator.renderHTMLToImage(
+                html: html,
+                targetWidth: width,
+                maxHeight: height,
+                geometrySpec: resolvedSpec,
+                geometryState: geometryState,
+                theme: result.cardTheme
+            ) else {
                 errorMessage = "生成公式图片失败。已保留卡片和笔迹，请重试。"
                 return
             }
@@ -1906,9 +2755,28 @@ struct ClassicPaperEditorView: View {
                         return
                     }
                 } else {
-                    let page = document.pages[session.currentPage].sheetSize
-                    let fit = min(page.width * 0.55 / picture.size.width, page.height * 0.4 / picture.size.height)
-                    session.addItem(.image(file: file), size: CGSize(width: picture.size.width * fit, height: picture.size.height * fit))
+                    let targetPage = document.pages[session.currentPage]
+                    let sheet = targetPage.sheetSize
+                    let fit = min(sheet.width * 0.55 / picture.size.width, sheet.height * 0.4 / picture.size.height)
+                    let itemSize = CGSize(width: picture.size.width * fit, height: picture.size.height * fit)
+                    let anchorPoint: CGPoint? = {
+                        if let firstSource = result.inkSources.first,
+                           firstSource.layer == targetPage.id.uuidString,
+                           !firstSource.bounds.isNull,
+                           !firstSource.bounds.isEmpty {
+                            let desiredY = min(
+                                max(itemSize.height * 0.5 + 16, firstSource.bounds.maxY + itemSize.height * 0.5 + 18),
+                                max(itemSize.height * 0.5 + 16, targetPage.size.height - itemSize.height * 0.5 - 16)
+                            )
+                            let desiredX = min(
+                                max(itemSize.width * 0.5 + 16, firstSource.bounds.midX),
+                                max(itemSize.width * 0.5 + 16, targetPage.size.width - itemSize.width * 0.5 - 16)
+                            )
+                            return CGPoint(x: desiredX, y: desiredY)
+                        }
+                        return canvas.visibleCenter(ofPage: session.currentPage)
+                    }()
+                    session.addItem(.image(file: file), size: itemSize, at: anchorPoint)
                 }
                 closeAICard()
             } catch {
@@ -1948,6 +2816,7 @@ struct ClassicPaperEditorView: View {
     }
 
     private func leaveEditor() {
+        lessonController.endSession()
         liveVoice.stop()
         teardownSplitAuthoringForExit()
         aiCoordinator.resetForDocumentSwitch()

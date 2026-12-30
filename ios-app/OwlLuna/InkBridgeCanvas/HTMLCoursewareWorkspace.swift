@@ -3209,6 +3209,11 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             target.updateStickyNote(previous, actionName: actionName)
         }
         canvasUndoManager.setActionName(actionName)
+        if previous.rect != updated.rect {
+            scrollLayout.reanchorItem(updated.id, rect: updated.rect)
+            syncScrollLayout()
+            persistScrollAnchors()
+        }
         anchorEngine.upsertStickyNote(updated)
         applyCurrentTransformToAllLayers()
         markActiveLayerDirty()
@@ -3219,7 +3224,10 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
     private func deleteStickyNote(id: UUID) {
         let removed = anchorEngine.currentEditingLayer.stickyNotes.first(where: { $0.id == id })
+        scrollLayout.unregisterItem(id)
+        syncScrollLayout()
         anchorEngine.removeStickyNote(id: id)
+        persistScrollAnchors()
         if let removed {
             canvasUndoManager.registerUndo(withTarget: self) { target in
                 target.addStickyNote(removed, actionName: "删除便签")
@@ -3273,7 +3281,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                 if !bounds.isNull && !bounds.isEmpty {
                     let requiredH = bounds.maxY + effectiveHeaderH + 24.0
                     targetHeight = min(max(targetHeight, requiredH), maxAutoContentH)
-                    let requiredW = bounds.maxX + 18.0
+                    let requiredW = bounds.maxX + 20.0
                     targetWidth = min(max(targetWidth, requiredW), StickyNoteAnnotation.maxWidth)
                 }
             }
@@ -3285,10 +3293,30 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             width: targetWidth,
             height: targetHeight
         )
-        // 若便签底边超出视口底边安全线，温和上移 origin.y 确保右下角揭开折角永远清晰可见
-        let projectedScreen = contentRect.applying(transform.contentToScreen)
-        let safeBottomY = viewportH - 18.0
-        let safeTopY: CGFloat = 12.0
+        // 检查当前可视区水平与垂直安全边界（含活跃滚动容器裁切框），杜绝便签左边沿被视口或容器遮罩切掉首列文字，也防右下角折角出屏
+        let viewportW = max(workspaceContainerView.bounds.width, 320.0)
+        let activeClip = (!transform.isGlobalBlackboard && !transform.visibleContainerClipRect.isEmpty)
+            ? transform.visibleContainerClipRect
+            : CGRect(x: 0, y: 0, width: viewportW, height: viewportH)
+        let safeLeftX = max(12.0, activeClip.minX + 8.0)
+        let safeRightX = min(viewportW - 12.0, activeClip.maxX - 8.0)
+        let safeBottomY = min(viewportH - 18.0, activeClip.maxY - 12.0)
+        let safeTopY = max(12.0, activeClip.minY + 8.0)
+        var projectedScreen = contentRect.applying(transform.contentToScreen)
+        if projectedScreen.maxX > safeRightX {
+            let shiftLeft = min(projectedScreen.maxX - safeRightX, max(0, projectedScreen.minX - safeLeftX))
+            if shiftLeft > 0.5 {
+                contentRect.origin.x -= shiftLeft / scale
+                projectedScreen = contentRect.applying(transform.contentToScreen)
+            }
+        }
+        if projectedScreen.minX < safeLeftX {
+            let shiftRight = safeLeftX - projectedScreen.minX
+            if shiftRight > 0.5 {
+                contentRect.origin.x += shiftRight / scale
+                projectedScreen = contentRect.applying(transform.contentToScreen)
+            }
+        }
         if projectedScreen.maxY > safeBottomY {
             let shiftUp = min(projectedScreen.maxY - safeBottomY, max(0, projectedScreen.minY - safeTopY))
             if shiftUp > 0.5 {
@@ -3304,7 +3332,10 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             isPeeled: false,
             author: author
         )
-        addStickyNote(note, actionName: author == .skydive ? "AI 贴便签" : "贴上便签")
+        // 多个工具调用可能在同一轮主线程事件里完成，每次创建与补图仍是独立的撤销步骤。
+        canvasUndoManager.withInkUndoStep {
+            addStickyNote(note, actionName: author == .skydive ? "AI 贴便签" : "贴上便签")
+        }
         return note.id
     }
 
@@ -3371,14 +3402,34 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                 if neededH > note.rect.height {
                     note.rect.size.height = min(neededH, max(note.rect.height, maxAutoContentH))
                 }
-                let neededW = bounds.maxX + 16.0
+                let neededW = bounds.maxX + 20.0
                 if neededW > note.rect.width {
                     note.rect.size.width = min(neededW, StickyNoteAnnotation.maxWidth)
                 }
-                // 防止自动撑高后便签底边与右下角卷边折角掉出屏幕底边；超出可视高度的内容交由便签内部纵向滚动浏览
-                let projectedScreen = scrollLayout.displayed(note.rect, id: note.id).applying(transform.contentToScreen)
-                let safeBottomY = viewportH - 18.0
-                let safeTopY: CGFloat = 12.0
+                // 防止自动撑高/展宽后便签左/右/底边越出当前可视区或容器裁切框；超出可视高度的内容交由便签内部纵向滚动浏览
+                let viewportW = max(workspaceContainerView.bounds.width, 320.0)
+                let activeClip = (!transform.isGlobalBlackboard && !transform.visibleContainerClipRect.isEmpty)
+                    ? transform.visibleContainerClipRect
+                    : CGRect(x: 0, y: 0, width: viewportW, height: viewportH)
+                let safeLeftX = max(12.0, activeClip.minX + 8.0)
+                let safeRightX = min(viewportW - 12.0, activeClip.maxX - 8.0)
+                let safeBottomY = min(viewportH - 18.0, activeClip.maxY - 12.0)
+                let safeTopY = max(12.0, activeClip.minY + 8.0)
+                var projectedScreen = scrollLayout.displayed(note.rect, id: note.id).applying(transform.contentToScreen)
+                if projectedScreen.maxX > safeRightX {
+                    let shiftLeft = min(projectedScreen.maxX - safeRightX, max(0, projectedScreen.minX - safeLeftX))
+                    if shiftLeft > 0.5 {
+                        note.rect.origin.x -= shiftLeft / scale
+                        projectedScreen = scrollLayout.displayed(note.rect, id: note.id).applying(transform.contentToScreen)
+                    }
+                }
+                if projectedScreen.minX < safeLeftX {
+                    let shiftRight = safeLeftX - projectedScreen.minX
+                    if shiftRight > 0.5 {
+                        note.rect.origin.x += shiftRight / scale
+                        projectedScreen = scrollLayout.displayed(note.rect, id: note.id).applying(transform.contentToScreen)
+                    }
+                }
                 if projectedScreen.maxY > safeBottomY {
                     let shiftUp = min(projectedScreen.maxY - safeBottomY, max(0, projectedScreen.minY - safeTopY))
                     if shiftUp > 0.5 {
@@ -3388,7 +3439,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             }
         }
         note.updatedAt = Date()
-        updateStickyNote(note, actionName: actionName)
+        canvasUndoManager.withInkUndoStep {
+            updateStickyNote(note, actionName: actionName)
+        }
         overlayView.bringStickyNoteToFront(id: note.id)
         return true
     }
@@ -4436,6 +4489,24 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             "\(reg.containerId):\(Int((reg.scrollX / 2.0).rounded())),\(Int((reg.scrollY / 2.0).rounded()))"
         }.joined(separator: ";")
         return "\(anchorEngine.activeEditingLayerKey)|\(w)x\(h)|z:\(zs)|o:\(ox),\(oy)|b:\(bx),\(by)|r:\(regSig)"
+    }
+
+    func visibleLivePlots(staged: [PKStroke]) -> [LiveVoicePlot] {
+        LiveVoicePlot.read(projectedDrawing.strokes + staged,
+                           toViewport: effectiveAnchorTransform().contentToScreen, clip: workspaceContainerView.bounds)
+    }
+
+    func visibleLivePolygons(staged: [PKStroke]) -> [LiveVoicePolygon] {
+        let transform = effectiveAnchorTransform().contentToScreen
+        let viewport = workspaceContainerView
+        var polygons = LiveVoicePolygon.read(projectedDrawing.strokes + staged, on: .html,
+                                               toViewport: transform, visible: viewport.bounds)
+        for note in anchorEngine.currentEditingLayer.stickyNotes {
+            let frame = scrollLayout.displayed(note.rect, id: note.id).applying(transform)
+            polygons += LiveVoicePolygon.read(note: note, card: overlayView.stickyNoteCard(for: note.id),
+                                               viewport: viewport, frame: frame)
+        }
+        return polygons
     }
 
     func convertHTMLViewportPointToContent(_ point: CGPoint) -> CGPoint {
@@ -5618,8 +5689,12 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
         }
     }
 
-    /// 使用原生橡皮擦真实擦除 HTML 画布上的笔迹（区域/路径/上一组/全部，单步可撤销），彻底杜绝用白笔涂抹假擦除。
-    func eraseHTMLInk(_ command: EraseInkCommand, lastAIStrokeCount: Int) async -> (ok: Bool, detail: String, erasedCount: Int) {
+    /// 使用原生橡皮擦真实擦除 HTML 画布上的笔迹（区域/路径/上一组/仅清空 AI 临时笔迹/全部，单步可撤销），彻底杜绝用白笔涂抹假擦除。
+    func eraseHTMLInk(
+        _ command: EraseInkCommand,
+        lastAIStrokeCount: Int,
+        aiStrokeCreationDates: Set<Date> = []
+    ) async -> (ok: Bool, detail: String, erasedCount: Int) {
         let bounds = workspaceContainerView.bounds
         guard bounds.width > 10, bounds.height > 10 else {
             return (false, "课件视图尚未就绪", 0)
@@ -5641,6 +5716,24 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
                 for b in boxes { deleteTextBox(id: b.id) }
             }
             return (true, count > 0 ? "已清空本页 \(count) 笔" : "本页暂无笔迹", count)
+
+        case .aiAll:
+            guard !strokes.isEmpty else {
+                return (true, "本页暂无 AI 笔迹", 0)
+            }
+            guard !aiStrokeCreationDates.isEmpty else {
+                return (true, "本页暂无可清空的 AI 笔迹（已保留全部用户手写）", 0)
+            }
+            let filtered = RealtimeLassoTransformMath.filterRemovingAIStrokes(
+                strokes,
+                aiTokens: aiStrokeCreationDates,
+                tokenOf: { $0.path.creationDate }
+            )
+            if filtered.removedCount > 0 {
+                commitDrawingChange(PKDrawing(strokes: filtered.kept), actionName: "AI 清空 AI 笔迹")
+                return (true, "已清空 \(filtered.removedCount) 笔 AI 笔迹（已保留用户手写）", filtered.removedCount)
+            }
+            return (true, "本页暂无可清空的 AI 笔迹（已保留用户手写）", 0)
 
         case .last:
             guard !strokes.isEmpty else {
@@ -5860,21 +5953,109 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
                 return (false, "缺少套索选区或移动终点")
             }
             let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -12, dy: -12)
-            let destCenter = targetEnd.toPoint(in: bounds).applying(transform.screenToContent)
-            let dx = destCenter.x - cr.midX
-            let dy = destCenter.y - cr.midY
-            let shift = CGAffineTransform(translationX: dx, y: dy)
+            let strokes = projectedDrawing.strokes
             var movedIndices = Set<Int>()
-            let updated = projectedDrawing.strokes.enumerated().map { idx, stroke -> PKStroke in
-                guard stroke.renderBounds.intersects(cr) else { return stroke }
+            for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(cr) {
                 movedIndices.insert(idx)
+            }
+            if movedIndices.isEmpty && !strokes.isEmpty {
+                let expanded = cr.insetBy(dx: -24, dy: -24)
+                for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(expanded) {
+                    movedIndices.insert(idx)
+                }
+            }
+            guard !movedIndices.isEmpty else { return (false, "选区内未找到笔迹") }
+            let matchedUnion = movedIndices.reduce(CGRect.null) { $0.union(strokes[$1].renderBounds) }
+            let originCenter = RealtimeLassoTransformMath.resolvePivot(
+                explicitPoint: nil,
+                selectionUnionRect: matchedUnion,
+                fallbackRect: cr
+            )
+            let destCenter = targetEnd.toPoint(in: bounds).applying(transform.screenToContent)
+            let shift = CGAffineTransform(translationX: destCenter.x - originCenter.x, y: destCenter.y - originCenter.y)
+            let updated = strokes.enumerated().map { idx, stroke -> PKStroke in
+                guard movedIndices.contains(idx) else { return stroke }
                 var copy = stroke
                 copy.transform = copy.transform.concatenating(shift)
                 return copy
             }
-            guard !movedIndices.isEmpty else { return (false, "选区内未找到笔迹") }
             commitDrawingChange(PKDrawing(strokes: updated), actionName: "AI 套索移动", reanchorIndices: movedIndices)
             return (true, "已移动 \(movedIndices.count) 笔")
+
+        case .lassoRotate:
+            guard let normRect = command.bounds else {
+                return (false, "请指明套索旋转选区")
+            }
+            guard let angleDeg = command.angleDeg, angleDeg.isFinite else {
+                return (false, "缺少旋转角度 angle_deg")
+            }
+            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -12, dy: -12)
+            let strokes = projectedDrawing.strokes
+            var rotatedIndices = Set<Int>()
+            for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(cr) {
+                rotatedIndices.insert(idx)
+            }
+            if rotatedIndices.isEmpty && !strokes.isEmpty {
+                let expanded = cr.insetBy(dx: -24, dy: -24)
+                for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(expanded) {
+                    rotatedIndices.insert(idx)
+                }
+            }
+            guard !rotatedIndices.isEmpty else { return (false, "选区内未找到可旋转笔迹") }
+            let matchedUnion = rotatedIndices.reduce(CGRect.null) { $0.union(strokes[$1].renderBounds) }
+            let explicitPivot = command.point?.toPoint(in: bounds).applying(transform.screenToContent)
+            let pivot = RealtimeLassoTransformMath.resolvePivot(
+                explicitPoint: explicitPivot,
+                selectionUnionRect: matchedUnion,
+                fallbackRect: cr
+            )
+            let rotation = RealtimeLassoTransformMath.rotationTransform(angleDeg: angleDeg, around: pivot)
+            let updated = strokes.enumerated().map { idx, stroke -> PKStroke in
+                guard rotatedIndices.contains(idx) else { return stroke }
+                var copy = stroke
+                copy.transform = copy.transform.concatenating(rotation)
+                return copy
+            }
+            commitDrawingChange(PKDrawing(strokes: updated), actionName: "AI 套索旋转", reanchorIndices: rotatedIndices)
+            return (true, "已将 \(rotatedIndices.count) 笔旋转 \(Int(angleDeg.rounded()))°")
+
+        case .lassoScale:
+            guard let normRect = command.bounds else {
+                return (false, "请指明套索缩放选区")
+            }
+            guard let rawScale = command.scaleFactor, rawScale.isFinite, rawScale > 0 else {
+                return (false, "缺少缩放倍率 scale_factor")
+            }
+            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -12, dy: -12)
+            let strokes = projectedDrawing.strokes
+            var scaledIndices = Set<Int>()
+            for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(cr) {
+                scaledIndices.insert(idx)
+            }
+            if scaledIndices.isEmpty && !strokes.isEmpty {
+                let expanded = cr.insetBy(dx: -24, dy: -24)
+                for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(expanded) {
+                    scaledIndices.insert(idx)
+                }
+            }
+            guard !scaledIndices.isEmpty else { return (false, "选区内未找到可缩放笔迹") }
+            let matchedUnion = scaledIndices.reduce(CGRect.null) { $0.union(strokes[$1].renderBounds) }
+            let explicitPivot = command.point?.toPoint(in: bounds).applying(transform.screenToContent)
+            let pivot = RealtimeLassoTransformMath.resolvePivot(
+                explicitPoint: explicitPivot,
+                selectionUnionRect: matchedUnion,
+                fallbackRect: cr
+            )
+            let scaleTransform = RealtimeLassoTransformMath.scaleTransform(factor: rawScale, around: pivot)
+            let updated = strokes.enumerated().map { idx, stroke -> PKStroke in
+                guard scaledIndices.contains(idx) else { return stroke }
+                var copy = stroke
+                copy.transform = copy.transform.concatenating(scaleTransform)
+                return copy
+            }
+            commitDrawingChange(PKDrawing(strokes: updated), actionName: "AI 套索缩放", reanchorIndices: scaledIndices)
+            let clamped = RealtimeLassoTransformMath.clampedScaleFactor(rawScale)
+            return (true, String(format: "已将 %d 笔缩放为 %.2f 倍", scaledIndices.count, Double(clamped)))
 
         case .toggleRuler:
             if let explicit = command.visible {
@@ -5916,12 +6097,20 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
     }
 
     @discardableResult
-    func commitAIHTMLStrokes(_ strokes: [PKStroke], targetSceneKey: String, actionName: String) -> Bool {
+    func commitAIHTMLStrokes(_ strokes: [PKStroke], targetSceneKey: String, actionName: String,
+                             replacing: Set<Date> = []) -> Bool {
         guard !strokes.isEmpty else { return false }
 
         if targetSceneKey == anchorEngine.activeEditingLayerKey {
-            let fullDrawing = PKDrawing(strokes: projectedDrawing.strokes + strokes)
-            commitIncrementalStrokes(strokes, fullDrawing: fullDrawing, actionName: actionName, cohesiveGroup: true)
+            let previous = projectedDrawing.strokes
+            if replacing.isEmpty {
+                commitIncrementalStrokes(strokes, fullDrawing: PKDrawing(strokes: previous + strokes),
+                                         actionName: actionName, cohesiveGroup: true)
+            } else {
+                let kept = previous.filter { !replacing.contains($0.path.creationDate) }
+                let next = PKDrawing(strokes: kept + strokes)
+                commitDrawingChange(next, actionName: actionName, reanchorIndices: Set(kept.count..<next.strokes.count))
+            }
             let transform = effectiveAnchorTransform()
             overlayView.syncLayerState(
                 drawing: projectedDrawing,
@@ -5941,7 +6130,8 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             currentTargetLayer = anchorEngine.layer(for: targetSceneKey) ?? HTMLSceneLayerState(sceneKey: targetSceneKey)
         }
         let existing = (try? PKDrawing(data: currentTargetLayer.drawingData)) ?? PKDrawing()
-        let merged = PKDrawing(strokes: existing.strokes + strokes)
+        let kept = replacing.isEmpty ? existing.strokes : existing.strokes.filter { !replacing.contains($0.path.creationDate) }
+        let merged = PKDrawing(strokes: kept + strokes)
         let updatedLayer = anchorEngine.updateLayerDrawingData(merged.dataRepresentation(), forSceneKey: targetSceneKey)
         dirtySceneKeys.insert(targetSceneKey)
         localMutationCounters[targetSceneKey, default: 0] += 1

@@ -11,6 +11,7 @@
 		1C0000030000000000000001 /* InkBridgeAuthoring in Frameworks */ = {isa = PBXBuildFile; productRef = 1C0000020000000000000001 /* InkBridgeAuthoring */; };
 		1B0000050000000000000001 /* katex in Resources */ = {isa = PBXBuildFile; fileRef = 1B0000040000000000000001 /* katex */; };
 		1B0000050000000000000002 /* function-plot in Resources */ = {isa = PBXBuildFile; fileRef = 1B0000040000000000000002 /* function-plot */; };
+		1B0000050000000000000003 /* jsxgraph in Resources */ = {isa = PBXBuildFile; fileRef = 1B0000040000000000000003 /* jsxgraph */; };
 		57A1DE70000000000000000C /* OwlLunaWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 57A1DE700000000000000001 /* OwlLunaWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -55,6 +56,7 @@
 /* Begin PBXFileReference section */
 		1B0000040000000000000001 /* katex */ = {isa = PBXFileReference; lastKnownFileType = folder; name = katex; path = ../vendor/katex; sourceTree = "<group>"; };
 		1B0000040000000000000002 /* function-plot */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "function-plot"; path = "../vendor/function-plot"; sourceTree = "<group>"; };
+		1B0000040000000000000003 /* jsxgraph */ = {isa = PBXFileReference; lastKnownFileType = folder; name = jsxgraph; path = ../vendor/jsxgraph; sourceTree = "<group>"; };
 		57A1DE700000000000000001 /* OwlLunaWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = OwlLunaWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		57A1DE70000000000000000F /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Signing.xcconfig; path = Config/Signing.xcconfig; sourceTree = "<group>"; };
 		96D9BDAF2C13E3AC00726199 /* OwlLuna.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OwlLuna.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -129,6 +131,7 @@
 			children = (
 				1B0000040000000000000001 /* katex */,
 				1B0000040000000000000002 /* function-plot */,
+				1B0000040000000000000003 /* jsxgraph */,
 			);
 			name = Vendor;
 			sourceTree = "<group>";
@@ -317,6 +320,7 @@
 			files = (
 				1B0000050000000000000001 /* katex in Resources */,
 				1B0000050000000000000002 /* function-plot in Resources */,
+				1B0000050000000000000003 /* jsxgraph in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -393,7 +397,7 @@
 				CODE_SIGN_ENTITLEMENTS = Config/OwlLunaWidgets.entitlements;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "Config/OwlLunaWidgets-Mac.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/OwlLunaWidgets-Info.plist";
@@ -405,7 +409,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.inkbridge.ipad.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -423,7 +427,7 @@
 				CODE_SIGN_ENTITLEMENTS = Config/OwlLunaWidgets.entitlements;
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "Config/OwlLunaWidgets-Mac.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "Config/OwlLunaWidgets-Info.plist";
@@ -435,7 +439,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.inkbridge.ipad.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -575,7 +579,7 @@
 				CODE_SIGN_ENTITLEMENTS = "$(APP_ENTITLEMENTS)";
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "$(MAC_APP_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				DEVELOPMENT_ASSET_PATHS = "\"OwlLuna/Preview Content\"";
 				ENABLE_PREVIEWS = YES;
@@ -602,7 +606,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.inkbridge.ipad;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTS_MACCATALYST = YES;
@@ -622,7 +626,7 @@
 				CODE_SIGN_ENTITLEMENTS = "$(APP_ENTITLEMENTS)";
 				"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = "$(MAC_APP_ENTITLEMENTS)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 12;
+				CURRENT_PROJECT_VERSION = 13;
 				DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;
 				DEVELOPMENT_ASSET_PATHS = "\"OwlLuna/Preview Content\"";
 				ENABLE_PREVIEWS = YES;
@@ -649,7 +653,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.inkbridge.ipad;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTS_MACCATALYST = YES;
@@ -669,7 +673,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.inkbridge.ipad.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -689,7 +693,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.inkbridge.ipad.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -707,7 +711,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.inkbridge.ipad.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -725,7 +729,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.inkbridge.ipad.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = NO;

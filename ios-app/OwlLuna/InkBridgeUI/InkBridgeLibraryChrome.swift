@@ -36,6 +36,7 @@ struct InkBridgeLibraryChrome: View {
     @Environment(LibraryStore.self) private var libraryStore
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.windowChromeMetrics) private var windowChromeMetrics
+    @AppStorage(SettingsKey.evenHighlights) private var evenHighlights = false
     @Query(sort: \NotebookRecord.modifiedAt, order: .reverse) private var nativeRecords: [NotebookRecord]
 
     @Bindable var coursewareStore: CoursewareStore
@@ -46,6 +47,7 @@ struct InkBridgeLibraryChrome: View {
     var onCreateWhiteboard: (UUID?) -> Void
     var onImportFiles: () -> Void
     var onOpenLANImport: () -> Void
+    var onOpenHomeQA: () -> Void
     var onOpenSettings: () -> Void
 
     @State private var selectedFilter: IBLibraryNavFilter = .all
@@ -84,6 +86,7 @@ struct InkBridgeLibraryChrome: View {
         onCreateWhiteboard: @escaping (UUID?) -> Void = { _ in },
         onImportFiles: @escaping () -> Void = {},
         onOpenLANImport: @escaping () -> Void = {},
+        onOpenHomeQA: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {}
     ) {
         self._authoring = State(initialValue: CourseAuthoringPresenter(tasks: authoringTasks))
@@ -94,6 +97,7 @@ struct InkBridgeLibraryChrome: View {
         self.onCreateWhiteboard = onCreateWhiteboard
         self.onImportFiles = onImportFiles
         self.onOpenLANImport = onOpenLANImport
+        self.onOpenHomeQA = onOpenHomeQA
         self.onOpenSettings = onOpenSettings
     }
 
@@ -350,6 +354,38 @@ struct InkBridgeLibraryChrome: View {
             }
 
             Spacer(minLength: 8)
+
+            if UnifiedAIServiceStore.shared.bindings.teaching.isEnabled {
+                Button(action: onOpenHomeQA) {
+                    HStack(spacing: 8) {
+                        InkBridgeIcon(.qaDesk, size: 16, color: IBColor.aiCyan)
+                        Text("AI 实时答疑")
+                            .font(IBFont.footnoteSemibold)
+                            .foregroundStyle(IBColor.textPrimary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        InkBridgeIcon(.chevronRight, size: 12, color: IBColor.textTertiary)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(IBColor.aiSoft)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(IBColor.aiCyan.opacity(0.24), lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .ibPencilHover(shape: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityLabel("AI 实时答疑")
+                .accessibilityIdentifier("shelf.aiHomeQAButton")
+                .padding(.horizontal, 2)
+                .padding(.bottom, 6)
+            }
 
             Button {
                 authoring.openAuthoring(in: coursewareStore, subject: currentSubjectID)
@@ -830,7 +866,7 @@ struct InkBridgeLibraryChrome: View {
         } label: {
             VStack(alignment: .leading, spacing: 0) {
                 ZStack {
-                    documentThumbnailContent(doc)
+                    documentThumbnailContent(doc, isCompact: false)
                         .aspectRatio(3.0 / 4.0, contentMode: .fill)
                         .background(IBColor.paper)
                         .clipShape(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous))
@@ -839,6 +875,13 @@ struct InkBridgeLibraryChrome: View {
                     typeBadge(doc.documentType)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         .padding(7)
+
+                    // 右下角页数微标（仅原生多页 PDF 展示，与左下角 PDF 微标呼应且不遮挡页面主体）
+                    if doc.documentType == .pdf && doc.pageCount > 1 {
+                        pdfPageCountBadge(doc.pageCount)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                            .padding(7)
+                    }
 
                     // 右上角星标
                     if doc.isFavorite {
@@ -911,7 +954,7 @@ struct InkBridgeLibraryChrome: View {
                     openDocument(doc)
                 } label: {
                     HStack(spacing: 14) {
-                        documentThumbnailContent(doc)
+                        documentThumbnailContent(doc, isCompact: true)
                             .frame(width: 34, height: 44)
                             .clipShape(RoundedRectangle(cornerRadius: IBRadius.xs, style: .continuous))
                             .overlay(
@@ -1557,14 +1600,47 @@ struct InkBridgeLibraryChrome: View {
     // MARK: 缩略图与微标
 
     @ViewBuilder
-    private func documentThumbnailContent(_ doc: UnifiedShelfDocument) -> some View {
-        if let data = doc.thumbnailData, let uiImage = UIImage(data: data) {
-            Image(uiImage: uiImage)
-                .resizable()
-                .scaledToFill()
-        } else {
-            ProceduralDocumentThumbnail(type: doc.documentType, title: doc.title)
+    private func documentThumbnailContent(_ doc: UnifiedShelfDocument, isCompact: Bool = false) -> some View {
+        switch doc.source {
+        case .htmlCourseware:
+            // HTML 课件卡保持原有渲染路径完全不变
+            if let data = doc.thumbnailData, let uiImage = UIImage(data: data) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ProceduralDocumentThumbnail(type: doc.documentType, title: doc.title)
+            }
+        case .nativeNotebook(let notebookID):
+            let record = nativeRecords.first(where: { $0.id == notebookID }) ?? libraryStore.record(notebookID)
+            NativeNotebookCoverThumbnailView(
+                root: libraryStore.root,
+                notebookID: notebookID,
+                record: record,
+                documentType: doc.documentType,
+                title: doc.title,
+                pageCount: doc.pageCount,
+                evenHighlights: evenHighlights,
+                indexVersion: libraryStore.indexVersion,
+                isCompact: isCompact
+            )
         }
+    }
+
+    private func pdfPageCountBadge(_ count: Int) -> some View {
+        Text("\(count) 页")
+            .font(IBFont.mono(9.5, weight: .semibold))
+            .foregroundStyle(IBColor.textSecondary)
+            .padding(.horizontal, 5)
+            .frame(height: 17)
+            .background(
+                RoundedRectangle(cornerRadius: IBRadius.xs, style: .continuous)
+                    .fill(IBColor.surface.opacity(0.92))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: IBRadius.xs, style: .continuous)
+                    .stroke(IBColor.line, lineWidth: 1)
+            )
     }
 
     private func typeBadge(_ type: NoteDocumentType) -> some View {
@@ -1576,7 +1652,7 @@ struct InkBridgeLibraryChrome: View {
             .frame(height: 17)
             .background(
                 RoundedRectangle(cornerRadius: IBRadius.xs, style: .continuous)
-                    .fill(IBColor.surface)
+                    .fill(IBColor.surface.opacity(0.94))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: IBRadius.xs, style: .continuous)
@@ -1974,6 +2050,189 @@ struct InkBridgeLibraryChrome: View {
         case .nativeNotebook(let id):
             if let record = libraryStore.record(id) {
                 libraryStore.moveToTrash([record])
+            }
+        }
+    }
+}
+
+// MARK: - 原生 PDF / 纸张 / 白板高清第 1 页实景封面渲染视图
+
+/// 直接读取并高清渲染原生 PDF / 纸张 / 白板笔记本的第 1 页内容（含纸张底纹、PDF 原页、手写笔迹、高亮、胶带与便签），
+/// 彻底替代静态占位骨架，分辨率（720px）与排版质感与 HTML 课件卡齐平。
+private struct NativeNotebookCoverThumbnailView: View {
+    let root: StorageRoot
+    let notebookID: UUID
+    let firstPageID: UUID?
+    let firstPageThumbKey: String?
+    let modifiedAt: Date?
+    let isLocked: Bool
+    let documentType: NoteDocumentType
+    let title: String
+    let pageCount: Int
+    let evenHighlights: Bool
+    let indexVersion: Int
+    let isCompact: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var image: UIImage?
+    @State private var hasAttemptedLoad = false
+
+    init(
+        root: StorageRoot,
+        notebookID: UUID,
+        record: NotebookRecord?,
+        documentType: NoteDocumentType,
+        title: String,
+        pageCount: Int,
+        evenHighlights: Bool,
+        indexVersion: Int,
+        isCompact: Bool
+    ) {
+        self.root = root
+        self.notebookID = notebookID
+        self.firstPageID = record?.firstPageID
+        self.firstPageThumbKey = record?.firstPageThumbKey
+        self.modifiedAt = record?.modifiedAt
+        self.isLocked = record?.isLocked ?? false
+        self.documentType = documentType
+        self.title = title
+        self.pageCount = pageCount
+        self.evenHighlights = evenHighlights
+        self.indexVersion = indexVersion
+        self.isCompact = isCompact
+        _image = State(initialValue: PageThumbnailer.cachedFirstPageCover(
+            root: root,
+            notebookID: notebookID,
+            firstPageID: record?.firstPageID,
+            firstPageThumbKey: record?.firstPageThumbKey,
+            even: evenHighlights
+        ))
+    }
+
+    private var refreshToken: String {
+        let pagePart = firstPageID?.uuidString ?? "none"
+        let keyPart = firstPageThumbKey ?? "none"
+        let modPart = modifiedAt.map { String(Int($0.timeIntervalSince1970)) } ?? "0"
+        return "\(notebookID.uuidString)|\(pagePart)|\(keyPart)|\(modPart)|\(evenHighlights)|\(indexVersion)"
+    }
+
+    var body: some View {
+        ZStack {
+            if let uiImage = image {
+                renderedCover(uiImage)
+                    .blur(radius: isLocked ? (isCompact ? 3 : 10) : 0, opaque: true)
+            } else if hasAttemptedLoad {
+                ProceduralDocumentThumbnail(type: documentType, title: title)
+            } else {
+                // 首帧异步加载前保持温润纸面占位，避免骨架与真图闪烁跳变
+                IBColor.paper
+            }
+
+            if isLocked {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: isCompact ? 10 : 18, weight: .semibold))
+                    .foregroundStyle(IBColor.textPrimary)
+                    .frame(width: isCompact ? 20 : 38, height: isCompact ? 20 : 38)
+                    .background(IBColor.surface.opacity(0.9), in: Circle())
+                    .overlay(Circle().stroke(IBColor.line, lineWidth: 1))
+            }
+        }
+        .task(id: refreshToken) {
+            if let hit = PageThumbnailer.cachedFirstPageCover(
+                root: root,
+                notebookID: notebookID,
+                firstPageID: firstPageID,
+                firstPageThumbKey: firstPageThumbKey,
+                even: evenHighlights
+            ) {
+                image = hit
+                hasAttemptedLoad = true
+                return
+            }
+            let rendered = await PageThumbnailer.firstPageCover(
+                root: root,
+                notebookID: notebookID,
+                night: false,
+                even: evenHighlights
+            )
+            guard !Task.isCancelled else { return }
+            if let rendered {
+                image = rendered
+            }
+            hasAttemptedLoad = true
+        }
+    }
+
+    @ViewBuilder
+    private func renderedCover(_ uiImage: UIImage) -> some View {
+        let framing = NativeCoverFraming.resolve(imageSize: uiImage.size)
+        GeometryReader { geo in
+            switch framing {
+            case .topAlignedFill:
+                ZStack {
+                    IBColor.paper
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+                        .clipped()
+                    if colorScheme == .dark && documentType == .pdf {
+                        Color.black.opacity(0.06)
+                    }
+                }
+
+            case .editorialSheetFit:
+                if isCompact {
+                    ZStack {
+                        IBColor.surfaceSunken
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .padding(2)
+                    }
+                } else {
+                    ZStack {
+                        // 温润纸台衬底（浅色暖白工作台 / 深色低眩暗面，告别难看黑灰边与裁切文字）
+                        colorScheme == .dark ? IBColor.surfaceSunken : IBColor.bgWorkbench
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .overlay {
+                                if colorScheme == .dark && documentType == .pdf {
+                                    Color.black.opacity(0.06)
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .stroke(IBColor.line, lineWidth: 0.75)
+                            )
+                            .background {
+                                if documentType == .pdf && pageCount > 1 {
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(IBColor.paper.opacity(colorScheme == .dark ? 0.72 : 0.94))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                .stroke(IBColor.line, lineWidth: 0.75)
+                                        )
+                                        .offset(x: 3.5, y: 3.5)
+                                }
+                            }
+                            .shadow(
+                                color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.11),
+                                radius: 5,
+                                x: 0,
+                                y: 2
+                            )
+                            .padding(.horizontal, 10)
+                            .padding(.top, 14)
+                            .padding(.bottom, 28)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                }
             }
         }
     }

@@ -76,6 +76,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     private var canvasWindow: ClosedRange<Int>?
     /// Whether light paper is being shown dark.
     private var night = false
+    var isNightActive: Bool { night }
     private var isApplyingDrawing = false
     private var isBaking = false
     private var paperLevel = 0
@@ -110,6 +111,14 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     private var isLaserToolActive = false
     private var currentLaserSettings: LaserSettings = InkBridgePreferencesStore.shared.laserSettings
     private var activeDashStyle: StrokeDashStyle = .solid
+    private var paperInteractiveToolMode: PaperInteractiveToolMode = .none
+    private var activeTapeColor: TapeColor = .mustard
+    private var activeTapeBandWidth: CGFloat = TapeArt.defaultSize.height
+    private var activeStickyNoteToolStyle: StickyNotePaperStyle = .warmButter
+    private var interactiveToolOverlay: PaperInteractiveToolOverlay?
+    private var tapeDragState: (pageID: UUID, pageIndex: Int, startOnPage: CGPoint)?
+    private lazy var interactiveTapePan = GripPan(target: self, action: #selector(handleInteractiveTapePan(_:)))
+    private lazy var interactivePlacementTap = UITapGestureRecognizer(target: self, action: #selector(handleInteractivePlacementTap(_:)))
     private let pencilBarrel = PencilBarrelGesture()
     private var feedbackOnBarrelContact = false
     private lazy var pencilHoverRecognizer = UIHoverGestureRecognizer(target: self, action: #selector(handlePencilHover(_:)))
@@ -837,10 +846,12 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
         showSelection()
         inkLasso?.scale = bakedScale
+        interactiveToolOverlay?.scale = bakedScale
         textOverlay?.scale = bakedScale
         layoutZoomTarget()
         updateInsets()
         isBaking = false
+        syncInkSelectionViewportRect()
     }
 
     private func position(_ slot: PageSlotView, at index: Int) {
@@ -923,6 +934,21 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let frame = layout.frames[page]
         scrollView.contentOffset = clamped(CGPoint(x: (frame.minX + 40) * bakedScale - scrollView.contentInset.left,
                                                    y: (frame.minY + 40) * bakedScale - scrollView.contentInset.top))
+        updateWindow(force: true)
+    }
+
+    /// 保持当前视口视觉中心不变地调整缩放（供 Skydive 语音缩放与程序化缩放使用，严防普通纸张/PDF 一放大就跳回左上角把已有笔迹挤向右下角）。
+    func zoomPreservingViewportCenter(_ newZoom: CGFloat) {
+        guard !pages.isEmpty else { return }
+        if isSolo {
+            setZoom(newZoom)
+            return
+        }
+        catchUpWithWidth()
+        let rawPlace = readersPlace(in: view.bounds.size)
+        let centeredPlace = ReadersPlace(point: rawPlace.point, share: rawPlace.share, pageTop: nil)
+        bake(zoom: newZoom)
+        restore(centeredPlace)
         updateWindow(force: true)
     }
 
@@ -1264,7 +1290,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
         canvas.isLoaded = true
         for canvas in canvas.both { canvas.tileChecks = 2 }
-        setDrawingEnabled(canDraw, canvas)
+        setDrawingEnabled(canHandwriteOnCanvas, canvas)
         if !firstInkReported, canvas.pageID == firstInkPage, ink.strokes.isEmpty {
             DispatchQueue.main.async { [weak self] in self?.reportFirstInk() }
         }
@@ -1358,7 +1384,14 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         if session.aiCoordinator.isAIEnabled,
            let drawn,
            canvas.tool is PKInkingTool {
-            let screenPoints = PencilGestures.points(of: drawn).map { view.convert($0, from: canvasView) }
+            let pageIdx = index(of: id)
+            let screenPoints: [CGPoint] = PencilGestures.points(of: drawn).map { pt in
+                if let pageIdx, let vp = self.convertPagePointToViewport(pt, pageIndex: pageIdx) {
+                    return vp
+                }
+                let scaled = CGPoint(x: pt.x * canvasView.zoomScale, y: pt.y * canvasView.zoomScale)
+                return self.view.convert(scaled, from: canvasView)
+            }
             session.aiCoordinator.handleCompletedStroke(
                 screenPoints: screenPoints,
                 viewportBounds: view.bounds,
@@ -1391,14 +1424,57 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     // MARK: Line smoothness
 
-    /// 常规实线书写保持 Apple PencilKit Metal 原始落笔零延迟、零跳动（严禁 30ms 后异步替换重塑）。
+    /// 实线书写通过 `canvas.hold(...)` 在笔迹落定静止后无闪烁平滑重塑（保持单步撤销与 iOS 27 `stroke.id` 一致），并同步支持柔和/灵敏压感曲线。
     private func smooth(_ drawn: PKStroke?, on canvas: PageCanvasView) {
-        // 仅在需要显式平滑且非实线直写时才触发；常规实线书写直接返回避免 30ms 后笔迹跳动
-        guard activeDashStyle != .solid else { return }
+        guard let drawn, canvas.tool is PKInkingTool, !canvas.rulerIsOut, !document.isReadOnly else { return }
         let level = LineSmoothness.current
-        guard level != .standard, let drawn, canvas.tool is PKInkingTool, !canvas.rulerIsOut, !document.isReadOnly,
-              let reshaped = LineSmoothing.reshaped(drawn, level, zoom: canvas.zoomScale) else { return }
+        var candidate: PKStroke? = (level != .standard)
+            ? LineSmoothing.reshaped(drawn, level, zoom: canvas.zoomScale)
+            : nil
+        if activeDashStyle == .solid {
+            let pressureCurve = InkBridgePreferencesStore.shared.pressureCurve
+            if let pressureAdjusted = Self.reshapedForSolidPressureCurve(
+                candidate ?? drawn,
+                pressureCurve: pressureCurve
+            ) {
+                candidate = pressureAdjusted
+            }
+        }
+        guard let reshaped = candidate else { return }
         canvas.hold(reshaped, for: drawn)
+    }
+
+    private static func reshapedForSolidPressureCurve(
+        _ stroke: PKStroke,
+        pressureCurve: IBPressureCurve
+    ) -> PKStroke? {
+        guard pressureCurve == .gentle || pressureCurve == .sensitive else { return nil }
+        let inkType = stroke.ink.inkType
+        guard inkType != .monoline, inkType != .marker, stroke.mask == nil else { return nil }
+        let points = Array(stroke.path)
+        guard points.count >= 2, points.contains(where: { $0.force > 0.01 }) else { return nil }
+        let updatedPoints: [PKStrokePoint] = points.map { pt in
+            let rawForce = min(max(pt.force, 0.08), 1.0)
+            let factor: CGFloat = (pressureCurve == .gentle)
+                ? (0.80 + 0.34 * pow(rawForce, 0.58))
+                : (0.42 + 1.18 * pow(rawForce, 1.48))
+            let nextSize = CGSize(
+                width: max(0.3, min(36.0, pt.size.width * factor)),
+                height: max(0.3, min(36.0, pt.size.height * factor))
+            )
+            return PKStrokePoint(
+                location: pt.location,
+                timeOffset: pt.timeOffset,
+                size: nextSize,
+                opacity: pt.opacity,
+                force: pt.force,
+                azimuth: pt.azimuth,
+                altitude: pt.altitude
+            )
+        }
+        var copy = stroke
+        copy.path = PKStrokePath(controlPoints: updatedPoints, creationDate: stroke.path.creationDate)
+        return copy
     }
 
     /// Once the page's canvases can be given a drawing, a moment after a landing or when the touches on them have lifted, they are given the strokes held reshaped, and one that lost a tile is drawn again.
@@ -1870,7 +1946,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     private func syncStickyNotes(in slot: PageSlotView) {
         let pageID = slot.page.id
-        let allowInk = !isLocked && !document.isReadOnly
+        let allowInk = canHandwriteOnCanvas
         slot.syncStickyNotes(
             scale: bakedScale,
             tool: paperTool,
@@ -1909,7 +1985,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     }
 
     private func syncAllStickyNoteTools() {
-        let allowInk = !isLocked && !document.isReadOnly
+        let allowInk = canHandwriteOnCanvas
         for slot in slots.values {
             slot.syncStickyNoteTools(tool: paperTool, drawingPolicy: effectivePolicy, allowInkInput: allowInk)
         }
@@ -1976,8 +2052,10 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let inContent = contentView.convert(viewportRect, from: view)
         let centerInContent = CGPoint(x: inContent.midX, y: inContent.midY)
         let matchedIndex = pages.indices.first { idx in
-            layout.frames.indices.contains(idx) && layout.frames[idx].scaled(by: bakedScale).contains(centerInContent)
-        } ?? min(max(currentPage, 0), pages.count - 1)
+            layout.isLaidOut(idx, in: pages)
+                && layout.frames.indices.contains(idx)
+                && layout.frames[idx].scaled(by: bakedScale).contains(centerInContent)
+        } ?? (layout.solo ?? min(max(currentPage, 0), pages.count - 1))
 
         guard pages.indices.contains(matchedIndex), layout.frames.indices.contains(matchedIndex) else { return nil }
         let page = pages[matchedIndex]
@@ -2001,26 +2079,46 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             if autoExpandHeight {
                 let b = drawing.bounds
                 if !b.isNull && !b.isEmpty {
+                    let pageMaxW = min(StickyNoteAnnotation.maxWidth, max(StickyNoteAnnotation.minSize.width, page.size.width - 24))
                     height = min(max(height, b.maxY + effectiveHeaderH + 24.0), maxAutoPageH)
-                    width = min(max(width, b.maxX + 18.0), StickyNoteAnnotation.maxWidth)
+                    width = min(max(width, b.maxX + 20.0), pageMaxW)
                 }
             }
         }
 
         let rawX = (inContent.minX - pageFrameInContent.minX) / bakedScale
         var rawY = (inContent.minY - pageFrameInContent.minY) / bakedScale
-        let clampedX = min(max(12, rawX), max(12, page.size.width - width - 12))
+        var clampedX = min(max(12, rawX), max(12, page.size.width - width - 12))
         var clampedY = min(max(12, rawY), max(12, page.size.height - height - 12))
-        // 检查当前视口底边安全线，避免新建便签的右下角卷边折角掉出屏外
-        let tentativeInContent = CGRect(
-            x: pageFrameInContent.minX + clampedX * bakedScale,
-            y: pageFrameInContent.minY + clampedY * bakedScale,
-            width: width * bakedScale,
-            height: height * bakedScale
-        )
-        let tentativeInView = view.convert(tentativeInContent, from: contentView)
+        // 检查当前视口水平与垂直安全线，避免新建便签左侧被屏外裁切首列文字，也防右下角卷边折角掉出屏外
+        func projectedInView(x: CGFloat, y: CGFloat) -> CGRect {
+            let inC = CGRect(
+                x: pageFrameInContent.minX + x * bakedScale,
+                y: pageFrameInContent.minY + y * bakedScale,
+                width: width * bakedScale,
+                height: height * bakedScale
+            )
+            return view.convert(inC, from: contentView)
+        }
+        let safeLeftX = view.safeAreaInsets.left + 12.0
+        let safeRightX = view.bounds.width - view.safeAreaInsets.right - 12.0
         let safeBottomY = view.bounds.height - view.safeAreaInsets.bottom - 18.0
-        let safeTopY = view.safeAreaInsets.top + 12.0
+        let safeTopY = max(view.safeAreaInsets.top, session.topFloatingChromeInset) + 12.0
+        var tentativeInView = projectedInView(x: clampedX, y: clampedY)
+        if tentativeInView.maxX > safeRightX {
+            let shiftLeft = min(tentativeInView.maxX - safeRightX, max(0, tentativeInView.minX - safeLeftX))
+            if shiftLeft > 0.5 {
+                clampedX = max(12, clampedX - shiftLeft / max(effectiveScale, 0.1))
+                tentativeInView = projectedInView(x: clampedX, y: clampedY)
+            }
+        }
+        if tentativeInView.minX < safeLeftX {
+            let shiftRight = safeLeftX - tentativeInView.minX
+            if shiftRight > 0.5 {
+                clampedX = min(max(12, page.size.width - width - 12), clampedX + shiftRight / max(effectiveScale, 0.1))
+                tentativeInView = projectedInView(x: clampedX, y: clampedY)
+            }
+        }
         if tentativeInView.maxY > safeBottomY {
             let shiftUp = min(tentativeInView.maxY - safeBottomY, max(0, tentativeInView.minY - safeTopY))
             if shiftUp > 0.5 {
@@ -2037,8 +2135,10 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             isPeeled: false,
             author: author
         )
-        document.updateStickyNotes(onPage: page.id, actionName: author == .skydive ? "AI 贴便签" : "贴上便签") { notes in
-            notes.append(note)
+        document.undoManager.withInkUndoStep {
+            document.updateStickyNotes(onPage: page.id, actionName: author == .skydive ? "AI 贴便签" : "贴上便签") { notes in
+                notes.append(note)
+            }
         }
         mirrored = nil
         mirrorPresentation()
@@ -2111,7 +2211,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
                 if neededH > note.rect.height {
                     note.rect.size.height = min(neededH, max(note.rect.height, maxAllowedH))
                 }
-                let neededW = b.maxX + 16.0
+                let neededW = b.maxX + 20.0
                 if neededW > note.rect.width {
                     note.rect.size.width = min(neededW, maxAllowedW)
                 }
@@ -2123,18 +2223,38 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
                         note.rect.origin.x = max(12, pageSize.width - note.rect.width - 12)
                     }
                 }
-                // 防止撑高后便签底边与右下角卷边折角掉出当前可视视口底边；超出可视高度的内容交由便签内纵向滚动查看
+                // 防止撑高/展宽后便签左侧被屏外裁切或底边右下角卷边折角掉出可视视口；超出可视高度的内容交由便签内纵向滚动查看
                 if bakedScale > 0, layout.frames.indices.contains(pageIndex) {
                     let pageFrame = layout.frames[pageIndex].scaled(by: bakedScale)
-                    let noteInContent = CGRect(
-                        x: pageFrame.minX + note.rect.minX * bakedScale,
-                        y: pageFrame.minY + note.rect.minY * bakedScale,
-                        width: note.rect.width * bakedScale,
-                        height: note.rect.height * bakedScale
-                    )
-                    let noteInView = view.convert(noteInContent, from: contentView)
+                    func currentInView() -> CGRect {
+                        let noteInContent = CGRect(
+                            x: pageFrame.minX + note.rect.minX * bakedScale,
+                            y: pageFrame.minY + note.rect.minY * bakedScale,
+                            width: note.rect.width * bakedScale,
+                            height: note.rect.height * bakedScale
+                        )
+                        return view.convert(noteInContent, from: contentView)
+                    }
+                    let safeLeftX = view.safeAreaInsets.left + 12.0
+                    let safeRightX = view.bounds.width - view.safeAreaInsets.right - 12.0
                     let safeBottomY = view.bounds.height - view.safeAreaInsets.bottom - 18.0
-                    let safeTopY = view.safeAreaInsets.top + 12.0
+                    let safeTopY = max(view.safeAreaInsets.top, session.topFloatingChromeInset) + 12.0
+                    var noteInView = currentInView()
+                    if noteInView.maxX > safeRightX {
+                        let shiftLeft = min(noteInView.maxX - safeRightX, max(0, noteInView.minX - safeLeftX))
+                        if shiftLeft > 0.5 {
+                            note.rect.origin.x = max(12, note.rect.origin.x - shiftLeft / max(effectiveScale, 0.1))
+                            noteInView = currentInView()
+                        }
+                    }
+                    if noteInView.minX < safeLeftX {
+                        let shiftRight = safeLeftX - noteInView.minX
+                        if shiftRight > 0.5 {
+                            let maxOriginX = pageSize.map { max(12, $0.width - note.rect.width - 12) } ?? (note.rect.origin.x + shiftRight / max(effectiveScale, 0.1))
+                            note.rect.origin.x = min(maxOriginX, note.rect.origin.x + shiftRight / max(effectiveScale, 0.1))
+                            noteInView = currentInView()
+                        }
+                    }
                     if noteInView.maxY > safeBottomY {
                         let shiftUp = min(noteInView.maxY - safeBottomY, max(0, noteInView.minY - safeTopY))
                         if shiftUp > 0.5 {
@@ -2145,7 +2265,9 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             }
         }
         note.updatedAt = Date()
-        commitStickyNoteUpdate(note, onPage: pageID, actionName: actionName)
+        document.undoManager.withInkUndoStep {
+            commitStickyNoteUpdate(note, onPage: pageID, actionName: actionName)
+        }
         mirrored = nil
         mirrorPresentation()
         return true
@@ -2429,6 +2551,17 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === laserGesture { return !scrollView.isZooming && !scrollView.isDragging }
+        if gestureRecognizer === interactiveTapePan {
+            return paperInteractiveToolMode == .tape && !isLocked && !document.isReadOnly && !scrollView.isZooming
+        }
+        if gestureRecognizer === interactivePlacementTap {
+            return (paperInteractiveToolMode == .text || paperInteractiveToolMode == .stickyNote)
+                && !isLocked && !document.isReadOnly && !scrollView.isZooming
+        }
+        if gestureRecognizer === itemTap && (paperInteractiveToolMode == .text || paperInteractiveToolMode == .stickyNote) {
+            return false
+        }
         if gestureRecognizer === shapePan { return !isLocked && !document.isReadOnly && toolbox.pen != nil }
         if gestureRecognizer === lassoPan { return !holdsInk }
         if gestureRecognizer === heldScroll { return lassoMoveOrigin != nil }
@@ -2854,6 +2987,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     /// Whether the pages take ink and pictures now: not while the notebook is read-only or the pages are locked.
     private var canDraw: Bool { !document.isReadOnly && !isLocked }
+    private var canHandwriteOnCanvas: Bool { canDraw && paperInteractiveToolMode == .none }
 
     func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
         canDraw && session.canLoadObjects(ofClass: UIImage.self)
@@ -3193,6 +3327,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     func toolTrayDidChange() {
         setDrawingPolicy(drawingPolicy)
         updateShapeOverlay()
+        updateInteractiveToolOverlay()
         updateInkLasso()
         layoutZoomPanel()
         updateInsets()
@@ -3246,7 +3381,9 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         scrollView.panGestureRecognizer.minimumNumberOfTouches = fingersDraw ? 2 : 1
         heldScroll.minimumNumberOfTouches = fingersDraw ? 2 : 1
         // A shape is drawn by whatever draws.
-        shapePan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)] + (effectivePolicy == .anyInput ? Self.scrollTouchTypes : [])
+        let activeDrawTouches = [NSNumber(value: UITouch.TouchType.pencil.rawValue)] + (effectivePolicy == .anyInput ? Self.scrollTouchTypes : [])
+        shapePan.allowedTouchTypes = activeDrawTouches
+        interactiveTapePan.allowedTouchTypes = activeDrawTouches
         let pencil = NSNumber(value: UITouch.TouchType.pencil.rawValue)
         laserGesture.allowedTouchTypes = fingersPoint ? Self.scrollTouchTypes + [pencil] : [pencil]
     }
@@ -3289,8 +3426,226 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
         overlay.addGestureRecognizer(shapePan)
         contentView.addSubview(overlay)
-        for above in [inkLasso, textOverlay, zoomTarget] as [UIView?] { if let above { contentView.bringSubviewToFront(above) } }
+        for above in [inkLasso, interactiveToolOverlay, textOverlay, zoomTarget] as [UIView?] { if let above { contentView.bringSubviewToFront(above) } }
         shapeOverlay = overlay
+    }
+
+    // MARK: Interactive Study Tape / TextBox / StickyNote placement overlay (1:1 parity with HTML workspace)
+
+    private func updateInteractiveToolOverlay() {
+        let wanted = paperInteractiveToolMode != .none && !isLocked && !document.isReadOnly
+        guard isViewLoaded else { return }
+        if !wanted {
+            tapeDragState = nil
+            interactiveToolOverlay?.clearPreview()
+            interactiveToolOverlay?.removeFromSuperview()
+            interactiveToolOverlay = nil
+            return
+        }
+        let overlay: PaperInteractiveToolOverlay
+        if let existing = interactiveToolOverlay {
+            overlay = existing
+            overlay.frame = contentView.bounds
+        } else {
+            let created = PaperInteractiveToolOverlay(frame: contentView.bounds)
+            created.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            created.passesThrough = { [weak self, weak created] point in
+                guard let self, let created else { return false }
+                let stickyNotes = self.slots.values.flatMap { $0.stickyNoteViews.values }.filter { !$0.isHidden && $0.alpha > 0.01 }
+                let cards = self.slots.values.map { $0.card as UIView? }
+                let above: [UIView?] = [self.selectionView, self.cropView, self.textView] + cards + stickyNotes
+                if above.contains(where: { view in view.map { $0.point(inside: created.convert(point, to: $0), with: nil) } ?? false }) {
+                    return true
+                }
+                return false
+            }
+            interactiveTapePan.delegate = self
+            interactivePlacementTap.delegate = self
+            created.addGestureRecognizer(interactiveTapePan)
+            created.addGestureRecognizer(interactivePlacementTap)
+            contentView.addSubview(created)
+            interactiveToolOverlay = created
+            overlay = created
+        }
+        overlay.scale = bakedScale
+        interactiveTapePan.isEnabled = (paperInteractiveToolMode == .tape)
+        interactivePlacementTap.isEnabled = (paperInteractiveToolMode == .text || paperInteractiveToolMode == .stickyNote)
+        updateScrollTouches()
+        for above in [inkLasso, textOverlay, zoomTarget] as [UIView?] {
+            if let above { contentView.bringSubviewToFront(above) }
+        }
+    }
+
+    private func resolvedTapeSegment(
+        startOnPage: CGPoint,
+        currentStackPoint: CGPoint,
+        pageSize: CGSize
+    ) -> (center: CGPoint, length: CGFloat, rotation: CGFloat) {
+        let clampedEnd = CGPoint(
+            x: min(max(currentStackPoint.x, 0), pageSize.width),
+            y: min(max(currentStackPoint.y, 0), pageSize.height)
+        )
+        let dx = clampedEnd.x - startOnPage.x
+        let dy = clampedEnd.y - startOnPage.y
+        let rawLen = hypot(dx, dy)
+        let rawAngle = atan2(dy, dx)
+        let snapThreshold: CGFloat = .pi * 7.0 / 180.0
+        let snappedAngle: CGFloat
+        if abs(rawAngle) <= snapThreshold || abs(abs(rawAngle) - .pi) <= snapThreshold {
+            snappedAngle = 0
+        } else {
+            snappedAngle = rawAngle
+        }
+        let mid = CGPoint(
+            x: (startOnPage.x + clampedEnd.x) * 0.5,
+            y: (startOnPage.y + clampedEnd.y) * 0.5
+        )
+        return (mid, rawLen, snappedAngle)
+    }
+
+    @objc private func handleInteractiveTapePan(_ gesture: GripPan) {
+        guard paperInteractiveToolMode == .tape,
+              let overlay = interactiveToolOverlay,
+              bakedScale > 0,
+              !document.isReadOnly else { return }
+        let currentStack = stackPoint(gesture)
+        switch gesture.state {
+        case .began:
+            let downInContent = gesture.start(in: contentView)
+            let startStack = CGPoint(x: downInContent.x / bakedScale, y: downInContent.y / bakedScale)
+            guard let pageIndex = pages.indices.first(where: { idx in
+                layout.isLaidOut(idx, in: pages) && layout.frames.indices.contains(idx) && layout.frames[idx].contains(startStack)
+            }) else {
+                tapeDragState = nil
+                return
+            }
+            let frame = layout.frames[pageIndex]
+            let startOnPage = CGPoint(x: startStack.x - frame.minX, y: startStack.y - frame.minY)
+            tapeDragState = (pages[pageIndex].id, pageIndex, startOnPage)
+            if session.selection != nil { select(nil) }
+            fallthrough
+
+        case .changed:
+            guard let drag = tapeDragState,
+                  pages.indices.contains(drag.pageIndex),
+                  layout.frames.indices.contains(drag.pageIndex) else { return }
+            let frame = layout.frames[drag.pageIndex]
+            let localCurrent = CGPoint(x: currentStack.x - frame.minX, y: currentStack.y - frame.minY)
+            let seg = resolvedTapeSegment(startOnPage: drag.startOnPage, currentStackPoint: localCurrent, pageSize: pages[drag.pageIndex].size)
+            guard seg.length >= 6 else {
+                overlay.clearPreview()
+                return
+            }
+            let bandH = max(16, min(72, activeTapeBandWidth))
+            overlay.showTapePreview(
+                color: activeTapeColor,
+                centerInStack: CGPoint(x: frame.minX + seg.center.x, y: frame.minY + seg.center.y),
+                sizeInPagePoints: CGSize(width: max(24, seg.length), height: bandH),
+                rotation: seg.rotation
+            )
+
+        case .ended:
+            overlay.clearPreview()
+            defer { tapeDragState = nil }
+            guard let drag = tapeDragState,
+                  pages.indices.contains(drag.pageIndex),
+                  layout.frames.indices.contains(drag.pageIndex) else { return }
+            let frame = layout.frames[drag.pageIndex]
+            let page = pages[drag.pageIndex]
+            let localCurrent = CGPoint(x: currentStack.x - frame.minX, y: currentStack.y - frame.minY)
+            let seg = resolvedTapeSegment(startOnPage: drag.startOnPage, currentStackPoint: localCurrent, pageSize: page.size)
+            guard seg.length >= 12 else { return }
+            let bandH = max(16, min(72, activeTapeBandWidth))
+            let tapeItem = PageItem(
+                content: .tape(activeTapeColor),
+                center: seg.center,
+                size: CGSize(width: max(28, seg.length), height: bandH),
+                rotation: seg.rotation
+            )
+            document.updateItems(onPage: drag.pageID, actionName: "添加复习胶带") { items in
+                items.append(tapeItem)
+            }
+            session.refreshUndoState()
+            if InkBridgePreferencesStore.shared.pencilPreferences.enableHapticFeedback {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+
+        default:
+            overlay.clearPreview()
+            tapeDragState = nil
+        }
+    }
+
+    @objc private func handleInteractivePlacementTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended,
+              bakedScale > 0,
+              !isLocked,
+              !document.isReadOnly else { return }
+        let mode = paperInteractiveToolMode
+        guard mode == .text || mode == .stickyNote else { return }
+
+        let tapInView = gesture.location(in: view)
+        let tapInStack = stackPoint(gesture)
+        guard let pageIndex = liveVoiceTargetPageIndex(
+            forViewportPoint: tapInView,
+            fallbackPageIndex: session.currentPage
+        ),
+              pages.indices.contains(pageIndex),
+              layout.frames.indices.contains(pageIndex) else { return }
+        let frame = layout.frames[pageIndex]
+        let page = pages[pageIndex]
+        let onPage = CGPoint(
+            x: min(max(tapInStack.x - frame.minX, 24), max(24, page.size.width - 24)),
+            y: min(max(tapInStack.y - frame.minY, 20), max(20, page.size.height - 20))
+        )
+
+        switch mode {
+        case .text:
+            // 若点击处已有文本框则直接进入该文本框编辑，否则在点击位置精准新建文本框并聚焦输入
+            if let existingText = page.items.reversed().first(where: { $0.text != nil && $0.contains(onPage, slop: 8) }) {
+                setPaperInteractiveToolMode(.none)
+                select(ItemSelection(pageID: page.id, itemID: existingText.id))
+                editText()
+                return
+            }
+            let box = TextBox(string: "")
+            let width = min(280, (page.sheetSize.width * 0.6).rounded())
+            let height = box.height(width: width)
+            let clampedCenter = CGPoint(
+                x: min(max(onPage.x, width * 0.5 + 12), max(width * 0.5 + 12, page.size.width - width * 0.5 - 12)),
+                y: min(max(onPage.y, height * 0.5 + 12), max(height * 0.5 + 12, page.size.height - height * 0.5 - 12))
+            )
+            setPaperInteractiveToolMode(.none)
+            session.addItem(
+                .text(box),
+                size: CGSize(width: width, height: height),
+                onPage: pageIndex,
+                at: clampedCenter,
+                actionName: EditorSession.addTextAction
+            )
+            editText()
+
+        case .stickyNote:
+            let defaultW = StickyNoteAnnotation.defaultSize.width * max(effectiveScale, 0.5)
+            let defaultH = StickyNoteAnnotation.defaultSize.height * max(effectiveScale, 0.5)
+            let targetViewportRect = CGRect(
+                x: tapInView.x - min(defaultW * 0.35, 96),
+                y: tapInView.y - 18,
+                width: defaultW,
+                height: defaultH
+            )
+            _ = createStickyNote(
+                inViewportRect: targetViewportRect,
+                style: activeStickyNoteToolStyle,
+                author: .user
+            )
+            session.refreshUndoState()
+            setPaperInteractiveToolMode(.none)
+            session.onInteractivePlacementCompleted?()
+
+        case .none, .tape:
+            break
+        }
     }
 
     /// A drag on a page draws the picked shape there in the pen's ink, from where the pen came down to where it is,
@@ -3408,7 +3763,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     /// The pages were locked or let go: each canvas takes writing again or stops, and the tray and touches follow.
     private func lockDidChange() {
         if !canDraw { pencilBarrel.cancel() }
-        for canvas in canvases.values where canvas.isLoaded { setDrawingEnabled(canDraw, canvas) }
+        for canvas in canvases.values where canvas.isLoaded { setDrawingEnabled(canHandwriteOnCanvas, canvas) }
+        updateInteractiveToolOverlay()
         syncAllStickyNoteTools()
         toolTrayDidChange()
         cancelEndPull()
@@ -3434,6 +3790,26 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
                 inkLasso?.removeFromSuperview()
                 inkLasso = nil
             }
+        }
+        syncInkSelectionViewportRect()
+    }
+
+    private func syncInkSelectionViewportRect() {
+        let nextRect: CGRect?
+        if isViewLoaded,
+           !inkSelection.isEmpty,
+           !holdsInk,
+           bakedScale > 0,
+           let bounds = inkLasso?.selectionBounds,
+           !bounds.isNull,
+           !bounds.isEmpty {
+            let converted = view.convert(bounds.scaled(by: bakedScale), from: contentView)
+            nextRect = (converted.isNull || converted.isEmpty) ? nil : converted
+        } else {
+            nextRect = nil
+        }
+        if session.inkSelectionViewportRect != nextRect {
+            session.inkSelectionViewportRect = nextRect
         }
     }
 
@@ -3591,6 +3967,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let link = CADisplayLink(target: self, selector: #selector(scrollHeldInk))
         link.add(to: .main, forMode: .common)
         lassoScroll = link
+        syncInkSelectionViewportRect()
     }
 
     private func endInkDrag() {
@@ -3598,6 +3975,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         lassoHolder = nil
         lassoScroll?.invalidate()
         lassoScroll = nil
+        syncInkSelectionViewportRect()
     }
 
     /// Keeps the held ink under the touch that holds it, or as a handle has shaped it, also while the pages scroll or
@@ -3623,6 +4001,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             if session.selection != nil { select(nil) }
             inkShaping = (handle, box, start, longestInkSide(for: box))
             liftInk()
+            syncInkSelectionViewportRect()
             trackInkShape()
         case .changed:
             trackInkShape()
@@ -3638,6 +4017,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             guard inkShaping != nil else { return }
             inkShaping = nil
             restoreLiftedInk()
+            syncInkSelectionViewportRect()
         }
     }
 
@@ -4679,7 +5059,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
         canvas.isLoaded = true
         for canvas in canvas.both { canvas.tileChecks = 2 }
-        setDrawingEnabled(canDraw, canvas)
+        setDrawingEnabled(canHandwriteOnCanvas, canvas)
     }
 
     private func layoutZoomTarget() {
@@ -5154,8 +5534,191 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         activeDashStyle = style
     }
 
+    func setPaperInteractiveToolMode(_ mode: PaperInteractiveToolMode) {
+        guard mode != paperInteractiveToolMode else {
+            updateInteractiveToolOverlay()
+            return
+        }
+        paperInteractiveToolMode = mode
+        if mode != .none {
+            clearInkSelection()
+            if session.selection != nil { select(nil) }
+        }
+        for canvas in canvases.values where canvas.isLoaded {
+            setDrawingEnabled(canHandwriteOnCanvas, canvas)
+        }
+        if let zoomCanvas, zoomCanvas.isLoaded {
+            setDrawingEnabled(canHandwriteOnCanvas, zoomCanvas)
+        }
+        syncAllStickyNoteTools()
+        updateInteractiveToolOverlay()
+    }
+
+    func setTapeToolConfiguration(style: TapeStyle, bandWidth: CGFloat) {
+        activeTapeColor = TapeColor.from(style: style)
+        activeTapeBandWidth = max(16, min(72, bandWidth))
+    }
+
+    func setStickyNoteToolStyle(_ style: StickyNotePaperStyle) {
+        activeStickyNoteToolStyle = style
+    }
+
     var canvasViewportBounds: CGRect {
         view.bounds
+    }
+
+    /// 与离屏截图、工具命中和 PencilKit 提交共享同一视口。连续模式下可同时有多张纸。
+    var liveVoiceVisiblePages: [(index: Int, frame: CGRect)] {
+        guard isViewLoaded, bakedScale > 0 else { return [] }
+        return pages.indices.compactMap { i in
+            guard layout.isLaidOut(i, in: pages), layout.frames.indices.contains(i) else { return nil }
+            let frame = view.convert(layout.frames[i].scaled(by: bakedScale), from: contentView)
+            let visible = frame.intersection(view.bounds)
+            guard visible.width >= 4, visible.height >= 4 else { return nil }
+            return (i, frame)
+        }
+    }
+
+    func visibleLivePlots(staged: (UUID) -> [PKStroke]) -> [LiveVoicePlot] {
+        liveVoiceVisiblePages.flatMap { index, frame in
+            let page = pages[index]
+            let scale = frame.width / max(1, page.size.width)
+            let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: frame.minX, ty: frame.minY)
+            let strokes = (canvas(forPage: index)?.ink ?? document.loadedInk(page.id))?.strokes ?? []
+            let pending = staged(page.id)
+            return LiveVoicePlot.read(pending.isEmpty ? strokes : strokes + pending, toViewport: transform,
+                                      clip: frame.intersection(view.bounds), pageIndex: index)
+        }
+    }
+
+    func visibleLivePolygons(staged: (UUID) -> [PKStroke]) -> [LiveVoicePolygon] {
+        var polygons: [LiveVoicePolygon] = []
+        for (index, frame) in liveVoiceVisiblePages {
+            let page = pages[index]
+            let scale = frame.width / max(1, page.size.width)
+            let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: frame.minX, ty: frame.minY)
+            let ink = canvas(forPage: index)?.ink ?? document.loadedInk(page.id)
+            let pending = staged(page.id)
+            let strokes = ink?.strokes ?? []
+            polygons += LiveVoicePolygon.read(pending.isEmpty ? strokes : strokes + pending,
+                on: .paper(index: index), toViewport: transform, visible: frame.intersection(view.bounds))
+            for note in page.stickyNotes {
+                polygons += LiveVoicePolygon.read(note: note, card: slots[page.id]?.stickyNoteViews[note.id],
+                                                   viewport: view, frame: note.rect.applying(transform))
+            }
+        }
+        return polygons
+    }
+
+    func visiblePDFTextLines() async -> [(String, CGRect)] {
+        var lines: [(String, CGRect)] = []
+        for (index, _) in liveVoiceVisiblePages {
+            let page = pages[index]
+            guard case .pdf(let file, let pdfIndex) = page.background else { continue }
+            let items = await pdfText.textLandmarks(file: document.package.assetURL(file), index: pdfIndex, pageSize: page.size)
+            guard pages.indices.contains(index), pages[index].id == page.id else { continue }
+            for (text, rect) in items {
+                guard let projected = convertPageRectToViewport(rect, pageIndex: index) else { continue }
+                let visible = projected.intersection(view.bounds)
+                guard visible.width >= 8, visible.height >= 5 else { continue }
+                lines.append((text, visible))
+                if lines.count == 28 { return lines }
+            }
+        }
+        return lines
+    }
+
+    /// 当前视口 1pt 对应的目标页 `PKDrawing` 页内点数（= `1 / effectiveScale`），供 Skydive 笔宽/擦除半径换算。
+    var viewportToPagePointScale: CGFloat {
+        PaperViewportCoordinateMapper.strokeWidthScale(
+            bakedScale: bakedScale,
+            livePinchZoomScale: scrollView.zoomScale
+        )
+    }
+
+    /// 解析 Skydive 实时落笔/擦除/标注在视口坐标下命中的目标页索引：
+    /// - 无限白板独显态（`layout.solo != nil`）直接锁定该白板页；
+    /// - 普通多页纸张 / PDF 优先命中包含视口参考点（如笔迹中心）的真实页面，兜底回退 `fallbackPageIndex`。
+    func liveVoiceTargetPageIndex(
+        forViewportPoint viewportPoint: CGPoint?,
+        fallbackPageIndex: Int,
+        from sourceView: UIView? = nil
+    ) -> Int? {
+        guard !pages.isEmpty else { return nil }
+        if let solo = layout.solo, pages.indices.contains(solo) {
+            return solo
+        }
+        if isViewLoaded, bakedScale > 0, let vp = viewportPoint {
+            let originView = (sourceView?.window != nil && sourceView?.window === view.window) ? sourceView! : view!
+            let inContent = contentView.convert(vp, from: originView)
+            if let hit = pages.indices.first(where: { idx in
+                layout.isLaidOut(idx, in: pages)
+                    && layout.frames.indices.contains(idx)
+                    && layout.frames[idx].scaled(by: bakedScale).contains(inContent)
+            }) {
+                return hit
+            }
+        }
+        if pages.indices.contains(fallbackPageIndex) {
+            return fallbackPageIndex
+        }
+        return min(max(currentPage, 0), pages.count - 1)
+    }
+
+    /// 将视口坐标点（支持 `pageStack.view` 或同窗 `AIStagingStrokeOverlayView`）精确转换为目标页 `PKDrawing` 页内点坐标（已除 `bakedScale`）。
+    func convertViewportPointToPage(
+        _ point: CGPoint,
+        pageIndex: Int,
+        from sourceView: UIView? = nil
+    ) -> CGPoint? {
+        guard isViewLoaded, bakedScale > 0, layout.frames.indices.contains(pageIndex) else { return nil }
+        let originView = (sourceView?.window != nil && sourceView?.window === view.window) ? sourceView! : view!
+        let inContent = contentView.convert(point, from: originView)
+        return PaperViewportCoordinateMapper.contentPointToPagePoint(
+            inContent,
+            pageFrameInPagePoints: layout.frames[pageIndex],
+            bakedScale: bakedScale
+        )
+    }
+
+    /// 将视口矩形精确转换为目标页 `PKDrawing` 页内矩形（已除 `bakedScale`）。
+    func convertViewportRectToPage(
+        _ rect: CGRect,
+        pageIndex: Int,
+        from sourceView: UIView? = nil
+    ) -> CGRect? {
+        guard let tl = convertViewportPointToPage(rect.origin, pageIndex: pageIndex, from: sourceView),
+              let br = convertViewportPointToPage(CGPoint(x: rect.maxX, y: rect.maxY), pageIndex: pageIndex, from: sourceView) else {
+            return nil
+        }
+        return CGRect(
+            x: min(tl.x, br.x),
+            y: min(tl.y, br.y),
+            width: abs(br.x - tl.x),
+            height: abs(br.y - tl.y)
+        )
+    }
+
+    /// 将目标页页内点精确映射回 `pageStack.view` 视口坐标系。
+    func convertPagePointToViewport(_ pagePoint: CGPoint, pageIndex: Int) -> CGPoint? {
+        guard isViewLoaded, bakedScale > 0, layout.frames.indices.contains(pageIndex) else { return nil }
+        let inContent = PaperViewportCoordinateMapper.pagePointToContentPoint(
+            pagePoint,
+            pageFrameInPagePoints: layout.frames[pageIndex],
+            bakedScale: bakedScale
+        )
+        return view.convert(inContent, from: contentView)
+    }
+
+    /// 将目标页页内矩形精确映射回 `pageStack.view` 视口坐标系。
+    func convertPageRectToViewport(_ pageRect: CGRect, pageIndex: Int) -> CGRect? {
+        guard isViewLoaded, bakedScale > 0, layout.frames.indices.contains(pageIndex) else { return nil }
+        let inContent = PaperViewportCoordinateMapper.pageRectToContentRect(
+            pageRect,
+            pageFrameInPagePoints: layout.frames[pageIndex],
+            bakedScale: bakedScale
+        )
+        return view.convert(inContent, from: contentView)
     }
 
     /// 纯净纸张/PDF 画布截图（仅截 `PageStackController.view`，绝不包含顶部工具栏、左侧收藏条或悬浮气泡）。
@@ -5192,19 +5755,32 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let assets = document.package.assetsDirectory
         let titles = linkTitles
         let lifted = session.liftedTapes
-        let night = traitCollection.userInterfaceStyle == .dark
+        let night = self.night
         let even = EvenHighlights.isOn
         let soft = softHighlights
 
         var visibleSlices: [(page: NotebookPage, ink: PKDrawing, frameInView: CGRect)] = []
-        for index in pages.indices {
-            guard layout.frames.indices.contains(index) else { continue }
-            let frameInContent = layout.frames[index].scaled(by: bakedScale)
-            let frameInView = view.convert(frameInContent, from: contentView)
-            guard frameInView.intersects(viewportBounds), frameInView.width >= 4, frameInView.height >= 4 else {
-                continue
+        for (index, frameInView) in liveVoiceVisiblePages {
+            let page: NotebookPage
+            let targetFrameInView: CGRect
+            if layout.solo == index {
+                // 无限白板 40_000×40_000 仅截取当前可视视口对应页内切片，避免整板光栅化 OOM 或空图
+                let visibleInView = frameInView.intersection(viewportBounds)
+                guard !visibleInView.isNull, visibleInView.width >= 4, visibleInView.height >= 4,
+                      let visiblePageRect = convertViewportRectToPage(visibleInView, pageIndex: index) else {
+                    continue
+                }
+                let boardBounds = CGRect(origin: .zero, size: pages[index].size)
+                let clampedPageRect = visiblePageRect.intersection(boardBounds)
+                guard !clampedPageRect.isNull, clampedPageRect.width >= 4, clampedPageRect.height >= 4 else {
+                    continue
+                }
+                page = Whiteboard.piece(of: pages[index], in: clampedPageRect)
+                targetFrameInView = visibleInView
+            } else {
+                page = pages[index]
+                targetFrameInView = frameInView
             }
-            let page = layout.solo == index ? Whiteboard.piece(of: pages[index], in: layout.frames[index]) : pages[index]
             let ink: PKDrawing
             if let liveCanvas = canvas(forPage: index) {
                 ink = liveCanvas.ink
@@ -5213,7 +5789,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             } else {
                 ink = await document.ink(page.id)
             }
-            visibleSlices.append((page: page, ink: ink, frameInView: frameInView))
+            visibleSlices.append((page: page, ink: ink, frameInView: targetFrameInView))
         }
 
         guard !visibleSlices.isEmpty else { return nil }
@@ -5250,6 +5826,24 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }.value
     }
 
+    /// 工具给出坐标时必须命中真实纸面。页间隙和纸外桌面不能回退到当前页并误操作其他内容。
+    private func liveVoicePaperTarget(at point: CGPoint?, fallbackPageIndex: Int) -> (index: Int, page: NotebookPage, point: CGPoint?)? {
+        guard let index = liveVoiceTargetPageIndex(forViewportPoint: point, fallbackPageIndex: fallbackPageIndex),
+              layout.isLaidOut(index, in: pages), document.pages.indices.contains(index) else { return nil }
+        let page = document.pages[index]
+        guard let point else { return (index, page, nil) }
+        guard let local = convertViewportPointToPage(point, pageIndex: index),
+              CGRect(origin: .zero, size: page.size).contains(local) else { return nil }
+        return (index, page, local)
+    }
+
+    /// 屏幕上直接命中的项目优先于附近项目，缩放时仍保持相同的屏幕容差。
+    private func liveVoiceItem(on page: NotebookPage, at point: CGPoint, includeLinks: Bool = false) -> PageItem? {
+        let items = page.items.reversed().filter { $0.tape != nil || (includeLinks && $0.link != nil) }
+        return items.first { $0.contains(point) }
+            ?? items.first { $0.contains(point, slop: 8 * viewportToPagePointScale) }
+    }
+
     /// 供 Skydive 实时语音操控纸张/PDF/白板画布（滑动、翻页、缩放、点击胶带、撤销/重做）。
     func performLiveVoiceUIAction(
         _ command: UIInteractionCommand,
@@ -5261,44 +5855,32 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
         switch command.op {
         case .scroll, .swipe, .drag:
+            let dir = command.direction ?? "down"
             let amount = CGFloat(command.amount ?? 0.5)
-            let dir = command.direction ?? {
-                if let s = command.point, let e = command.endPoint {
-                    let dx = e.x - s.x, dy = e.y - s.y
-                    if abs(dy) >= abs(dx) { return dy < 0 ? "down" : "up" }
-                    return dx < 0 ? "right" : "left"
-                }
-                return "down"
-            }()
-            let visible = scrollView.bounds.inset(by: scrollView.adjustedContentInset)
             let offset = scrollView.contentOffset
             var target = offset
             var fbStart = command.point?.toPoint(in: bounds) ?? center
             var fbEnd = fbStart
-            switch dir {
-            case "up":
-                target.y -= visible.height * amount
-                fbStart = CGPoint(x: center.x, y: bounds.height * 0.32)
-                fbEnd = CGPoint(x: center.x, y: bounds.height * 0.68)
-            case "down":
-                target.y += visible.height * amount
-                fbStart = CGPoint(x: center.x, y: bounds.height * 0.68)
-                fbEnd = CGPoint(x: center.x, y: bounds.height * 0.32)
-            case "left":
-                target.x -= visible.width * amount
-                fbStart = CGPoint(x: bounds.width * 0.32, y: center.y)
-                fbEnd = CGPoint(x: bounds.width * 0.68, y: center.y)
-            case "right":
-                target.x += visible.width * amount
-                fbStart = CGPoint(x: bounds.width * 0.68, y: center.y)
-                fbEnd = CGPoint(x: bounds.width * 0.32, y: center.y)
-            default:
-                target.y += visible.height * amount
-                fbStart = CGPoint(x: center.x, y: bounds.height * 0.68)
-                fbEnd = CGPoint(x: center.x, y: bounds.height * 0.32)
+            if command.point != nil, let end = command.endPoint?.toPoint(in: bounds) {
+                fbEnd = end
+                target.x += fbStart.x - end.x
+                target.y += fbStart.y - end.y
+            } else {
+                let direction: CGPoint = switch dir {
+                case "up": CGPoint(x: 0, y: -1)
+                case "left": CGPoint(x: -1, y: 0)
+                case "right": CGPoint(x: 1, y: 0)
+                default: CGPoint(x: 0, y: 1)
+                }
+                let dx = direction.x * bounds.width, dy = direction.y * bounds.height
+                target.x += dx * amount
+                target.y += dy * amount
+                fbStart = CGPoint(x: center.x + dx * 0.18, y: center.y + dy * 0.18)
+                fbEnd = CGPoint(x: center.x - dx * 0.18, y: center.y - dy * 0.18)
             }
-            let clampedTarget = clamped(target)
-            scrollView.setContentOffset(clampedTarget, animated: true)
+            // 同轮下一条工具调用可能紧随其后，返回前必须使新视口坐标生效。
+            scrollView.setContentOffset(clamped(target), animated: false)
+            updateWindow()
             return (true, "已滑动页面", fbStart, fbEnd)
 
         case .turnPage:
@@ -5312,7 +5894,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             } else {
                 targetIndex = min(total - 1, session.currentPage + 1)
             }
-            session.go(to: targetIndex, animated: true)
+            session.go(to: targetIndex, animated: false)
             return (true, "已翻至第 \(targetIndex + 1) 页", nil, nil)
 
         case .zoom:
@@ -5326,31 +5908,20 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             } else {
                 nextZoom = min(maximumZoom, zoom * 1.35)
             }
-            setZoom(min(max(nextZoom, minimumZoom), maximumZoom))
+            zoomPreservingViewportCenter(min(max(nextZoom, minimumZoom), maximumZoom))
             return (true, "已调整缩放", center, nil)
 
         case .tap, .doubleTap:
             let tapPoint = command.point?.toPoint(in: bounds) ?? center
-            // 若点击命中纸张上的记忆胶带或页内链接，自动揭晓/遮盖或跳转
-            let inContent = contentView.convert(tapPoint, from: view)
-            if bakedScale > 0 {
-                for slot in slots.values where slot.page.hasItems && slot.card == nil {
-                    guard slot.frame.contains(inContent) else { continue }
-                    let onPage = CGPoint(
-                        x: (inContent.x - slot.frame.minX) / bakedScale,
-                        y: (inContent.y - slot.frame.minY) / bakedScale
-                    )
-                    if let hit = slot.page.items.reversed().first(where: {
-                        ($0.tape != nil || $0.link != nil) && $0.contains(onPage, slop: 8)
-                    }) {
-                        if let link = hit.link {
-                            session.follow(link, from: slot.page.id)
-                            return (true, "已打开链接", tapPoint, nil)
-                        }
-                        session.toggleTape(hit.id)
-                        return (true, "已切换胶带状态", tapPoint, nil)
-                    }
+            guard let target = liveVoicePaperTarget(at: tapPoint, fallbackPageIndex: session.currentPage),
+                  let local = target.point else { return (false, "点击位置在纸面外", nil, nil) }
+            if let hit = liveVoiceItem(on: target.page, at: local, includeLinks: true) {
+                if let link = hit.link {
+                    session.follow(link, from: target.page.id)
+                    return (true, "已打开链接", tapPoint, nil)
                 }
+                session.toggleTape(hit.id)
+                return (true, "已切换胶带状态", tapPoint, nil)
             }
             return (true, "已点击定位", tapPoint, nil)
 
@@ -5378,25 +5949,54 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
     }
 
-    /// 供 Skydive 原生橡皮擦真实擦除纸张/PDF/白板笔迹（单步可撤销），彻底杜绝画白线冒充擦除。
+    /// 以落笔后的文档为准。新翻到的画布可能仍在加载，套索拖动中画布也可能暂时隐藏选中的笔迹。
+    private func liveVoiceEditableInk(on pageID: UUID) async -> PKDrawing? {
+        if document.loadedInk(pageID) == nil { _ = await document.ink(pageID) }
+        guard !Task.isCancelled, !document.isReadOnly, !holdsInk,
+              let index = document.index(of: pageID), canvas(forPage: index)?.isInUse != true else { return nil }
+        return document.loadedInk(pageID)
+    }
+
+    /// 供 Skydive 原生橡皮擦真实擦除纸张/PDF/白板笔迹（单步可撤销，支持 `ai_all` 精准清空 AI 临时笔迹并 100% 保留用户手写）。
     func eraseLiveVoiceInk(
         _ command: EraseInkCommand,
         lastAIStrokeCount: Int,
+        aiStrokeCreationDates: Set<Date> = [],
         session: EditorSession
     ) async -> (ok: Bool, detail: String, erasedCount: Int) {
-        guard isViewLoaded,
-              document.pages.indices.contains(session.currentPage) else {
+        guard isViewLoaded, !document.pages.isEmpty else {
             return (false, "纸张画布尚未就绪", 0)
         }
-        let pageIndex = session.currentPage
-        let page = document.pages[pageIndex]
-        let pageID = page.id
         let bounds = view.bounds
-        let currentDrawing: PKDrawing
-        if let liveCanvas = canvas(forPage: pageIndex) {
-            currentDrawing = liveCanvas.ink
-        } else {
-            currentDrawing = await document.ink(pageID)
+        let points = command.points.map { $0.toPoint(in: bounds) }
+        let hitRect = command.bounds?.toRect(in: bounds) ?? (points.isEmpty ? nil : ShapeRecognizer.bounds(of: points))
+        let hitPoint = hitRect.map { CGPoint(x: $0.midX, y: $0.midY) }
+        guard let target = liveVoicePaperTarget(at: hitPoint, fallbackPageIndex: session.currentPage) else {
+            return (false, "擦除位置在纸面外", 0)
+        }
+        let page = target.page
+        let pageID = page.id
+        // 在异步加载笔迹前固定本次命中的页内坐标，避免随后滚动或缩放改变擦除位置。
+        let region = CGMutablePath()
+        let unit = viewportToPagePointScale
+        if command.scope == .region {
+            if let rect = command.bounds?.toRect(in: bounds),
+               let local = convertViewportRectToPage(rect, pageIndex: target.index), !local.isEmpty {
+                region.addRect(local)
+            }
+            let localPoints = points.compactMap { convertViewportPointToPage($0, pageIndex: target.index) }
+            let radius = CGFloat(command.radius) * unit
+            if localPoints.count > 1 {
+                let path = CGMutablePath()
+                path.addLines(between: localPoints)
+                region.addPath(path.copy(strokingWithWidth: 2 * radius, lineCap: .round, lineJoin: .round, miterLimit: 1))
+            } else if let point = localPoints.first {
+                region.addEllipse(in: CGRect(origin: point, size: .zero).insetBy(dx: -radius, dy: -radius))
+            }
+            guard !region.isEmpty else { return (false, "请指明擦除区域或路径", 0) }
+        }
+        guard let currentDrawing = await liveVoiceEditableInk(on: pageID) else {
+            return (false, "当前页暂时无法修改笔迹", 0)
         }
         let strokes = currentDrawing.strokes
 
@@ -5404,7 +6004,10 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         case .all:
             let count = strokes.count
             if count > 0 {
-                _ = document.updateInk([pageID: PKDrawing()], actionName: "AI 清空笔迹")
+                guard document.updateInk([pageID: PKDrawing()], actionName: "AI 清空笔迹") else {
+                    return (false, "当前页无法清空笔迹", 0)
+                }
+                session.refreshUndoState()
             }
             if command.includeItems && !page.items.isEmpty {
                 document.updateItems(onPage: pageID, actionName: "AI 清空批注项") { items in
@@ -5413,63 +6016,63 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             }
             return (true, count > 0 ? "已清空本页 \(count) 笔" : "本页暂无笔迹", count)
 
+        case .aiAll:
+            guard !strokes.isEmpty else {
+                return (true, "本页暂无 AI 笔迹", 0)
+            }
+            guard !aiStrokeCreationDates.isEmpty else {
+                return (true, "本页暂无可清空的 AI 笔迹（已保留全部用户手写）", 0)
+            }
+            let filtered = RealtimeLassoTransformMath.filterRemovingAIStrokes(
+                strokes,
+                aiTokens: aiStrokeCreationDates,
+                tokenOf: { $0.path.creationDate }
+            )
+            if filtered.removedCount > 0 {
+                guard document.updateInk([pageID: PKDrawing(strokes: filtered.kept)], actionName: "AI 清空 AI 笔迹") else {
+                    return (false, "当前页无法清空 AI 笔迹", 0)
+                }
+                session.refreshUndoState()
+                return (true, "已清空 \(filtered.removedCount) 笔 AI 笔迹（已保留用户手写）", filtered.removedCount)
+            }
+            return (true, "本页暂无可清空的 AI 笔迹（已保留用户手写）", 0)
+
         case .last:
             guard !strokes.isEmpty else {
                 return (false, "当前页面没有可擦除的笔迹", 0)
             }
-            let dropCount = (lastAIStrokeCount > 0 && lastAIStrokeCount <= strokes.count) ? lastAIStrokeCount : 1
-            _ = document.updateInk([pageID: PKDrawing(strokes: Array(strokes.dropLast(dropCount)))], actionName: "AI 擦除笔迹")
-            return (true, "已擦除 \(dropCount) 笔", dropCount)
+            // 用户可能在 AI 之后继续手写，按 AI 笔迹标记取上一组，不能直接删除末尾 N 笔。
+            let indices: Set<Int>
+            if lastAIStrokeCount > 0 {
+                indices = Set(strokes.indices.lazy.filter { aiStrokeCreationDates.contains(strokes[$0].path.creationDate) }
+                    .suffix(lastAIStrokeCount))
+            } else {
+                indices = [strokes.count - 1]
+            }
+            guard !indices.isEmpty, document.updateInk([pageID: currentDrawing.removingStrokes(at: indices)], actionName: "AI 擦除笔迹") else {
+                return (false, "未找到上一组可擦除的笔迹", 0)
+            }
+            session.refreshUndoState()
+            return (true, "已擦除 \(indices.count) 笔", indices.count)
 
         case .region:
-            guard let pageCanvas = canvas(forPage: pageIndex) else {
-                if !strokes.isEmpty {
-                    let drop = (lastAIStrokeCount > 0 && lastAIStrokeCount <= strokes.count) ? lastAIStrokeCount : 1
-                    _ = document.updateInk([pageID: PKDrawing(strokes: Array(strokes.dropLast(drop)))], actionName: "AI 擦除笔迹")
-                    return (true, "已擦除 \(drop) 笔", drop)
+            // 先按外框粗筛，再核对变换后的真实轨迹。擦到圆内空白时必须保留圆和其他笔迹。
+            let box = region.boundingBoxOfPath
+            let remaining = strokes.filter { stroke in
+                guard stroke.renderBounds.intersects(box) else { return true }
+                let t = stroke.transform
+                let step = max(0.25, 2 * unit / max(hypot(t.a, t.b), hypot(t.c, t.d), 0.01))
+                return !stroke.path.interpolatedPoints(by: .distance(step)).contains {
+                    region.contains($0.location.applying(t))
                 }
-                return (false, "页面画布未加载", 0)
-            }
-            let hitRectOnCanvas: CGRect? = command.bounds.map {
-                let vr = $0.toRect(in: bounds)
-                return pageCanvas.convert(vr, from: view)
-            }
-            let pathPtsOnCanvas: [CGPoint] = command.points.map {
-                pageCanvas.convert($0.toPoint(in: bounds), from: view)
-            }
-            let p0 = pageCanvas.convert(CGPoint.zero, from: view)
-            let p1 = pageCanvas.convert(CGPoint(x: 100, y: 0), from: view)
-            let scale = max(0.25, hypot(p1.x - p0.x, p1.y - p0.y) / 100.0)
-            let pad = max(18.0, CGFloat(command.radius) * scale)
-
-            func matches(_ stroke: PKStroke, extraPad: CGFloat) -> Bool {
-                let sRect = stroke.renderBounds
-                if let r = hitRectOnCanvas, sRect.intersects(r.insetBy(dx: -extraPad, dy: -extraPad)) {
-                    return true
-                }
-                for p in pathPtsOnCanvas {
-                    if sRect.insetBy(dx: -extraPad, dy: -extraPad).contains(p) {
-                        return true
-                    }
-                }
-                return false
-            }
-
-            var remaining = strokes.filter { !matches($0, extraPad: pad) }
-            if remaining.count == strokes.count && !strokes.isEmpty {
-                remaining = strokes.filter { !matches($0, extraPad: pad * 2.4) }
             }
             let removed = strokes.count - remaining.count
-            if removed > 0 {
-                _ = document.updateInk([pageID: PKDrawing(strokes: remaining)], actionName: "AI 擦除笔迹")
-                return (true, "已擦除 \(removed) 笔", removed)
+            guard removed > 0 else { return (false, "该区域未找到可擦除的笔迹", 0) }
+            guard document.updateInk([pageID: PKDrawing(strokes: remaining)], actionName: "AI 擦除笔迹") else {
+                return (false, "当前页无法擦除笔迹", 0)
             }
-            if !strokes.isEmpty {
-                let drop = (lastAIStrokeCount > 0 && lastAIStrokeCount <= strokes.count) ? lastAIStrokeCount : 1
-                _ = document.updateInk([pageID: PKDrawing(strokes: Array(strokes.dropLast(drop)))], actionName: "AI 擦除笔迹")
-                return (true, "已擦除最近 \(drop) 笔", drop)
-            }
-            return (false, "该区域未找到可擦除的笔迹", 0)
+            session.refreshUndoState()
+            return (true, "已擦除 \(removed) 笔", removed)
         }
     }
 
@@ -5479,26 +6082,39 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         session: EditorSession,
         brushStyleHandler: ((ToolboxActionCommand) -> Bool)?
     ) async -> (ok: Bool, detail: String) {
-        guard isViewLoaded, document.pages.indices.contains(session.currentPage) else {
+        guard isViewLoaded, !document.pages.isEmpty else {
             return (false, "纸张画布尚未就绪")
         }
-        let pageIndex = session.currentPage
-        let page = document.pages[pageIndex]
-        let pageID = page.id
         let bounds = view.bounds
+        let viewportRect = command.bounds?.toRect(in: bounds)
+        let hitPoint = viewportRect.map { CGPoint(x: $0.midX, y: $0.midY) } ?? command.point?.toPoint(in: bounds)
+        guard let target = liveVoicePaperTarget(at: hitPoint, fallbackPageIndex: session.currentPage) else {
+            return (false, "工具位置在纸面外")
+        }
+        let pageIndex = target.index
+        let page = target.page
+        let pageID = page.id
+        let pageRect = viewportRect.flatMap { convertViewportRectToPage($0, pageIndex: pageIndex) }
 
-        func viewportPointToPage(_ vp: CGPoint) -> CGPoint? {
-            guard bakedScale > 0, layout.frames.indices.contains(pageIndex) else { return nil }
-            let inContent = contentView.convert(vp, from: view)
-            let frameInContent = layout.frames[pageIndex].scaled(by: bakedScale)
-            return CGPoint(
-                x: (inContent.x - frameInContent.minX) / bakedScale,
-                y: (inContent.y - frameInContent.minY) / bakedScale
-            )
+        func addItem(_ content: PageItem.Content, size: CGSize, actionName: String) {
+            guard let point = target.point else {
+                session.addItem(content, size: size, onPage: pageIndex, actionName: actionName)
+                return
+            }
+            // 明确指定的位置可能恰好覆盖已有文本框，比如在答案上贴胶带。保留原位置。
+            let item = PageItem(content: content, center: point, size: size)
+            document.updateItems(onPage: pageID, actionName: actionName) { $0.append(item) }
+            select(ItemSelection(pageID: pageID, itemID: item.id))
+        }
+
+        func tapeAtTarget() -> PageItem? {
+            if let point = target.point { return liveVoiceItem(on: page, at: point) }
+            return page.items.last { $0.tape != nil }
         }
 
         switch command.op {
         case .addTape:
+            guard !document.isReadOnly else { return (false, "只读笔记无法添加胶带") }
             let color: TapeColor = {
                 switch command.tapeStyle {
                 case "blueprintgrid", "sky": return .sky
@@ -5507,24 +6123,18 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
                 default: return .mustard
                 }
             }()
-            let targetCenter: CGPoint?
             let size: CGSize
-            if let normRect = command.bounds,
-               let tl = viewportPointToPage(normRect.toRect(in: bounds).origin),
-               let br = viewportPointToPage(CGPoint(x: normRect.toRect(in: bounds).maxX, y: normRect.toRect(in: bounds).maxY)) {
-                size = CGSize(width: max(64, abs(br.x - tl.x)), height: max(20, min(72, abs(br.y - tl.y))))
-                targetCenter = CGPoint(x: (tl.x + br.x) * 0.5, y: (tl.y + br.y) * 0.5)
+            if let pageRect {
+                size = CGSize(width: max(64, pageRect.width), height: max(20, min(72, pageRect.height)))
             } else {
                 size = CGSize(width: TapeArt.defaultSize.width, height: CGFloat(InkBridgePreferencesStore.shared.tapeWidth))
-                targetCenter = command.point.flatMap { viewportPointToPage($0.toPoint(in: bounds)) }
             }
-            session.addItem(.tape(color), size: size, onPage: pageIndex, at: targetCenter, actionName: "AI 添加胶带")
+            addItem(.tape(color), size: size, actionName: "AI 添加胶带")
             return (true, "已贴上复习胶带")
 
         case .toggleTape:
-            let tapes = page.items.filter { $0.tape != nil }
-            guard let target = tapes.last else { return (false, "当前页没有复习胶带") }
-            session.toggleTape(target.id)
+            guard let tape = tapeAtTarget() else { return (false, "该位置没有复习胶带") }
+            session.toggleTape(tape.id)
             return (true, "已切换复习胶带")
 
         case .revealAllTapes:
@@ -5542,73 +6152,134 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             return (true, "已盖上全部复习胶带")
 
         case .removeTape:
-            let tapes = page.items.filter { $0.tape != nil }
-            guard let target = tapes.last else { return (false, "当前页没有复习胶带") }
+            guard !document.isReadOnly else { return (false, "只读笔记无法移除胶带") }
+            guard let tape = tapeAtTarget() else { return (false, "该位置没有复习胶带") }
             document.updateItems(onPage: pageID, actionName: "AI 删除胶带") { items in
-                items.removeAll { $0.id == target.id }
+                items.removeAll { $0.id == tape.id }
             }
             return (true, "已移除复习胶带")
 
         case .addTextBox:
-            let text = command.text ?? "笔记备注"
-            var box = TextBox(string: text)
-            if let fs = command.fontSizePt {
-                box.fontSize = CGFloat(fs)
-            }
-            let width: CGFloat = min(320, max(160, (page.sheetSize.width * 0.5)))
-            let height = max(36, box.height(width: width))
-            let center: CGPoint?
-            if let normRect = command.bounds {
-                let vr = normRect.toRect(in: bounds)
-                center = viewportPointToPage(CGPoint(x: vr.midX, y: vr.midY))
-            } else {
-                center = command.point.flatMap { viewportPointToPage($0.toPoint(in: bounds)) }
-            }
-            session.addItem(.text(box), size: CGSize(width: width, height: height), onPage: pageIndex, at: center, actionName: "AI 添加文本框")
+            guard !document.isReadOnly else { return (false, "只读笔记无法添加文本框") }
+            let scale = effectiveScale
+            guard scale.isFinite, scale > 0 else { return (false, "画布缩放尚未就绪") }
+            var box = TextBox(string: command.text ?? "笔记备注", automaticMath: true)
+            let math = box.hasFormulas
+            box.automaticMath = math
+            // 工具字号用屏幕点，文档存页内点。笔刷的粗细限幅不适用于缩小后的白板文字。
+            let screenSize = CGFloat(command.fontSizePt ?? (math ? 24 : 17))
+            box.fontSize = min(max(screenSize / scale, TextBox.fontSizes.lowerBound), TextBox.fontSizes.upperBound)
+            let limit = min(page.size.width, bounds.width / scale)
+            let natural = box.naturalWidth(limit: limit)
+            // 单个点指向实际文字的中心。公式至少留出完整分式的自然宽度，以免被窄框二次缩小。
+            let width = max(PageItem.minimumWidth, pageRect?.width ?? natural, math ? natural : 0)
+            if math || pageRect == nil { box.alignment = .center }
+            addItem(.text(box), size: CGSize(width: width, height: box.height(width: width)), actionName: "AI 添加文本框")
             return (true, "已插入可编辑文本框")
 
-        case .lassoDelete, .lassoRecolor, .lassoMove:
-            guard let normRect = command.bounds, let pageCanvas = canvas(forPage: pageIndex) else {
+        case .lassoDelete, .lassoRecolor, .lassoMove, .lassoRotate, .lassoScale:
+            guard let pageRect, !pageRect.isEmpty else {
                 return (false, "请指明套索选区")
             }
-            let cr = pageCanvas.convert(normRect.toRect(in: bounds), from: view).insetBy(dx: -12, dy: -12)
-            let strokes = pageCanvas.ink.strokes
-            if command.op == .lassoDelete {
-                let kept = strokes.filter { !$0.renderBounds.intersects(cr) }
-                let removed = strokes.count - kept.count
-                guard removed > 0 else { return (false, "选区内未找到笔迹") }
-                _ = document.updateInk([pageID: PKDrawing(strokes: kept)], actionName: "AI 套索删除")
-                return (true, "已套索删除 \(removed) 笔")
-            } else if command.op == .lassoRecolor {
+            let destination = command.endPoint.flatMap { convertViewportPointToPage($0.toPoint(in: bounds), pageIndex: pageIndex) }
+            let explicitPivot = command.point.flatMap { convertViewportPointToPage($0.toPoint(in: bounds), pageIndex: pageIndex) }
+            let tolerance = 2 * viewportToPagePointScale
+            let cr = pageRect.insetBy(dx: -tolerance, dy: -tolerance)
+            guard let drawing = await liveVoiceEditableInk(on: pageID) else {
+                return (false, "当前页暂时无法修改笔迹")
+            }
+            // 与手动套索共用真实轨迹命中规则，不能因两个外框相交而误选整张图。
+            let outline = [cr.origin, CGPoint(x: cr.maxX, y: cr.minY),
+                           CGPoint(x: cr.maxX, y: cr.maxY), CGPoint(x: cr.minX, y: cr.maxY)]
+            let matchedIndices = Set(InkLasso.strokes(in: drawing, inside: outline))
+            guard !matchedIndices.isEmpty else {
+                return (false, "选区内未找到笔迹")
+            }
+            let strokes = drawing.strokes
+            let matchedUnion = matchedIndices.reduce(CGRect.null) { acc, idx in
+                acc.union(strokes[idx].renderBounds)
+            }
+            func applyTransform(_ transform: CGAffineTransform, actionName: String, detail: String) -> (ok: Bool, detail: String) {
+                var updated = strokes
+                let paper = CGRect(origin: .zero, size: page.size)
+                for idx in matchedIndices {
+                    let moved = InkLasso.changed(strokes[idx], by: transform)
+                    guard paper.contains(moved.renderBounds) else {
+                        return (false, "变换会使笔迹超出当前纸页，已保留原位置")
+                    }
+                    updated[idx] = moved
+                }
+                guard document.updateInk([pageID: PKDrawing(strokes: updated)], actionName: actionName) else {
+                    return (false, "当前页无法修改笔迹")
+                }
+                session.refreshUndoState()
+                return (true, detail)
+            }
+
+            switch command.op {
+            case .lassoDelete:
+                guard document.updateInk([pageID: drawing.removingStrokes(at: matchedIndices)], actionName: "AI 套索删除") else {
+                    return (false, "当前页无法删除笔迹")
+                }
+                session.refreshUndoState()
+                return (true, "已套索删除 \(matchedIndices.count) 笔")
+
+            case .lassoRecolor:
                 guard let uiColor = command.colorHex.flatMap(InkColor.init(hex:))?.uiColor else {
                     return (false, "缺少目标颜色")
                 }
-                var changed = 0
-                let updated = strokes.map { s -> PKStroke in
-                    guard s.renderBounds.intersects(cr) else { return s }
-                    changed += 1
+                let updated = strokes.enumerated().map { idx, s -> PKStroke in
+                    guard matchedIndices.contains(idx) else { return s }
                     var c = s
                     c.ink = PKInk(s.ink.inkType, color: uiColor)
                     return c
                 }
-                guard changed > 0 else { return (false, "选区内未找到笔迹") }
-                _ = document.updateInk([pageID: PKDrawing(strokes: updated)], actionName: "AI 套索改色")
-                return (true, "已为 \(changed) 笔更换颜色")
-            } else {
-                guard let endPt = command.endPoint else { return (false, "缺少移动终点") }
-                let dest = pageCanvas.convert(endPt.toPoint(in: bounds), from: view)
-                let shift = CGAffineTransform(translationX: dest.x - cr.midX, y: dest.y - cr.midY)
-                var moved = 0
-                let updated = strokes.map { s -> PKStroke in
-                    guard s.renderBounds.intersects(cr) else { return s }
-                    moved += 1
-                    var c = s
-                    c.transform = c.transform.concatenating(shift)
-                    return c
+                guard document.updateInk([pageID: PKDrawing(strokes: updated)], actionName: "AI 套索改色") else {
+                    return (false, "当前页无法修改笔迹")
                 }
-                guard moved > 0 else { return (false, "选区内未找到笔迹") }
-                _ = document.updateInk([pageID: PKDrawing(strokes: updated)], actionName: "AI 套索移动")
-                return (true, "已移动 \(moved) 笔")
+                session.refreshUndoState()
+                return (true, "已为 \(matchedIndices.count) 笔更换颜色")
+
+            case .lassoMove:
+                guard let dest = destination else {
+                    return (false, "缺少移动终点")
+                }
+                let originCenter = RealtimeLassoTransformMath.resolvePivot(
+                    explicitPoint: nil,
+                    selectionUnionRect: matchedUnion,
+                    fallbackRect: cr
+                )
+                let shift = CGAffineTransform(translationX: dest.x - originCenter.x, y: dest.y - originCenter.y)
+                return applyTransform(shift, actionName: "AI 套索移动", detail: "已移动 \(matchedIndices.count) 笔")
+
+            case .lassoRotate:
+                guard let angleDeg = command.angleDeg, angleDeg.isFinite else {
+                    return (false, "缺少旋转角度 angle_deg")
+                }
+                let pivot = RealtimeLassoTransformMath.resolvePivot(
+                    explicitPoint: explicitPivot,
+                    selectionUnionRect: matchedUnion,
+                    fallbackRect: cr
+                )
+                let rotation = RealtimeLassoTransformMath.rotationTransform(angleDeg: angleDeg.truncatingRemainder(dividingBy: 360), around: pivot)
+                return applyTransform(rotation, actionName: "AI 套索旋转", detail: "已将 \(matchedIndices.count) 笔旋转 \(angleDeg)°")
+
+            case .lassoScale:
+                guard let rawScale = command.scaleFactor, rawScale.isFinite, rawScale > 0 else {
+                    return (false, "缺少缩放倍率 scale_factor")
+                }
+                let pivot = RealtimeLassoTransformMath.resolvePivot(
+                    explicitPoint: explicitPivot,
+                    selectionUnionRect: matchedUnion,
+                    fallbackRect: cr
+                )
+                let scaleTransform = RealtimeLassoTransformMath.scaleTransform(factor: rawScale, around: pivot)
+                let clamped = RealtimeLassoTransformMath.clampedScaleFactor(rawScale)
+                return applyTransform(scaleTransform, actionName: "AI 套索缩放",
+                                      detail: String(format: "已将 %d 笔缩放为 %.2f 倍", matchedIndices.count, Double(clamped)))
+
+            default:
+                return (false, "不支持的套索操作")
             }
 
         case .toggleRuler:
@@ -6068,6 +6739,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         updateWindow()
         trackInkDrag()
         trackEndPull()
+        syncInkSelectionViewportRect()
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
@@ -6106,20 +6778,24 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         updateInsets()
         updateWindow()
         trackInkDrag()
+        syncInkSelectionViewportRect()
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         isPinching = false
         let before = effectiveScale
         let offset = scrollView.contentOffset
-        let inset = scrollView.contentInset
+        let mid = CGPoint(x: scrollView.bounds.width * 0.5, y: scrollView.bounds.height * 0.5)
         catchUpWithWidth()
         bake(zoom: before / fitScale)
-        let ratio = bakedScale / before
-        scrollView.contentOffset = clamped(CGPoint(x: (offset.x + inset.left) * ratio - scrollView.contentInset.left,
-                                                   y: (offset.y + inset.top) * ratio - scrollView.contentInset.top))
+        let ratio = before > 0 ? (bakedScale / before) : 1
+        scrollView.contentOffset = clamped(CGPoint(
+            x: (offset.x + mid.x) * ratio - mid.x,
+            y: (offset.y + mid.y) * ratio - mid.y
+        ))
         updateWindow(force: true)
         trackInkDrag()
+        syncInkSelectionViewportRect()
     }
 }
 
@@ -6360,11 +7036,89 @@ private final class PagePencilHoverOverlayView: UIView {
     }
 }
 
+private final class PaperInteractiveToolOverlay: UIView {
+    var passesThrough: ((CGPoint) -> Bool)?
+    var scale: CGFloat = 1 {
+        didSet {
+            if oldValue != scale, previewTape != nil {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    private struct PreviewTape {
+        var color: TapeColor
+        var centerInStack: CGPoint
+        var sizeInPagePoints: CGSize
+        var rotation: CGFloat
+    }
+
+    private var previewTape: PreviewTape?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isAccessibilityElement = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        super.point(inside: point, with: event) && passesThrough?(point) != true
+    }
+
+    func showTapePreview(
+        color: TapeColor,
+        centerInStack: CGPoint,
+        sizeInPagePoints: CGSize,
+        rotation: CGFloat
+    ) {
+        previewTape = PreviewTape(
+            color: color,
+            centerInStack: centerInStack,
+            sizeInPagePoints: sizeInPagePoints,
+            rotation: rotation
+        )
+        setNeedsDisplay()
+    }
+
+    func clearPreview() {
+        guard previewTape != nil else { return }
+        previewTape = nil
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let preview = previewTape, scale > 0, let ctx = UIGraphicsGetCurrentContext() else { return }
+        let w = preview.sizeInPagePoints.width * scale
+        let h = preview.sizeInPagePoints.height * scale
+        let cx = preview.centerInStack.x * scale
+        let cy = preview.centerInStack.y * scale
+        ctx.saveGState()
+        ctx.translateBy(x: cx, y: cy)
+        ctx.rotate(by: preview.rotation)
+        ctx.setAlpha(0.88)
+        TapeArt.draw(
+            preview.color,
+            lifted: false,
+            in: ctx,
+            rect: CGRect(x: -w * 0.5, y: -h * 0.5, width: w, height: h)
+        )
+        ctx.restoreGState()
+    }
+}
+
 extension EditorCanvasControlling {
     /// 按视口矩形提取纸张/PDF 主导手写笔迹的 sRGB 均值颜色，供 AI 界面按墨色自动切换明暗主题。
     func dominantInkColor(inViewportRect viewportRect: CGRect) -> UIColor? {
         (self as? PageStackController)?.resolveDominantInkColor(inViewportRect: viewportRect)
     }
+
+    func setPaperInteractiveToolMode(_ mode: PaperInteractiveToolMode) {}
+    func setTapeToolConfiguration(style: TapeStyle, bandWidth: CGFloat) {}
+    func setStickyNoteToolStyle(_ style: StickyNotePaperStyle) {}
 }
 
 extension PageStackController {
