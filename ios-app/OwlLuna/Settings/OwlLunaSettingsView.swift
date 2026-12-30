@@ -1,3 +1,4 @@
+import InkBridgeKit
 import SwiftUI
 
 struct OwlLunaSettingsView: View {
@@ -37,6 +38,8 @@ struct OwlLunaSettingsView: View {
     @AppStorage(SettingsKey.trashLength) private var trashLength: TrashLength = .initial
     @AppStorage(SettingsKey.transcriptLanguage) private var transcriptLanguage = ""
     @State private var transcriptLanguages: [Locale] = []
+    @State private var localVoiceModelStore = LocalVoiceModelStore.shared
+    @State private var aiServiceStore = UnifiedAIServiceStore.shared
     @State private var toolbox = Toolbox.shared
     @State private var confirmingPenReset = false
     @State private var agendaMessage: String?
@@ -153,9 +156,33 @@ struct OwlLunaSettingsView: View {
 
     private var recordingsSection: some View {
         let chosen = transcriptLanguage.isEmpty ? nil : Locale(identifier: transcriptLanguage)
+        let localVoice = aiServiceStore.bindings.localVoice
+        let senseVoiceReady = localVoice.preferLocalSenseVoiceASR && localVoiceModelStore.isInstalled(.senseVoiceSmallInt8)
+        let asrSummary: String = {
+            if senseVoiceReady {
+                return "SenseVoice-Small 已就绪（抗口音中英混排离线转写）"
+            }
+            if localVoice.preferLocalSenseVoiceASR {
+                return localVoice.fallbackToSystemVoiceWhenModelMissing
+                    ? "未下载 SenseVoice-Small（设置 → 离线语音，228 MB），当前回退系统听写"
+                    : "未下载 SenseVoice-Small，请前往「设置 → 离线语音」下载（228 MB）"
+            }
+            return "当前使用系统本机听写（可在「设置 → 离线语音」启用 SenseVoice）"
+        }()
+
         return SettingsSection("Recordings", note: Device.isMac
             ? "Recordings are transcribed on this Mac, in this language unless you pick another for one. Only the languages this Mac can transcribe without sending a recording away are listed."
             : "Recordings are transcribed on this iPad, in this language unless you pick another for one. Only the languages this iPad can transcribe without sending a recording away are listed.") {
+            HStack(spacing: Space.x2) {
+                Circle()
+                    .fill(senseVoiceReady ? IBColor.success : (localVoice.preferLocalSenseVoiceASR ? IBColor.warning : IBColor.textTertiary))
+                    .frame(width: 7, height: 7)
+                Text(asrSummary)
+                    .font(.footnote)
+                    .foregroundStyle(senseVoiceReady ? Color.ink : Color.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .settingsRow()
             SettingsChoiceRow(title: "Transcription Language", value: chosen.map(Transcription.name(of:)) ?? (Device.isMac
                 ? String(localized: "Same as Mac")
                 : String(localized: "Same as iPad")),
@@ -169,7 +196,10 @@ struct OwlLunaSettingsView: View {
             }
             .accessibilityIdentifier("settings.transcription.language")
         }
-        .task { transcriptLanguages = await Task.detached(priority: .userInitiated) { Transcription.onDeviceLanguages() }.value }
+        .task {
+            localVoiceModelStore.refreshStatuses()
+            transcriptLanguages = await Task.detached(priority: .userInitiated) { Transcription.onDeviceLanguages() }.value
+        }
     }
 
     private var trashSection: some View {

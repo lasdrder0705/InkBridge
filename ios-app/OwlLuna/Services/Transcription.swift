@@ -1,4 +1,5 @@
 import Foundation
+import InkBridgeKit
 import Speech
 import AVFoundation
 
@@ -80,7 +81,7 @@ struct Transcript: Codable, Sendable, Equatable {
 }
 
 enum TranscriptionError: LocalizedError {
-    case notAllowed, unavailable(String), nothingHeard, failed(String)
+    case notAllowed, unavailable(String), localModelMissing(String), nothingHeard, failed(String)
 
     var errorDescription: String? {
         switch self {
@@ -92,6 +93,8 @@ enum TranscriptionError: LocalizedError {
             (Device.isMac
                 ? String(localized: "This Mac can't transcribe \(language) on the device. OwlLuna never sends a recording away to be transcribed, so it was left as it is.")
                 : String(localized: "This iPad can't transcribe \(language) on the device. OwlLuna never sends a recording away to be transcribed, so it was left as it is."))
+        case .localModelMissing(let detail):
+            detail
         case .nothingHeard:
             String(localized: "No speech was found in this recording.")
         case .failed(let reason):
@@ -110,7 +113,7 @@ enum Transcription {
         #if DEBUG
         if LaunchOptions.arguments.contains("-fakeTranscript") { return ScriptedTranscriber() }
         #endif
-        return DeviceTranscriber()
+        return PreferredLocalTranscriber()
     }
 
     /// The languages offered: the one chosen in Settings, the iPad's own, then the ones the app is written in.
@@ -224,6 +227,176 @@ struct DeviceTranscriber: SpeechTranscribing {
         try Task.checkCancellation()
         guard !words.isEmpty else { throw TranscriptionError.nothingHeard }
         return Transcript(locale: locale.identifier(.bcp47), words: words, untimed: timed ? nil : true)
+    }
+}
+
+/// 基于本地端侧 `SherpaSenseVoiceEngine`（SenseVoice-Small int8 + Silero VAD）的离线抗口音录音转写器：
+/// 原生支持带口音普通话与中英混排，无需系统听写权限与系统离线语言包。
+struct LocalOnDeviceTranscriber: SpeechTranscribing {
+    let engine: any LocalASREngineProtocol
+    let contextHints: [String]
+    let languageModeProvider: @Sendable () async -> LocalASRLanguageMode
+
+    init(
+        engine: any LocalASREngineProtocol = SherpaSenseVoiceEngine.shared,
+        contextHints: [String] = [],
+        languageModeProvider: @escaping @Sendable () async -> LocalASRLanguageMode = {
+            await MainActor.run { UnifiedAIServiceStore.shared.bindings.localVoice.asrLanguageMode }
+        }
+    ) {
+        self.engine = engine
+        self.contextHints = contextHints
+        self.languageModeProvider = languageModeProvider
+    }
+
+    func transcribe(_ url: URL, locale: Locale, progress: @escaping @Sendable (Double) -> Void) async throws -> Transcript {
+        let preferredMode = await languageModeProvider()
+        let effectiveMode = Self.resolveLanguageMode(preferredMode: preferredMode, requestedLocale: locale)
+        do {
+            let result = try await engine.transcribeAudioFile(
+                at: url,
+                language: effectiveMode,
+                contextHints: contextHints,
+                progress: progress
+            )
+            try Task.checkCancellation()
+            guard let transcript = Self.makeTranscript(from: result, fallbackLocale: locale) else {
+                throw TranscriptionError.nothingHeard
+            }
+            return transcript
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let err as TranscriptionError {
+            throw err
+        } catch let voiceError as LocalVoiceError {
+            if case .modelNotInstalled = voiceError {
+                throw TranscriptionError.localModelMissing(
+                    "尚未下载本地抗口音语音识别模型（SenseVoice-Small，约 228 MB），请前往「设置 → 离线语音」下载后重试。"
+                )
+            }
+            throw TranscriptionError.failed(voiceError.localizedDescription)
+        } catch {
+            throw TranscriptionError.failed(error.localizedDescription)
+        }
+    }
+
+    /// 结合全局本地识别语言偏好与本次请求 Locale 决策 SenseVoice 语言模式：
+    /// 偏好 `.auto` 时始终保持 `.auto` 以原生支持中英粤混说；用户指定特定语种时严格尊重。
+    static func resolveLanguageMode(
+        preferredMode: LocalASRLanguageMode,
+        requestedLocale: Locale
+    ) -> LocalASRLanguageMode {
+        if preferredMode != .auto {
+            return preferredMode
+        }
+        let id = requestedLocale.identifier(.bcp47).lowercased()
+        if id.hasPrefix("yue") || id == "zh-hk" || id.hasPrefix("zh-hant-hk") {
+            return .yue
+        }
+        if id.hasPrefix("ja") {
+            return .ja
+        }
+        if id.hasPrefix("ko") {
+            return .ko
+        }
+        // 中英文及默认场景统一走 `.auto`，完整保留课堂中英字母混说抗口音优势
+        return .auto
+    }
+
+    /// 将 `LocalASRFileResult` 的词级时间戳精准映射为 `Transcript`。
+    static func makeTranscript(from result: LocalASRFileResult, fallbackLocale: Locale) -> Transcript? {
+        let localeID = resolvedLocaleIdentifier(
+            detectedLanguage: result.detectedLanguage,
+            fallbackLocale: fallbackLocale
+        )
+
+        var words: [Transcript.Word] = []
+        words.reserveCapacity(result.tokens.count)
+        for token in result.tokens {
+            let cleaned = token.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            words.append(
+                Transcript.Word(
+                    text: cleaned,
+                    start: max(0, token.startSeconds),
+                    duration: max(0.02, token.durationSeconds)
+                )
+            )
+        }
+
+        if !words.isEmpty {
+            words.sort { lhs, rhs in
+                if lhs.start != rhs.start { return lhs.start < rhs.start }
+                return lhs.duration < rhs.duration
+            }
+            return Transcript(locale: localeID, words: words, untimed: nil)
+        }
+
+        let trimmedText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return nil }
+        let pieces = trimmedText
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+        let fallbackTexts = pieces.isEmpty ? [trimmedText] : pieces
+        let spreadWords = Transcript.spread(fallbackTexts, over: max(0, result.audioDurationSeconds))
+        guard !spreadWords.isEmpty else { return nil }
+        return Transcript(locale: localeID, words: spreadWords, untimed: true)
+    }
+
+    static func resolvedLocaleIdentifier(detectedLanguage: String?, fallbackLocale: Locale) -> String {
+        switch detectedLanguage?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "zh": return "zh-CN"
+        case "en": return "en-US"
+        case "yue": return "zh-HK"
+        case "ja": return "ja-JP"
+        case "ko": return "ko-KR"
+        default:
+            return fallbackLocale.identifier(.bcp47)
+        }
+    }
+}
+
+/// 智能默认录音转写路由：
+/// 优先使用本地 SenseVoice-Small 抗口音模型；若模型未下载且开启回退则降级 `DeviceTranscriber`，否则给出清晰中文下载引导。
+struct PreferredLocalTranscriber: SpeechTranscribing {
+    let localEngine: any LocalASREngineProtocol
+    let fallbackTranscriber: any SpeechTranscribing
+    let settingsProvider: @Sendable () async -> LocalVoiceSettingsBinding
+    let contextHints: [String]
+
+    init(
+        localEngine: any LocalASREngineProtocol = SherpaSenseVoiceEngine.shared,
+        fallbackTranscriber: any SpeechTranscribing = DeviceTranscriber(),
+        contextHints: [String] = [],
+        settingsProvider: @escaping @Sendable () async -> LocalVoiceSettingsBinding = {
+            await MainActor.run { UnifiedAIServiceStore.shared.bindings.localVoice }
+        }
+    ) {
+        self.localEngine = localEngine
+        self.fallbackTranscriber = fallbackTranscriber
+        self.contextHints = contextHints
+        self.settingsProvider = settingsProvider
+    }
+
+    func transcribe(_ url: URL, locale: Locale, progress: @escaping @Sendable (Double) -> Void) async throws -> Transcript {
+        let localVoice = await settingsProvider()
+        if localVoice.preferLocalSenseVoiceASR {
+            if await localEngine.isAvailable {
+                let localTranscriber = LocalOnDeviceTranscriber(
+                    engine: localEngine,
+                    contextHints: contextHints,
+                    languageModeProvider: { localVoice.asrLanguageMode }
+                )
+                return try await localTranscriber.transcribe(url, locale: locale, progress: progress)
+            }
+            if localVoice.fallbackToSystemVoiceWhenModelMissing {
+                return try await fallbackTranscriber.transcribe(url, locale: locale, progress: progress)
+            }
+            throw TranscriptionError.localModelMissing(
+                "尚未下载本地抗口音语音识别模型（SenseVoice-Small，约 228 MB），请前往「设置 → 离线语音」下载，或开启缺失自动回退系统听写。"
+            )
+        }
+        return try await fallbackTranscriber.transcribe(url, locale: locale, progress: progress)
     }
 }
 

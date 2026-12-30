@@ -177,6 +177,7 @@ final class LessonVoiceSessionAdapter: NSObject, AudioSessionUser {
         case speechPermissionDenied
         case speechRecognizerUnavailable
         case onDeviceRecognitionUnavailable
+        case localASRModelNotInstalled
         case audioSessionBusy
         case hardwareFormatUnavailable
         case engineStartFailed(String)
@@ -190,7 +191,9 @@ final class LessonVoiceSessionAdapter: NSObject, AudioSessionUser {
             case .speechRecognizerUnavailable:
                 return "当前系统语音识别暂不可用，请检查听写设置，或直接使用文字提问。"
             case .onDeviceRecognitionUnavailable:
-                return "当前设备不支持或尚未下载本机中文离线语音识别模型（已开启「仅端侧语音识别」），请使用键盘输入或在系统设置下载离线听写语言包。"
+                return "当前设备不支持或尚未下载本机中文离线语音识别模型（已开启「仅端侧语音识别」），请前往「设置 → 离线语音」下载 SenseVoice-Small 模型，或使用键盘输入。"
+            case .localASRModelNotInstalled:
+                return "尚未下载本地抗口音语音识别模型（SenseVoice-Small，约 228 MB），请前往「设置 → 离线语音」下载，或开启缺失自动回退开关 / 改用文字提问。"
             case .audioSessionBusy:
                 return "当前有其他笔记正在录音，请先停止录音再开启讲题语音。"
             case .hardwareFormatUnavailable:
@@ -223,8 +226,15 @@ final class LessonVoiceSessionAdapter: NSObject, AudioSessionUser {
     private(set) var isHardwareEchoCancellationActive = false
     /// 当用户关闭免按键插话时置 `true`，提示 UI 显示「点按追问」。
     private(set) var requiresTapToInterrupt = false
-    /// 当前识别任务是否运行于本机端侧离线模式。
+    /// 当前识别任务是否运行于本机端侧离线模式（含 SenseVoice-Small 与 Apple 端侧听写）。
     private(set) var isUsingOnDeviceRecognition = false
+    /// 当前识别任务是否正运行于本地 SenseVoice-Small + Silero VAD 抗口音引擎。
+    var isUsingLocalSenseVoiceASR: Bool { sharedRealtimeEngine.isUsingLocalSenseVoiceASR }
+
+    /// 实时更新当前题目/画布的几何点名与数学术语提示词，供 SenseVoice 数学后处理器动态纠偏。
+    func updateContextHints(_ hints: [String]) {
+        sharedRealtimeEngine.localASRContextHints = hints
+    }
 
     // MARK: 公开回调（100% 向后兼容既有调用方）
 
@@ -692,6 +702,8 @@ final class LessonVoiceSessionAdapter: NSObject, AudioSessionUser {
                 return .speechRecognizerUnavailable
             case .onDeviceRecognitionUnavailable:
                 return .onDeviceRecognitionUnavailable
+            case .localASRModelNotInstalled:
+                return .localASRModelNotInstalled
             case .audioSessionBusy:
                 return .audioSessionBusy
             case .formatUnavailable:

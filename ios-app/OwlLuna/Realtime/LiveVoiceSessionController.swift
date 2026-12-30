@@ -422,7 +422,7 @@ final class LiveVoiceSessionController {
             return
         }
 
-        let effectiveConfig: RealtimeSessionConfig
+        var effectiveConfig: RealtimeSessionConfig
         let modelSupportsNativeRealtime = UnifiedAIServiceStore.isNativeRealtimeModel(
             config.model,
             provider: config.protocolKind
@@ -436,6 +436,10 @@ final class LiveVoiceSessionController {
         } else {
             effectiveConfig = config
         }
+        let localVoicePrefs = store.bindings.localVoice
+        effectiveConfig.preferLocalNeuTTS = localVoicePrefs.preferLocalNeuTTS
+        effectiveConfig.preferredNeuTTSVoiceID = localVoicePrefs.preferredNeuTTSVoiceID
+        effectiveConfig.fallbackToSystemVoiceWhenLocalTTSMissing = localVoicePrefs.fallbackToSystemVoiceWhenModelMissing
 
         configCache = effectiveConfig
         activeTransportLabel = effectiveConfig.transportKind.shortDisplayName
@@ -467,8 +471,11 @@ final class LiveVoiceSessionController {
                 }
             }
         } else {
-            // 用户选择的常规模型直接 0 延迟走流式极速模式
-            let streamingTransport = StreamingVoiceFallbackTransport(config: effectiveConfig)
+            // 用户选择的常规模型直接 0 延迟走流式极速模式（注入本地 NeuTTS Mini 1 引擎）
+            let streamingTransport = StreamingVoiceFallbackTransport(
+                config: effectiveConfig,
+                localTTSEngine: NeuTTSLocalEngine.shared
+            )
             transport = streamingTransport
             startEventLoop(for: streamingTransport)
             do {
@@ -698,7 +705,12 @@ final class LiveVoiceSessionController {
             }
         }
 
+        let localVoice = UnifiedAIServiceStore.shared.bindings.localVoice
+        let localSenseVoiceReady = localVoice.preferLocalSenseVoiceASR
+            ? await SherpaSenseVoiceEngine.shared.isAvailable
+            : false
         let enableDeepSeekWAV = !activeTransport.consumesRawAudioStream
+            && !localSenseVoiceReady
             && config.protocolKind == .deepseek
             && !config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !deepSeekCloudASRDisabled
@@ -711,6 +723,9 @@ final class LiveVoiceSessionController {
             useFallbackSpeechRecognition: !activeTransport.consumesRawAudioStream
         )
         audioEngine.setSpeakerMuted(isSpeakerMuted)
+        if config.enableVoicePlayback && !isSpeakerMuted {
+            audioEngine.prewarmLocalTTSEngineIfReady(force: true)
+        }
         fusionCoordinator.startObservingLaser()
 
         isActive = true
@@ -739,7 +754,11 @@ final class LiveVoiceSessionController {
         notice: String
     ) async throws {
         hasFallenBackToStreaming = true
-        let fallbackConfig = RealtimeTransportFactory.makeStreamingFallbackConfig(from: primaryConfig)
+        var fallbackConfig = RealtimeTransportFactory.makeStreamingFallbackConfig(from: primaryConfig)
+        let localVoicePrefs = UnifiedAIServiceStore.shared.bindings.localVoice
+        fallbackConfig.preferLocalNeuTTS = localVoicePrefs.preferLocalNeuTTS
+        fallbackConfig.preferredNeuTTSVoiceID = localVoicePrefs.preferredNeuTTSVoiceID
+        fallbackConfig.fallbackToSystemVoiceWhenLocalTTSMissing = localVoicePrefs.fallbackToSystemVoiceWhenModelMissing
         configCache = fallbackConfig
         activeTransportLabel = fallbackConfig.transportKind.shortDisplayName
         activeModelName = fallbackConfig.model
@@ -750,7 +769,10 @@ final class LiveVoiceSessionController {
         eventLoopTask?.cancel()
         eventLoopTask = nil
 
-        let streamingTransport = StreamingVoiceFallbackTransport(config: fallbackConfig)
+        let streamingTransport = StreamingVoiceFallbackTransport(
+            config: fallbackConfig,
+            localTTSEngine: NeuTTSLocalEngine.shared
+        )
         transport = streamingTransport
         startEventLoop(for: streamingTransport)
         try await streamingTransport.connect()
@@ -813,7 +835,10 @@ final class LiveVoiceSessionController {
         suppressOutputAudioUntilInterrupted = false
         state = .connecting
 
-        let streamingTransport = StreamingVoiceFallbackTransport(config: config)
+        let streamingTransport = StreamingVoiceFallbackTransport(
+            config: config,
+            localTTSEngine: NeuTTSLocalEngine.shared
+        )
         transport = streamingTransport
         startEventLoop(for: streamingTransport)
         try await streamingTransport.connect()
@@ -857,6 +882,9 @@ final class LiveVoiceSessionController {
             }
             if overPlayback {
                 self.showTransientActionHint("已打断播报，继续聆听", duration: 1.4)
+            }
+            if !self.isSpeakerMuted && !self.isTextOnlySession {
+                self.audioEngine.prewarmLocalTTSEngineIfReady(force: false)
             }
             if let activeTransport, activeTransport.consumesRawAudioStream, self.isActive {
                 // 原生全双工通道不会经过 dispatchFinalUtteranceIfUnique，不能把上一轮工具计数带入本轮。

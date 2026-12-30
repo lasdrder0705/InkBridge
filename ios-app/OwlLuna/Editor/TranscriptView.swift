@@ -1,3 +1,4 @@
+import InkBridgeKit
 import SwiftUI
 
 /// The lines of a transcript, each a button that goes to its moment. The line being said is marked.
@@ -50,6 +51,8 @@ struct TranscriptView: View {
     @State private var language = ""
     @State private var languages = Transcription.languages
     @State private var copied = false
+    @State private var localVoiceModelStore = LocalVoiceModelStore.shared
+    @State private var aiServiceStore = UnifiedAIServiceStore.shared
 
     private var recording: RecordingEntry? { recorder.recordings.first { $0.id == recordingID } }
     private var locale: Locale { languages.first { $0.identifier(.bcp47) == language } ?? languages[0] }
@@ -70,6 +73,9 @@ struct TranscriptView: View {
         .navigationTitle(recording?.name ?? "")
         .barGround(.surface)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            localVoiceModelStore.refreshStatuses()
+        }
     }
 
     private func start(_ recording: RecordingEntry) {
@@ -95,6 +101,7 @@ struct TranscriptView: View {
                         .buttonStyle(.owlLuna(.primary))
                         .disabled(recorder.isRecording)
                         .accessibilityIdentifier("transcript.start")
+                    localASREngineStatusStrip
                     if languages.count > 1 { languagePicker }
                 }
             }
@@ -102,6 +109,36 @@ struct TranscriptView: View {
             .padding(Space.x4)
             .background(Color.surface)
         }
+    }
+
+    private var localASREngineStatusStrip: some View {
+        let localVoice = aiServiceStore.bindings.localVoice
+        let ready = localVoice.preferLocalSenseVoiceASR && localVoiceModelStore.isInstalled(.senseVoiceSmallInt8)
+        let message: String = {
+            if ready {
+                return "当前使用 SenseVoice-Small 本地抗口音识别（中英混排离线转写）"
+            }
+            if localVoice.preferLocalSenseVoiceASR {
+                if localVoice.fallbackToSystemVoiceWhenModelMissing {
+                    return "SenseVoice-Small 未下载（前往「设置 → 离线语音」管理），当前临时回退系统听写"
+                }
+                return "SenseVoice-Small 未下载，请前往「设置 → 离线语音」下载（228 MB）"
+            }
+            return "当前使用系统本机听写（可在「设置 → 离线语音」启用 SenseVoice 抗口音模型）"
+        }()
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(ready ? IBColor.success : (localVoice.preferLocalSenseVoiceASR ? IBColor.warning : IBColor.textTertiary))
+                .frame(width: 6, height: 6)
+            Text(message)
+                .font(.caption2)
+                .foregroundStyle(Color.textSecondary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Space.x2)
     }
 
     private var languagePicker: some View {

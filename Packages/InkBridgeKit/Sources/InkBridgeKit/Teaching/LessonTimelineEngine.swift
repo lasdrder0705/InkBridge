@@ -56,6 +56,12 @@ public struct NormalizedLessonSpeech: Hashable, Sendable {
 
 /// 可逆数学口播归一化器：保持几何点名清晰分开读、把数学符号转为自然中文口语，同时严格保留 UTF-16 映射。
 public enum LessonSpeechNormalizer {
+    /// 口播归一化目标：`.systemCompatible` 保持系统语音/云端兼容读法；`.neuTTSChinese` 接入统一 NeuTTS 数学与字母读音规范化器。
+    public enum SpeechTarget: String, Sendable {
+        case systemCompatible
+        case neuTTSChinese
+    }
+
     private static let singleSymbolSpeech: [Character: String] = [
         "∠": "角", "∡": "角", "△": "三角形", "Δ": "三角形",
         "⊥": "垂直于", "⟂": "垂直于", "∥": "平行于",
@@ -65,7 +71,19 @@ public enum LessonSpeechNormalizer {
         "⊙": "圆", "²": "的平方", "³": "的立方", "−": "减", "π": "派"
     ]
 
-    public static func normalizeForSpeech(_ rawText: String) -> NormalizedLessonSpeech {
+    public static func normalizeForSpeech(
+        _ rawText: String,
+        target: SpeechTarget = .systemCompatible
+    ) -> NormalizedLessonSpeech {
+        switch target {
+        case .neuTTSChinese:
+            return NeuTTSMathSpeechNormalizer.normalizeForLesson(rawText, target: .neuTTSChinese)
+        case .systemCompatible:
+            return normalizeForSystemCompatibleSpeech(rawText)
+        }
+    }
+
+    private static func normalizeForSystemCompatibleSpeech(_ rawText: String) -> NormalizedLessonSpeech {
         guard !rawText.isEmpty else {
             return NormalizedLessonSpeech(rawText: "", spokenText: "", segments: [])
         }

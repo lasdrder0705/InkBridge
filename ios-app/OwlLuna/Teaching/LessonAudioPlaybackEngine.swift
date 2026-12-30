@@ -79,6 +79,11 @@ public struct LessonAudioClip: Sendable {
     public let timingQuality: LessonAudioTimingQuality
     public let voiceDisplayTitle: String
     public let usedPaidCloudTTS: Bool
+    public let usedLocalNeuTTS: Bool
+    /// 当为 `true` 时，`wordMarks` 已位于 `originalText`（`step.say`）的 UTF-16 坐标系，调用方无需再经 `norm.mapSpokenMarksToRaw` 二次映射。
+    public let wordMarksUseOriginalTextCoordinates: Bool
+    /// 若因本地 NeuTTS 未安装且禁止回退系统语音而切为静音，携带清晰中文下载引导。
+    public let requiresLocalModelDownloadNotice: String?
 
     public init(
         clipID: UUID = UUID(),
@@ -93,7 +98,10 @@ public struct LessonAudioClip: Sendable {
         wordMarks: [LessonAudioWordMark],
         timingQuality: LessonAudioTimingQuality,
         voiceDisplayTitle: String,
-        usedPaidCloudTTS: Bool = false
+        usedPaidCloudTTS: Bool = false,
+        usedLocalNeuTTS: Bool = false,
+        wordMarksUseOriginalTextCoordinates: Bool = false,
+        requiresLocalModelDownloadNotice: String? = nil
     ) {
         self.clipID = clipID
         self.cacheKey = cacheKey
@@ -108,6 +116,9 @@ public struct LessonAudioClip: Sendable {
         self.timingQuality = timingQuality
         self.voiceDisplayTitle = voiceDisplayTitle
         self.usedPaidCloudTTS = usedPaidCloudTTS
+        self.usedLocalNeuTTS = usedLocalNeuTTS
+        self.wordMarksUseOriginalTextCoordinates = wordMarksUseOriginalTextCoordinates
+        self.requiresLocalModelDownloadNotice = requiresLocalModelDownloadNotice
     }
 }
 
@@ -206,6 +217,15 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     /// 可选云端凭据提供器（仅在 `allowPaidCloudTTS == true` 时读取；默认只读查询 `UnifiedAIServiceStore.shared`）。
     var cloudTTSCredentialsProvider: (() -> (rawVoiceName: String?, credentials: [NeuralTTSCredential]))?
 
+    /// 可注入的本地神经 TTS 引擎与偏好提供器（默认指向 `NeuTTSLocalEngine.shared` 与 `UnifiedAIServiceStore.shared`）。
+    var localTTSEngine: any LocalNeuralTTSEngineProtocol = NeuTTSLocalEngine.shared
+    var localVoiceSettingsProvider: @MainActor () -> LocalVoiceSettingsBinding = {
+        UnifiedAIServiceStore.shared.bindings.localVoice
+    }
+    var isLocalNeuTTSModelInstalledProvider: @MainActor () -> Bool = {
+        LocalVoiceModelStore.shared.isInstalled(.neuTTSMiniCore)
+    }
+
     /// 当前是否处于真实出声播放状态（不含静音模式与暂停态）。
     var isAudiblyPlaying: Bool {
         guard case .playing = state, let clip = activeClip else { return false }
@@ -219,6 +239,7 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     private let audioSessionOwner: AudioSessionOwner
 
     private var activeBackend: ActiveBackend = .none
+    private var activeLocalTTSSynthesisCount: Int = 0
     private var playbackToken: UInt64 = 0
     private var scheduledStartMediaTime: Double = 0
     private var pausedMediaTime: Double = 0
@@ -329,6 +350,8 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     init(audioSessionOwner: AudioSessionOwner = .shared) {
         self.audioSessionOwner = audioSessionOwner
         super.init()
+        LocalVoiceMemoryWarningRelay.installIfNeeded()
+        RealtimeVoiceAuditionPlayer.installDefaultLocalVoiceAuditionHandlers()
         installSystemObservers()
     }
 
@@ -413,9 +436,12 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     ) -> Task<LessonAudioClip?, Never> {
         let targetRate = AITeachingRoleBinding.normalizedSpeechRate(playbackRate ?? self.playbackRate)
         let normalizedSpoken = Self.prepareSpokenText(originalText: originalText, explicitSpokenText: spokenText)
+        let localVoice = localVoiceSettingsProvider()
         let voiceKey = Self.resolveCacheVoiceIdentifier(
             preferredVoiceID: preferredVoiceID,
-            allowPaidCloudTTS: allowPaidCloudTTS
+            allowPaidCloudTTS: allowPaidCloudTTS,
+            localVoice: localVoice,
+            isNeuTTSInstalled: isLocalNeuTTSModelInstalledProvider()
         )
         let cacheKey = LessonAudioCacheKey(
             spokenText: normalizedSpoken,
@@ -492,9 +518,12 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         epoch: Int
     ) async -> LessonAudioClip {
         let normalizedSpoken = Self.prepareSpokenText(originalText: originalText, explicitSpokenText: spokenText)
+        let localVoice = localVoiceSettingsProvider()
         let voiceKey = Self.resolveCacheVoiceIdentifier(
             preferredVoiceID: preferredVoiceID,
-            allowPaidCloudTTS: allowPaidCloudTTS
+            allowPaidCloudTTS: allowPaidCloudTTS,
+            localVoice: localVoice,
+            isNeuTTSInstalled: isLocalNeuTTSModelInstalledProvider()
         )
         let cacheKey = LessonAudioCacheKey(
             spokenText: normalizedSpoken,
@@ -1160,6 +1189,10 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
             synthesizerDelegateProxy = nil
         }
 
+        if activeLocalTTSSynthesisCount > 0 {
+            localTTSEngine.cancelCurrentSynthesis()
+        }
+
         activeBackend = .none
     }
 
@@ -1328,7 +1361,7 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         clipCache.values.reduce(0) { $0 + $1.pcm16Data.count }
     }
 
-    // MARK: - 片段构建（链路 1 云端神经 TTS（仅授权）→ 链路 2 零卡顿默认本机语音）
+    // MARK: - 片段构建（链路 1 云端神经 TTS（仅显式授权）→ 链路 2 默认免费离线 NeuTTS Mini 1 → 链路 3 系统语音回退）
 
     private func buildClipInternal(
         originalText: String,
@@ -1338,8 +1371,11 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     ) async -> LessonAudioClip? {
         guard !spokenText.isEmpty else { return nil }
 
-        // 优先链路 1：仅当用户明确开启 allowPaidCloudTTS 且存在可用云端音色/凭据时调用墨页内置 NeuralTTSClient
-        if allowPaidCloudTTS {
+        let localVoice = localVoiceSettingsProvider()
+        let parsedPreferred = NeuralTTSVoiceSelection.parse(preferredVoiceID)
+
+        // 优先链路 1：仅当用户明确开启 allowPaidCloudTTS、未显式锁死本地音色且存在可用云端凭据时调用云端 NeuralTTSClient
+        if allowPaidCloudTTS && !parsedPreferred.isExplicitlyLocalNeuTTS && !parsedPreferred.isExplicitlyLocalSystem {
             let (rawCloudVoice, credentials) = await resolveCloudTTSInputs(preferredVoiceID: preferredVoiceID)
             guard !Task.isCancelled else { return nil }
             let planned = NeuralTTSClient.planRoute(
@@ -1377,7 +1413,85 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
             }
         }
 
-        // 优先链路 2：默认免费本机人声（直接使用墨页内置 AVSpeechSynthesizer.speak，零合成卡顿、100% 稳定出声）
+        // 优先链路 2（默认免费主链路）：本地离线 NeuTTS Mini 1（24kHz PCM16 + 真实词标精确回映原文 UTF-16 坐标）
+        let wantsLocalNeuTTS = !parsedPreferred.isExplicitlyLocalSystem
+            && (parsedPreferred.isExplicitlyLocalNeuTTS || localVoice.preferLocalNeuTTS)
+        if wantsLocalNeuTTS {
+            let neuVoiceID = parsedPreferred.resolvedNeuTTSVoiceID ?? localVoice.preferredNeuTTSVoiceID
+            let neuAvailable = await localTTSEngine.isAvailable
+            guard !Task.isCancelled else { return nil }
+
+            if neuAvailable {
+                let neuNorm = LessonSpeechNormalizer.normalizeForSpeech(originalText, target: .neuTTSChinese)
+                let neuSpoken = neuNorm.spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveSpoken = neuSpoken.isEmpty ? spokenText : neuSpoken
+                activeLocalTTSSynthesisCount += 1
+                defer { activeLocalTTSSynthesisCount = max(0, activeLocalTTSSynthesisCount - 1) }
+
+                do {
+                    let synthesized = try await localTTSEngine.synthesizeCompletePCM24k(
+                        text: originalText,
+                        voiceID: neuVoiceID,
+                        language: "zh",
+                        speechRate: 1.0
+                    )
+                    guard !Task.isCancelled else { return nil }
+                    if !synthesized.pcm16.isEmpty {
+                        let rate = Double(max(synthesized.sampleRate, 8_000))
+                        let frameCount = synthesized.pcm16.count / MemoryLayout<Int16>.size
+                        let duration = max(0.25, Double(frameCount) / rate)
+                        let mappedMarks = Self.mapLocalTTSWordMarks(
+                            synthesized.wordMarks,
+                            originalText: originalText,
+                            duration: duration
+                        )
+                        let hasTrueMarks = !mappedMarks.isEmpty
+                        let finalMarks = hasTrueMarks
+                            ? mappedMarks
+                            : Self.buildEstimatedWordMarks(for: originalText, targetDuration: duration)
+                        let presetTitle = LocalTTSVoicePreset.preset(id: neuVoiceID)?.title ?? "NeuTTS Mini 1 中文人声"
+                        return LessonAudioClip(
+                            cacheKey: cacheKey,
+                            originalText: originalText,
+                            spokenText: effectiveSpoken,
+                            pcm16Data: synthesized.pcm16,
+                            sampleRate: rate,
+                            frameCount: frameCount,
+                            nativeBytesPerFrame: MemoryLayout<Int16>.size,
+                            duration: duration,
+                            wordMarks: finalMarks,
+                            timingQuality: hasTrueMarks ? .marked : .phrase,
+                            voiceDisplayTitle: presetTitle,
+                            usedPaidCloudTTS: false,
+                            usedLocalNeuTTS: true,
+                            wordMarksUseOriginalTextCoordinates: true
+                        )
+                    }
+                } catch is CancellationError {
+                    return nil
+                } catch let voiceError as LocalVoiceError where voiceError == .cancelled {
+                    return nil
+                } catch {
+                    if !localVoice.fallbackToSystemVoiceWhenModelMissing {
+                        return Self.makeSilentClip(
+                            originalText: originalText,
+                            spokenText: effectiveSpoken,
+                            cacheKey: cacheKey,
+                            downloadNotice: "NeuTTS 本地合成失败：\(error.localizedDescription)"
+                        )
+                    }
+                }
+            } else if parsedPreferred.isExplicitlyLocalNeuTTS || !localVoice.fallbackToSystemVoiceWhenModelMissing {
+                return Self.makeSilentClip(
+                    originalText: originalText,
+                    spokenText: spokenText,
+                    cacheKey: cacheKey,
+                    downloadNotice: "尚未下载 NeuTTS Mini 1 核心语音包（78.5 MB），请前往「设置 → 离线语音」下载。"
+                )
+            }
+        }
+
+        // 优先链路 3：系统人声回退（仅当 NeuTTS 未安装且开启缺失自动回退，或用户显式指定系统音色时触发）
         let resolvedVoice = await localVoiceDescriptor(for: cacheKey.voiceIdentifier)
         let estimatedDuration = Self.estimateSpeechDuration(spokenText)
         let marks = Self.buildEstimatedWordMarks(for: spokenText, targetDuration: estimatedDuration)
@@ -1393,8 +1507,68 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
             wordMarks: marks,
             timingQuality: .phrase,
             voiceDisplayTitle: resolvedVoice?.displayTitle ?? "系统中文人声",
-            usedPaidCloudTTS: false
+            usedPaidCloudTTS: false,
+            usedLocalNeuTTS: false,
+            wordMarksUseOriginalTextCoordinates: false
         )
+    }
+
+    /// 将本地 NeuTTS Mini 1 输出的 `LocalTTSWordMark` 校验、钳位并转为单调递增的 `LessonAudioWordMark`（位于 `originalText` UTF-16 坐标）。
+    nonisolated static func mapLocalTTSWordMarks(
+        _ marks: [LocalTTSWordMark],
+        originalText: String,
+        duration: Double
+    ) -> [LessonAudioWordMark] {
+        let totalUTF16 = (originalText as NSString).length
+        guard !marks.isEmpty, totalUTF16 > 0, duration.isFinite, duration > 0 else {
+            return []
+        }
+
+        let sorted = marks.sorted { lhs, rhs in
+            if lhs.utf16Location != rhs.utf16Location {
+                return lhs.utf16Location < rhs.utf16Location
+            }
+            return lhs.startSeconds < rhs.startSeconds
+        }
+
+        var result: [LessonAudioWordMark] = []
+        result.reserveCapacity(sorted.count)
+        var lastTime = -1.0
+        var lastStartOffset = -1
+
+        for mark in sorted {
+            let startOffset = min(max(0, mark.utf16Location), totalUTF16)
+            let rawEnd = min(max(startOffset, mark.utf16End), totalUTF16)
+            let endOffset = rawEnd > startOffset ? rawEnd : min(totalUTF16, startOffset + 1)
+            guard endOffset > startOffset, startOffset >= lastStartOffset else { continue }
+
+            let startSec = min(max(0, mark.startSeconds), duration)
+            guard startSec >= lastTime else { continue }
+            let untilSec = mark.endSeconds.map { min(duration, max(startSec, $0)) }
+
+            if let prev = result.last, prev.utf16Start == startOffset, abs(prev.time - startSec) < 0.005 {
+                let mergedEnd = max(prev.utf16End, endOffset)
+                let mergedUntil = max(prev.until ?? prev.time, untilSec ?? startSec)
+                result[result.count - 1] = LessonAudioWordMark(
+                    utf16Start: prev.utf16Start,
+                    utf16End: mergedEnd,
+                    time: prev.time,
+                    until: mergedUntil
+                )
+            } else {
+                result.append(
+                    LessonAudioWordMark(
+                        utf16Start: startOffset,
+                        utf16End: endOffset,
+                        time: startSec,
+                        until: untilSec
+                    )
+                )
+                lastTime = startSec
+                lastStartOffset = startOffset
+            }
+        }
+        return result
     }
 
     private func resolveCloudTTSInputs(preferredVoiceID: String?) async -> (rawVoiceName: String?, credentials: [NeuralTTSCredential]) {
@@ -1730,7 +1904,14 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     }
 
     private nonisolated static func prepareSpokenText(originalText: String, explicitSpokenText: String?) -> String {
-        let raw = explicitSpokenText ?? SpokenMathTextNormalizer.normalizeForSpeech(originalText)
+        let raw: String
+        if let explicitSpokenText {
+            raw = explicitSpokenText
+        } else {
+            let improved = NeuTTSMathSpeechNormalizer.normalizeForSystemVoice(originalText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            raw = improved.isEmpty ? SpokenMathTextNormalizer.normalizeForSpeech(originalText) : improved
+        }
         let scalars = raw.unicodeScalars.map { scalar -> Character in
             if scalar.value < 0x20 || scalar.value == 0x7F {
                 return " "
@@ -1743,16 +1924,28 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
 
     private static func resolveCacheVoiceIdentifier(
         preferredVoiceID: String?,
-        allowPaidCloudTTS: Bool
+        allowPaidCloudTTS: Bool,
+        localVoice: LocalVoiceSettingsBinding,
+        isNeuTTSInstalled: Bool
     ) -> String {
         let trimmed = preferredVoiceID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if allowPaidCloudTTS {
+        let parsed = NeuralTTSVoiceSelection.parse(trimmed)
+        if allowPaidCloudTTS && !parsed.isExplicitlyLocalNeuTTS && !parsed.isExplicitlyLocalSystem {
             let fallbackVoice = UnifiedAIServiceStore.shared.bindings.realtimeVoice.voiceName?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let voice = trimmed.isEmpty
                 ? ((fallbackVoice?.isEmpty == false ? fallbackVoice! : "auto"))
                 : trimmed
             return "cloud-or-local:\(voice)"
+        }
+        if !parsed.isExplicitlyLocalSystem && (parsed.isExplicitlyLocalNeuTTS || localVoice.preferLocalNeuTTS) {
+            let neuID = parsed.resolvedNeuTTSVoiceID ?? localVoice.preferredNeuTTSVoiceID
+            if isNeuTTSInstalled {
+                return neuID
+            }
+            return localVoice.fallbackToSystemVoiceWhenModelMissing
+                ? (trimmed.isEmpty ? "system:auto" : "missing-neutts-fallback:\(trimmed)")
+                : "missing-neutts-strict:\(neuID)"
         }
         return trimmed.isEmpty ? "system:auto" : trimmed
     }
@@ -1761,15 +1954,18 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     private func localVoiceDescriptor(for key: String) async -> LocalSpeechVoiceDescriptor? {
         if let cached = localVoiceSelection, cached.key == key { return await cached.task.value }
         var trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("cloud-or-local:") {
-            trimmed = String(trimmed.dropFirst("cloud-or-local:".count))
+        for prefix in ["cloud-or-local:", "missing-neutts-fallback:", "missing-neutts-strict:"] {
+            if trimmed.hasPrefix(prefix) {
+                trimmed = String(trimmed.dropFirst(prefix.count))
+                break
+            }
         }
         let query: String?
         if !trimmed.isEmpty {
             let lower = trimmed.lowercased()
             if lower.hasPrefix("system") || lower.hasPrefix("com.apple.") {
                 query = trimmed
-            } else if lower.hasPrefix("gemini:") || lower.hasPrefix("openai:") || lower.hasPrefix("deepseek:") || lower == "auto" {
+            } else if lower.hasPrefix("neutts:") || lower.hasPrefix("gemini:") || lower.hasPrefix("openai:") || lower.hasPrefix("deepseek:") || lower == "auto" {
                 query = nil
             } else {
                 query = "system-id:\(trimmed)"
@@ -1804,7 +2000,8 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     private nonisolated static func makeSilentClip(
         originalText: String,
         spokenText: String,
-        cacheKey: LessonAudioCacheKey
+        cacheKey: LessonAudioCacheKey,
+        downloadNotice: String? = nil
     ) -> LessonAudioClip {
         LessonAudioClip(
             cacheKey: cacheKey,
@@ -1817,8 +2014,11 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
             duration: estimateSpeechDuration(spokenText),
             wordMarks: [],
             timingQuality: .silent,
-            voiceDisplayTitle: "无声板书时钟",
-            usedPaidCloudTTS: false
+            voiceDisplayTitle: downloadNotice == nil ? "无声板书时钟" : "未下载 NeuTTS（静音时钟）",
+            usedPaidCloudTTS: false,
+            usedLocalNeuTTS: false,
+            wordMarksUseOriginalTextCoordinates: false,
+            requiresLocalModelDownloadNotice: downloadNotice
         )
     }
 }

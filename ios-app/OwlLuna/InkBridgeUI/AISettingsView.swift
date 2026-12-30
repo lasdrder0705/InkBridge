@@ -12,6 +12,7 @@ struct AISettingsView: View {
     @Bindable var coordinator: AIInkCaptureCoordinator
     @Bindable var prefs: InkBridgePreferencesStore
     @Bindable var store: UnifiedAIServiceStore
+    var onNavigateToLocalVoiceSettings: (() -> Void)?
 
     private enum SectionTab: String, CaseIterable, Identifiable {
         case models
@@ -62,6 +63,7 @@ struct AISettingsView: View {
     @State private var isAuditionPlaying = false
     @State private var auditionStatus: RealtimeVoiceAuditionPlayer.AuditionStatus?
     @State private var installedLocalVoices: [LocalSpeechVoiceDescriptor] = []
+    @State private var localVoiceModelStore = LocalVoiceModelStore.shared
     @FocusState private var focusedRoleField: RoleFocusField?
 
     private var isNarrowLayout: Bool { viewportWidth < 460 }
@@ -70,11 +72,13 @@ struct AISettingsView: View {
     init(
         coordinator: AIInkCaptureCoordinator = .shared,
         prefs: InkBridgePreferencesStore = .shared,
-        store: UnifiedAIServiceStore = .shared
+        store: UnifiedAIServiceStore = .shared,
+        onNavigateToLocalVoiceSettings: (() -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.prefs = prefs
         self.store = store
+        self.onNavigateToLocalVoiceSettings = onNavigateToLocalVoiceSettings
     }
 
     var body: some View {
@@ -114,6 +118,8 @@ struct AISettingsView: View {
         .background(IBColor.surfaceSunken)
         .onAppear {
             _ = UnifiedAIAuthoringBridge.shared.runMigrationIfNeeded()
+            RealtimeVoiceAuditionPlayer.installDefaultLocalVoiceAuditionHandlers()
+            localVoiceModelStore.refreshStatuses()
             syncRoleModelDraftsFromStore()
             refreshInstalledLocalVoices()
             auditionPlayer.onStateChanged = { loading, playing, status in
@@ -1205,6 +1211,8 @@ struct AISettingsView: View {
                 voiceAuditionButton(compact: true)
             }
 
+            compactLocalVoiceStatusRow(compact: true)
+
             if let status = auditionStatus {
                 voiceAuditionStatusCaption(status)
             }
@@ -1824,9 +1832,10 @@ struct AISettingsView: View {
                             .padding(.horizontal, 16)
                             .padding(.bottom, 8)
                     } else if !binding.allowPaidCloudTTS
+                                && !(store.bindings.localVoice.preferLocalNeuTTS && localVoiceModelStore.isInstalled(.neuTTSMiniCore))
                                 && !installedLocalVoices.isEmpty
                                 && !LocalChineseVoiceSelector.hasHighQualityChineseVoice(in: installedLocalVoices) {
-                        Text("当前仅检测到系统基础中文音色；可在系统「设置 → 辅助功能 → 朗读内容 → 声音 → 中文」免费下载优质或增强人声。")
+                        Text("建议前往「设置 → 离线语音」下载 NeuTTS Mini 1 核心语音包（78.5 MB）以获得清晰本地中文与字母读音。")
                             .font(IBFont.caption2)
                             .foregroundStyle(IBColor.textTertiary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1834,6 +1843,12 @@ struct AISettingsView: View {
                             .padding(.bottom, 9)
                     }
                 }
+
+                rowDivider
+
+                compactLocalVoiceStatusRow(compact: false)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
 
                 rowDivider
 
@@ -2284,18 +2299,55 @@ struct AISettingsView: View {
 
     // MARK: - 实时语音音色选择与一键试听
 
+    private func compactLocalVoiceStatusRow(compact: Bool) -> some View {
+        let localVoice = store.bindings.localVoice
+        let ttsReady = localVoice.preferLocalNeuTTS && localVoiceModelStore.isInstalled(.neuTTSMiniCore)
+        let asrReady = localVoice.preferLocalSenseVoiceASR && localVoiceModelStore.isInstalled(.senseVoiceSmallInt8)
+        let allReady = ttsReady && asrReady
+        let summaryText: String = {
+            if allReady {
+                return "离线引擎已就绪：NeuTTS Mini 1 + SenseVoice-Small"
+            }
+            let ttsLabel = ttsReady ? "NeuTTS 已就绪" : "NeuTTS 未下载"
+            let asrLabel = asrReady ? "SenseVoice 已就绪" : "SenseVoice 未下载"
+            return "\(ttsLabel) · \(asrLabel)（设置 → 离线语音）"
+        }()
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(allReady ? IBColor.success : IBColor.warning)
+                .frame(width: 6, height: 6)
+            Text(summaryText)
+                .font(IBFont.caption2)
+                .foregroundStyle(allReady ? IBColor.textSecondary : IBColor.warning)
+                .lineLimit(compact ? 2 : 1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            if let onNavigateToLocalVoiceSettings, !compact {
+                Button("管理") {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    onNavigateToLocalVoiceSettings()
+                }
+                .font(IBFont.caption2)
+                .fontWeight(.medium)
+                .foregroundStyle(IBColor.accent)
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     private var paidCloudVoiceToggleSubtitle: String {
         if !store.bindings.realtimeVoice.allowPaidCloudTTS {
-            return "默认关闭（零 API 费用），仅使用免费系统中文人声"
+            return "默认关闭（零 API 费用），优先使用本地 NeuTTS Mini 1 离线人声（未下载时回退系统人声）"
         }
         let creds = RealtimeTransportFactory.resolveCloudTTSCredentials(from: store)
         if creds.isEmpty {
-            return "已开启，但尚未检测到可用的 Gemini / OpenAI / DeepSeek 密钥，将自动使用免费系统人声"
+            return "已开启，但尚未检测到可用的 Gemini / OpenAI / DeepSeek 密钥，将优先使用本地 NeuTTS Mini 1 离线人声（未下载时回退系统人声）"
         }
         let names = Array(NSOrderedSet(array: creds.map { $0.provider.displayName }))
             .compactMap { $0 as? String }
             .joined(separator: " / ")
-        return "已复用已配置密钥：\(names)（按 API 计费，超时自动回退免费人声）"
+        return "已复用已配置密钥：\(names)（按 API 计费，超时自动回退本地或系统免费人声）"
     }
 
     private func voicePickerMenu(compact: Bool) -> some View {
@@ -2313,11 +2365,14 @@ struct AISettingsView: View {
         )
 
         return Menu {
-            Section("免费本地人声（零 API 费用）") {
+            Section("免费本地人声（NeuTTS 离线优先 · 零 API 费用）") {
                 ForEach(NeuralTTSVoicePreset.freePresets) { preset in
-                    let isSelected = (preset.id == "auto" && (currentSelection == .auto || (!allowPaid && currentSelection.isExplicitlyPaidCloud)))
-                        || (preset.id == "system:female" && currentSelection == .systemFemale)
-                        || (preset.id == "system:male" && currentSelection == .systemMale)
+                    let isSelected: Bool = {
+                        if preset.id == "auto" {
+                            return currentSelection == .auto || (!allowPaid && currentSelection.isExplicitlyPaidCloud)
+                        }
+                        return currentSelection == NeuralTTSVoiceSelection.parse(preset.id)
+                    }()
                     Button {
                         selectVoicePreset(preset.id == "auto" ? nil : preset.id)
                     } label: {
@@ -2469,6 +2524,9 @@ struct AISettingsView: View {
         UISelectionFeedbackGenerator().selectionChanged()
         stopVoiceAudition()
         store.updateRealtimeVoiceBinding { $0.voiceName = rawVoiceName }
+        if let rawVoiceName, rawVoiceName.lowercased().hasPrefix("neutts:") {
+            store.updateLocalVoiceBinding { $0.preferredNeuTTSVoiceID = rawVoiceName }
+        }
     }
 
     private func refreshInstalledLocalVoices() {

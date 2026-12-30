@@ -118,6 +118,12 @@ public struct RealtimeSessionConfig: Equatable, Sendable {
     public var allowPaidCloudTTS: Bool
     /// 从统一 AI 服务商池中只读发现的可用云端 TTS 备选凭据（仅在 `allowPaidCloudTTS == true` 时启用）。
     public var cloudTTSCredentials: [NeuralTTSCredential]
+    /// 是否默认优先使用免费离线本地 NeuTTS Mini 1 神经人声（模型就绪时零网络零扣费直出 24kHz PCM）。
+    public var preferLocalNeuTTS: Bool
+    /// 首选本地 NeuTTS 音色 ID（例如 `"neutts:lin"` / `"neutts:jun"` / `"neutts:wei"`）。
+    public var preferredNeuTTSVoiceID: String?
+    /// 当本地语音模型尚未下载或合成失败时，是否优雅回退至系统语音。
+    public var fallbackToSystemVoiceWhenLocalTTSMissing: Bool
     public var enableBargeIn: Bool
     public var showSubtitles: Bool
     public var includeCoursewareTools: Bool
@@ -140,6 +146,9 @@ public struct RealtimeSessionConfig: Equatable, Sendable {
         enableVoicePlayback: Bool = false,
         allowPaidCloudTTS: Bool = false,
         cloudTTSCredentials: [NeuralTTSCredential] = [],
+        preferLocalNeuTTS: Bool = true,
+        preferredNeuTTSVoiceID: String? = nil,
+        fallbackToSystemVoiceWhenLocalTTSMissing: Bool = true,
         enableBargeIn: Bool = true,
         showSubtitles: Bool = true,
         includeCoursewareTools: Bool = false,
@@ -161,6 +170,9 @@ public struct RealtimeSessionConfig: Equatable, Sendable {
         self.enableVoicePlayback = enableVoicePlayback
         self.allowPaidCloudTTS = allowPaidCloudTTS
         self.cloudTTSCredentials = cloudTTSCredentials
+        self.preferLocalNeuTTS = preferLocalNeuTTS
+        self.preferredNeuTTSVoiceID = preferredNeuTTSVoiceID
+        self.fallbackToSystemVoiceWhenLocalTTSMissing = fallbackToSystemVoiceWhenLocalTTSMissing
         self.enableBargeIn = enableBargeIn
         self.showSubtitles = showSubtitles
         self.includeCoursewareTools = includeCoursewareTools
@@ -297,6 +309,7 @@ public enum RealtimeTransportFactory {
         let transportKind = store.resolvedRealtimeVoiceTransport(for: profile, model: model)
         let fallbackModel = store.resolvedStreamingFallbackModel(for: profile)
         let binding = store.bindings.realtimeVoice
+        let localVoice = store.bindings.localVoice
         // 原生全双工通道严格传入该协议合法的预置音色名，避免把 `system:auto` 或跨服务商前缀透传给 WebSocket 握手
         let wireVoiceName: String?
         switch transportKind {
@@ -327,6 +340,9 @@ public enum RealtimeTransportFactory {
             enableVoicePlayback: binding.enableVoicePlayback,
             allowPaidCloudTTS: binding.allowPaidCloudTTS,
             cloudTTSCredentials: cloudTTSCredentials,
+            preferLocalNeuTTS: localVoice.preferLocalNeuTTS,
+            preferredNeuTTSVoiceID: localVoice.preferredNeuTTSVoiceID,
+            fallbackToSystemVoiceWhenLocalTTSMissing: localVoice.fallbackToSystemVoiceWhenModelMissing,
             enableBargeIn: binding.enableBargeIn,
             showSubtitles: binding.showSubtitles,
             includeCoursewareTools: includeCoursewareTools
@@ -471,6 +487,9 @@ public enum RealtimeTransportFactory {
             enableVoicePlayback: primary.enableVoicePlayback,
             allowPaidCloudTTS: primary.allowPaidCloudTTS,
             cloudTTSCredentials: primary.cloudTTSCredentials,
+            preferLocalNeuTTS: primary.preferLocalNeuTTS,
+            preferredNeuTTSVoiceID: primary.preferredNeuTTSVoiceID,
+            fallbackToSystemVoiceWhenLocalTTSMissing: primary.fallbackToSystemVoiceWhenLocalTTSMissing,
             enableBargeIn: primary.enableBargeIn,
             showSubtitles: primary.showSubtitles,
             includeCoursewareTools: primary.includeCoursewareTools,
@@ -1200,6 +1219,7 @@ public struct StreamingSpeechChunker: Sendable {
     }
 
     /// 喂入新文本片段，立即可播的短句会立刻返回。
+    /// 严防在硬切分或括号内逗号处把连续 ASCII 字母或数学表达式（如 `ABC`、`f(x)`、`sin(x)`、`2x+3`、`(x, y)`）截断。
     public mutating func feed(_ text: String) -> [String] {
         guard !text.isEmpty else { return [] }
         buffer.append(text)
@@ -1211,18 +1231,42 @@ public struct StreamingSpeechChunker: Sendable {
             let chars = Array(buffer)
             guard chars.count >= minLen else { break }
 
+            // 1. 优先在 [minLen - 1, min(chars.count, maxLen)) 寻找自然断句标点（括号内部逗号不切分，防止截断 `(x, y)` / `f(a, b)`）
             var cutIndex: Int?
-            for idx in (minLen - 1)..<min(chars.count, maxLen) {
+            var parenDepth = 0
+            let scanUpper = min(chars.count, maxLen)
+            for idx in 0..<scanUpper {
                 let ch = chars[idx]
-                if Self.strongBreaks.contains(ch) || Self.softBreaks.contains(ch) {
+                if ch == "(" || ch == "（" {
+                    parenDepth += 1
+                    continue
+                }
+                if ch == ")" || ch == "）" {
+                    parenDepth = max(0, parenDepth - 1)
+                    continue
+                }
+                guard idx >= minLen - 1 else { continue }
+                if Self.strongBreaks.contains(ch) || (parenDepth == 0 && Self.softBreaks.contains(ch)) {
                     cutIndex = idx + 1
                     break
                 }
             }
+
+            // 2. 达到 maxLen 无标点时执行保护性硬切：绝不从连续 ASCII 字母、数学函数调用或算式中间截断
             if cutIndex == nil && chars.count >= maxLen {
-                cutIndex = maxLen
+                if let safeCut = Self.findSafeHardCutIndex(
+                    in: chars,
+                    minLen: minLen,
+                    maxLen: maxLen
+                ) {
+                    cutIndex = safeCut
+                } else {
+                    // 当前尾部正处于未闭合数学表达式或连续 ASCII 词中且仍在安全延伸额度内，等待后续字符到来再切
+                    break
+                }
             }
-            guard let cut = cutIndex else { break }
+
+            guard let cut = cutIndex, cut > 0 else { break }
 
             let piece = String(chars[0..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
             buffer = String(chars[cut...]).trimmingCharacters(in: .whitespaces)
@@ -1232,6 +1276,139 @@ public struct StreamingSpeechChunker: Sendable {
             }
         }
         return out
+    }
+
+    private static let mathProtectedExtraBudget = 16
+
+    private static func isMathAtomChar(_ ch: Character) -> Bool {
+        if ch.isASCII && (ch.isLetter || ch.isNumber) { return true }
+        return "'′._^+-*/=²³₀₁₂₃₄₅₆₇₈₉|".contains(ch)
+    }
+
+    /// 计算不截断任何连续 ASCII 字母/数学表达式的安全硬切位置；返回 `nil` 表示应暂缓切分等待表达式闭合。
+    private static func findSafeHardCutIndex(
+        in chars: [Character],
+        minLen: Int,
+        maxLen: Int
+    ) -> Int? {
+        guard chars.count >= maxLen else { return nil }
+
+        // 先构造与 maxLen 相交的不可分割保护区间 [spanStart, spanEnd)
+        let spans = protectedMathSpans(in: chars)
+
+        if let hit = spans.first(where: { $0.start < maxLen && maxLen < $0.end }) {
+            // 优先在表达式前切分，让整段表达式完整落入下一片
+            if hit.start >= max(4, minLen / 2) {
+                return hit.start
+            }
+            // 表达式起始很靠前：若已闭合且总长度在允许延伸范围内，完整包含整个表达式
+            if !hit.isUnclosed && hit.end <= maxLen + mathProtectedExtraBudget {
+                if hit.end < chars.count {
+                    return hit.end
+                }
+                // 恰好抵达缓冲末尾：若紧随其后可能还有同词延续（如流式只喂到 "AB"，下一帧才是 "C"），在预算内稍候
+                if chars.count < maxLen + mathProtectedExtraBudget && Self.isMathAtomChar(chars[chars.count - 1]) {
+                    return nil
+                }
+                return hit.end
+            }
+            // 表达式尚未闭合且仍在延伸预算内，等待闭合字符
+            if hit.isUnclosed && chars.count < maxLen + mathProtectedExtraBudget {
+                return nil
+            }
+            return hit.start > 0 ? hit.start : min(chars.count, maxLen)
+        }
+
+        // maxLen 恰好落在某个保护区间末尾且该区间贴着 buffer 末尾（可能流式还在继续吐出该词，如 "AB" + "C"）
+        if let tailHit = spans.first(where: { $0.end == maxLen && maxLen == chars.count }) {
+            if tailHit.start >= max(4, minLen / 2) {
+                return tailHit.start
+            }
+            if chars.count < maxLen + mathProtectedExtraBudget {
+                return nil
+            }
+        }
+
+        return maxLen
+    }
+
+    private struct ProtectedSpan {
+        let start: Int
+        let end: Int
+        let isUnclosed: Bool
+    }
+
+    /// 识别连续 ASCII 字母、数字、带括号函数调用（`f(x)`/`f'(x)`/`sin(x)`/`(x, y)`）、绝对值（`|AB|`）与紧凑算式（`2x+3`）。
+    private static func protectedMathSpans(in chars: [Character]) -> [ProtectedSpan] {
+        var spans: [ProtectedSpan] = []
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            let startsAtom = isMathAtomChar(ch) || ch == "(" || ch == "（"
+            guard startsAtom else {
+                i += 1
+                continue
+            }
+
+            let start = i
+            var parenDepth = 0
+            var pipeOpen = false
+            var unclosed = false
+
+            while i < chars.count {
+                let c = chars[i]
+                if c == "(" || c == "（" {
+                    parenDepth += 1
+                    i += 1
+                    continue
+                }
+                if c == ")" || c == "）" {
+                    if parenDepth > 0 {
+                        parenDepth -= 1
+                        i += 1
+                        // 若括号刚闭合，后面若紧跟 `^2` / `'` / `+3` 等继续吸收
+                        continue
+                    } else {
+                        break
+                    }
+                }
+                if c == "|" {
+                    pipeOpen.toggle()
+                    i += 1
+                    continue
+                }
+                if parenDepth > 0 {
+                    // 括号内部允许逗号和空格（保护 `(x, y)` / `f(x, y)`），但不跨过强句末标点或超长中文句子
+                    if strongBreaks.contains(c) || (i - start) > 28 {
+                        break
+                    }
+                    i += 1
+                    continue
+                }
+                if isMathAtomChar(c) {
+                    i += 1
+                    continue
+                }
+                // 允许算符两侧单空格紧凑连接（如 `2x + 3` / `A - B` / `f(x) = 2x`）
+                if c == " ", i + 1 < chars.count,
+                   "+-=*/".contains(chars[i + 1])
+                    || (i > start && "+-=*/".contains(chars[i - 1]) && (isMathAtomChar(chars[i + 1]) || chars[i + 1] == "(")) {
+                    i += 1
+                    continue
+                }
+                break
+            }
+
+            if parenDepth > 0 || pipeOpen {
+                unclosed = true
+            }
+            if i > start {
+                spans.append(ProtectedSpan(start: start, end: i, isUnclosed: unclosed))
+            } else {
+                i += 1
+            }
+        }
+        return spans
     }
 
     /// 流结束时吐出最后剩余片段。

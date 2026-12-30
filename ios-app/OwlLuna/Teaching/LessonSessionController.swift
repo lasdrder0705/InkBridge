@@ -242,6 +242,7 @@ public final class LessonSessionController {
     private var activeStepMediaTime: Double = 0
     private var lastRenderedPlaybackToken: UUID?
     private var lastSubmittedSaveID: UUID?
+    private var lastShownLocalVoiceDownloadNotice: String?
     private var pendingAttachmentsForActiveTurn: [LessonImageAttachment] = []
     private var activeTurnRequiresVision: Bool = false
     private var committedSubmissionToken: UUID?
@@ -291,6 +292,35 @@ public final class LessonSessionController {
         audioEngine.allowPaidCloudTTS = serviceStore.bindings.realtimeVoice.allowPaidCloudTTS
         audioEngine.setPlaybackRate(speechRate)
         voiceAdapter.updateOptions(LessonVoiceSessionOptions(binding: binding))
+        syncVoiceContextHints()
+    }
+
+    /// 将当前讲题板的几何点名、题干与当前步焦点同步至端侧语音识别上下文热词表。
+    private func syncVoiceContextHints() {
+        var hints: [String] = []
+        var seen = Set<String>()
+        func add(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            hints.append(trimmed)
+        }
+        for name in state.visiblePoints.keys.sorted() {
+            add(name)
+        }
+        for anchor in state.source.anchors {
+            add(anchor.name)
+        }
+        if let focus = state.currentStep?.focus {
+            for item in focus {
+                if let target = item.target { add(target) }
+                if let cue = item.cue { add(cue) }
+            }
+        }
+        let problem = currentSnapshot.problemText.isEmpty ? state.problemText : currentSnapshot.problemText
+        if !problem.isEmpty {
+            add(String(problem.prefix(160)))
+        }
+        voiceAdapter.updateContextHints(hints)
     }
 
     // MARK: - 1. 素材准备、核对条与空白会话
@@ -583,6 +613,7 @@ public final class LessonSessionController {
 
         // 连续语音模式下音频所有权统一交由 LessonVoiceSessionAdapter 持有，防止与播音互相抢占
         audioEngine.managesAudioSession = false
+        syncVoiceContextHints()
 
         voiceStartTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
@@ -1437,6 +1468,7 @@ public final class LessonSessionController {
         gradeLevel = Self.mapGradeLevel(binding.defaultGradeLevel)
         canvasTheme = Self.mapCanvasTheme(binding.canvasTheme)
         voiceAdapter.updateOptions(LessonVoiceSessionOptions(binding: binding))
+        syncVoiceContextHints()
     }
 
     private func syncArchivedBoardCheckpoints() {
@@ -2123,7 +2155,11 @@ public final class LessonSessionController {
             case .preheatSpeech(let identity, _, let say):
                 guard !isSoundMuted else { continue }
                 // 仅本机预合成已完整稳定的 say，不播音不改图
-                let norm = LessonSpeechNormalizer.normalizeForSpeech(say)
+                let normTarget: LessonSpeechNormalizer.SpeechTarget =
+                    (serviceStore.bindings.localVoice.preferLocalNeuTTS && LocalVoiceModelStore.shared.isInstalled(.neuTTSMiniCore))
+                    ? .neuTTSChinese
+                    : .systemCompatible
+                let norm = LessonSpeechNormalizer.normalizeForSpeech(say, target: normTarget)
                 let preferredVoice = serviceStore.bindings.teaching.preferredLocalVoiceID
                 _ = audioEngine.prefetch(
                     originalText: say,
@@ -2160,8 +2196,13 @@ public final class LessonSessionController {
         statusMessage = "准备第 \(stepIndex + 1) 步语音与板书…"
 
         let preferredVoice = serviceStore.bindings.teaching.preferredLocalVoiceID
-        let norm = LessonSpeechNormalizer.normalizeForSpeech(step.say)
+        let normTarget: LessonSpeechNormalizer.SpeechTarget =
+            (serviceStore.bindings.localVoice.preferLocalNeuTTS && LocalVoiceModelStore.shared.isInstalled(.neuTTSMiniCore))
+            ? .neuTTSChinese
+            : .systemCompatible
+        let norm = LessonSpeechNormalizer.normalizeForSpeech(step.say, target: normTarget)
         stepTextNormalizationsByStepID[step.stepID] = norm
+        syncVoiceContextHints()
 
         activePrepareTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2177,12 +2218,16 @@ public final class LessonSessionController {
                 return
             }
 
-            // 将朗读稿坐标系下的同源词标精确映射回原话 `say` 的 UTF-16 区间
-            let kitWordMarks: [LessonWordMark] = norm.mapSpokenMarksToRaw(
-                audioClip.wordMarks.map {
-                    LessonWordMark(utf16Start: $0.utf16Start, utf16End: $0.utf16End, time: $0.time, until: $0.until)
-                }
-            )
+            self.applyLocalVoiceDownloadNoticeIfNeeded(audioClip.requiresLocalModelDownloadNotice)
+
+            // 将词标精准对齐到原话 `say` 的 UTF-16 区间：
+            // NeuTTS Mini 1 返回的词标已位于原话坐标系，避免重复经过 `norm.mapSpokenMarksToRaw` 偏移。
+            let rawMarks = audioClip.wordMarks.map {
+                LessonWordMark(utf16Start: $0.utf16Start, utf16End: $0.utf16End, time: $0.time, until: $0.until)
+            }
+            let kitWordMarks: [LessonWordMark] = audioClip.wordMarksUseOriginalTextCoordinates
+                ? rawMarks
+                : norm.mapSpokenMarksToRaw(rawMarks)
             let quality: LessonTimingQuality
             switch audioClip.timingQuality {
             case .marked: quality = .marked
@@ -2241,7 +2286,7 @@ public final class LessonSessionController {
             let nextIdx = stepIndex + 1
             if !self.isSoundMuted, nextIdx < self.state.plan.steps.count {
                 let nextStep = self.state.plan.steps[nextIdx]
-                let nextNorm = LessonSpeechNormalizer.normalizeForSpeech(nextStep.say)
+                let nextNorm = LessonSpeechNormalizer.normalizeForSpeech(nextStep.say, target: normTarget)
                 _ = self.audioEngine.prefetch(
                     originalText: nextStep.say,
                     spokenText: nextNorm.spokenText,
@@ -2251,6 +2296,22 @@ public final class LessonSessionController {
                     epoch: identity.epoch
                 )
             }
+        }
+    }
+
+    /// 缺失本地 NeuTTS 模型且不允许静默回退时，向用户展示一次下载引导（按文案去重，避免逐步重复弹窗）。
+    func applyLocalVoiceDownloadNoticeIfNeeded(_ notice: String?) {
+        let trimmed = notice?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            guard lastShownLocalVoiceDownloadNotice != trimmed else { return }
+            lastShownLocalVoiceDownloadNotice = trimmed
+            bannerErrorMessage = trimmed
+            showToast(trimmed, autoHideAfter: 4.5)
+        } else if let prev = lastShownLocalVoiceDownloadNotice {
+            if bannerErrorMessage == prev {
+                bannerErrorMessage = nil
+            }
+            lastShownLocalVoiceDownloadNotice = nil
         }
     }
 
@@ -2296,7 +2357,9 @@ public final class LessonSessionController {
         else { return }
 
         let rawEnd: Int
-        if let norm = stepTextNormalizationsByStepID[step.stepID] {
+        if expectedClip.wordMarksUseOriginalTextCoordinates {
+            rawEnd = spokenUTF16Range.location + spokenUTF16Range.length
+        } else if let norm = stepTextNormalizationsByStepID[step.stepID] {
             let mapped = norm.mapSpokenRangeToRaw(
                 LessonUTF16Range(start: spokenUTF16Range.location, end: spokenUTF16Range.location + spokenUTF16Range.length)
             )

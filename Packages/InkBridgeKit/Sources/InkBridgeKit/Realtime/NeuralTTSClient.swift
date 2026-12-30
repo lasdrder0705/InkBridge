@@ -5,6 +5,8 @@ import Foundation
 
 /// 实时语音合成引擎类型。
 public enum NeuralTTSProviderKind: String, Codable, Hashable, Sendable, CaseIterable {
+    /// 免费本地端侧 NeuTTS Mini 1 神经语音（零 API 费用、零网络依赖、24kHz 流式 PCM）。
+    case neuTTSLocal = "neutts"
     /// 免费本地 Apple 神经 / 优质 / 增强中文语音（零 API 费用、零网络依赖）。
     case systemLocal = "system"
     /// Google Gemini 原生高拟人神经 TTS（`gemini-2.5-flash-preview-tts` / `gemini-3.8-flash-tts`，输出 24kHz PCM16）。
@@ -15,11 +17,12 @@ public enum NeuralTTSProviderKind: String, Codable, Hashable, Sendable, CaseIter
     case deepSeek = "deepseek"
 
     public var isPaidCloudAPI: Bool {
-        self != .systemLocal
+        self != .systemLocal && self != .neuTTSLocal
     }
 
     public var displayName: String {
         switch self {
+        case .neuTTSLocal: return "NeuTTS 本地神经人声"
         case .systemLocal: return "系统增强人声"
         case .gemini: return "Gemini 神经人声"
         case .openAI: return "OpenAI 神经人声"
@@ -113,14 +116,35 @@ public struct NeuralTTSVoicePreset: Identifiable, Hashable, Sendable {
         self.remoteVoiceID = remoteVoiceID
     }
 
-    /// 免费本地预设（默认零 API 费用，彻底摒弃压缩 Tingting）。
+    /// 免费本地预设（默认零 API 费用，优先 NeuTTS 本地神经语音，彻底摒弃压缩 Tingting）。
     public static let freePresets: [NeuralTTSVoicePreset] = [
         .init(
             id: "auto",
             title: "自动优选",
-            subtitle: "优先系统神经 / 优质中文人声",
-            provider: .systemLocal,
+            subtitle: "优先 NeuTTS 本地神经人声（未装自动回退系统人声）",
+            provider: .neuTTSLocal,
             remoteVoiceID: "auto"
+        ),
+        .init(
+            id: "neutts:lin",
+            title: "NeuTTS · 林清（女声）",
+            subtitle: "默认推荐 · 离线降噪清润中文人声",
+            provider: .neuTTSLocal,
+            remoteVoiceID: "lin"
+        ),
+        .init(
+            id: "neutts:jun",
+            title: "NeuTTS · 俊朗（男声）",
+            subtitle: "离线降噪沉稳讲解男声",
+            provider: .neuTTSLocal,
+            remoteVoiceID: "jun"
+        ),
+        .init(
+            id: "neutts:wei",
+            title: "NeuTTS · 温和（男声）",
+            subtitle: "离线自然温和中文男声",
+            provider: .neuTTSLocal,
+            remoteVoiceID: "wei"
         ),
         .init(
             id: "system:female",
@@ -166,6 +190,7 @@ public struct NeuralTTSVoicePreset: Identifiable, Hashable, Sendable {
 /// 解析持久化 `voiceName` 字符串后的语义目标（完全向下兼容历史裸音色名）。
 public enum NeuralTTSVoiceSelection: Equatable, Hashable, Sendable {
     case auto
+    case neuTTS(voiceID: String)
     case systemAuto
     case systemFemale
     case systemMale
@@ -173,6 +198,8 @@ public enum NeuralTTSVoiceSelection: Equatable, Hashable, Sendable {
     case gemini(voiceName: String)
     case openAI(voiceName: String)
     case deepSeek(voiceName: String)
+
+    private static let knownNeuTTSVoices: Set<String> = ["lin", "jun", "wei"]
 
     private static let knownGeminiVoices: [String: String] = [
         "aoede": "Aoede",
@@ -198,6 +225,11 @@ public enum NeuralTTSVoiceSelection: Equatable, Hashable, Sendable {
         let lower = trimmed.lowercased()
 
         if lower == "auto" { return .auto }
+        if lower == "neutts" || lower == "neutts:auto" { return .neuTTS(voiceID: "lin") }
+        if lower.hasPrefix("neutts:") {
+            let v = String(trimmed.dropFirst("neutts:".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return .neuTTS(voiceID: knownNeuTTSVoices.contains(v) ? v : "lin")
+        }
         if lower == "system" || lower == "system:auto" { return .systemAuto }
         if lower == "system:female" { return .systemFemale }
         if lower == "system:male" { return .systemMale }
@@ -233,6 +265,18 @@ public enum NeuralTTSVoiceSelection: Equatable, Hashable, Sendable {
             return .systemVoiceIdentifier(trimmed)
         }
         return .auto
+    }
+
+    public var isExplicitlyLocalNeuTTS: Bool {
+        if case .neuTTS = self { return true }
+        return false
+    }
+
+    public var resolvedNeuTTSVoiceID: String? {
+        if case .neuTTS(let voiceID) = self {
+            return "neutts:\(voiceID)"
+        }
+        return nil
     }
 
     public var isExplicitlyLocalSystem: Bool {
@@ -294,7 +338,11 @@ public enum NeuralTTSVoiceSelection: Equatable, Hashable, Sendable {
         }
         switch parsed {
         case .auto:
-            return allowPaidCloudTTS ? "自动优选（云端优先）" : "自动优选（免费人声）"
+            return allowPaidCloudTTS ? "自动优选（云端/本地）" : "自动优选（免费人声）"
+        case .neuTTS(let voiceID):
+            return NeuralTTSVoicePreset.preset(id: "neutts:\(voiceID)")?.title
+                ?? LocalTTSVoicePreset.preset(id: "neutts:\(voiceID)")?.title
+                ?? "NeuTTS · \(voiceID)"
         case .systemAuto:
             return "系统自动优选"
         case .systemFemale:
@@ -642,6 +690,16 @@ public enum LocalChineseVoiceSelector {
 
 /// 将 Markdown、LaTeX 与数学符号清洗为自然中文口语表达，彻底避免机械逐字念标点或符号错读。
 public enum SpokenMathTextNormalizer {
+    /// 面向 NeuTTS Mini 1 本地中文引擎的专用规范化（根治独立字母与几何点名吞音/单位误读）。
+    public static func normalizeForNeuTTS(_ rawText: String) -> String {
+        NeuTTSMathSpeechNormalizer.normalizeForNeuTTS(rawText)
+    }
+
+    /// 面向端侧系统语音兜底的规范化（拆分连续几何顶点防英文拼读，处理常见数学算符与坐标）。
+    public static func normalizeForSystemVoiceFallback(_ rawText: String) -> String {
+        NeuTTSMathSpeechNormalizer.normalizeForSystemVoice(rawText)
+    }
+
     /// XML / SSML 文本安全转义。
     public static func escapeXML(_ text: String) -> String {
         var out = ""
@@ -736,6 +794,10 @@ public enum SpokenMathTextNormalizer {
         text = replaceRegex(text, pattern: #"([A-Za-z0-9一-龥\)])\s*=\s*([A-Za-z0-9一-龥根负正\(])"#, template: "$1等于$2")
         text = replaceRegex(text, pattern: #"([A-Za-z0-9方])\s*\+\s*([A-Za-z0-9根])"#, template: "$1加$2")
 
+        // 8.5 几何语境连续大写点名拆空格（如 `三角形ABC`/`角ABC`/`线段AD`/`线段ON` → `三角形 A B C`），
+        // 避免系统中文语音把 `AM`/`AD`/`ON`/`CD` 错拼为英文单词，同时保留 `|AB|` → `AB的长度` 向后兼容。
+        text = separateGeometricVertexRuns(text)
+
         // 9. 清理残余 LaTeX 花括号、孤立星号和多余空白
         text = text.replacingOccurrences(of: "{", with: "")
         text = text.replacingOccurrences(of: "}", with: "")
@@ -777,6 +839,27 @@ public enum SpokenMathTextNormalizer {
             guard hasDigitOrSup || isMathVarFrac else { continue }
             guard let swiftRange = Range(match.range, in: result) else { continue }
             result.replaceSubrange(swiftRange, with: "\(den)分之\(num)")
+        }
+        return result
+    }
+
+    private static func separateGeometricVertexRuns(_ input: String) -> String {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(三角形|直角三角形|角|线段|直线|射线|边|顶点|四边形|平行四边形|菱形|矩形|正方形|梯形|圆|点)\s*([A-Z]{2,5})(?![A-Za-z])"#
+        ) else {
+            return input
+        }
+        let ns = input as NSString
+        let matches = regex.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+        var result = input
+        for match in matches.reversed() {
+            guard match.numberOfRanges == 3,
+                  let swiftRange = Range(match.range, in: result) else { continue }
+            let cue = ns.substring(with: match.range(at: 1))
+            let letters = ns.substring(with: match.range(at: 2))
+            let spaced = letters.map(String.init).joined(separator: " ")
+            result.replaceSubrange(swiftRange, with: "\(cue) \(spaced)")
         }
         return result
     }
@@ -1126,75 +1209,137 @@ public final class NeuralTTSClient: @unchecked Sendable {
     // MARK: - 纯函数多级路由规划（严格执行零扣费门控）
 
     /// 计算本次合成的有序候选通道列表：
-    /// - 当 `allowPaidCloudTTS == false` 时，**绝对不**返回任何付费云端通道，仅返回 `.systemLocal`；
-    /// - 当 `allowPaidCloudTTS == true` 时，按用户显式指定或实测自然度优先级排列健康可用云端通道，末尾始终以 `.systemLocal` 兜底。
+    /// - 当本地 NeuTTS 已就绪且启用时，默认优先 `.neuTTSLocal`（免费离线 24kHz 神经人声）；
+    /// - 当 `allowPaidCloudTTS == false` 时，**绝对不**返回任何付费云端通道，未装本地模型时回退 `.systemLocal`；
+    /// - 当 `allowPaidCloudTTS == true` 时，按用户显式选择或本地优先策略串联可用云端与 `.systemLocal` 兜底。
     public static func planRoute(
         rawVoiceName: String?,
         allowPaidCloudTTS: Bool,
         credentials: [NeuralTTSCredential],
         healthTracker: NeuralTTSHealthTracker? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        isLocalNeuTTSReady: Bool = false,
+        preferLocalNeuTTS: Bool = true,
+        preferredNeuTTSVoiceID: String = LocalTTSVoicePreset.defaultVoiceID,
+        fallbackToSystemVoiceWhenModelMissing: Bool = true
     ) -> [NeuralTTSRouteCandidate] {
         let selection = NeuralTTSVoiceSelection.parse(rawVoiceName)
+        let resolvedNeuTTSVoiceID: String = {
+            if let explicit = selection.resolvedNeuTTSVoiceID {
+                return explicit
+            }
+            let trimmed = preferredNeuTTSVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return LocalTTSVoicePreset.defaultVoiceID }
+            if trimmed.lowercased().hasPrefix("neutts:") { return trimmed.lowercased() }
+            return "neutts:\(trimmed.lowercased())"
+        }()
+        let neuTTSCandidate = NeuralTTSRouteCandidate(
+            provider: .neuTTSLocal,
+            voiceID: resolvedNeuTTSVoiceID,
+            credential: nil
+        )
         let localFallback = NeuralTTSRouteCandidate(
             provider: .systemLocal,
             voiceID: rawVoiceName ?? "auto",
             credential: nil
         )
 
-        // 硬性零扣费门控：未开启付费 API 语音时，严格仅允许免费本地人声！
-        guard allowPaidCloudTTS else {
-            return [localFallback]
-        }
-
         // 用户显式选择了免费系统音色，直接走系统人声
         if selection.isExplicitlyLocalSystem {
             return [localFallback]
         }
 
-        let usableCredentials = credentials.filter { cred in
-            cred.isUsable && (healthTracker?.isHealthy(cred.provider, now: now) ?? true)
-        }
-        guard !usableCredentials.isEmpty else {
-            return [localFallback]
-        }
-
-        func firstCredential(for provider: NeuralTTSProviderKind) -> NeuralTTSCredential? {
-            usableCredentials.first { $0.provider == provider }
-        }
-
-        var orderedProviders: [NeuralTTSProviderKind] = []
-        if let explicit = selection.preferredCloudProvider {
-            orderedProviders.append(explicit)
-        }
-        for defaultOrder in [NeuralTTSProviderKind.gemini, .openAI, .deepSeek] where !orderedProviders.contains(defaultOrder) {
-            orderedProviders.append(defaultOrder)
-        }
-
-        var candidates: [NeuralTTSRouteCandidate] = []
-        for provider in orderedProviders {
-            guard let cred = firstCredential(for: provider) else { continue }
-            let voiceID: String
-            switch (provider, selection) {
-            case (.gemini, .gemini(let v)):
-                voiceID = v
-            case (.gemini, _):
-                voiceID = "Aoede"
-            case (.openAI, .openAI(let v)):
-                voiceID = v
-            case (.openAI, _):
-                voiceID = "coral"
-            case (.deepSeek, .deepSeek(let v)):
-                voiceID = v
-            case (.deepSeek, _):
-                voiceID = "stella"
-            case (.systemLocal, _):
-                continue
+        // 构造可用的付费云端候选列表（仅当 allowPaidCloudTTS == true 时非空）
+        func buildCloudCandidates() -> [NeuralTTSRouteCandidate] {
+            guard allowPaidCloudTTS else { return [] }
+            let usableCredentials = credentials.filter { cred in
+                cred.isUsable && (healthTracker?.isHealthy(cred.provider, now: now) ?? true)
             }
-            candidates.append(NeuralTTSRouteCandidate(provider: provider, voiceID: voiceID, credential: cred))
+            guard !usableCredentials.isEmpty else { return [] }
+
+            func firstCredential(for provider: NeuralTTSProviderKind) -> NeuralTTSCredential? {
+                usableCredentials.first { $0.provider == provider }
+            }
+
+            var orderedProviders: [NeuralTTSProviderKind] = []
+            if let explicit = selection.preferredCloudProvider {
+                orderedProviders.append(explicit)
+            }
+            for defaultOrder in [NeuralTTSProviderKind.gemini, .openAI, .deepSeek] where !orderedProviders.contains(defaultOrder) {
+                orderedProviders.append(defaultOrder)
+            }
+
+            var out: [NeuralTTSRouteCandidate] = []
+            for provider in orderedProviders {
+                guard let cred = firstCredential(for: provider) else { continue }
+                let voiceID: String
+                switch (provider, selection) {
+                case (.gemini, .gemini(let v)):
+                    voiceID = v
+                case (.gemini, _):
+                    voiceID = "Aoede"
+                case (.openAI, .openAI(let v)):
+                    voiceID = v
+                case (.openAI, _):
+                    voiceID = "coral"
+                case (.deepSeek, .deepSeek(let v)):
+                    voiceID = v
+                case (.deepSeek, _):
+                    voiceID = "stella"
+                case (.systemLocal, _), (.neuTTSLocal, _):
+                    continue
+                }
+                out.append(NeuralTTSRouteCandidate(provider: provider, voiceID: voiceID, credential: cred))
+            }
+            return out
         }
 
-        candidates.append(localFallback)
+        // 用户显式选择了 NeuTTS 本地音色（neutts:lin / neutts:jun / neutts:wei）
+        if selection.isExplicitlyLocalNeuTTS {
+            var candidates: [NeuralTTSRouteCandidate] = []
+            if isLocalNeuTTSReady {
+                candidates.append(neuTTSCandidate)
+            } else {
+                candidates.append(contentsOf: buildCloudCandidates())
+            }
+            if fallbackToSystemVoiceWhenModelMissing {
+                candidates.append(localFallback)
+            }
+            return candidates
+        }
+
+        // 硬性零扣费门控：未开启付费 API 语音时，严格仅允许免费本地人声（NeuTTS 优先，未装按配置回退或用户关闭 NeuTTS 时直走系统人声）！
+        guard allowPaidCloudTTS else {
+            var candidates: [NeuralTTSRouteCandidate] = []
+            if isLocalNeuTTSReady && preferLocalNeuTTS {
+                candidates.append(neuTTSCandidate)
+            }
+            if !preferLocalNeuTTS || fallbackToSystemVoiceWhenModelMissing {
+                candidates.append(localFallback)
+            }
+            return candidates
+        }
+
+        let cloudCandidates = buildCloudCandidates()
+        var candidates: [NeuralTTSRouteCandidate] = []
+
+        if selection.isExplicitlyPaidCloud {
+            // 用户显式指定了某个云端付费音色：云端优先，本地 NeuTTS 作为高质量免费降级层，最后系统兜底
+            candidates.append(contentsOf: cloudCandidates)
+            if isLocalNeuTTSReady && preferLocalNeuTTS {
+                candidates.append(neuTTSCandidate)
+            }
+        } else {
+            // 自动优选模式：默认优先免费离线 NeuTTS，未装模型时按配置走云端神经或系统人声
+            if isLocalNeuTTSReady && preferLocalNeuTTS {
+                candidates.append(neuTTSCandidate)
+            }
+            candidates.append(contentsOf: cloudCandidates)
+        }
+
+        if !preferLocalNeuTTS || fallbackToSystemVoiceWhenModelMissing {
+            candidates.append(localFallback)
+        }
         return candidates
     }
 
@@ -1445,7 +1590,7 @@ public final class NeuralTTSClient: @unchecked Sendable {
                 voiceID: candidate.voiceID,
                 onPCMChunk: onPCMChunk
             )
-        case .systemLocal:
+        case .systemLocal, .neuTTSLocal:
             return (0, 24_000)
         }
     }

@@ -618,30 +618,129 @@ public struct AITeachingRoleBinding: Codable, Hashable, Sendable {
     }
 }
 
-/// 统一 AI 角色绑定结构（保留既有 4 槽位并无破坏性扩展第 5 槽位 `teaching`）。
+/// 本地端侧语音引擎配置（第 6 槽位，100% 向下兼容旧版 3/4/5 槽位快照；绝不含明文 Token）。
+public struct LocalVoiceSettingsBinding: Codable, Hashable, Sendable {
+    /// 默认启用本地 NeuTTS Mini 1 作为首选免费语音合成引擎。
+    public var preferLocalNeuTTS: Bool
+    /// 首选 NeuTTS 中文预置音色 ID（默认 `neutts:lin`）。
+    public var preferredNeuTTSVoiceID: String
+    /// 若已下载可选 Apple Neural Engine CoreML 加速包则自动启用（模拟器构建会自动强制关闭）。
+    public var enableNeuTTSANEAcceleration: Bool
+    /// 开启数学/单字母/几何点名口播规范化，解决机械念字母不准问题。
+    public var enableMathLetterSpeechNormalization: Bool
+    /// 默认启用本地 SenseVoice-Small 抗口音语音识别引擎。
+    public var preferLocalSenseVoiceASR: Bool
+    /// 本地语音识别默认语言模式（默认 `.auto` 自动中英粤混说）。
+    public var asrLanguageMode: LocalASRLanguageMode
+    /// 开启数学/字母语音识别后处理与同音词纠错。
+    public var enableASRMathPostProcessing: Bool
+    /// 当本地语音模型尚未下载时是否临时回退系统语音引擎（默认开启，确保未下载模型时仍可用）。
+    public var fallbackToSystemVoiceWhenModelMissing: Bool
+    /// 本地模型首选下载源策略（默认免登录 SHA-256 强校验镜像）。
+    public var preferredDownloadSource: LocalVoiceDownloadSource
+    /// 可选自定义模型镜像根地址（留空自动归一化为 `nil`）。
+    public var customModelMirrorBaseURL: String?
+
+    public init(
+        preferLocalNeuTTS: Bool = true,
+        preferredNeuTTSVoiceID: String = LocalTTSVoicePreset.defaultVoiceID,
+        enableNeuTTSANEAcceleration: Bool = true,
+        enableMathLetterSpeechNormalization: Bool = true,
+        preferLocalSenseVoiceASR: Bool = true,
+        asrLanguageMode: LocalASRLanguageMode = .auto,
+        enableASRMathPostProcessing: Bool = true,
+        fallbackToSystemVoiceWhenModelMissing: Bool = true,
+        preferredDownloadSource: LocalVoiceDownloadSource = .verifiedMirror,
+        customModelMirrorBaseURL: String? = nil
+    ) {
+        self.preferLocalNeuTTS = preferLocalNeuTTS
+        let trimmedVoice = preferredNeuTTSVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.preferredNeuTTSVoiceID = trimmedVoice.isEmpty ? LocalTTSVoicePreset.defaultVoiceID : trimmedVoice
+        self.enableNeuTTSANEAcceleration = enableNeuTTSANEAcceleration
+        self.enableMathLetterSpeechNormalization = enableMathLetterSpeechNormalization
+        self.preferLocalSenseVoiceASR = preferLocalSenseVoiceASR
+        self.asrLanguageMode = asrLanguageMode
+        self.enableASRMathPostProcessing = enableASRMathPostProcessing
+        self.fallbackToSystemVoiceWhenModelMissing = fallbackToSystemVoiceWhenModelMissing
+        self.preferredDownloadSource = preferredDownloadSource
+        let trimmedMirror = customModelMirrorBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.customModelMirrorBaseURL = (trimmedMirror?.isEmpty == false) ? trimmedMirror : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case preferLocalNeuTTS
+        case preferredNeuTTSVoiceID
+        case enableNeuTTSANEAcceleration
+        case enableMathLetterSpeechNormalization
+        case preferLocalSenseVoiceASR
+        case asrLanguageMode
+        case enableASRMathPostProcessing
+        case fallbackToSystemVoiceWhenModelMissing
+        case preferredDownloadSource
+        case customModelMirrorBaseURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        preferLocalNeuTTS = (try? c.decodeIfPresent(Bool.self, forKey: .preferLocalNeuTTS)) ?? true
+        let rawVoice = (try? c.decodeIfPresent(String.self, forKey: .preferredNeuTTSVoiceID))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        preferredNeuTTSVoiceID = (rawVoice?.isEmpty == false) ? rawVoice! : LocalTTSVoicePreset.defaultVoiceID
+        enableNeuTTSANEAcceleration = (try? c.decodeIfPresent(Bool.self, forKey: .enableNeuTTSANEAcceleration)) ?? true
+        enableMathLetterSpeechNormalization = (try? c.decodeIfPresent(Bool.self, forKey: .enableMathLetterSpeechNormalization)) ?? true
+        preferLocalSenseVoiceASR = (try? c.decodeIfPresent(Bool.self, forKey: .preferLocalSenseVoiceASR)) ?? true
+        asrLanguageMode = (try? c.decodeIfPresent(LocalASRLanguageMode.self, forKey: .asrLanguageMode)) ?? .auto
+        enableASRMathPostProcessing = (try? c.decodeIfPresent(Bool.self, forKey: .enableASRMathPostProcessing)) ?? true
+        fallbackToSystemVoiceWhenModelMissing = (try? c.decodeIfPresent(Bool.self, forKey: .fallbackToSystemVoiceWhenModelMissing)) ?? true
+        preferredDownloadSource = (try? c.decodeIfPresent(LocalVoiceDownloadSource.self, forKey: .preferredDownloadSource)) ?? .verifiedMirror
+        let rawMirror = (try? c.decodeIfPresent(String.self, forKey: .customModelMirrorBaseURL))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        customModelMirrorBaseURL = (rawMirror?.isEmpty == false) ? rawMirror : nil
+    }
+
+    /// 解析实际用于下载器的源配置（若用户设置了自定义镜像且选中自定义源则注入该 URL）。
+    public var effectiveDownloadSource: LocalVoiceDownloadSource {
+        switch preferredDownloadSource {
+        case .customBaseURL(let embedded):
+            let trimmed = embedded.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return .customBaseURL(trimmed) }
+            if let fallback = customModelMirrorBaseURL, !fallback.isEmpty {
+                return .customBaseURL(fallback)
+            }
+            return .verifiedMirror
+        default:
+            return preferredDownloadSource
+        }
+    }
+}
+
+/// 统一 AI 角色绑定结构（保留既有 5 槽位并无破坏性扩展第 6 槽位 `localVoice`）。
 public struct AIRoleBindings: Codable, Hashable, Sendable {
     public var recognition: AIRecognitionRoleBinding
     public var authoring: AIAuthoringRoleBinding
     public var critic: AICriticRoleBinding
     public var realtimeVoice: AIRealtimeVoiceRoleBinding
     public var teaching: AITeachingRoleBinding
+    public var localVoice: LocalVoiceSettingsBinding
 
     public init(
         recognition: AIRecognitionRoleBinding = AIRecognitionRoleBinding(),
         authoring: AIAuthoringRoleBinding = AIAuthoringRoleBinding(),
         critic: AICriticRoleBinding = AICriticRoleBinding(),
         realtimeVoice: AIRealtimeVoiceRoleBinding = AIRealtimeVoiceRoleBinding(),
-        teaching: AITeachingRoleBinding = AITeachingRoleBinding()
+        teaching: AITeachingRoleBinding = AITeachingRoleBinding(),
+        localVoice: LocalVoiceSettingsBinding = LocalVoiceSettingsBinding()
     ) {
         self.recognition = recognition
         self.authoring = authoring
         self.critic = critic
         self.realtimeVoice = realtimeVoice
         self.teaching = teaching
+        self.localVoice = localVoice
     }
 
     private enum CodingKeys: String, CodingKey {
-        case recognition, authoring, critic, realtimeVoice, teaching
+        case recognition, authoring, critic, realtimeVoice, teaching, localVoice
     }
 
     public init(from decoder: Decoder) throws {
@@ -651,6 +750,7 @@ public struct AIRoleBindings: Codable, Hashable, Sendable {
         critic = (try? c.decodeIfPresent(AICriticRoleBinding.self, forKey: .critic)) ?? AICriticRoleBinding()
         realtimeVoice = (try? c.decodeIfPresent(AIRealtimeVoiceRoleBinding.self, forKey: .realtimeVoice)) ?? AIRealtimeVoiceRoleBinding()
         teaching = (try? c.decodeIfPresent(AITeachingRoleBinding.self, forKey: .teaching)) ?? AITeachingRoleBinding()
+        localVoice = (try? c.decodeIfPresent(LocalVoiceSettingsBinding.self, forKey: .localVoice)) ?? LocalVoiceSettingsBinding()
     }
 }
 
@@ -823,6 +923,7 @@ public struct AIServicePresetTemplate: Identifiable, Hashable, Sendable {
 public final class UnifiedAIServiceStore {
     public static let unifiedKeychainService = "com.inkbridge.ai.unified.v1"
     public static let legacyRecognitionKeychainService = "com.inkbridge.ai.credentials"
+    public nonisolated static let huggingFaceTokenKeychainAccount = "localvoice.huggingface.token"
     public static let defaultStorageRelativePath = "InkBridgeSettings/UnifiedAIProfiles.v1.json"
 
     public static let shared: UnifiedAIServiceStore = {
@@ -860,6 +961,7 @@ public final class UnifiedAIServiceStore {
     @ObservationIgnored public var onAuthoringOrCriticBindingChanged: (@MainActor () -> Void)?
     @ObservationIgnored public var onRealtimeVoiceBindingChanged: (@MainActor () -> Void)?
     @ObservationIgnored public var onTeachingBindingChanged: (@MainActor () -> Void)?
+    @ObservationIgnored public var onLocalVoiceBindingChanged: (@MainActor () -> Void)?
 
     // MARK: 内部依赖
 
@@ -1562,6 +1664,59 @@ public final class UnifiedAIServiceStore {
         }
         persistToDisk()
         notifyTeachingChanged()
+    }
+
+    public func updateLocalVoiceBinding(_ mutate: (inout LocalVoiceSettingsBinding) -> Void) {
+        var next = bindings.localVoice
+        mutate(&next)
+        let trimmedVoice = next.preferredNeuTTSVoiceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        next.preferredNeuTTSVoiceID = trimmedVoice.isEmpty ? LocalTTSVoicePreset.defaultVoiceID : trimmedVoice
+        if let rawMirror = next.customModelMirrorBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            next.customModelMirrorBaseURL = rawMirror.isEmpty ? nil : rawMirror
+        }
+        guard next != bindings.localVoice else { return }
+        bindings.localVoice = next
+        persistToDisk()
+        notifyLocalVoiceChanged()
+    }
+
+    // MARK: - 可选 Hugging Face 访问令牌安全存取（仅本地 Keychain，绝不写盘、绝不硬编码）
+
+    public func saveHuggingFaceToken(_ token: String) throws {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if trimmed.isEmpty {
+                try unifiedKeychain.deleteAPIKey(for: Self.huggingFaceTokenKeychainAccount)
+            } else {
+                try unifiedKeychain.saveAPIKey(trimmed, for: Self.huggingFaceTokenKeychainAccount)
+            }
+        } catch {
+            throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
+        }
+        notifyLocalVoiceChanged()
+    }
+
+    public func loadHuggingFaceToken() throws -> String? {
+        do {
+            let value = try unifiedKeychain.loadAPIKey(for: Self.huggingFaceTokenKeychainAccount)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (value?.isEmpty == false) ? value : nil
+        } catch {
+            throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
+        }
+    }
+
+    public func hasHuggingFaceToken() -> Bool {
+        (try? loadHuggingFaceToken()) != nil
+    }
+
+    public func deleteHuggingFaceToken() throws {
+        do {
+            try unifiedKeychain.deleteAPIKey(for: Self.huggingFaceTokenKeychainAccount)
+        } catch {
+            throw UnifiedAIServiceError.keychainUnavailable(error.localizedDescription)
+        }
+        notifyLocalVoiceChanged()
     }
 
     public var isRecognitionSharingAuthoringProfile: Bool {
@@ -2517,5 +2672,9 @@ public final class UnifiedAIServiceStore {
 
     private func notifyTeachingChanged() {
         onTeachingBindingChanged?()
+    }
+
+    private func notifyLocalVoiceChanged() {
+        onLocalVoiceBindingChanged?()
     }
 }

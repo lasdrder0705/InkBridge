@@ -5,6 +5,8 @@ import InkBridgeKit
 
 /// 严格复刻 `design/notability-design-system.css` `.ib-settings`（196pt 左侧导航 + 右侧分组表单）的墨页统一设置面板：
 /// - `AI 助手`：`AISettingsView`（多方案 / 协议 / Base URL / Keychain API Key / 停顿秒数 / 系统提示词 / 测试连接）
+/// - `AI 讲题`：`AITeachingSettingsView`（讲题开关、授课风格、同步朗读与连续对话参数）
+/// - `离线语音`：`LocalVoiceSettingsView`（本地 NeuTTS Mini 1 播报与 SenseVoice-Small 抗口音识别模型管理）
 /// - `Apple Pencil`：`PencilSettingsView`（压感灵敏度曲线 / 轻捏 / 双击 / 空白长按 / 图形吸附 / 悬停 / 触觉）
 /// - `投屏与演示`：外接屏状态、默认对齐模式（贴合投影比例 / 全页）、对齐框与遮罩开关
 /// - `局域网传输`：局域网一键接收服务、监听端口与快捷扫码
@@ -13,6 +15,7 @@ struct InkBridgeSettingsModalView: View {
     enum SectionTab: String, CaseIterable, Identifiable {
         case aiAssistant = "AI 助手"
         case aiTeaching = "AI 讲题"
+        case localVoice = "离线语音"
         case applePencil = "Apple Pencil"
         case projection = "投屏与演示"
         case lanTransfer = "局域网传输"
@@ -24,6 +27,7 @@ struct InkBridgeSettingsModalView: View {
             switch self {
             case .aiAssistant: return .aiSpark
             case .aiTeaching: return .aiTutor
+            case .localVoice: return .chat
             case .applePencil: return .squeeze
             case .projection: return .projector
             case .lanTransfer: return .lanPush
@@ -75,7 +79,14 @@ struct InkBridgeSettingsModalView: View {
                         selectedTab = tab
                     } label: {
                         HStack(spacing: 10) {
-                            InkBridgeIcon(tab.iconName, size: IBLayout.iconSm, color: isSelected ? IBColor.accent : IBColor.textSecondary)
+                            if tab == .localVoice {
+                                LocalVoiceSidebarGlyph(
+                                    size: IBLayout.iconSm,
+                                    color: isSelected ? IBColor.accent : IBColor.textSecondary
+                                )
+                            } else {
+                                InkBridgeIcon(tab.iconName, size: IBLayout.iconSm, color: isSelected ? IBColor.accent : IBColor.textSecondary)
+                            }
                             Text(tab.rawValue)
                                 .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
                                 .foregroundStyle(isSelected ? IBColor.accent : IBColor.textPrimary)
@@ -138,15 +149,28 @@ struct InkBridgeSettingsModalView: View {
                 Group {
                     switch selectedTab {
                     case .aiAssistant:
-                        AISettingsView()
+                        AISettingsView(
+                            onNavigateToLocalVoiceSettings: {
+                                withAnimation(IBMotion.easeFast) {
+                                    selectedTab = .localVoice
+                                }
+                            }
+                        )
                     case .aiTeaching:
                         AITeachingSettingsView(
                             onNavigateToModelSettings: {
                                 withAnimation(IBMotion.easeFast) {
                                     selectedTab = .aiAssistant
                                 }
+                            },
+                            onNavigateToLocalVoiceSettings: {
+                                withAnimation(IBMotion.easeFast) {
+                                    selectedTab = .localVoice
+                                }
                             }
                         )
+                    case .localVoice:
+                        LocalVoiceSettingsView()
                     case .applePencil:
                         PencilSettingsView()
                     case .projection:

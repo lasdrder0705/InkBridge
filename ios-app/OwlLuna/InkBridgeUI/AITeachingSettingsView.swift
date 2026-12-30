@@ -12,9 +12,11 @@ import SwiftUI
 struct AITeachingSettingsView: View {
     @Bindable var store: UnifiedAIServiceStore
     var onNavigateToModelSettings: (() -> Void)?
+    var onNavigateToLocalVoiceSettings: (() -> Void)?
 
     @State private var viewportWidth: CGFloat = 560
     @State private var installedLocalVoices: [LocalSpeechVoiceDescriptor] = []
+    @State private var localVoiceModelStore = LocalVoiceModelStore.shared
     @State private var supportsOnDeviceZhCN: Bool = false
     @State private var auditionEngine = LessonAudioPlaybackEngine()
     @State private var isAuditionSynthesizing = false
@@ -25,14 +27,16 @@ struct AITeachingSettingsView: View {
 
     private var isNarrowLayout: Bool { viewportWidth < 460 }
 
-    private static let auditionSampleText = "先看这两条边，连接 A B，再观察三角形 A B C。"
+    private static let auditionSampleText = "先看这两条边，连接 AB，再观察三角形 ABC 中 f(x) 等于 2x 加 3。"
 
     init(
         store: UnifiedAIServiceStore = .shared,
-        onNavigateToModelSettings: (() -> Void)? = nil
+        onNavigateToModelSettings: (() -> Void)? = nil,
+        onNavigateToLocalVoiceSettings: (() -> Void)? = nil
     ) {
         self.store = store
         self.onNavigateToModelSettings = onNavigateToModelSettings
+        self.onNavigateToLocalVoiceSettings = onNavigateToLocalVoiceSettings
     }
 
     var body: some View {
@@ -59,6 +63,8 @@ struct AITeachingSettingsView: View {
             }
         }
         .onAppear {
+            RealtimeVoiceAuditionPlayer.installDefaultLocalVoiceAuditionHandlers()
+            localVoiceModelStore.refreshStatuses()
             refreshLocalCapabilities()
             bindAuditionEngineCallbacks()
         }
@@ -289,8 +295,19 @@ struct AITeachingSettingsView: View {
     private var speechAndSyncSection: some View {
         let binding = store.bindings.teaching
         let allowPaidCloudTTS = store.bindings.realtimeVoice.allowPaidCloudTTS
+        let localVoice = store.bindings.localVoice
+        let neuTTSReady = localVoice.preferLocalNeuTTS && localVoiceModelStore.isInstalled(.neuTTSMiniCore)
 
         return settingsSection(title: "语音与同步朗读") {
+            compactLocalModelStatusRow(
+                isReady: neuTTSReady,
+                text: neuTTSReady
+                    ? "本地播报引擎：NeuTTS Mini 1 已就绪（24kHz 离线神经人声 + 逐词同步）"
+                    : "NeuTTS Mini 1 未下载（前往「设置 → 离线语音」下载 78.5 MB，当前临时回退系统人声）"
+            )
+
+            rowDivider
+
             formRow(label: "默认语速") {
                 HStack(spacing: 2) {
                     ForEach(AITeachingRoleBinding.supportedSpeechRates, id: \.self) { rate in
@@ -324,8 +341,8 @@ struct AITeachingSettingsView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.bottom, 9)
-                } else if !installedLocalVoices.isEmpty && !LocalChineseVoiceSelector.hasHighQualityChineseVoice(in: installedLocalVoices) {
-                    Text("当前仅检测到系统基础中文音色；可在系统「设置 → 辅助功能 → 朗读内容 → 声音 → 中文」免费下载增强或优质普通话人声。")
+                } else if !neuTTSReady && !installedLocalVoices.isEmpty && !LocalChineseVoiceSelector.hasHighQualityChineseVoice(in: installedLocalVoices) {
+                    Text("推荐前往「设置 → 离线语音」下载 NeuTTS Mini 1 核心语音包（78.5 MB），显著改善英文字母与几何点名朗读。")
                         .font(IBFont.caption2)
                         .foregroundStyle(IBColor.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -431,28 +448,37 @@ struct AITeachingSettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 toggleRow(
                     title: "仅本机端侧语音识别",
-                    subtitle: "开启后严格要求设备端离线转写，不可用时报错并引导改用键盘，绝不暗中走云端语音识别",
+                    subtitle: "开启后严格要求设备端离线转写（优先 SenseVoice-Small），不可用时报错并引导改用键盘，绝不暗中走云端",
                     isOn: Binding(
                         get: { store.bindings.teaching.onDeviceSpeechRecognitionOnly },
                         set: { value in store.updateTeachingBinding { $0.onDeviceSpeechRecognitionOnly = value } }
                     )
                 )
 
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(supportsOnDeviceZhCN ? IBColor.success : IBColor.warning)
-                        .frame(width: 6, height: 6)
-                    Text(
-                        supportsOnDeviceZhCN
-                            ? "设备状态：已就绪（当前设备支持 zh-CN 端侧离线语音识别）"
-                            : "设备状态：未检测到可用的 zh-CN 离线语音识别模型（开启后将引导改用键盘输入）"
-                    )
-                    .font(IBFont.caption2)
-                    .foregroundStyle(supportsOnDeviceZhCN ? IBColor.success : IBColor.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
+                let localVoice = store.bindings.localVoice
+                let senseVoiceReady = localVoice.preferLocalSenseVoiceASR
+                    && localVoiceModelStore.isInstalled(.senseVoiceSmallInt8)
+                let statusReady = senseVoiceReady || supportsOnDeviceZhCN
+                let statusText: String = {
+                    if senseVoiceReady {
+                        return "离线识别已就绪：SenseVoice-Small + Silero VAD（抗口音中英混排，免系统离线听写包）"
+                    }
+                    if localVoice.preferLocalSenseVoiceASR {
+                        return supportsOnDeviceZhCN
+                            ? "SenseVoice-Small 未下载（前往「设置 → 离线语音」下载 228 MB）；当前可临时回退系统 zh-CN 离线听写"
+                            : "SenseVoice-Small 未下载（前往「设置 → 离线语音」下载 228 MB），且系统未检测到 zh-CN 离线听写包"
+                    }
+                    return supportsOnDeviceZhCN
+                        ? "设备状态：已就绪（当前设备支持系统 zh-CN 端侧离线语音识别）"
+                        : "设备状态：未检测到可用的 zh-CN 离线语音识别模型（开启后将引导改用键盘输入）"
+                }()
+
+                compactLocalModelStatusRow(
+                    isReady: statusReady,
+                    text: statusText,
+                    verticalPadding: 4
+                )
+                .padding(.bottom, 6)
             }
         }
         .opacity(binding.isEnabled ? 1.0 : 0.48)
@@ -494,19 +520,56 @@ struct AITeachingSettingsView: View {
         }
     }
 
+    private func compactLocalModelStatusRow(
+        isReady: Bool,
+        text: String,
+        verticalPadding: CGFloat = 10
+    ) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(isReady ? IBColor.success : IBColor.warning)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(IBFont.caption2)
+                .foregroundStyle(isReady ? IBColor.textSecondary : IBColor.warning)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            if let onNavigateToLocalVoiceSettings {
+                Button("管理") {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    onNavigateToLocalVoiceSettings()
+                }
+                .font(IBFont.caption2)
+                .fontWeight(.medium)
+                .foregroundStyle(IBColor.accent)
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, verticalPadding)
+    }
+
     // MARK: - 本地音色选择器与试听
 
     private var localVoicePickerMenu: some View {
         let selectedID = store.bindings.teaching.preferredLocalVoiceID
+        let localVoice = store.bindings.localVoice
+        let neuReady = localVoice.preferLocalNeuTTS && localVoiceModelStore.isInstalled(.neuTTSMiniCore)
         let currentTitle: String = {
+            if let selectedID, let neuPreset = LocalTTSVoicePreset.preset(id: selectedID) {
+                return neuPreset.title
+            }
             if let selectedID,
                let matched = installedLocalVoices.first(where: { $0.identifier == selectedID }) {
                 return matched.displayTitle
             }
+            if neuReady, let defaultNeu = LocalTTSVoicePreset.preset(id: localVoice.preferredNeuTTSVoiceID) {
+                return "自动优选（\(defaultNeu.title)）"
+            }
             if let autoBest = installedLocalVoices.first {
                 return "自动优选（\(autoBest.displayTitle)）"
             }
-            return "自动优选（系统中文人声）"
+            return "自动优选（NeuTTS / 系统人声）"
         }()
 
         return Menu {
@@ -516,15 +579,34 @@ struct AITeachingSettingsView: View {
                 store.updateTeachingBinding { $0.preferredLocalVoiceID = nil }
             } label: {
                 if selectedID == nil {
-                    Label("自动优选（按音质挑选中文人声）", systemImage: "checkmark")
+                    Label("自动优选（优先 NeuTTS 离线神经人声）", systemImage: "checkmark")
                 } else {
-                    Text("自动优选（按音质挑选中文人声）")
+                    Text("自动优选（优先 NeuTTS 离线神经人声）")
+                }
+            }
+
+            Divider()
+
+            Section(neuReady ? "NeuTTS Mini 1 离线神经人声（已就绪）" : "NeuTTS Mini 1 离线神经人声（需先在离线语音页下载 78.5 MB）") {
+                ForEach(LocalTTSVoicePreset.builtInPresets) { preset in
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        stopAudition()
+                        store.updateTeachingBinding { $0.preferredLocalVoiceID = preset.id }
+                        store.updateLocalVoiceBinding { $0.preferredNeuTTSVoiceID = preset.id }
+                    } label: {
+                        if selectedID?.caseInsensitiveCompare(preset.id) == .orderedSame {
+                            Label(preset.title, systemImage: "checkmark")
+                        } else {
+                            Text("\(preset.title) · \(preset.subtitle)")
+                        }
+                    }
                 }
             }
 
             if !installedLocalVoices.isEmpty {
                 Divider()
-                Section("本机已安装的中文音色（共 \(installedLocalVoices.count) 个）") {
+                Section("本机已安装的系统中文音色（共 \(installedLocalVoices.count) 个）") {
                     ForEach(installedLocalVoices) { voice in
                         Button {
                             UISelectionFeedbackGenerator().selectionChanged()
@@ -631,10 +713,16 @@ struct AITeachingSettingsView: View {
             guard !Task.isCancelled else { return }
             isAuditionSynthesizing = false
 
+            if let downloadNotice = clip.requiresLocalModelDownloadNotice {
+                isAuditionPlaying = false
+                auditionCaption = (downloadNotice, true)
+                return
+            }
+
             let qualityLabel: String
             switch clip.timingQuality {
-            case .marked: qualityLabel = "同次合成词标 · \(clip.wordMarks.count) 词"
-            case .phrase: qualityLabel = "句级时间点"
+            case .marked: qualityLabel = clip.usedLocalNeuTTS ? "NeuTTS 离线 24kHz · \(clip.wordMarks.count) 词标" : "同次合成词标 · \(clip.wordMarks.count) 词"
+            case .phrase: qualityLabel = clip.usedLocalNeuTTS ? "NeuTTS 离线 24kHz" : "句级时间点"
             case .estimated: qualityLabel = "本地朗读（无词标估算模式）"
             case .silent: qualityLabel = "端侧语音不可用（静音时钟）"
             }

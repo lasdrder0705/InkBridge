@@ -14,6 +14,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     private let config: RealtimeSessionConfig
     private let session: URLSession
     private let ttsClient: NeuralTTSClient
+    private let localTTSEngine: any LocalNeuralTTSEngineProtocol
     private let continuation: AsyncStream<RealtimeEvent>.Continuation
 
     private let stateLock = NSLock()
@@ -22,6 +23,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     private var activeTTSCancellers: [@Sendable () -> Void] = []
     private var lastOrderedTTSPlaybackTask: Task<Void, Never>?
     private var ttsGeneration: Int = 0
+    private var activeLocalTTSCount: Int = 0
     private var history: [(role: String, text: String)] = []
     private var isConnected = false
     private struct RequestOptions: Sendable {
@@ -37,11 +39,13 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     public init(
         config: RealtimeSessionConfig,
         session: URLSession = .shared,
-        ttsClient: NeuralTTSClient? = nil
+        ttsClient: NeuralTTSClient? = nil,
+        localTTSEngine: (any LocalNeuralTTSEngineProtocol)? = nil
     ) {
         self.config = config
         self.session = session
         self.ttsClient = ttsClient ?? NeuralTTSClient(session: session)
+        self.localTTSEngine = localTTSEngine ?? NeuTTSLocalEngine.shared
         var captured: AsyncStream<RealtimeEvent>.Continuation!
         self.events = AsyncStream<RealtimeEvent>(bufferingPolicy: .bufferingNewest(256)) { cont in
             captured = cont
@@ -52,6 +56,9 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     deinit {
         activeTask?.cancel()
         for cancel in activeTTSCancellers { cancel() }
+        if activeLocalTTSCount > 0 {
+            localTTSEngine.cancelCurrentSynthesis()
+        }
         lastOrderedTTSPlaybackTask?.cancel()
         continuation.finish()
     }
@@ -728,12 +735,16 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     /// 取消全部在途语音合成与排播任务，保证 Barge-In 毫秒级打断且无过期音频泄漏。
     private func cancelAllTTSTasksLocked() {
         ttsGeneration += 1
+        let shouldCancelLocal = activeLocalTTSCount > 0
         for cancel in activeTTSCancellers {
             cancel()
         }
         activeTTSCancellers.removeAll(keepingCapacity: false)
         lastOrderedTTSPlaybackTask?.cancel()
         lastOrderedTTSPlaybackTask = nil
+        if shouldCancelLocal {
+            localTTSEngine.cancelCurrentSynthesis()
+        }
     }
 
     /// 构造本次会话可用于云端神经 TTS 的凭据列表（严格在 `config.allowPaidCloudTTS == true` 时生效）。
@@ -775,25 +786,26 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     }
 
     /// 分层语音播报调度：
-    /// - 默认 `allowPaidCloudTTS == false` 时，100% 免费零 API 费用，直接走升级后的端侧系统神经/增强中文人声；
-    /// - 当用户主动开启 `allowPaidCloudTTS == true` 且存在可用云端凭据时，按短句并发预合成、严格 FIFO 顺序吐出 24kHz PCM，
-    ///   超时或异常自动无缝回退端侧增强人声，绝不静音卡死。
+    /// - 优先检查本地 NeuTTS Mini 1（当用户启用且模型已就绪时），直接以 24kHz `.audioOutputPCM` 流式吐音，零网络零扣费；
+    /// - 本地未就绪或用户显式指定云端且开启 `allowPaidCloudTTS == true` 时，走云端神经 TTS（并发预合成 + FIFO 顺序吐出）；
+    /// - 兜底自动无缝回退端侧系统增强人声（`.speakFallbackText`），绝不静音卡死。
     private func dispatchVoicePlayback(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
         let voiceSelection = config.ttsVoiceSelection ?? config.voiceName
+        let parsedSelection = NeuralTTSVoiceSelection.parse(voiceSelection)
         let credentials = effectiveCloudTTSCredentials()
-        let planned = NeuralTTSClient.planRoute(
-            rawVoiceName: voiceSelection,
-            allowPaidCloudTTS: config.allowPaidCloudTTS,
-            credentials: credentials,
-            healthTracker: ttsClient.healthTracker
-        )
-        let hasCloudCandidate = config.allowPaidCloudTTS && planned.contains(where: { $0.provider.isPaidCloudAPI })
+        let allowPaid = config.allowPaidCloudTTS
+        let preferLocalNeuTTS = config.preferLocalNeuTTS
+        let preferredNeuTTSVoiceID = config.preferredNeuTTSVoiceID ?? LocalTTSVoicePreset.defaultVoiceID
+        let allowSystemFallback = config.fallbackToSystemVoiceWhenLocalTTSMissing
+        let mayUseLocalNeuTTS = !parsedSelection.isExplicitlyLocalSystem
+            && (parsedSelection.isExplicitlyLocalNeuTTS || preferLocalNeuTTS)
 
-        guard hasCloudCandidate else {
-            // 零扣费快速路径：若当前存在排队中的前序云端句段，则保持播报顺序；否则立刻出声
+        // 若明确不用本地 NeuTTS（显式选 system:* 或关闭 preferLocalNeuTTS）且未开启付费云端，走零等待系统语音快速路径；
+        // 注意：allowSystemFallback 仅控制 NeuTTS 缺失时的临时回退，不得拦截用户主动选用系统人声。
+        if !mayUseLocalNeuTTS && !allowPaid {
             let (previousPlayback, generation) = stateLock.withLock { (self.lastOrderedTTSPlaybackTask, self.ttsGeneration) }
             if previousPlayback == nil {
                 continuation.yield(.speakFallbackText(trimmed))
@@ -815,98 +827,110 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
             return
         }
 
-        // 云端低延迟流式 + 后续短句并发预合成管线：
-        // - 首句（无前序排队任务）直接边收边播最小化首音延迟（TTFA）；
-        // - 后续短句在后台并发预合成，前句结束瞬间无缝顺序吐出 PCM，彻底消除句间冷场。
+        // 本地 NeuTTS 优先 / 云端协同流式排播管线（保持严格 FIFO 顺序与 Barge-In 瞬时取消）
         let (previousPlayback, generation) = stateLock.withLock { (self.lastOrderedTTSPlaybackTask, self.ttsGeneration) }
         let capturedClient = ttsClient
-        let allowPaid = config.allowPaidCloudTTS
+        let capturedLocalEngine = localTTSEngine
 
-        if previousPlayback == nil {
-            let directStreamTask = Task { [weak self] in
-                guard !Task.isCancelled, let self else { return }
-                let result = await capturedClient.synthesizeCloudPCMIfAllowed(
-                    text: trimmed,
-                    rawVoiceName: voiceSelection,
-                    allowPaidCloudTTS: allowPaid,
-                    credentials: credentials
-                ) { [weak self] chunk, sampleRate in
-                    guard !Task.isCancelled, let self else { return }
-                    let valid = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
-                    guard valid else { return }
-                    self.continuation.yield(.audioOutputPCM(chunk, sampleRate: sampleRate))
-                }
-                guard !Task.isCancelled else { return }
-                let stillCurrent = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
-                guard stillCurrent else { return }
-                if result == nil {
-                    self.continuation.yield(.speakFallbackText(trimmed))
-                }
-            }
-            stateLock.withLock {
-                self.lastOrderedTTSPlaybackTask = directStreamTask
-                self.activeTTSCancellers.append { directStreamTask.cancel() }
-                if self.activeTTSCancellers.count > 48 {
-                    self.activeTTSCancellers.removeFirst(self.activeTTSCancellers.count - 48)
-                }
-            }
-            return
-        }
-
-        let prefetchTask = Task<(Data, Int)?, Never> {
-            guard !Task.isCancelled else { return nil }
-            if let synthesized = await capturedClient.synthesizeCloudPCMBufferIfAllowed(
-                text: trimmed,
-                rawVoiceName: voiceSelection,
-                allowPaidCloudTTS: allowPaid,
-                credentials: credentials
-            ) {
-                return (synthesized.pcm16, synthesized.result.sampleRate)
-            }
-            return nil
-        }
-
-        let orderedEmitTask = Task { [weak self] in
+        let orderedTask = Task { [weak self] in
             if let previousPlayback {
                 _ = await previousPlayback.value
             }
-            guard !Task.isCancelled, let self else {
-                prefetchTask.cancel()
-                return
-            }
-            let synthesized = await prefetchTask.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self else { return }
             let stillCurrent = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
             guard stillCurrent else { return }
 
-            if let (pcmData, sampleRate) = synthesized, !pcmData.isEmpty {
-                // 每块 4800 字节（100ms @ 24kHz mono Int16）平滑喂入播放器，保持 Barge-In 瞬时响应
-                let chunkSize = 4800
-                var offset = 0
-                while offset < pcmData.count {
-                    if Task.isCancelled { return }
-                    let valid = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
-                    if !valid { return }
-                    let end = min(pcmData.count, offset + chunkSize)
-                    var slice = Data(pcmData[offset..<end])
-                    if slice.count % 2 == 1 { slice.removeLast() }
-                    if !slice.isEmpty {
-                        self.continuation.yield(.audioOutputPCM(slice, sampleRate: sampleRate))
+            let isLocalNeuTTSReady: Bool = mayUseLocalNeuTTS ? await capturedLocalEngine.isAvailable : false
+            guard !Task.isCancelled else { return }
+
+            let planned = NeuralTTSClient.planRoute(
+                rawVoiceName: voiceSelection,
+                allowPaidCloudTTS: allowPaid,
+                credentials: credentials,
+                healthTracker: capturedClient.healthTracker,
+                isLocalNeuTTSReady: isLocalNeuTTSReady,
+                preferLocalNeuTTS: preferLocalNeuTTS,
+                preferredNeuTTSVoiceID: preferredNeuTTSVoiceID,
+                fallbackToSystemVoiceWhenModelMissing: allowSystemFallback
+            )
+
+            for candidate in planned {
+                guard !Task.isCancelled else { return }
+                let stillValid = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+                guard stillValid else { return }
+
+                switch candidate.provider {
+                case .neuTTSLocal:
+                    final class EmittedCounter: @unchecked Sendable {
+                        private let lock = NSLock()
+                        var bytes = 0
+                        func add(_ n: Int) { lock.lock(); bytes += n; lock.unlock() }
+                        var total: Int { lock.lock(); defer { lock.unlock() }; return bytes }
                     }
-                    offset = end
+                    let emitted = EmittedCounter()
+                    self.stateLock.withLock { self.activeLocalTTSCount += 1 }
+                    defer {
+                        self.stateLock.withLock {
+                            self.activeLocalTTSCount = max(0, self.activeLocalTTSCount - 1)
+                        }
+                    }
+                    do {
+                        try await capturedLocalEngine.synthesizeStream(
+                            text: trimmed,
+                            voiceID: candidate.voiceID,
+                            language: "zh",
+                            speechRate: 1.0,
+                            onWordMark: nil
+                        ) { [weak self] chunk in
+                            guard !Task.isCancelled, let self else { return }
+                            let valid = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+                            guard valid, !chunk.pcm16Data.isEmpty else { return }
+                            emitted.add(chunk.pcm16Data.count)
+                            self.continuation.yield(.audioOutputPCM(chunk.pcm16Data, sampleRate: chunk.sampleRate))
+                        }
+                        if emitted.total > 0 {
+                            return
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch let voiceError as LocalVoiceError where voiceError == .cancelled {
+                        return
+                    } catch {
+                        // 本地引擎单次合成异常：若本句尚未出声，则顺延尝试下一个路由候选（云端或系统兜底）
+                        if emitted.total > 0 {
+                            return
+                        }
+                    }
+
+                case .gemini, .openAI, .deepSeek:
+                    guard allowPaid else { continue }
+                    let result = await capturedClient.synthesizeCloudPCMIfAllowed(
+                        text: trimmed,
+                        rawVoiceName: voiceSelection,
+                        allowPaidCloudTTS: allowPaid,
+                        credentials: credentials
+                    ) { [weak self] chunk, sampleRate in
+                        guard !Task.isCancelled, let self else { return }
+                        let valid = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+                        guard valid else { return }
+                        self.continuation.yield(.audioOutputPCM(chunk, sampleRate: sampleRate))
+                    }
+                    if result != nil {
+                        return
+                    }
+
+                case .systemLocal:
+                    let valid = self.stateLock.withLock { self.ttsGeneration == generation && self.isConnected }
+                    guard valid else { return }
+                    self.continuation.yield(.speakFallbackText(trimmed))
+                    return
                 }
-            } else {
-                // 云端全部超时/熔断：自动无缝回退升级后的端侧免费人声，绝不静音卡死
-                self.continuation.yield(.speakFallbackText(trimmed))
             }
         }
 
         stateLock.withLock {
-            self.lastOrderedTTSPlaybackTask = orderedEmitTask
-            self.activeTTSCancellers.append {
-                prefetchTask.cancel()
-                orderedEmitTask.cancel()
-            }
+            self.lastOrderedTTSPlaybackTask = orderedTask
+            self.activeTTSCancellers.append { orderedTask.cancel() }
             if self.activeTTSCancellers.count > 48 {
                 self.activeTTSCancellers.removeFirst(self.activeTTSCancellers.count - 48)
             }
