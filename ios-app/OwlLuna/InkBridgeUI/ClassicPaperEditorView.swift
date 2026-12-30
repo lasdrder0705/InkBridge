@@ -288,6 +288,9 @@ struct ClassicPaperEditorView: View {
             canvasStage.projectorViewport(projectedCanvasSize)
         }
         .background(IBColor.bgCanvas.ignoresSafeArea())
+        .overlay(alignment: .bottomLeading) {
+            liveVoicePillLayer
+        }
         .statusBarHidden(Device.isPad || isFullscreen)
         .ibToolNameOverlay()
         .overlayPreferenceValue(IBToolbarButtonAnchorsKey.self) { anchors in
@@ -309,6 +312,12 @@ struct ClassicPaperEditorView: View {
                 if covered {
                     lessonController.pause()
                     liveVoice.stop()
+                    if session.mode == .presenting {
+                        session.enter(.writing)
+                    }
+                    session.canvas?.setExternalProjectionActive(false)
+                } else {
+                    syncSystemScreenSharingState()
                 }
             }
             .onChange(of: document.id) { _, _ in
@@ -476,6 +485,7 @@ struct ClassicPaperEditorView: View {
                 session: session,
                 softHighlights: true,
                 reservesBottomToolTray: !Device.isPad,
+                isCovered: isCovered,
                 suppressAutoFirstResponder: splitAuthoringSession != nil,
                 onCanvasTouchDown: {
                     splitAuthoringSession?.endEditorEditingIfFocused()
@@ -513,7 +523,6 @@ struct ClassicPaperEditorView: View {
             projectionBubbleLayer
             radialPaletteLayer
             pageIndicatorLayer
-            liveVoicePillLayer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGSize.self) { proxy in
@@ -1282,17 +1291,28 @@ struct ClassicPaperEditorView: View {
         }
     }
 
+    /// 外接投屏期间依然在 iPad 操作端左下角保留 Skydive（实时语音）入口；
+    /// 该悬浮微囊只渲染于 iPad 端，绝不进入外接投影屏纯净画面。
+    static func shouldShowLiveVoicePill(isCovered: Bool, isReadOnly: Bool, isProjecting: Bool = false) -> Bool {
+        _ = isProjecting
+        return !isCovered && !isReadOnly
+    }
+
     @ViewBuilder
     private var liveVoicePillLayer: some View {
-        if !isCovered && projectedCanvasSize == nil && !document.isReadOnly {
+        if Self.shouldShowLiveVoicePill(
+            isCovered: isCovered,
+            isReadOnly: document.isReadOnly,
+            isProjecting: projectedCanvasSize != nil
+        ) {
             LiveVoiceFloatingPill(
                 controller: liveVoice,
                 compact: stageWidth < 540
             )
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .background(LiveVoiceEntryMountProbe(controller: liveVoice))
             .padding(.leading, 16)
             .padding(.bottom, 16)
-            .zIndex(21)
+            .accessibilityIdentifier("editor.liveVoice.pill")
         }
     }
 
@@ -2395,6 +2415,10 @@ struct ClassicPaperEditorView: View {
     }
 
     private func syncSystemScreenSharingState() {
+        guard !isCovered else {
+            session.canvas?.setExternalProjectionActive(false)
+            return
+        }
         guard externalDisplay.isConnected else {
             userDismissedScreenSharing = false
             return

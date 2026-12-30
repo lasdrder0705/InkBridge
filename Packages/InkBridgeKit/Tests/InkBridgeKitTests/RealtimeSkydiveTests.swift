@@ -432,10 +432,21 @@ final class RealtimeSkydiveTests: XCTestCase {
                 case .sqrt(let inner):
                     hasSqrt = true
                     inspect(inner)
+                case .nthRoot(let idx, let rad):
+                    hasSqrt = true
+                    inspect(idx); inspect(rad)
                 case .glyph(let c):
                     if c == "≤" { hasLeq = true }
                 case .group(let inner):
                     inspect(inner)
+                case .matrix(let rows, _, _, _):
+                    for row in rows {
+                        for cell in row { inspect(cell) }
+                    }
+                case .boxed(let inner):
+                    inspect(inner)
+                case .accent(_, let body):
+                    inspect(body)
                 }
             }
         }

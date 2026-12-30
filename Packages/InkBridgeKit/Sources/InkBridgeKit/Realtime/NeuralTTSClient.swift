@@ -732,22 +732,64 @@ public enum SpokenMathTextNormalizer {
         text = replaceRegex(text, pattern: #"(?m)^\s{0,3}#{1,6}\s+"#, template: "")
         text = replaceRegex(text, pattern: #"(?m)^\s*[-*•]\s+"#, template: "")
 
-        // 2. 剥离 LaTeX 公式定界符
+        // 2. 剥离 LaTeX 环境、排版控制命令与公式定界符（严格防贪婪误吞正文与前缀误切箭头）
+        text = MathInkParser.repairControlEscapedLatex(text)
+        // 2.1 若 cases/aligned/gather/split 等环境内无 `\\`，仅含 JSON 单反斜杠退化来的 `\ `，先在环境内部补逗号停顿防止相邻数字粘连
+        if let envBlockRx = try? NSRegularExpression(
+            pattern: #"\\begin\{(cases|dcases|rcases|aligned|align\*?|gather\*?|split|array)\}([\s\S]*?)(?:\\end\{\1\}|$)"#
+        ) {
+            let ns = text as NSString
+            let matches = envBlockRx.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let bodyRange = m.range(at: 2)
+                let body = ns.substring(with: bodyRange)
+                if !body.contains("\\\\"), body.contains("\\ "), let swiftRange = Range(bodyRange, in: text) {
+                    let fixed = replaceRegex(body, pattern: #"\\[ \t]+"#, template: "，")
+                    text.replaceSubrange(swiftRange, with: fixed)
+                }
+            }
+        }
+        // 2.2 仅对 array/tabular/alignat 消费列格式 `{...}`，绝不误吞 `\begin{cases}{x+1}=0` 中的正文花括号
+        text = replaceRegex(text, pattern: #"\\begin\{(?:array|tabular|alignat\*?|alignedat\*?)\}(?:\[[tbc]\])?\{[^{}]*\}"#, template: " ")
+        text = replaceRegex(text, pattern: #"\\begin\{[^{}]*\}(?:\[[tbc]\])?"#, template: " ")
+        text = replaceRegex(text, pattern: #"\\end\{[^{}]*\}"#, template: " ")
+        // 2.3 `\\` 行间距 `[...]` 仅消费合法 TeX 长度，绝不误吞后续区间 `[a, b]`
+        text = replaceRegex(
+            text,
+            pattern: #"\\\\(?:\*)?(?:\[\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|em|ex|mm|cm|in|px|pc|bp|dd|cc|sp|mu)?\s*\])?"#,
+            template: "，"
+        )
+        // 2.4 展开文本/字体/方框/修饰命令（支持多层嵌套）
+        for _ in 0..<3 {
+            let next = replaceRegex(
+                text,
+                pattern: #"\\(?:text|textrm|textbf|textit|textsf|texttt|mathrm|mathbf|mathit|mathbb|mathcal|mathfrak|mathscr|boldsymbol|bm|operatorname\*?|boxed|fbox|overline|underline|vec|overrightarrow|overleftarrow|overleftrightarrow|hat|widehat|tilde|widetilde|bar)\{([^{}]*)\}"#,
+                template: "$1"
+            )
+            if next == text { break }
+            text = next
+        }
+        text = replaceRegex(text, pattern: #"\\(?:color|label|cline)\{[^{}]*\}"#, template: "")
+        text = text.replacingOccurrences(of: "&", with: " ")
+        // 2.5 仅剥离数学公式定界符（保护转义 `\$` 与单美元货币，且在 `\\` 之后剥离 `\[`/`\]`/`\(`/`\)`）
         text = text.replacingOccurrences(of: "$$", with: "")
-        text = text.replacingOccurrences(of: "$", with: "")
         text = text.replacingOccurrences(of: "\\(", with: "")
         text = text.replacingOccurrences(of: "\\)", with: "")
         text = text.replacingOccurrences(of: "\\[", with: "")
         text = text.replacingOccurrences(of: "\\]", with: "")
-        text = text.replacingOccurrences(of: "\\left", with: "")
-        text = text.replacingOccurrences(of: "\\right", with: "")
+        text = replaceRegex(text, pattern: #"(?<!\\)\$((?:\\\$|[^$\n])+?)(?<!\s)\$(?![0-9])"#, template: "$1")
+        text = text.replacingOccurrences(of: "\\$", with: "$")
+        text = replaceRegex(text, pattern: #"\^\{\\circ\}|\^\\circ"#, template: "度")
+        text = replaceRegex(text, pattern: #"\\not\s*="#, template: "不等于")
+        text = replaceRegex(text, pattern: #"\\not\s*\\in(?![A-Za-z])"#, template: "不属于")
 
-        // 3. LaTeX 分式与根式（\frac{a}{b} → b分之a，\sqrt{x} → 根号x）
+        // 3. LaTeX 分式与根式（\frac{a}{b} → b分之a，\sqrt[n]{x} → n次根号x，\sqrt{x} → 根号x）
         for _ in 0..<3 {
-            let next = replaceRegex(text, pattern: #"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}"#, template: "$2分之$1")
+            let next = replaceRegex(text, pattern: #"\\(?:d|t|c)?frac\{([^{}]+)\}\{([^{}]+)\}"#, template: "$2分之$1")
             if next == text { break }
             text = next
         }
+        text = replaceRegex(text, pattern: #"\\sqrt\[([^\[\]]+)\]\{([^{}]+)\}"#, template: "$1次根号$2")
         text = replaceRegex(text, pattern: #"\\sqrt\{([^{}]+)\}"#, template: "根号$1")
         text = replaceRegex(text, pattern: #"√\(([^()]+)\)"#, template: "根号$1")
         text = text.replacingOccurrences(of: "√", with: "根号")
@@ -756,22 +798,88 @@ public enum SpokenMathTextNormalizer {
         text = replaceRegex(text, pattern: #"\|([A-Z]{2})\|"#, template: "$1的长度")
         text = replaceRegex(text, pattern: #"\|([^|\n]{1,12})\|"#, template: "$1的绝对值")
 
-        // 5. 常见 LaTeX 命令与希腊字母、几何/关系符号
+        // 5. 整词匹配替换全部 LaTeX 命令（杜绝 \left/\right 误切 \rightarrow/\leftarrow/\leftrightarrow），再映射 Unicode 数学符号
+        let latexSpokenMap: [String: String] = [
+            "alpha": "阿尔法", "beta": "贝塔", "gamma": "伽马",
+            "delta": "德尔塔", "Delta": "德尔塔", "epsilon": "伊普西龙", "varepsilon": "伊普西龙",
+            "theta": "西塔", "vartheta": "西塔", "kappa": "卡帕", "lambda": "兰姆达",
+            "mu": "缪", "nu": "纽", "omega": "欧米伽", "Omega": "欧米伽",
+            "pi": "派", "rho": "柔", "sigma": "西格玛", "tau": "陶", "phi": "斐", "varphi": "斐",
+            "infty": "无穷大",
+            "leq": "小于等于", "le": "小于等于", "leqslant": "小于等于",
+            "geq": "大于等于", "ge": "大于等于", "geqslant": "大于等于",
+            "neq": "不等于", "ne": "不等于", "approx": "约等于", "equiv": "恒等于",
+            "sim": "相似于", "simeq": "相似于", "cong": "全等于", "propto": "正比于",
+            "times": "乘以", "cdot": "乘", "div": "除以", "pm": "正负", "mp": "负正",
+            "Rightarrow": "推出", "implies": "推出", "Leftarrow": "由", "impliedby": "由",
+            "Leftrightarrow": "等价于", "iff": "等价于",
+            "rightarrow": "到", "longrightarrow": "到", "to": "趋近于",
+            "leftarrow": "来自", "longleftarrow": "来自", "leftrightarrow": "等价于", "mapsto": "映射到",
+            "therefore": "所以", "because": "因为",
+            "in": "属于", "notin": "不属于",
+            "subset": "包含于", "subseteq": "包含于", "supset": "包含", "supseteq": "包含",
+            "cup": "并", "cap": "交", "emptyset": "空集", "varnothing": "空集",
+            "forall": "对任意", "exists": "存在", "nexists": "不存在",
+            "land": "且", "wedge": "且", "lor": "或", "vee": "或", "lnot": "非", "neg": "非",
+            "angle": "角", "measuredangle": "角", "triangle": "三角形",
+            "perp": "垂直于", "parallel": "平行于", "circ": "度", "degree": "度",
+            "sum": "求和", "int": "积分", "prod": "连乘", "partial": "偏",
+            "cdots": "等等", "ldots": "等等", "dots": "等等",
+            "quad": " ", "qquad": " ", "enspace": " ",
+            "displaystyle": "", "textstyle": "", "scriptstyle": "", "limits": "", "nolimits": "",
+            "hline": "", "nonumber": "", "notag": ""
+        ]
+        let sizingSpokenDrop: Set<String> = [
+            "left", "right", "middle", "big", "Big", "bigg", "Bigg",
+            "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr"
+        ]
+        if let cmdRx = try? NSRegularExpression(pattern: #"\\([A-Za-z]+)"#) {
+            let ns = text as NSString
+            let matches = cmdRx.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            if !matches.isEmpty {
+                var rebuilt = ""
+                rebuilt.reserveCapacity(text.count)
+                var cursor = 0
+                for m in matches {
+                    let full = m.range(at: 0)
+                    let name = ns.substring(with: m.range(at: 1))
+                    if full.location > cursor {
+                        rebuilt.append(ns.substring(with: NSRange(location: cursor, length: full.location - cursor)))
+                    }
+                    var nextCursor = full.location + full.length
+                    if sizingSpokenDrop.contains(name) {
+                        // 消费 \left. / \right. 后的不可见占位点
+                        if nextCursor < ns.length, ns.substring(with: NSRange(location: nextCursor, length: 1)) == "." {
+                            nextCursor += 1
+                        }
+                    } else if let spoken = latexSpokenMap[name] {
+                        rebuilt.append(spoken)
+                    } else if ["sin", "cos", "tan", "cot", "log", "ln", "lg", "lim", "max", "min", "exp", "det", "gcd", "mod"].contains(name) {
+                        rebuilt.append(name)
+                    }
+                    cursor = nextCursor
+                }
+                if cursor < ns.length {
+                    rebuilt.append(ns.substring(from: cursor))
+                }
+                text = rebuilt
+            }
+        }
+        text = text
+            .replacingOccurrences(of: "\\|", with: "平行于")
+            .replacingOccurrences(of: "\\,", with: " ")
+            .replacingOccurrences(of: "\\;", with: " ")
+            .replacingOccurrences(of: "\\:", with: " ")
+            .replacingOccurrences(of: "\\!", with: "")
+
         let symbolReplacements: [(String, String)] = [
-            ("\\alpha", "阿尔法"), ("\\beta", "贝塔"), ("\\gamma", "伽马"),
-            ("\\delta", "德尔塔"), ("\\Delta", "德尔塔"), ("\\theta", "西塔"),
-            ("\\lambda", "兰姆达"), ("\\omega", "欧米伽"), ("\\pi", "派"),
-            ("\\sigma", "西格玛"), ("\\infty", "无穷大"),
-            ("\\leq", "小于等于"), ("\\le", "小于等于"),
-            ("\\geq", "大于等于"), ("\\ge", "大于等于"),
-            ("\\neq", "不等于"), ("\\approx", "约等于"),
-            ("\\times", "乘以"), ("\\cdot", "乘"), ("\\div", "除以"),
-            ("\\pm", "正负"), ("\\rightarrow", "到"), ("\\to", "趋近于"),
             ("<==>", "等价于"), ("<=>", "等价于"), ("⇔", "等价于"),
+            ("==>", "推出"), ("=>", "推出"), ("⇒", "推出"),
             ("<=", "小于等于"), (">=", "大于等于"), ("!=", "不等于"),
             ("≤", "小于等于"), ("≥", "大于等于"), ("≠", "不等于"), ("≈", "约等于"),
             ("±", "正负"), ("×", "乘以"), ("÷", "除以"), ("∞", "无穷大"),
             ("→", "到"), ("⊥", "垂直于"), ("∥", "平行于"), ("∠", "角"), ("△", "三角形"),
+            ("∴", "所以"), ("∵", "因为"),
             ("α", "阿尔法"), ("β", "贝塔"), ("γ", "伽马"), ("Δ", "德尔塔"),
             ("δ", "德尔塔"), ("θ", "西塔"), ("λ", "兰姆达"), ("π", "派"), ("ω", "欧米伽"),
             ("°", "度")
@@ -790,6 +898,10 @@ public enum SpokenMathTextNormalizer {
         text = replaceRegex(text, pattern: #"\^\{([^{}]+)\}"#, template: "的$1次方")
         text = replaceRegex(text, pattern: #"\^([A-Za-z0-9]+)"#, template: "的$1次方")
 
+        // 7.5 清理已消费完毕的纯分组花括号（如 {x+1}=0 -> x+1=0），便于后续等号/加号口语化准确生效
+        text = text.replacingOccurrences(of: "{", with: "")
+        text = text.replacingOccurrences(of: "}", with: "")
+
         // 8. 数学等号、加号口语化（仅在数学表达式上下文中，不误伤普通中英文）
         text = replaceRegex(text, pattern: #"([A-Za-z0-9一-龥\)])\s*=\s*([A-Za-z0-9一-龥根负正\(])"#, template: "$1等于$2")
         text = replaceRegex(text, pattern: #"([A-Za-z0-9方])\s*\+\s*([A-Za-z0-9根])"#, template: "$1加$2")
@@ -798,11 +910,11 @@ public enum SpokenMathTextNormalizer {
         // 避免系统中文语音把 `AM`/`AD`/`ON`/`CD` 错拼为英文单词，同时保留 `|AB|` → `AB的长度` 向后兼容。
         text = separateGeometricVertexRuns(text)
 
-        // 9. 清理残余 LaTeX 花括号、孤立星号和多余空白
-        text = text.replacingOccurrences(of: "{", with: "")
-        text = text.replacingOccurrences(of: "}", with: "")
+        // 9. 清理残余反斜杠与多余空白
         text = text.replacingOccurrences(of: "\\", with: "")
         text = replaceRegex(text, pattern: #"\s*\n+\s*"#, template: "，")
+        text = replaceRegex(text, pattern: #"[ \t]+，"#, template: "，")
+        text = replaceRegex(text, pattern: #"，[ \t]+"#, template: "，")
         text = replaceRegex(text, pattern: #"[ \t]{2,}"#, template: " ")
         text = replaceRegex(text, pattern: #"，{2,}"#, template: "，")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)

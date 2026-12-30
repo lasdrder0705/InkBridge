@@ -9,12 +9,14 @@ struct PageStack: UIViewControllerRepresentable {
     let session: EditorSession
     var softHighlights = false
     var reservesBottomToolTray = true
+    var isCovered = false
     var suppressAutoFirstResponder = false
     var onCanvasTouchDown: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> PageStackController {
         let controller = PageStackController(session: session, softHighlights: softHighlights,
                                              reservesBottomToolTray: reservesBottomToolTray)
+        controller.setCovered(isCovered)
         controller.suppressAutoFirstResponder = suppressAutoFirstResponder
         controller.onCanvasTouchDown = onCanvasTouchDown
         session.canvas = controller
@@ -22,6 +24,7 @@ struct PageStack: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: PageStackController, context: Context) {
+        controller.setCovered(isCovered)
         controller.suppressAutoFirstResponder = suppressAutoFirstResponder
         controller.onCanvasTouchDown = onCanvasTouchDown
     }
@@ -83,6 +86,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     private var paperLevel = 0
     private var lastBounds: CGRect = .zero
     private var isModalShowing = false
+    private(set) var isCovered = false
     private var keepsAnchor = false
     /// 当右侧嵌入式 AI 开发工坊正处于打开/编辑/弹层态时，抑制 `ResponderAnchor` 抢占键盘焦点。
     var suppressAutoFirstResponder: Bool = false {
@@ -246,6 +250,14 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     private var keyboardOverlap: CGFloat = 0
     private var mirrored: String?
     private var projectionRender: Task<Void, Never>?
+    /// 多页连续滚动外屏缓存（按页 UUID 缓存高清位图，彻底消除跨页滚动时的白屏断层与取消重绘卡顿）。
+    private var projectedPageCache: [UUID: (key: String, image: UIImage)] = [:]
+    private var projectedPageTasks: [UUID: (key: String, task: Task<Void, Never>)] = [:]
+    private var lastProjectedStackSignature: [(id: UUID, key: String?, frame: CGRect)] = []
+    /// 仅供单元测试验证真实滚动同步行为与外屏缓存回收状态。
+    var pageScrollViewForTesting: UIScrollView { scrollView }
+    var projectedPageCacheCountForTesting: Int { projectedPageCache.count }
+    var projectedPageCachedIDsForTesting: Set<UUID> { Set(projectedPageCache.keys) }
     private var fingersDraw = false
     let strokeHold = StrokeHoldRecognizer()
     private lazy var itemTap = UITapGestureRecognizer(target: self, action: #selector(tappedPage))
@@ -506,7 +518,31 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         startProjectionIfRequested()
     }
 
+    /// 锁屏隐私遮罩状态同步：锁屏笔记未解锁前严禁抢占外屏，已在投屏/演示态下触发锁屏时立刻退出并切回隐私待机壁纸。
+    func setCovered(_ covered: Bool) {
+        guard covered != isCovered else { return }
+        isCovered = covered
+        if covered {
+            cancelUnifiedStroke()
+            clearPendingUnifiedHandoffPreview()
+            laser.clear()
+            if isPresenting {
+                setPresenting(false)
+            }
+            if isExternalMirroring {
+                isExternalMirroring = false
+                session.ownsExternalProjection = false
+            }
+            invalidateExternalProjectionCache()
+            IdleTimer.shared.hold(false, by: self)
+            ExternalDisplay.shared.end(for: self)
+        } else if hasAppeared {
+            startProjectionIfRequested()
+        }
+    }
+
     private func startProjectionIfRequested() {
+        guard !isCovered, let window = viewIfLoaded?.window, !window.isHidden else { return }
         let ext = ExternalDisplay.shared
         if ext.isConnected && ext.canStartAutomatically && InkBridgePreferencesStore.shared.autoEnterScreenSharingOnMirror
             && !isExternalMirroring && !isPresenting && !userManuallyStoppedExternalMirroring {
@@ -539,6 +575,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         session.dish = nil
         isExternalMirroring = false
         session.ownsExternalProjection = false
+        invalidateExternalProjectionCache()
         ExternalDisplay.shared.end(for: self)
         anchor.resignFirstResponder()
         IdleTimer.shared.hold(false, by: self)
@@ -1406,6 +1443,11 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         super.didReceiveMemoryWarning()
         pool.removeAll()
         document.releaseCleanInk()
+        // 收到内存警告时立即释放全部外接屏离屏缓存位图与预渲染任务，防止 4K 下多页 12MP 位图堆积导致 OOM
+        for entry in projectedPageTasks.values { entry.task.cancel() }
+        projectedPageTasks.removeAll()
+        projectedPageCache.removeAll()
+        lastProjectedStackSignature.removeAll()
     }
 
     /// Canvases are a viewport-sized window onto their page: PencilKit only backs what can be seen, even at 5×.
@@ -1456,7 +1498,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         BenchProbes.strokeEnded(document.loadedInk(id)?.strokes.last, file: document.package.inkURL(id))
         mirrorInk(from: canvas, pageID: id)
         if isExternalMirroring || isPresenting {
-            mirrored = nil
+            invalidateExternalProjectionCache(for: id, keepImageUntilRerendered: true)
             mirrorPresentation()
         }
         // AI 助手开关：每笔落笔后接入本编辑会话独立的 AIInkCaptureCoordinator（R16 多窗口隔离）并透传墨水颜色决定 AI 卡片主题
@@ -1769,7 +1811,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
                 document.canvasDidChangeInk(pageID, to: drawing)
                 mirrorInk(from: canvas, pageID: pageID)
                 if isExternalMirroring || isPresenting {
-                    mirrored = nil
+                    invalidateExternalProjectionCache(for: pageID, keepImageUntilRerendered: true)
                     mirrorPresentation()
                 }
                 document.undoManager.setActionName(actionName)
@@ -1971,6 +2013,10 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     func document(_ document: NotebookDocument, didReplaceInkOf pageID: UUID) {
         if !isMovingInk, !inkSelection.isEmpty { inkWasReplaced(onPage: pageID) }
+        if isExternalMirroring || isPresenting {
+            invalidateExternalProjectionCache(for: pageID, keepImageUntilRerendered: true)
+            mirrorPresentation()
+        }
         guard let ink = document.loadedInk(pageID) else { return }
         replayPages[pageID] = nil
         if zoomWindow?.pageID == pageID, let zoomCanvas { showZoomInk(ink, in: zoomCanvas) }
@@ -1983,6 +2029,14 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     private func pagesDidChange() {
         let updated = document.pages
+        let validPageIDs = Set(updated.map(\.id))
+        for id in Array(projectedPageCache.keys) where !validPageIDs.contains(id) {
+            projectedPageCache.removeValue(forKey: id)
+        }
+        for (id, entry) in projectedPageTasks where !validPageIDs.contains(id) {
+            entry.task.cancel()
+            projectedPageTasks.removeValue(forKey: id)
+        }
         let updatedKeys = updated.map(SlotKey.init), currentKeys = pages.map(SlotKey.init)
         let titles = LinkTitles(pages: updated, notebooks: session.notebookTitles)
         let renamed = titles != linkTitles
@@ -1992,11 +2046,19 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             relayout(updated, changed: Self.changedIDs(updatedKeys, currentKeys))
             refreshItems(all: renamed)
             refreshZoomWindow()
+            if isExternalMirroring || isPresenting {
+                invalidateExternalProjectionCache(keepImageUntilRerendered: true)
+                mirrorPresentation()
+            }
             return
         }
         pages = updated
         refreshItems(all: renamed)
         refreshZoomWindow()
+        if isExternalMirroring || isPresenting {
+            invalidateExternalProjectionCache(keepImageUntilRerendered: true)
+            mirrorPresentation()
+        }
     }
 
     // MARK: Pictures, stickers, text and links
@@ -2006,7 +2068,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let titles = LinkTitles(pages: pages, notebooks: session.notebookTitles)
         guard titles != linkTitles else { return }
         linkTitles = titles
-        mirrored = nil
+        invalidateExternalProjectionCache(keepImageUntilRerendered: true)
         refreshItems(all: true)
         mirrorPresentation()
     }
@@ -2222,7 +2284,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
                 notes.append(note)
             }
         }
-        mirrored = nil
+        invalidateExternalProjectionCache(for: page.id, keepImageUntilRerendered: true)
         mirrorPresentation()
         return note.id
     }
@@ -2350,7 +2412,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         document.undoManager.withInkUndoStep {
             commitStickyNoteUpdate(note, onPage: pageID, actionName: actionName)
         }
-        mirrored = nil
+        invalidateExternalProjectionCache(for: pageID, keepImageUntilRerendered: true)
         mirrorPresentation()
         return true
     }
@@ -2666,7 +2728,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     func tapesDidChange() {
         for slot in slots.values where slot.page.hasItems { slot.showLifted(session.liftedTapes, links: linkTitles) }
-        mirrored = nil
+        invalidateExternalProjectionCache(keepImageUntilRerendered: true)
         mirrorPresentation()
     }
 
@@ -5590,9 +5652,11 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         IdleTimer.shared.hold(presenting || isExternalMirroring, by: self)
         laserGesture.isEnabled = presenting || isLaserToolActive
         laser.clear()
-        mirrored = nil
+        invalidateExternalProjectionCache()
         if presenting {
-            ExternalDisplay.shared.begin(for: self)
+            if !isCovered {
+                ExternalDisplay.shared.begin(for: self)
+            }
         } else if !isExternalMirroring {
             ExternalDisplay.shared.end(for: self)
         }
@@ -5621,12 +5685,13 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         userManuallyStoppedExternalMirroring = true
         isExternalMirroring = false
         session.ownsExternalProjection = false
-        mirrored = nil
+        invalidateExternalProjectionCache()
         IdleTimer.shared.hold(isPresenting, by: self)
     }
 
     /// 独立开关纸张/PDF 外接屏纯净镜像（边投屏边书写，切笔不断开投影）。
     func setExternalProjectionActive(_ active: Bool) {
+        if active && isCovered { return }
         if !active {
             userManuallyStoppedExternalMirroring = true
         } else {
@@ -5636,7 +5701,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         isExternalMirroring = active
         session.ownsExternalProjection = active
         IdleTimer.shared.hold(isPresenting || isExternalMirroring, by: self)
-        mirrored = nil
+        invalidateExternalProjectionCache()
         if active {
             ExternalDisplay.shared.begin(for: self)
             mirrorPresentation()
@@ -6552,9 +6617,45 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         return CGPoint(x: (local.x / bakedScale - frame.minX) / frame.width, y: (local.y / bakedScale - frame.minY) / frame.height)
     }
 
+    private func invalidateExternalProjectionCache(
+        for pageID: UUID? = nil,
+        keepImageUntilRerendered: Bool = false
+    ) {
+        mirrored = nil
+        lastProjectedStackSignature.removeAll()
+        if let pageID {
+            if keepImageUntilRerendered, let existing = projectedPageCache[pageID] {
+                // 保留旧帧直至新笔迹位图渲染完成再原子替换，确保落笔零白闪
+                projectedPageCache[pageID] = (key: "", image: existing.image)
+            } else {
+                projectedPageCache.removeValue(forKey: pageID)
+            }
+            projectedPageTasks.removeValue(forKey: pageID)?.task.cancel()
+        } else {
+            projectionRender?.cancel()
+            projectionRender = nil
+            for entry in projectedPageTasks.values { entry.task.cancel() }
+            projectedPageTasks.removeAll()
+            if keepImageUntilRerendered {
+                for (id, entry) in projectedPageCache {
+                    projectedPageCache[id] = (key: "", image: entry.image)
+                }
+            } else {
+                projectedPageCache.removeAll()
+            }
+        }
+    }
+
+    private func externalPageRenderKey(for page: NotebookPage, pixels: CGSize) -> String {
+        let lifted = session.liftedTapes
+        let liftedKey = page.hasItems ? page.items.filter { lifted.contains($0.id) }.map(\.id.uuidString).joined() : ""
+        let even = EvenHighlights.isOn
+        return "\(page.id)-\(page.thumbnailKey)-\(Int(page.size.width.rounded()))x\(Int(page.size.height.rounded()))-\(Int(pixels.width))x\(Int(pixels.height))-\(liftedKey)-\(page.inkRect)-\(even)"
+    }
+
     private func mirrorLaser(_ event: LaserEvent, ipadPoint: CGPoint? = nil) {
         let ext = ExternalDisplay.shared
-        guard ext.alignmentMode != .fullPage, view.bounds.width > 10, view.bounds.height > 10 else {
+        guard view.bounds.width > 10, view.bounds.height > 10 else {
             ext.laser(event, color: laser.color, by: self)
             return
         }
@@ -6580,43 +6681,101 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
                     ext.end(for: self)
                 }
             }
-        } else if keepsAnchor && view.window != nil && !isExternalMirroring && !isPresenting {
+        } else if !isCovered, keepsAnchor, let window = view.window, !window.isHidden, !isExternalMirroring, !isPresenting {
             startProjectionIfRequested()
             if isExternalMirroring { return }
         }
-        mirrored = nil
+        invalidateExternalProjectionCache(keepImageUntilRerendered: ext.isConnected)
         mirrorPresentation()
     }
 
-    /// 纸张/PDF 外接投屏比例对齐镜像（复用 `AspectAlignedProjectionMath` 与 `ExternalDisplay.shared.alignmentMode`）。
+    /// 纸张/PDF/白板外接投屏实时跟滑同步（`scrollViewDidScroll` / `scrollViewDidZoom` 逐帧同步）：
+    /// - 连续多页滚动模式：把视口内所有可见页与相邻预渲染页同步到外屏多页栈容器，手指滑动与惯性滑行全程 120Hz 丝滑跟滑，无跨页跳变或等待手停；
+    /// - 单页 / 无限白板 / 锁定演示模式：直接按实时视口矩形驱动单页定位，无论 `.fitToProjectorAspect` 还是 `.fullPage` 均实时跟随滚动与缩放。
     private func mirrorPresentation() {
         guard let index = presentedPage, effectiveScale > 0, lastBounds != .zero, layout.frames.indices.contains(index),
               let pixels = ExternalDisplay.shared.pixelSize(for: self), pixels.width > 0, pixels.height > 0 else { return }
         let ext = ExternalDisplay.shared
-        let frame = presentedFrame(index)
-        let page = layout.solo == index ? Whiteboard.piece(of: pages[index], in: frame) : pages[index]
-        let normalizedViewport: CGRect
+        let guide: CGRect
         switch ext.alignmentMode {
         case .fullPage:
-            normalizedViewport = CGRect(x: 0, y: 0, width: 1, height: 1)
+            guide = view.bounds
         case .fitToProjectorAspect:
-            let guide = ext.projectionLayout(forIPadViewport: view.bounds.size).projectionGuideRect
-            // 直接换算到 contentView，包含滚动、缩放、居中边距与弹性回弹。
-            let guideInPaper = contentView.convert(guide, from: view)
-                .applying(CGAffineTransform(scaleX: 1 / bakedScale, y: 1 / bakedScale))
-            normalizedViewport = PresentationStage.paperViewport(guide: guideInPaper, page: frame)
+            guide = ext.projectionLayout(forIPadViewport: view.bounds.size).projectionGuideRect
         }
+        // 直接换算到 contentView，包含滚动、缩放、居中边距与弹性回弹。
+        let guideInStack = contentView.convert(guide, from: view)
+            .applying(CGAffineTransform(scaleX: 1 / bakedScale, y: 1 / bakedScale))
+
+        // 1. 连续多页滚动：实时同步所有可见页的精确位置 + 预渲染邻页缓存（永不因翻过页边取消重绘或闪烁跳页）
+        if layout.alone == nil && !isPresenting {
+            let visible = layout.range(from: guideInStack.minY, to: guideInStack.maxY) ?? (index...index)
+            var tiles: [ExternalStackPageTile] = []
+            var signature: [(id: UUID, key: String?, frame: CGRect)] = []
+            tiles.reserveCapacity(visible.count)
+            signature.reserveCapacity(visible.count)
+            for pageIndex in visible {
+                let page = pages[pageIndex]
+                let pageFrame = layout.frames[pageIndex]
+                let cached = projectedPageCache[page.id]
+                let fallbackColor = PageRenderer.paperColor(page.effectivePaperColor, night: false)
+                tiles.append(ExternalStackPageTile(
+                    id: page.id,
+                    stackFrame: pageFrame,
+                    backgroundColor: fallbackColor,
+                    image: cached?.image
+                ))
+                signature.append((page.id, cached?.key, pageFrame))
+            }
+
+            let signatureMatches = signature.count == lastProjectedStackSignature.count
+                && zip(signature, lastProjectedStackSignature).allSatisfy { lhs, rhs in
+                    lhs.id == rhs.id && lhs.key == rhs.key && lhs.frame == rhs.frame
+                }
+            if signatureMatches && !tiles.isEmpty {
+                ext.updateStackViewport(guideInStack, by: self)
+            } else {
+                lastProjectedStackSignature = signature
+                let backdrop = pages[index].isDark(night: false)
+                    ? PageRenderer.paperColor(pages[index].effectivePaperColor, night: false)
+                    : .white
+                ext.showStack(
+                    tiles: tiles,
+                    viewportInStack: guideInStack,
+                    canvasBackground: backdrop,
+                    by: self
+                )
+            }
+
+            // 预渲染视口内及上下各 1 页，仅取消远离视口 2 页之外的过期任务
+            let prefetch = max(0, visible.lowerBound - 1)...min(pages.count - 1, visible.upperBound + 1)
+            let keepTaskRange = max(0, visible.lowerBound - 2)...min(pages.count - 1, visible.upperBound + 2)
+            let keepTaskIDs = Set(pages[keepTaskRange].map(\.id))
+            for (pageID, entry) in projectedPageTasks where !keepTaskIDs.contains(pageID) {
+                entry.task.cancel()
+                projectedPageTasks.removeValue(forKey: pageID)
+            }
+            for pageIndex in prefetch {
+                scheduleProjectedPageRender(at: pageIndex, pixels: pixels)
+            }
+            return
+        }
+
+        // 2. 单页流 / 无限白板 / 锁定演示模式：同步实时更新视口并按需光栅化当前页
+        lastProjectedStackSignature.removeAll()
+        let frame = presentedFrame(index)
+        let page = layout.solo == index ? Whiteboard.piece(of: pages[index], in: frame) : pages[index]
+        let normalizedViewport = PresentationStage.paperViewport(guide: guideInStack, page: frame)
 
         // 视口随手势实时变化。翻页或内容变更时才重新栅格化，异步回调不回写旧的缩放位置。
         ext.setViewport(normalizedViewport, by: self)
         let lifted = session.liftedTapes
-        let liftedKey = page.hasItems ? page.items.filter { lifted.contains($0.id) }.map(\.id.uuidString).joined() : ""
-        let even = EvenHighlights.isOn
-        let key = "\(page.id)-\(page.thumbnailKey)-\(Int(pixels.width))x\(Int(pixels.height))-\(liftedKey)-\(page.inkRect)-\(even)"
+        let key = externalPageRenderKey(for: page, pixels: pixels)
         guard key != mirrored else { return }
         mirrored = key
         let assets = document.package.assetsDirectory, titles = linkTitles
         let width = PresentationStage.renderWidth(pageSize: page.size, pixels: pixels)
+        let even = EvenHighlights.isOn
         let softHighlights = self.softHighlights
         projectionRender?.cancel()
         projectionRender = Task { [weak self] in
@@ -6627,6 +6786,49 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             }.value
             guard !Task.isCancelled, let self, self.mirrored == key else { return }
             ExternalDisplay.shared.show(image, pageSize: page.size, by: self)
+        }
+    }
+
+    private func scheduleProjectedPageRender(at pageIndex: Int, pixels: CGSize) {
+        guard pages.indices.contains(pageIndex) else { return }
+        let page = pages[pageIndex]
+        let key = externalPageRenderKey(for: page, pixels: pixels)
+        if projectedPageCache[page.id]?.key == key { return }
+        if projectedPageTasks[page.id]?.key == key { return }
+        projectedPageTasks[page.id]?.task.cancel()
+
+        let assets = document.package.assetsDirectory
+        let titles = linkTitles
+        let lifted = session.liftedTapes
+        let even = EvenHighlights.isOn
+        let softHighlights = self.softHighlights
+        let width = PresentationStage.renderWidth(pageSize: page.size, pixels: pixels)
+        let pageID = page.id
+        let task = Task { [weak self] in
+            guard let ink = await self?.document.ink(pageID), !Task.isCancelled else { return }
+            let image = await Task.detached(priority: .userInitiated) {
+                PageRenderer.image(of: page, ink: ink, assets: assets, width: width, links: titles, lifted: lifted,
+                                   evenHighlights: even, softHighlights: softHighlights)
+            }.value
+            guard !Task.isCancelled, let self, self.projectedPageTasks[pageID]?.key == key else { return }
+            self.projectedPageTasks.removeValue(forKey: pageID)
+            self.projectedPageCache[pageID] = (key, image)
+            self.pruneProjectedPageCache(around: self.currentPage)
+            self.lastProjectedStackSignature.removeAll()
+            self.mirrorPresentation()
+        }
+        projectedPageTasks[pageID] = (key, task)
+    }
+
+    private func pruneProjectedPageCache(around centerIndex: Int) {
+        let maxCachedPages = 8
+        guard projectedPageCache.count > maxCachedPages else { return }
+        let keepIndices = Set(
+            pages.indices.sorted { abs($0 - centerIndex) < abs($1 - centerIndex) }.prefix(maxCachedPages)
+        )
+        let keepIDs = Set(keepIndices.map { pages[$0].id })
+        for id in Array(projectedPageCache.keys) where !keepIDs.contains(id) {
+            projectedPageCache.removeValue(forKey: id)
         }
     }
 
@@ -7771,7 +7973,7 @@ extension PageStackController {
             BenchProbes.strokeEnded(document.loadedInk(target.pageID)?.strokes.last, file: document.package.inkURL(target.pageID))
 
             if isExternalMirroring || isPresenting {
-                mirrored = nil
+                invalidateExternalProjectionCache(for: target.pageID, keepImageUntilRerendered: true)
                 mirrorPresentation()
             }
 

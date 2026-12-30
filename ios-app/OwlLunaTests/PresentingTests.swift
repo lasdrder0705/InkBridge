@@ -32,9 +32,9 @@ final class PresentingTests: XCTestCase {
         func strokes() -> Int { document.loadedInk(page)?.strokes.count ?? 0 }
 
         let first = dot(at: CGPoint(x: 100, y: 100)), second = dot(at: CGPoint(x: 160, y: 100))
-        document.canvasDidChangeInk(page, to: PKDrawing(strokes: [first]))
+        document.undoManager.withInkUndoStep { document.canvasDidChangeInk(page, to: PKDrawing(strokes: [first])) }
         await pause(0.1)
-        document.canvasDidChangeInk(page, to: PKDrawing(strokes: [first, second]))
+        document.undoManager.withInkUndoStep { document.canvasDidChangeInk(page, to: PKDrawing(strokes: [first, second])) }
         await pause(0.1)
         anchor.undoManager?.undo()
         XCTAssertEqual(strokes(), 1)

@@ -1587,7 +1587,7 @@ public enum RealtimeToolSchemaRegistry {
                 ? "1. 动作绝对优先：第一行立刻调用工具执行，最后再附一句不超过 12 字的简短口语确认。"
                 : "1. 静默直办模式：禁止输出任何寒暄、解释或 speak 语音字段，直接输出最短动作指令立即执行。",
             "2. 严格区分「圈出/标注页面已有内容」与「新建示意图/函数图」：① 圈出、框出、划出、下划线、波浪线、高亮、箭头指出页面已有公式或文字时，从 page_landmarks 选出目标并传 target_landmark_id=\"L...\" 与 annotate_existing=true（红圈用 kind=\"ellipse\"、红框用 kind=\"rect\"、下划线用 kind=\"line\"、箭头用 kind=\"arrow\"，color=\"#E0453A\"）；② 绘制全新函数图像或解析几何曲线（双曲线/椭圆/抛物线/圆方程）时，不得传 annotate_existing=true，必须用 draw_axes_plot 连同完整直角坐标系一次画出（圆锥曲线用 conics 数组，函数用 curves 数组），并可附 near_landmark_id=\"L...\" 表明关联算式；追问补画坐标轴/渐近线/焦点时对齐 last_ai_figure_box_1000 原位补全；要求「换一个」时先调 erase_ink(scope=\"last\") 再画新图。",
-            "3. 写字与可揭开便签（sticky_note）：① 数学公式请始终使用标准 LaTeX（如 \\frac{1}{2}、x^{2}、\\sqrt{x}、\\kappa、\\alpha、\\parallel、\\Rightarrow，JSON 中反斜杠双写 \\\\）；写板书、公式或解题步骤直接调用 write_ink（可附 near_landmark_id=\"L...\"）或 sticky_note，伴生视觉排版导演 AI 会自动协调精准落位与是否写入便签；② 当你主动调用 sticky_note(action=\"create\", title=\"...\", text=\"...\", style=...) 时请尽量一次性带入 text/lines（即使先建便签再跟 write_ink，客户端也会同轮绑定同一便签绝不写散）；续写用 sticky_note(action=\"append\")，揭开/盖回用 peel / unpeel。",
+            "3. 写字与可揭开便签（sticky_note）：① 数学公式请始终使用标准 LaTeX（如 \\frac{1}{2}、x^{2}、\\sqrt{x}、\\begin{cases} a \\\\ b \\end{cases}、\\kappa、\\alpha、\\parallel、\\Rightarrow，JSON 中反斜杠双写 \\\\，方程组换行写 \\\\\\\\）；写板书、公式或解题步骤直接调用 write_ink（可附 near_landmark_id=\"L...\"）或 sticky_note，伴生视觉排版导演 AI 会自动协调精准落位与是否写入便签；② 当你主动调用 sticky_note(action=\"create\", title=\"...\", text=\"...\", style=...) 时请尽量一次性带入 text/lines（即使先建便签再跟 write_ink，客户端也会同轮绑定同一便签绝不写散）；续写用 sticky_note(action=\"append\")，揭开/盖回用 peel / unpeel。",
             "4. 擦除笔迹必须调用 erase_ink（scope=\"region\"/\"last\"/\"ai_all\"/\"all\"；连续追问换画新图时优先调用 erase_ink(scope=\"ai_all\", target=\"ai_all\") 仅清空本会话 AI 临时笔迹并 100% 保留用户自己的手写内容），严禁用画白线冒充擦除。",
             "5. 你可以自由调用全部工具箱原生能力 toolbox_action（复习胶带 add_tape/toggle_tape/reveal_all_tapes/cover_all_tapes/remove_tape、文本框 add_text_box、荧光笔 highlight、套索 lasso_delete/lasso_recolor/lasso_move/lasso_rotate/lasso_scale、直尺 toggle_ruler、激光笔 laser_point、笔刷 set_brush）。新图自行选择空白处，补图应与原图精确重合。没有用户指令不要移动或清除原图。",
             "6. 操控 HTML 课件与界面控件统一调用 ui_action（点击 tap、调节滑块/数值必须用 set_value 传 target 与 value/delta、拖拽 drag、滚动 scroll、翻页 turn_page、缩放 zoom、切工具 switch_tool、撤销/重做 undo/redo）。",
@@ -1659,7 +1659,7 @@ public enum RealtimeToolSchemaRegistry {
                 name: "write_ink",
                 description: "在屏幕上用原生手写笔迹写出数字、算式、公式（自动渲染上下分式/上下标/根号）或中文短批注。",
                 properties: [
-                    "text": ["type": "string", "description": "要书写的算式或文字，支持 \\frac{a}{b}、x^2、\\sqrt{x}、汉字等"],
+                    "text": ["type": "string", "description": "要书写的算式或文字，支持 \\frac{a}{b}、x^2、\\sqrt{x}、\\begin{cases} a \\\\ b \\end{cases}、汉字等"],
                     "anchor": pointSchema("落笔左上起点（0~1000 归一化视口坐标）"),
                     "placement": ["type": "string", "enum": ["viewport", "auto"], "description": "viewport 保留独立 anchor，不接续上一段"],
                     "target_plot_id": ["type": "string", "description": "对应图像下的解析式或图名，传 visible_plots 中的 id，每图单独调用"],
@@ -1680,7 +1680,7 @@ public enum RealtimeToolSchemaRegistry {
                 properties: [
                     "action": ["type": "string", "enum": ["create", "append", "peel", "unpeel"], "description": "create 贴新便签并手写内容；append 往最新或指定便签续写；peel 揭开便签看底下原文；unpeel 盖回便签"],
                     "title": ["type": "string", "description": "便签短标题，如「解题过程」「椭圆推导」（create 时可选）"],
-                    "text": ["type": "string", "description": "要工整手写在便签内的多行文字与数学公式过程（支持 \\frac{a}{b}、x^2、\\sqrt{x} 等）"],
+                    "text": ["type": "string", "description": "要工整手写在便签内的多行文字与数学公式过程（支持 \\frac{a}{b}、x^2、\\sqrt{x}、\\begin{cases} a \\\\ b \\end{cases} 等）"],
                     "lines": ["type": "array", "items": ["type": "string"], "description": "可选：按行拆分的推导步骤数组（与 text 二选一）"],
                     "anchor": pointSchema("可选：便签左上角归一化位置（0~1000）；省略则由程序自动选择靠近关联主体且最少遮挡的位置"),
                     "width": ["type": "number", "description": "可选：便签宽度（0~1000 视口比例，省略时按文字自适应）"],
@@ -1958,14 +1958,16 @@ public enum RealtimeToolSchemaRegistry {
         let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch normalized {
         case "write_ink", "write", "write_text", "write_math":
-            let rawText = (
+            let rawTextRaw = (
                 arguments["text"] as? String
                 ?? arguments["latex"] as? String
                 ?? arguments["content"] as? String
                 ?? arguments["formula"] as? String
                 ?? arguments["expression"] as? String
                 ?? ""
-            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            let rawText = MathInkParser.repairControlEscapedLatex(rawTextRaw)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let text = RealtimeFallbackActionSynthesizer.sanitizeCanvasInkText(rawText)
             guard !text.isEmpty else { return nil }
             let anchor = RealtimeNormPoint.parse(arguments["anchor"] ?? arguments["at"] ?? arguments["origin"])
@@ -2573,13 +2575,18 @@ public enum RealtimeToolSchemaRegistry {
         // 支持 text 字符串或 lines 字符串数组（自动拼接为多行过程并清洗 JSON 协议残留）
         let rawText: String? = {
             if let str = arguments["text"] as? String ?? arguments["content"] as? String ?? arguments["body"] as? String {
-                let clean = RealtimeFallbackActionSynthesizer.sanitizeCanvasInkText(str)
+                let clean = RealtimeFallbackActionSynthesizer.sanitizeCanvasInkText(
+                    MathInkParser.repairControlEscapedLatex(str)
+                )
                 if !clean.isEmpty { return clean }
             }
             if let arr = arguments["lines"] as? [Any] {
-                let joined = arr.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: "\n")
+                let joined = arr.compactMap { item -> String? in
+                    guard let s = item as? String else { return nil }
+                    let repaired = MathInkParser.repairControlEscapedLatex(s)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    return repaired.isEmpty ? nil : repaired
+                }.joined(separator: "\n")
                 let clean = RealtimeFallbackActionSynthesizer.sanitizeCanvasInkText(joined)
                 if !clean.isEmpty { return clean }
             }
@@ -2827,7 +2834,7 @@ public struct RealtimeNDJSONActionParser: Sendable {
         return out
     }
 
-    private static func parseJSONObjectLeniently(_ data: Data) -> [String: Any]? {
+    internal static func parseJSONObjectLeniently(_ data: Data) -> [String: Any]? {
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             return obj
         }
@@ -2837,18 +2844,123 @@ public struct RealtimeNDJSONActionParser: Sendable {
         return try? JSONSerialization.jsonObject(with: sanitizedData) as? [String: Any]
     }
 
-    /// 修复模型偶发在 JSON 字符串内部输出裸换行符、未双写的 LaTeX 单反斜杠（如 `\kappa` / `\parallel` / `\Rightarrow`）或末尾多打逗号的问题。
+    /// 修复模型偶发在 JSON 字符串内部输出裸换行符、未双写的 LaTeX 单反斜杠（如 `\begin` / `\frac` / `\underline` / `\ne` / `\kappa` / `\parallel` / `\Rightarrow`）或末尾多打逗号的问题。
     private static func sanitizeMalformedJSONString(_ raw: String) -> String {
         var escapedNewlines = ""
         escapedNewlines.reserveCapacity(raw.count + 24)
         var inStr = false
         var esc = false
-        let validJSONEscapeFollowers = Set<Character>(["\"", "\\", "/", "b", "f", "n", "r", "t", "u"])
-        for ch in raw {
+        // 注意 `"u"` 不直接放行，必须校验后续 4 位全为合法十六进制数字（如 \u4e2d），否则按 LaTeX 单反斜杠补双写（如 \underline / \uparrow / \underbrace / \upsilon）
+        let validSimpleJSONEscapeFollowers = Set<Character>(["\"", "\\", "/", "b", "f", "n", "r", "t"])
+        let chars = Array(raw)
+        let latexControlEscapePrefixes: [Character: [String]] = [
+            "b": ["egin", "eta", "ecause", "oxed", "inom", "matrix", "smallmatrix", "oldsymbol", "ig", "ar", "ot", "ullet", "mod"],
+            "f": ["rac", "orall", "lat"],
+            "n": ["eq", "abla", "otin", "olimits", "exists", "ewline", "onumber", "otag"],
+            "r": ["ightarrow", "ight", "ho", "cases", "angle", "ceil", "floor", "brace", "brack", "vert", "Vert"],
+            "t": ["imes", "heta", "riangle", "herefore", "au", "ext", "frac", "binom", "anh", "ilde"]
+        ]
+
+        func isHexDigit(_ c: Character) -> Bool {
+            ("0"..."9").contains(c) || ("a"..."f").contains(c) || ("A"..."F").contains(c)
+        }
+
+        func isValidUnicodeEscape(at hexStart: Int) -> Bool {
+            guard hexStart + 3 < chars.count else { return false }
+            return (0..<4).allSatisfy { isHexDigit(chars[hexStart + $0]) }
+        }
+
+        func looksLikeLatexControlEscape(lead: Character, nextIndex: Int) -> Bool {
+            guard nextIndex < chars.count else { return false }
+            let remaining = String(chars[nextIndex..<min(chars.count, nextIndex + 14)])
+            if let tails = latexControlEscapePrefixes[lead] {
+                let matched = tails.contains { tail in
+                    guard remaining.hasPrefix(tail) else { return false }
+                    let afterTailIdx = nextIndex + tail.count
+                    if afterTailIdx < chars.count && chars[afterTailIdx].isLetter && (tail == "ig" || tail == "ext" || tail == "ight") {
+                        return true
+                    }
+                    return afterTailIdx >= chars.count || !chars[afterTailIdx].isLetter
+                }
+                if matched { return true }
+            }
+            // 上下文受控短命令：\ne、\nu、\neg、\nmid、\tan、\to、\top（严防误伤真实 \n/\t 正文）
+            let prevIndex = nextIndex - 3 // 指向 `\` 之前的字符
+            let prevChar: Character? = prevIndex >= 0 ? chars[prevIndex] : nil
+            if lead == "n" {
+                if remaining.hasPrefix("e") {
+                    let after = nextIndex + 1
+                    let wordEnd = after >= chars.count || !chars[after].isLetter
+                    let rhsLooksMath = after < chars.count && (chars[after] == " " || chars[after] == "\\" || chars[after].isNumber)
+                    let prevLooksMath = prevChar == " " || prevChar == "{" || prevChar == "(" || prevChar == "$"
+                    if wordEnd && rhsLooksMath && prevLooksMath { return true }
+                }
+                if remaining.hasPrefix("u") {
+                    let after = nextIndex + 1
+                    let wordEnd = after >= chars.count || !chars[after].isLetter
+                    let prevOk = prevChar == "\"" || prevChar == " " || prevChar == "{" || prevChar == "(" || prevChar == "=" || prevChar == "+" || prevChar == "-" || prevChar == "$"
+                    let afterTrim = (after..<min(chars.count, after + 4)).first { chars[$0] != " " }.map { chars[$0] }
+                    let rhsOk = afterTrim == nil || afterTrim == "=" || afterTrim == "+" || afterTrim == "-" || afterTrim == ")" || afterTrim == "}" || afterTrim == "^" || afterTrim == "_" || afterTrim == "," || afterTrim == "\""
+                    if wordEnd && prevOk && rhsOk { return true }
+                }
+                if remaining.hasPrefix("eg") {
+                    let after = nextIndex + 2
+                    let wordEnd = after >= chars.count || (!chars[after].isLetter && chars[after] != ".")
+                    let prevOk = prevChar == "\"" || prevChar == " " || prevChar == "{" || prevChar == "(" || prevChar == "$"
+                    if wordEnd && prevOk { return true }
+                }
+                if remaining.hasPrefix("mid") {
+                    let after = nextIndex + 3
+                    let wordEnd = after >= chars.count || !chars[after].isLetter
+                    let prevOk = prevChar == " " || prevChar == "{" || prevChar == "("
+                    if wordEnd && prevOk { return true }
+                }
+            } else if lead == "t" {
+                if remaining.hasPrefix("an") {
+                    let after = nextIndex + 2
+                    let wordEnd = after >= chars.count || !chars[after].isLetter
+                    if wordEnd {
+                        var p = after
+                        while p < chars.count && chars[p] == " " { p += 1 }
+                        let followedByEnglishWord = (p + 1 < chars.count && chars[p].isLetter && chars[p + 1].isLetter)
+                        if !followedByEnglishWord { return true }
+                    }
+                }
+                if remaining.hasPrefix("o") {
+                    let after = nextIndex + 1
+                    let wordEnd = after >= chars.count || !chars[after].isLetter
+                    if wordEnd {
+                        let prevIsMultiLetterWord = prevIndex >= 1 && chars[prevIndex].isLetter && chars[prevIndex - 1].isLetter
+                        var p = after
+                        while p < chars.count && chars[p] == " " { p += 1 }
+                        let followedByEnglishWord = (p + 1 < chars.count && chars[p].isLetter && chars[p + 1].isLetter)
+                        if !prevIsMultiLetterWord && !followedByEnglishWord { return true }
+                    }
+                }
+                if remaining.hasPrefix("op") {
+                    let after = nextIndex + 2
+                    let wordEnd = after >= chars.count || !chars[after].isLetter
+                    if wordEnd && (prevChar == "^" || prevChar == "{") { return true }
+                }
+            }
+            return false
+        }
+
+        var idx = 0
+        while idx < chars.count {
+            let ch = chars[idx]
             if inStr {
                 if esc {
-                    if !validJSONEscapeFollowers.contains(ch) {
-                        // 例如 `\kappa`、`\parallel`、`\Rightarrow`、`\alpha`、`\sqrt`、`\left` 中的非法单反斜杠自动补为合法 `\\`
+                    let isValidEscape: Bool
+                    if ch == "u" {
+                        isValidEscape = isValidUnicodeEscape(at: idx + 1)
+                    } else if validSimpleJSONEscapeFollowers.contains(ch) {
+                        isValidEscape = !looksLikeLatexControlEscape(lead: ch, nextIndex: idx + 1)
+                    } else {
+                        isValidEscape = false
+                    }
+                    if !isValidEscape {
+                        // 例如 `\begin`、`\frac`、`\underline`、`\ne`、`\kappa`、`\parallel`、`\Rightarrow`、`\alpha`、`\sqrt`、`\left` 中的未双写单反斜杠自动补为合法 `\\`
                         escapedNewlines.append("\\")
                     }
                     escapedNewlines.append(ch)
@@ -2874,6 +2986,7 @@ public struct RealtimeNDJSONActionParser: Sendable {
                 }
                 escapedNewlines.append(ch)
             }
+            idx += 1
         }
         // 移除对象/数组闭合前的非法尾逗号（例如 `, }` -> `}`）
         let pattern = #",\s*([\}\]])"#
@@ -2988,9 +3101,10 @@ public enum RealtimeFallbackActionSynthesizer {
         return Result()
     }
 
-    /// 清洗即将写到画布上的文本，彻底拦截任何意外残留的 JSON 协议包装（如 `{"speak":"..."}` / `"speak":"..."`）。
+    /// 清洗即将写到画布上的文本，彻底拦截任何意外残留的 JSON 协议包装（如 `{"speak":"..."}` / `"speak":"..."`）与 Markdown 代码围栏。
     public static func sanitizeCanvasInkText(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strippedFence = raw.contains("```") ? stripThinkTagsAndFences(raw) : raw
+        let trimmed = strippedFence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         if looksLikeProtocolJSONFragment(trimmed) {
             let unwrapped = extractHumanText(from: trimmed)
@@ -3077,7 +3191,7 @@ public enum RealtimeFallbackActionSynthesizer {
 
     private static func looksLikeProtocolJSONFragment(_ text: String) -> Bool {
         let lower = text.lowercased()
-        if (lower.hasPrefix("{") && lower.hasSuffix("}"))
+        if (lower.hasPrefix("{") && lower.hasSuffix("}") && (lower.contains("\"") || lower == "{}"))
             || lower.contains(#""speak""#)
             || lower.contains(#""speech""#)
             || lower.contains(#""tool""#)

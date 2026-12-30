@@ -306,7 +306,7 @@ fileprivate struct EditorContent: View {
     }
 
     private var pageStack: some View {
-        PageStack(session: session)
+        PageStack(session: session, isCovered: isCovered)
             .ignoresSafeArea(edges: .bottom)
             .background {
                 Group {

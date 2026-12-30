@@ -241,7 +241,7 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
             partialBuffers.removeValue(forKey: callID)
             guard !name.isEmpty,
                   let argData = rawArgs.data(using: .utf8),
-                  let args = try? JSONSerialization.jsonObject(with: argData) as? [String: Any],
+                  let args = RealtimeNDJSONActionParser.parseJSONObjectLeniently(argData),
                   let action = RealtimeToolSchemaRegistry.parseAction(
                     toolName: name,
                     arguments: args,

@@ -51,11 +51,24 @@ private extension CGRect {
     var isFiniteRect: Bool { minX.isFinite && minY.isFinite && width.isFinite && height.isFinite }
 }
 
-/// A screen the iPad is plugged into or sending to. OwlLuna only takes it over while a notebook or HTML courseware is
-/// being presented: then it shows the pure canvas and the laser, aligned to the projector aspect ratio, with no toolbars.
+/// A screen the iPad is plugged into or sending to. When connected without an active note presenter (e.g. while browsing
+/// the Library/Home shelf), OwlLuna keeps the external window active with a restrained InkBridge standby wallpaper so
+/// iPadOS never falls back to mirroring private library contents. When a notebook or HTML courseware presents, it
+/// seamlessly switches to the pure canvas and laser with no toolbars.
 @MainActor
 protocol ExternalDisplayOwner: AnyObject {
     func didYieldExternalDisplay()
+}
+
+/// 一页在多页连续滚动画布中的外屏渲染瓦片描述（供 `PageStack` 120Hz 实时跟滑同步）。
+struct ExternalStackPageTile: Equatable {
+    let id: UUID
+    /// 页面在文档栈纸张坐标系中的矩形（与 `viewportInStack` 同坐标系）。
+    let stackFrame: CGRect
+    /// 位图尚未完成光栅化时的底纸兜底色，保证极速甩滑也实时跟手、零白屏断层。
+    let backgroundColor: UIColor
+    /// 已光栅化的高清页面位图（背景 + 笔迹 + 便签 + 胶带）。
+    let image: UIImage?
 }
 
 @MainActor
@@ -86,8 +99,10 @@ final class ExternalDisplay {
         }
         return "未连接外接显示器"
     }
-    /// True while a presentation is on the second screen.
+    /// True while an active notebook or courseware presentation is on the second screen.
     private(set) var isShowing = false
+    /// True while a connected external screen is actively held with the privacy standby wallpaper (Home/Library shelf).
+    private(set) var isShowingStandbyWallpaper = false
 
     // MARK: Notability 投屏比例对齐可观察状态
 
@@ -145,6 +160,10 @@ final class ExternalDisplay {
     @ObservationIgnored private var automaticStartSuspended = false
     @ObservationIgnored private var mirrorGeneration: UInt64 = 0
     @ObservationIgnored nonisolated(unsafe) private var screenObservers: [NSObjectProtocol] = []
+
+    // 单元测试隔离钩子：允许在无物理外接屏的单元测试环境中模拟真实外屏窗口生命周期与待机壁纸状态机
+    @ObservationIgnored private var testExternalDisplayHook: (size: CGSize, scale: CGFloat, makeWindow: @MainActor () -> UIWindow?)?
+    private var hasExternalSceneOrTestDisplay: Bool { !scenes.isEmpty || testExternalDisplayHook != nil }
 
     // 实时纯净镜像帧推送泵（事件驱动 + 节流定时刷新）
     @ObservationIgnored private var mirrorTask: Task<Void, Never>?
@@ -224,17 +243,27 @@ final class ExternalDisplay {
         reconcileDisplays(notify: true)
     }
 
+    /// 供书架/主界面场景在冷启动或回到前台时确保外接屏已被隐私待机壁纸接管，杜绝 iPadOS 镜像主界面。
+    func ensureStandbyDisplayIfConnected() {
+        refreshExternalConnectionState(postNotificationIfChanged: false)
+        if hasExternalSceneOrTestDisplay && presenter == nil {
+            enterStandbyWallpaper(notify: true)
+        }
+    }
+
     private func reconcileDisplays(notify: Bool, activate: (() -> Void)? = nil) {
         let previousConnected = isConnected
         let previousCaptured = isSystemScreenCaptured
         let previousSize = externalDisplaySize
         let previousPixels = externalDisplayPixelSize
         let previousWindow = window
-        isConnected = !scenes.isEmpty
+        let previousStandby = isShowingStandbyWallpaper
+        isConnected = hasExternalSceneOrTestDisplay
         isSystemScreenCaptured = Self.detectSystemScreenCaptured()
 
-        // iPadOS 可能在 didDisconnect 之前已把 windowScene 清空。仅保留挂在主场景的调试预览。
-        if let window, scenes.first.map({ $0 !== window.windowScene })
+        // iPadOS 可能在 didDisconnect 之前已把 windowScene 清空。仅保留挂在主场景的调试预览或测试模拟外屏窗口。
+        if let window, testExternalDisplayHook == nil,
+           scenes.first.map({ $0 !== window.windowScene })
             ?? (window.windowScene?.session.role != .windowApplication) {
             close(notify: false)
         }
@@ -242,19 +271,35 @@ final class ExternalDisplay {
         // iPadOS 27 的源控制器由系统选定。在 willConnect 内就接管外接窗口，
         // 无需等到 SwiftUI 收到 isConnected 或屏幕采集状态变化。
         activate?()
-        if presenter != nil, window == nil, !scenes.isEmpty { open(notify: false) }
+        if presenter != nil, hasExternalSceneOrTestDisplay {
+            open(standby: false, notify: false)
+        } else if presenter == nil, hasExternalSceneOrTestDisplay {
+            // 外接显示器已连接但尚未打开笔记（处于主页/书架挑笔记态）：
+            // 必须立即保持外屏窗口活跃并呈现精美隐私待机壁纸，绝不留空或隐藏窗口触发 iPadOS 镜像书架！
+            enterStandbyWallpaper(notify: false)
+        } else if !hasExternalSceneOrTestDisplay, window != nil, presenter == nil {
+            close(notify: false)
+        }
         if notify && (previousConnected != isConnected || previousCaptured != isSystemScreenCaptured
                       || previousSize != externalDisplaySize || previousPixels != externalDisplayPixelSize
-                      || previousWindow !== window) {
+                      || previousWindow !== window || previousStandby != isShowingStandbyWallpaper) {
             NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil)
         }
     }
 
     /// The pixels the page is rendered for, or nil when there is no second screen to show it on.
     func pixelSize(for presenter: AnyObject) -> CGSize? {
-        guard presenter === self.presenter, let stage, let scene = window?.windowScene else { return nil }
-        let scale = scene.screen.scale
-        return CGSize(width: stage.view.bounds.width * scale, height: stage.view.bounds.height * scale)
+        guard presenter === self.presenter, let stage else { return nil }
+        if let scene = window?.windowScene, testExternalDisplayHook == nil {
+            let scale = scene.screen.scale
+            return CGSize(width: stage.view.bounds.width * scale, height: stage.view.bounds.height * scale)
+        }
+        if let hook = testExternalDisplayHook {
+            let bounds = stage.view.bounds.size
+            let size = (bounds.width > 0 && bounds.height > 0) ? bounds : hook.size
+            return CGSize(width: size.width * hook.scale, height: size.height * hook.scale)
+        }
+        return nil
     }
 
     var canStartAutomatically: Bool { presenter == nil && !automaticStartSuspended }
@@ -275,7 +320,7 @@ final class ExternalDisplay {
             stage?.clearPresentation()
             (previous as? ExternalDisplayOwner)?.didYieldExternalDisplay()
         }
-        open()
+        open(standby: false)
         syncLessonProjectionToStage()
     }
 
@@ -284,7 +329,13 @@ final class ExternalDisplay {
         stopLiveMirror(for: presenter)
         clearLessonProjectionOverlay()
         self.presenter = nil
-        close()
+        // 关键防泄漏：外接显示器仍连接时，退出笔记回到书架绝不可隐藏/销毁外屏 UIWindow（否则 iPadOS 会立刻回退镜像 iPad 书架）！
+        // 原位切换为静谧待机壁纸，保持外屏窗口持续活跃。
+        if hasExternalSceneOrTestDisplay {
+            enterStandbyWallpaper(notify: true)
+        } else {
+            close()
+        }
     }
 
     // MARK: - 实时 AI 讲题纯净外屏投影（严格隔离教师输入框、聊天记录、私密取材预览与未揭晓答案）
@@ -353,6 +404,25 @@ final class ExternalDisplay {
         guard presenter === self.presenter else { return }
         stage?.alignmentMode = alignmentMode
         stage?.show(image, pageSize: pageSize)
+    }
+
+    /// 多页纸张/PDF 连续滚动画布实时同步：同步展示视口内全部可见页瓦片并 120Hz 紧贴滚动/缩放视口。
+    func showStack(
+        tiles: [ExternalStackPageTile],
+        viewportInStack: CGRect,
+        canvasBackground: UIColor,
+        by presenter: AnyObject
+    ) {
+        guard presenter === self.presenter else { return }
+        stage?.alignmentMode = alignmentMode
+        stage?.showStack(tiles: tiles, viewportInStack: viewportInStack, canvasBackground: canvasBackground)
+    }
+
+    /// 零分配极速路径：仅更新多页纸张/PDF 在外屏的当前滚动/缩放视口矩形（`scrollViewDidScroll` / `scrollViewDidZoom` 逐帧同步）。
+    func updateStackViewport(_ viewportInStack: CGRect, by presenter: AnyObject) {
+        guard presenter === self.presenter else { return }
+        stage?.alignmentMode = alignmentMode
+        stage?.updateStackViewport(viewportInStack)
     }
 
     func setViewport(_ viewport: CGRect, by presenter: AnyObject) {
@@ -444,7 +514,7 @@ final class ExternalDisplay {
         guard presenter === self.presenter else { return }
         stopLiveMirror(for: presenter)
         mirrorFrameProvider = frameProvider
-        let clampedInterval = max(interval, 0.08)
+        let clampedInterval = max(interval, 0.016)
 
         mirrorTask = Task { [weak self, weak presenter] in
             while !Task.isCancelled {
@@ -499,21 +569,32 @@ final class ExternalDisplay {
     }
 
     private func refreshDisplayMetrics() {
-        guard let scene = scenes.first else {
-            externalDisplaySize = nil
-            externalDisplayPixelSize = nil
-            externalAspectRatio = activeProjectorSize.map { $0.width / $0.height }
+        if let scene = scenes.first {
+            let bounds = Self.displayBounds(of: scene)
+            if let window, window.windowScene === scene, window.frame != bounds {
+                window.frame = bounds
+                window.layoutIfNeeded()
+            }
+            let scale = scene.screen.scale
+            externalDisplaySize = bounds.size
+            externalDisplayPixelSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+            externalAspectRatio = bounds.height > 0 ? bounds.width / bounds.height : nil
             return
         }
-        let bounds = Self.displayBounds(of: scene)
-        if let window, window.windowScene === scene, window.frame != bounds {
-            window.frame = bounds
-            window.layoutIfNeeded()
+        if let hook = testExternalDisplayHook {
+            let bounds = CGRect(origin: .zero, size: hook.size)
+            if let window, window.frame != bounds {
+                window.frame = bounds
+                window.layoutIfNeeded()
+            }
+            externalDisplaySize = hook.size
+            externalDisplayPixelSize = CGSize(width: hook.size.width * hook.scale, height: hook.size.height * hook.scale)
+            externalAspectRatio = hook.size.height > 0 ? hook.size.width / hook.size.height : nil
+            return
         }
-        let scale = scene.screen.scale
-        externalDisplaySize = bounds.size
-        externalDisplayPixelSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-        externalAspectRatio = bounds.height > 0 ? bounds.width / bounds.height : nil
+        externalDisplaySize = nil
+        externalDisplayPixelSize = nil
+        externalAspectRatio = activeProjectorSize.map { $0.width / $0.height }
     }
 
     private static func displayBounds(of scene: UIWindowScene) -> CGRect {
@@ -526,8 +607,15 @@ final class ExternalDisplay {
         return bounds.isEmpty ? scene.screen.bounds : bounds
     }
 
-    private func open(notify: Bool = true) {
-        guard window == nil else { return }
+    private func ensureExternalWindow(forStandby standby: Bool) -> Bool {
+        if let existingWindow = window, let existingStage = stage {
+            existingStage.alignmentMode = alignmentMode
+            if existingWindow.isHidden {
+                existingWindow.isHidden = false
+            }
+            existingWindow.layoutIfNeeded()
+            return true
+        }
         let stage = PresentationStageController()
         stage.alignmentMode = alignmentMode
         let window: UIWindow
@@ -538,12 +626,16 @@ final class ExternalDisplay {
             window = UIWindow(windowScene: scene)
             window.frame = Self.displayBounds(of: scene)
             (scene.delegate as? ExternalDisplaySceneDelegate)?.window = window
+        } else if let hook = testExternalDisplayHook, let testWindow = hook.makeWindow() {
+            window = testWindow
+            window.frame = CGRect(origin: .zero, size: hook.size)
         } else {
+            guard !standby else { return false }
             #if DEBUG
-            guard let inset = SecondScreenInset.window() else { return }
+            guard let inset = SecondScreenInset.window() else { return false }
             window = inset
             #else
-            return
+            return false
             #endif
         }
         self.window = window
@@ -555,16 +647,45 @@ final class ExternalDisplay {
             window.isHidden = false
         }
         window.layoutIfNeeded()
+        return true
+    }
+
+    private func enterStandbyWallpaper(notify: Bool) {
+        guard ensureExternalWindow(forStandby: true) else { return }
+        lessonProjectionEpoch &+= 1
+        lastProjectedLessonFrame = nil
+        stage?.showStandbyWallpaper()
+        let changed = isShowing || !isShowingStandbyWallpaper
+        isShowing = false
+        isShowingStandbyWallpaper = true
+        refreshDisplayMetrics()
+        if notify && changed {
+            NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil)
+        }
+    }
+
+    private func open(standby: Bool = false, notify: Bool = true) {
+        if standby {
+            enterStandbyWallpaper(notify: notify)
+            return
+        }
+        guard ensureExternalWindow(forStandby: false) else { return }
+        stage?.beginPresentation()
+        let changed = !isShowing || isShowingStandbyWallpaper
         isShowing = true
+        isShowingStandbyWallpaper = false
         refreshDisplayMetrics()
         syncLessonProjectionToStage()
-        if notify { NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil) }
+        if notify && changed {
+            NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil)
+        }
     }
 
     private func close(notify: Bool = true) {
         lessonProjectionEpoch &+= 1
         lastProjectedLessonFrame = nil
         stage?.clearLessonPresentation(newEpoch: lessonProjectionEpoch)
+        stage?.clearPresentation()
         window?.isHidden = true
         if let scene = window?.windowScene, scene.session.role == .windowExternalDisplayNonInteractive {
             (scene.delegate as? ExternalDisplaySceneDelegate)?.window = nil
@@ -573,9 +694,36 @@ final class ExternalDisplay {
         originalOverscan = nil
         window = nil
         stage = nil
-        guard isShowing else { return }
+        let changed = isShowing || isShowingStandbyWallpaper
         isShowing = false
+        isShowingStandbyWallpaper = false
+        guard changed else { return }
         if notify { NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil) }
+    }
+
+    // MARK: - 单元测试可观测入口（仅包内 @testable 可见，不影响运行态行为）
+
+    var activeStageForTesting: PresentationStageController? { stage }
+    var activeWindowForTesting: UIWindow? { window }
+
+    func installTestExternalDisplay(
+        size: CGSize = CGSize(width: 1920, height: 1080),
+        scale: CGFloat = 1.0,
+        makeWindow: @escaping @MainActor () -> UIWindow?
+    ) {
+        testExternalDisplayHook = (size: size, scale: scale, makeWindow: makeWindow)
+        reconcileDisplays(notify: true)
+    }
+
+    func uninstallTestExternalDisplay() {
+        if let current = presenter {
+            stopLiveMirror(for: current)
+        }
+        presenter = nil
+        automaticStartSuspended = false
+        testExternalDisplayHook = nil
+        close(notify: false)
+        reconcileDisplays(notify: true)
     }
 }
 
@@ -641,25 +789,47 @@ final class ExternalDisplaySceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-/// What the audience sees: the pure page/HTML courseware on black, aspect-aligned, pure public lesson layer, and the laser.
+/// What the audience sees: either the serene InkBridge standby wallpaper (when on Home/Library shelf)
+/// or the pure page/multi-page stack/HTML courseware, pure public lesson layer, and the laser.
 final class PresentationStageController: UIViewController {
     private let pageView = UIImageView()
+    private var stackContainerView: UIView?
+    private var stackPageViews: [UUID: UIImageView] = [:]
+    private var stackTiles: [ExternalStackPageTile] = []
+    private var stackCanvasBackground: UIColor = .white
+    private(set) var stackViewport: CGRect = .zero
     private let lessonOverlay = LessonExternalStageOverlayView()
+    private let standbyWallpaperView = ExternalDisplayStandbyWallpaperView()
     private let trail = LaserTrailView()
     private let projectedLaser = LaserTrailView()
     private var pageSize = CGSize.zero
     private var isPaper = false
+    private var isBatchUpdatingStage = false
+    private(set) var isShowingStandbyWallpaper = false
     private var activeLessonEpoch: UInt64 = 0
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
 
     var alignmentMode: ProjectionAlignmentMode = .fitToProjectorAspect {
-        didSet { if alignmentMode != oldValue { place() } }
+        didSet { if alignmentMode != oldValue && !isBatchUpdatingStage { place() } }
     }
 
     var viewport = CGRect(x: 0, y: 0, width: 1, height: 1) {
-        didSet { if viewport != oldValue { place() } }
+        didSet { if viewport != oldValue && !isBatchUpdatingStage { place() } }
     }
+
+    /// 供测试验证实时渲染瓦片的当前外屏坐标框。
+    var stackTileFramesForTesting: [UUID: CGRect] {
+        var result: [UUID: CGRect] = [:]
+        guard let container = stackContainerView else { return result }
+        for (id, tileView) in stackPageViews {
+            result[id] = container.convert(tileView.frame, to: view)
+        }
+        return result
+    }
+
+    /// 供测试验证单页/HTML 投影帧的当前外屏坐标框。
+    var pageFrameForTesting: CGRect { pageView.frame }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -669,11 +839,6 @@ final class PresentationStageController: UIViewController {
         pageView.contentMode = .scaleToFill
         pageView.accessibilityIdentifier = "presentation.stage.page"
         view.addSubview(pageView)
-
-        lessonOverlay.frame = view.bounds
-        lessonOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        lessonOverlay.isHidden = true
-        view.addSubview(lessonOverlay)
 
         trail.frame = view.bounds
         trail.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -690,17 +855,61 @@ final class PresentationStageController: UIViewController {
         let scaleWeight = max(1, min(view.bounds.width, view.bounds.height) / 480)
         trail.weight = scaleWeight
         projectedLaser.weight = scaleWeight
-        lessonOverlay.frame = view.bounds
+        if lessonOverlay.superview != nil {
+            lessonOverlay.frame = view.bounds
+        }
+        if standbyWallpaperView.superview != nil {
+            standbyWallpaperView.frame = view.bounds
+        }
+        place()
+    }
+
+    func showStandbyWallpaper() {
+        loadViewIfNeeded()
+        clearPresentation()
+        isShowingStandbyWallpaper = true
+        pageView.isHidden = true
+        standbyWallpaperView.frame = view.bounds
+        standbyWallpaperView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        if standbyWallpaperView.superview !== view {
+            view.addSubview(standbyWallpaperView)
+        } else {
+            view.bringSubviewToFront(standbyWallpaperView)
+        }
+        standbyWallpaperView.isHidden = false
+        standbyWallpaperView.setNeedsDisplay()
+    }
+
+    func beginPresentation() {
+        loadViewIfNeeded()
+        guard isShowingStandbyWallpaper || standbyWallpaperView.superview != nil else { return }
+        isShowingStandbyWallpaper = false
+        standbyWallpaperView.isHidden = true
+        standbyWallpaperView.removeFromSuperview()
+        pageView.isHidden = (stackContainerView != nil)
         place()
     }
 
     func clearPresentation() {
         pageView.image = nil
         pageSize = .zero
+        clearStackTiles()
         clearLessonPresentation(newEpoch: activeLessonEpoch &+ 1)
         trail.clear()
         projectedLaser.clear()
         viewport = CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    private func clearStackTiles() {
+        for tileView in stackPageViews.values {
+            tileView.removeFromSuperview()
+        }
+        stackPageViews.removeAll()
+        stackTiles.removeAll()
+        stackViewport = .zero
+        stackContainerView?.removeFromSuperview()
+        stackContainerView = nil
+        pageView.isHidden = isShowingStandbyWallpaper
     }
 
     func showLessonPresentation(
@@ -713,6 +922,7 @@ final class PresentationStageController: UIViewController {
     ) {
         guard epoch >= activeLessonEpoch else { return }
         loadViewIfNeeded()
+        beginPresentation()
         activeLessonEpoch = epoch
         let hasPublicContent = !snapshot.visibleObjects.isEmpty
             || questionTextImage != nil || (snapshot.photoLayout != nil && !snapshot.problemText.isEmpty)
@@ -724,7 +934,13 @@ final class PresentationStageController: UIViewController {
             || backdropPNGData != nil
         guard hasPublicContent else {
             lessonOverlay.clear()
+            lessonOverlay.removeFromSuperview()
             return
+        }
+        lessonOverlay.frame = view.bounds
+        lessonOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        if lessonOverlay.superview !== view {
+            view.insertSubview(lessonOverlay, belowSubview: trail)
         }
         lessonOverlay.update(
             snapshot: snapshot,
@@ -738,13 +954,72 @@ final class PresentationStageController: UIViewController {
     func clearLessonPresentation(newEpoch: UInt64) {
         activeLessonEpoch = max(activeLessonEpoch, newEpoch)
         lessonOverlay.clear()
+        lessonOverlay.removeFromSuperview()
     }
 
     func show(_ image: UIImage, pageSize: CGSize) {
         loadViewIfNeeded()
+        beginPresentation()
+        clearStackTiles()
         isPaper = true
         self.pageSize = pageSize
+        pageView.isHidden = false
         pageView.image = image
+        place()
+    }
+
+    func showStack(tiles: [ExternalStackPageTile], viewportInStack: CGRect, canvasBackground: UIColor) {
+        loadViewIfNeeded()
+        beginPresentation()
+        isPaper = true
+        pageView.image = nil
+        pageView.isHidden = true
+        stackCanvasBackground = canvasBackground
+
+        let container: UIView
+        if let existing = stackContainerView {
+            container = existing
+        } else {
+            let made = UIView(frame: view.bounds)
+            made.clipsToBounds = true
+            made.accessibilityIdentifier = "presentation.stage.stack"
+            view.insertSubview(made, belowSubview: trail)
+            stackContainerView = made
+            container = made
+        }
+        container.backgroundColor = canvasBackground
+
+        let keepIDs = Set(tiles.map(\.id))
+        for (id, tileView) in stackPageViews where !keepIDs.contains(id) {
+            tileView.removeFromSuperview()
+            stackPageViews.removeValue(forKey: id)
+        }
+
+        for tile in tiles {
+            let tileView: UIImageView
+            if let existing = stackPageViews[tile.id] {
+                tileView = existing
+            } else {
+                let made = UIImageView()
+                made.contentMode = .scaleAspectFit
+                made.clipsToBounds = true
+                container.addSubview(made)
+                stackPageViews[tile.id] = made
+                tileView = made
+            }
+            tileView.backgroundColor = tile.backgroundColor
+            if tileView.image !== tile.image {
+                tileView.image = tile.image
+            }
+        }
+        stackTiles = tiles
+        stackViewport = viewportInStack
+        place()
+    }
+
+    func updateStackViewport(_ viewportInStack: CGRect) {
+        guard stackContainerView != nil else { return }
+        stackViewport = viewportInStack
         place()
     }
 
@@ -755,25 +1030,65 @@ final class PresentationStageController: UIViewController {
         alignmentMode: ProjectionAlignmentMode
     ) {
         loadViewIfNeeded()
+        beginPresentation()
+        clearStackTiles()
+        isBatchUpdatingStage = true
         isPaper = false
         self.alignmentMode = alignmentMode
         self.pageSize = pageSize
         self.viewport = viewport
+        pageView.isHidden = false
         pageView.image = image
+        isBatchUpdatingStage = false
         place()
     }
 
     private func place() {
         guard isViewLoaded else { return }
+        if isShowingStandbyWallpaper {
+            CATransaction.withoutActions {
+                standbyWallpaperView.frame = view.bounds
+            }
+            return
+        }
+        if let container = stackContainerView {
+            view.backgroundColor = alignmentMode == .fitToProjectorAspect ? stackCanvasBackground : .black
+            guard stackViewport.width > 0, stackViewport.height > 0,
+                  view.bounds.width > 0, view.bounds.height > 0 else { return }
+            let bounds = view.bounds.size
+            let scale = min(bounds.width / stackViewport.width, bounds.height / stackViewport.height)
+            let contentSize = CGSize(width: stackViewport.width * scale, height: stackViewport.height * scale)
+            let contentOrigin = CGPoint(
+                x: (bounds.width - contentSize.width) * 0.5,
+                y: (bounds.height - contentSize.height) * 0.5
+            )
+            CATransaction.withoutActions {
+                container.frame = CGRect(origin: contentOrigin, size: contentSize)
+                for tile in stackTiles {
+                    guard let tileView = stackPageViews[tile.id] else { continue }
+                    tileView.frame = CGRect(
+                        x: (tile.stackFrame.minX - stackViewport.minX) * scale,
+                        y: (tile.stackFrame.minY - stackViewport.minY) * scale,
+                        width: tile.stackFrame.width * scale,
+                        height: tile.stackFrame.height * scale
+                    )
+                }
+            }
+            return
+        }
         view.backgroundColor = isPaper && alignmentMode == .fitToProjectorAspect ? .white : .black
         // 已裁好的课件帧按本次布局判断。分辨率切换后不可继续拉伸上一帧。
+        let targetFrame: CGRect
         if !isPaper, alignmentMode == .fitToProjectorAspect,
            viewport == CGRect(x: 0, y: 0, width: 1, height: 1), pageSize.height > 0,
            abs(pageSize.width * view.bounds.height / pageSize.height - view.bounds.width) <= 1 {
-            pageView.frame = view.bounds
-            return
+            targetFrame = view.bounds
+        } else {
+            targetFrame = PresentationStage.pageFrame(pageSize: pageSize, viewport: viewport, in: view.bounds.size)
         }
-        pageView.frame = PresentationStage.pageFrame(pageSize: pageSize, viewport: viewport, in: view.bounds.size)
+        CATransaction.withoutActions {
+            pageView.frame = targetFrame
+        }
     }
 
     func laser(_ event: LaserEvent, color: UIColor) {
@@ -1043,5 +1358,381 @@ private final class LessonExternalStageOverlayView: UIView {
                 withAttributes: subAttrs
             )
         }
+    }
+}
+
+// MARK: - 墨页（InkBridge）外接投屏待机隐私壁纸（书斋纸墨几何质感，零 emoji、零无意义 HUD）
+
+/// 当外接显示器已连接且教师位于 iPad 主界面/书架挑选笔记时，全屏接管外接窗口显示的静谧待机壁纸。
+/// 采用矢量分辨率无关的 CoreGraphics 程序化绘制：深沉暖墨底色、克制书斋网格与黄金比例尺规弧线、
+/// 居中手工定制的「墨页」折页钢笔尖建筑徽标与沉静字标，不消耗动画帧功耗，严防任何书架隐私泄漏。
+final class ExternalDisplayStandbyWallpaperView: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = true
+        backgroundColor = UIColor(red: 0.075, green: 0.082, blue: 0.098, alpha: 1.0)
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+        accessibilityIdentifier = "presentation.stage.standbyWallpaper"
+        accessibilityLabel = "墨页投屏待机壁纸"
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext(), bounds.width > 1, bounds.height > 1 else { return }
+        let w = bounds.width
+        let h = bounds.height
+        let minSide = min(w, h)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+        // 1. 深沉暖墨书斋底色（克制纵向渐变 + 柔和暖宣纸/松烟青双极环境光晕）
+        if let bgGrad = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [
+                UIColor(red: 0.082, green: 0.088, blue: 0.104, alpha: 1.0).cgColor,
+                UIColor(red: 0.067, green: 0.073, blue: 0.088, alpha: 1.0).cgColor,
+                UIColor(red: 0.055, green: 0.060, blue: 0.074, alpha: 1.0).cgColor
+            ] as CFArray,
+            locations: [0.0, 0.52, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                bgGrad,
+                start: CGPoint(x: w * 0.15, y: 0),
+                end: CGPoint(x: w * 0.85, y: h),
+                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+            )
+        }
+
+        // 左上偏中柔和暖象牙纸晕
+        if let warmGlow = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [
+                UIColor(red: 0.84, green: 0.77, blue: 0.65, alpha: 0.075).cgColor,
+                UIColor(red: 0.84, green: 0.77, blue: 0.65, alpha: 0.0).cgColor
+            ] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            let center = CGPoint(x: w * 0.36, y: h * 0.34)
+            ctx.drawRadialGradient(
+                warmGlow,
+                startCenter: center,
+                startRadius: 0,
+                endCenter: center,
+                endRadius: max(w, h) * 0.58,
+                options: []
+            )
+        }
+
+        // 右下深邃墨青沉静晕染
+        if let inkGlow = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [
+                UIColor(red: 0.34, green: 0.51, blue: 0.76, alpha: 0.06).cgColor,
+                UIColor(red: 0.34, green: 0.51, blue: 0.76, alpha: 0.0).cgColor
+            ] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            let center = CGPoint(x: w * 0.76, y: h * 0.74)
+            ctx.drawRadialGradient(
+                inkGlow,
+                startCenter: center,
+                startRadius: 0,
+                endCenter: center,
+                endRadius: max(w, h) * 0.52,
+                options: []
+            )
+        }
+
+        // 2. 极细制图方格与黄金比例尺规弧线（书斋与数学制图意象，四周渐隐）
+        drawDraftingGeometry(in: ctx, width: w, height: h, minSide: minSide)
+
+        // 3. 角落极简书页叠层剪影（克制营造纸墨深度，绝不喧宾夺主）
+        drawSubtlePaperSheets(in: ctx, width: w, height: h, minSide: minSide)
+
+        // 4. 居中「墨页 InkBridge」建筑感矢量徽标与沉静字标
+        drawCenterBrandMark(in: ctx, width: w, height: h, minSide: minSide)
+    }
+
+    private func drawDraftingGeometry(in ctx: CGContext, width w: CGFloat, height h: CGFloat, minSide: CGFloat) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+
+        let pitch = max(36, (minSide / 15.0).rounded())
+        let cx = w * 0.5
+        let cy = h * 0.48
+        let maxGridRadius = max(w, h) * 0.46
+
+        // 中心发散渐隐的细密点阵/十字格
+        let cols = Int(ceil(w / pitch))
+        let rows = Int(ceil(h / pitch))
+        let startX = cx - CGFloat(cols / 2) * pitch
+        let startY = cy - CGFloat(rows / 2) * pitch
+        let dotColor = UIColor(red: 0.91, green: 0.88, blue: 0.82, alpha: 1.0)
+
+        for r in 0...rows {
+            let y = startY + CGFloat(r) * pitch
+            guard y >= -pitch && y <= h + pitch else { continue }
+            for c in 0...cols {
+                let x = startX + CGFloat(c) * pitch
+                guard x >= -pitch && x <= w + pitch else { continue }
+                let dist = hypot(x - cx, y - cy)
+                let falloff = max(0, 1.0 - dist / maxGridRadius)
+                guard falloff > 0.04 else { continue }
+                let alpha = falloff * falloff * 0.14
+                ctx.setFillColor(dotColor.withAlphaComponent(alpha).cgColor)
+                let dotR: CGFloat = (r % 4 == 0 && c % 4 == 0) ? 1.15 : 0.65
+                ctx.fillEllipse(in: CGRect(x: x - dotR, y: y - dotR, width: dotR * 2, height: dotR * 2))
+            }
+        }
+
+        // 两条大尺度黄金比例圆规构造弧
+        let arcStroke = UIColor(red: 0.92, green: 0.88, blue: 0.81, alpha: 0.068).cgColor
+        ctx.setStrokeColor(arcStroke)
+        ctx.setLineWidth(max(0.75, minSide * 0.0009))
+
+        let r1 = minSide * 0.44
+        ctx.beginPath()
+        ctx.addArc(center: CGPoint(x: cx, y: cy), radius: r1, startAngle: -0.62 * .pi, endAngle: 0.18 * .pi, clockwise: false)
+        ctx.strokePath()
+
+        let r2 = minSide * 0.62
+        ctx.beginPath()
+        ctx.addArc(center: CGPoint(x: cx - minSide * 0.12, y: cy + minSide * 0.08), radius: r2, startAngle: 0.58 * .pi, endAngle: 1.24 * .pi, clockwise: false)
+        ctx.strokePath()
+
+        // 细微水平与垂直对准基准线（避让中央徽标区）
+        ctx.setStrokeColor(UIColor(red: 0.92, green: 0.88, blue: 0.81, alpha: 0.045).cgColor)
+        ctx.setLineWidth(0.75)
+        let gapH = minSide * 0.24
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: w * 0.12, y: cy))
+        ctx.addLine(to: CGPoint(x: cx - gapH, y: cy))
+        ctx.move(to: CGPoint(x: cx + gapH, y: cy))
+        ctx.addLine(to: CGPoint(x: w * 0.88, y: cy))
+        ctx.strokePath()
+
+        // 四角克制取景细标（非 HUD，纯版式装帧角线）
+        let inset = max(28, minSide * 0.055)
+        let arm = max(12, minSide * 0.022)
+        ctx.setStrokeColor(UIColor(red: 0.86, green: 0.81, blue: 0.72, alpha: 0.14).cgColor)
+        ctx.setLineWidth(1.0)
+        let corners: [(CGPoint, CGFloat, CGFloat)] = [
+            (CGPoint(x: inset, y: inset), 1, 1),
+            (CGPoint(x: w - inset, y: inset), -1, 1),
+            (CGPoint(x: inset, y: h - inset), 1, -1),
+            (CGPoint(x: w - inset, y: h - inset), -1, -1)
+        ]
+        ctx.beginPath()
+        for (pt, dx, dy) in corners {
+            ctx.move(to: CGPoint(x: pt.x + dx * arm, y: pt.y))
+            ctx.addLine(to: pt)
+            ctx.addLine(to: CGPoint(x: pt.x, y: pt.y + dy * arm))
+        }
+        ctx.strokePath()
+    }
+
+    private func drawSubtlePaperSheets(in ctx: CGContext, width w: CGFloat, height h: CGFloat, minSide: CGFloat) {
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+
+        let sheetW = minSide * 0.34
+        let sheetH = sheetW * 1.32
+        let cornerR = max(10, minSide * 0.016)
+
+        // 右下静谧折页叠影
+        ctx.saveGState()
+        ctx.translateBy(x: w * 0.86, y: h * 0.88)
+        ctx.rotate(by: -0.16)
+        let backSheet = UIBezierPath(
+            roundedRect: CGRect(x: -sheetW * 0.5, y: -sheetH * 0.5, width: sheetW, height: sheetH),
+            cornerRadius: cornerR
+        )
+        UIColor(red: 0.93, green: 0.90, blue: 0.84, alpha: 0.022).setFill()
+        backSheet.fill()
+        UIColor(red: 0.93, green: 0.90, blue: 0.84, alpha: 0.06).setStroke()
+        backSheet.lineWidth = 1.0
+        backSheet.stroke()
+        ctx.restoreGState()
+
+        // 左下斜置纸张剪影
+        ctx.saveGState()
+        ctx.translateBy(x: w * 0.13, y: h * 0.90)
+        ctx.rotate(by: 0.19)
+        let leftSheet = UIBezierPath(
+            roundedRect: CGRect(x: -sheetW * 0.45, y: -sheetH * 0.45, width: sheetW * 0.9, height: sheetH * 0.9),
+            cornerRadius: cornerR
+        )
+        UIColor(red: 0.93, green: 0.90, blue: 0.84, alpha: 0.018).setFill()
+        leftSheet.fill()
+        UIColor(red: 0.93, green: 0.90, blue: 0.84, alpha: 0.05).setStroke()
+        leftSheet.lineWidth = 1.0
+        leftSheet.stroke()
+        ctx.restoreGState()
+    }
+
+    private func drawCenterBrandMark(in ctx: CGContext, width w: CGFloat, height h: CGFloat, minSide: CGFloat) {
+        let cx = w * 0.5
+        let cy = h * 0.48
+        let emblemSize = min(max(minSide * 0.115, 52), 116)
+        let emblemOrigin = CGPoint(x: cx - emblemSize * 0.5, y: cy - emblemSize * 0.82)
+
+        // 1. 定制几何折页与钢笔尖徽标（24×24 建筑感比例放大，零 emoji）
+        ctx.saveGState()
+        ctx.translateBy(x: emblemOrigin.x, y: emblemOrigin.y)
+        let u = emblemSize / 24.0
+
+        // 外框微润暗玻璃衬底
+        let badgeRect = CGRect(x: 0, y: 0, width: emblemSize, height: emblemSize)
+        let badgePath = UIBezierPath(roundedRect: badgeRect, cornerRadius: emblemSize * 0.25)
+        UIColor(red: 0.13, green: 0.145, blue: 0.175, alpha: 0.72).setFill()
+        badgePath.fill()
+        UIColor(red: 0.89, green: 0.84, blue: 0.75, alpha: 0.16).setStroke()
+        badgePath.lineWidth = max(1.0, u * 0.32)
+        badgePath.stroke()
+
+        // 折角书页轮廓（暖宣纸象牙白）
+        let pagePath = UIBezierPath()
+        pagePath.move(to: CGPoint(x: 6.4 * u, y: 5.0 * u))
+        pagePath.addLine(to: CGPoint(x: 13.8 * u, y: 5.0 * u))
+        pagePath.addLine(to: CGPoint(x: 17.6 * u, y: 8.8 * u))
+        pagePath.addLine(to: CGPoint(x: 17.6 * u, y: 19.0 * u))
+        pagePath.addLine(to: CGPoint(x: 6.4 * u, y: 19.0 * u))
+        pagePath.close()
+        pagePath.lineWidth = max(1.4, u * 0.58)
+        pagePath.lineJoinStyle = .round
+        pagePath.lineCapStyle = .round
+        UIColor(red: 0.94, green: 0.92, blue: 0.88, alpha: 0.90).setStroke()
+        pagePath.stroke()
+
+        // 右上折页角线
+        let foldPath = UIBezierPath()
+        foldPath.move(to: CGPoint(x: 13.8 * u, y: 5.0 * u))
+        foldPath.addLine(to: CGPoint(x: 13.8 * u, y: 8.8 * u))
+        foldPath.addLine(to: CGPoint(x: 17.6 * u, y: 8.8 * u))
+        foldPath.lineWidth = max(1.2, u * 0.48)
+        foldPath.lineJoinStyle = .round
+        foldPath.lineCapStyle = .round
+        UIColor(red: 0.79, green: 0.71, blue: 0.58, alpha: 0.85).setStroke()
+        foldPath.stroke()
+
+        // 页内一笔极简墨痕弧线与落墨点（暖香槟金）
+        let strokePath = UIBezierPath()
+        strokePath.move(to: CGPoint(x: 8.8 * u, y: 14.8 * u))
+        strokePath.addCurve(
+            to: CGPoint(x: 15.0 * u, y: 12.0 * u),
+            controlPoint1: CGPoint(x: 10.6 * u, y: 12.1 * u),
+            controlPoint2: CGPoint(x: 12.8 * u, y: 14.9 * u)
+        )
+        strokePath.lineWidth = max(1.4, u * 0.56)
+        strokePath.lineCapStyle = .round
+        UIColor(red: 0.80, green: 0.72, blue: 0.58, alpha: 0.95).setStroke()
+        strokePath.stroke()
+
+        let dotR = max(1.2, u * 0.58)
+        UIColor(red: 0.94, green: 0.92, blue: 0.88, alpha: 0.85).setFill()
+        ctx.fillEllipse(in: CGRect(x: 15.0 * u - dotR, y: 12.0 * u - dotR, width: dotR * 2, height: dotR * 2))
+        ctx.restoreGState()
+
+        // 2. 沉静主标题「墨 页」
+        let titleSize = min(max(minSide * 0.044, 22), 42)
+        let titleFont: UIFont = {
+            if let descriptor = UIFontDescriptor.preferredFontDescriptor(withTextStyle: .title1)
+                .withDesign(.serif) {
+                return UIFont(descriptor: descriptor, size: titleSize)
+            }
+            return UIFont.systemFont(ofSize: titleSize, weight: .light)
+        }()
+        let titleAttrs: [NSAttributedString.Key: Any] = [
+            .font: titleFont,
+            .foregroundColor: UIColor(red: 0.945, green: 0.933, blue: 0.906, alpha: 0.94),
+            .kern: titleSize * 0.28
+        ]
+        let title = "墨页" as NSString
+        let titleBounds = title.size(withAttributes: titleAttrs)
+        let titleY = emblemOrigin.y + emblemSize + max(18, minSide * 0.026)
+        title.draw(
+            at: CGPoint(x: cx - titleBounds.width * 0.5 + titleSize * 0.14, y: titleY),
+            withAttributes: titleAttrs
+        )
+
+        // 3. 极细香槟铜分隔线
+        let ruleW = max(28, minSide * 0.046)
+        let ruleY = titleY + titleBounds.height + max(12, minSide * 0.016)
+        ctx.setStrokeColor(UIColor(red: 0.80, green: 0.72, blue: 0.58, alpha: 0.42).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.beginPath()
+        ctx.move(to: CGPoint(x: cx - ruleW * 0.5, y: ruleY))
+        ctx.addLine(to: CGPoint(x: cx + ruleW * 0.5, y: ruleY))
+        ctx.strokePath()
+
+        // 4. 克制英文副标 INKBRIDGE（无冗余状态文案、无时钟/分辨率 HUD）
+        let subSize = min(max(minSide * 0.016, 11), 16)
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.systemFont(ofSize: subSize, weight: .medium),
+            .foregroundColor: UIColor(red: 0.65, green: 0.68, blue: 0.74, alpha: 0.68),
+            .kern: subSize * 0.36
+        ]
+        let subtitle = "INKBRIDGE" as NSString
+        let subBounds = subtitle.size(withAttributes: subAttrs)
+        let subY = ruleY + max(10, minSide * 0.015)
+        subtitle.draw(
+            at: CGPoint(x: cx - subBounds.width * 0.5 + subSize * 0.18, y: subY),
+            withAttributes: subAttrs
+        )
+    }
+}
+
+/// 书架/主界面根视图的轻量透明锚点：在 iOS 27+ 上为主界面注册非交互外接屏配件，确保在尚未打开任何笔记前
+/// 接入外接显示器也会立刻以墨页隐私待机壁纸接管外屏，避免回退镜像书架。
+struct ExternalDisplayStandbyAccessoryAnchor: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> AnchorViewController {
+        AnchorViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: AnchorViewController, context: Context) {}
+
+    final class AnchorViewController: UIViewController {
+        private var registration: AnyObject?
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+            registration = ExternalDisplaySceneDelegate.register(on: self) {
+                ExternalDisplay.shared.ensureStandbyDisplayIfConnected()
+            }
+        }
+    }
+}
+
+/// 零视觉、零触控开销的 Skydive（实时语音）入口挂载锚点：
+/// 用于自动化测试核验投屏态下 iPad 操作端确实渲染了 `LiveVoiceFloatingPill` 且具真实可视尺寸与控制器绑定，
+/// 同时核验外接观众屏绝对不含该入口视图。
+final class LiveVoiceEntryProbeView: UIView {
+    weak var controller: LiveVoiceSessionController?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        accessibilityIdentifier = "editor.liveVoice.pill.probe"
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+struct LiveVoiceEntryMountProbe: UIViewRepresentable {
+    let controller: LiveVoiceSessionController
+
+    func makeUIView(context: Context) -> LiveVoiceEntryProbeView {
+        let view = LiveVoiceEntryProbeView()
+        view.controller = controller
+        return view
+    }
+
+    func updateUIView(_ uiView: LiveVoiceEntryProbeView, context: Context) {
+        uiView.controller = controller
     }
 }

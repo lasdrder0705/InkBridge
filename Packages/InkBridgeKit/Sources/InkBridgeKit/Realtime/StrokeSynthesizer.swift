@@ -2017,10 +2017,7 @@ public enum StrokeSynthesizer {
         let explicitLineWidth: Double? = directiveTypo?.clampedLineWidth.map(Double.init) ?? cmd.lineWidth
         let fallbackProvider = externalGlyphProvider ?? defaultCoreTextGlyphProvider
 
-        let lines = cmd.text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
+        let lines = MathInkParser.splitLogicalLines(cmd.text)
 
         func buildBlock(at blockOrigin: CGPoint, fontSize: CGFloat, lineMaxWidth: CGFloat) -> (strokes: [SynthesizedStroke], bounds: CGRect) {
             let clampedExplicitLW: CGFloat? = explicitLineWidth.map { CGFloat(min(max($0, 0.9), 6.0)) }
@@ -2824,10 +2821,7 @@ public enum StrokeSynthesizer {
         let strokePad = ceil(estimatedLineWidth * 0.65) + 1.0
         let innerMinX = baseNoteRect.minX + safeLeft + strokePad
         let innerMaxWidth = max(72, baseNoteRect.width - safeLeft - safeRight - strokePad * 2)
-        let lines = cleanedText
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
+        let lines = MathInkParser.splitLogicalLines(cleanedText)
 
         func renderAt(fontSize: CGFloat) -> (strokes: [SynthesizedStroke], bounds: CGRect, endCursorY: CGFloat) {
             let clampedExplicitLW: CGFloat? = lineWidth.map { CGFloat(min(max($0, 0.9), 6.0)) }
@@ -6372,38 +6366,879 @@ public final class CJKSkeletonGlyphEngine: @unchecked Sendable {
 }
 #endif
 
-// MARK: - 数学公式解析与标准上下排版引擎（零原始 ASCII 数学符号泄漏）
+// MARK: - 数学公式解析与标准上下排版引擎（零原始 ASCII / LaTeX 命令符号泄漏）
+
+public enum MathInkDelimiter: Equatable, Sendable {
+    case none
+    case brace
+    case paren
+    case bracket
+    case pipe
+    case doublePipe
+    case angle
+}
+
+public enum MathInkMatrixStyle: Equatable, Sendable {
+    case cases
+    case aligned
+    case gathered
+    case matrix
+}
+
+public enum MathInkAccentKind: Equatable, Sendable {
+    case overline
+    case underline
+    case vec
+    case overleftarrow
+    case overleftrightarrow
+    case hat
+    case tilde
+    case dot
+    case ddot
+}
 
 public indirect enum MathInkNode: Equatable, Sendable {
     case glyph(Character)
     case fraction(numerator: [MathInkNode], denominator: [MathInkNode])
     case script(base: MathInkNode, superscript: [MathInkNode]?, subscriptNodes: [MathInkNode]?)
     case sqrt([MathInkNode])
+    case nthRoot(index: [MathInkNode], radicand: [MathInkNode])
     case group([MathInkNode])
+    case matrix(
+        rows: [[[MathInkNode]]],
+        leftDelimiter: MathInkDelimiter,
+        rightDelimiter: MathInkDelimiter,
+        style: MathInkMatrixStyle
+    )
+    case boxed([MathInkNode])
+    case accent(kind: MathInkAccentKind, body: [MathInkNode])
 }
 
 public enum MathInkParser {
+    private static let bsLatexRegex = try? NSRegularExpression(pattern: #"\x08([A-Za-z]+)"#)
+    private static let ffLatexRegex = try? NSRegularExpression(pattern: #"\x0C([A-Za-z]+)"#)
+    // 显式 LaTeX \r... 命令白名单，严防把普通裸 \r 换行后的英文单词（如 "Step 1\rSolve x = 1"）误改写成未知命令并吞掉
+    private static let crLatexRegex = try? NSRegularExpression(
+        pattern: #"\x0D(ightarrow|ight|ho|cases|angle|ceil|floor|brace|brack|vert|Vert|m|elax|ule|aisebox|ank)(?![A-Za-z])"#
+    )
+    // 无歧义 \t... LaTeX 命令白名单（移除非真实命令 quad，补齐 anh -> \tanh 与 oprule -> \toprule）
+    private static let tabLatexRegex = try? NSRegularExpression(
+        pattern: #"\x09(imes|heta|riangle|herefore|au|extstyle|extbf|extit|extrm|extsf|exttt|extcolor|extnormal|ext|frac|binom|anh|ilde|iny|hickspace|hinspace|oprule)(?![A-Za-z])"#
+    )
+    // 上下文受控 \t 短命令：\tan、\to、\top（严防误伤 "Col1\tan example" / "Point\to origin"）
+    private static let tabTanLatexRegex = try? NSRegularExpression(
+        pattern: #"\x09(an)(?=\s*(?:[\(\{\^_\\0-9]|[A-Za-z](?![A-Za-z])|$))"#
+    )
+    private static let tabToLatexRegex = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z]{2})\x09(o)(?=\s*(?:[\\0-9\+\-∞]|[A-Za-z](?![A-Za-z])))"#
+    )
+    private static let tabTopLatexRegex = try? NSRegularExpression(
+        pattern: #"(?<=[\^\{])\x09(op)(?![A-Za-z])"#
+    )
+    // 无歧义 \n... LaTeX 命令白名单（严防误伤 "Step 1\nmid point" / "Example\neg. x = 1"）
+    private static let nlLatexRegex = try? NSRegularExpression(
+        pattern: #"(?:^|(?<=[A-Za-z0-9\)\]\}\s=,\+\-\(\{]))\n(eq|abla|otin|olimits|exists|ewline|onumber|otag)(?![A-Za-z])"#
+    )
+    // 上下文受控 \n 短命令：\ne、\nu、\neg、\nmid
+    private static let nlNeLatexRegex = try? NSRegularExpression(
+        pattern: #"(?<=[A-Za-z0-9\)\]\}\}]\s)\n(e)(?=\s+(?:[-+]?\d|[A-Za-z](?![A-Za-z])|\\|\())"#
+    )
+    private static let nlNuLatexRegex = try? NSRegularExpression(
+        pattern: #"(?:^|(?<=[=\+\-\(\{,\s]))\n(u)(?=\s*(?:[=\+\-\*\/\^_,\)\]]|$))"#
+    )
+    private static let nlNegLatexRegex = try? NSRegularExpression(
+        pattern: #"(?:^|(?<=[=\(\{\[,\s]))\n(eg)(?=\s+(?:[A-Za-z\(\\¬]))"#
+    )
+    private static let nlNmidLatexRegex = try? NSRegularExpression(
+        pattern: #"(?<=\s)\n(mid)(?=\s+(?:[-+]?\d|[A-Za-z](?![A-Za-z])|\\|\())"#
+    )
+    private static let texDimBracketRegex = try? NSRegularExpression(
+        pattern: #"^\s*[-+]?(?:\d+(?:\.\d*)?|\.\d+)\s*(?:pt|em|ex|mm|cm|in|px|pc|bp|dd|cc|sp|mu)?\s*$"#,
+        options: [.caseInsensitive]
+    )
+    private static let codeFenceLineRegex = try? NSRegularExpression(
+        pattern: #"(?m)^\s*```[A-Za-z0-9_-]*\s*$"#
+    )
+    private static let maskLatexCommandRegex = try? NSRegularExpression(pattern: #"\\([A-Za-z]+)"#)
+
+    /// 修复模型在 JSON 字符串中遗漏双写反斜杠导致的控制字符污染（如 `\begin` -> `\u{0008}egin`、`\frac` -> `\u{000C}rac`），
+    /// 并剥离 Markdown 代码围栏与纯数学定界符（`$$`、`$`、`\[`、`\]`、`\\(`、`\\)`）。
+    public static func repairControlEscapedLatex(_ input: String) -> String {
+        var s = input.replacingOccurrences(of: "\r\n", with: "\n")
+        if let rx = bsLatexRegex {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: #"\\b$1"#)
+        }
+        s = s.replacingOccurrences(of: "\u{0008}", with: "")
+        if let rx = ffLatexRegex {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: #"\\f$1"#)
+        }
+        s = s.replacingOccurrences(of: "\u{000C}", with: "")
+        if let rx = crLatexRegex {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: #"\\r$1"#)
+        }
+        s = s.replacingOccurrences(of: "\r", with: "\n")
+        for rx in [tabLatexRegex, tabTanLatexRegex, tabToLatexRegex, tabTopLatexRegex] {
+            if let rx {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: #"\\t$1"#)
+            }
+        }
+        s = s.replacingOccurrences(of: "\t", with: " ")
+        for rx in [nlLatexRegex, nlNeLatexRegex, nlNuLatexRegex, nlNegLatexRegex, nlNmidLatexRegex] {
+            if let rx {
+                s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: #"\\n$1"#)
+            }
+        }
+        if s.contains("```"), let rx = codeFenceLineRegex {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+            s = s.replacingOccurrences(of: "```", with: "")
+        }
+        return s
+    }
+
+    /// 将可能包含多行 LaTeX 环境（如 `\begin{cases}\n...\n\end{cases}`、`\left\{\n\begin{aligned}...\end{aligned}\n\right.`）
+    /// 与展示公式定界符（`$$`、`\[...\]`）的文本拆分为逻辑排版行，确保多行环境绝不被 `\n` 撕碎，同时支持顶层 `\\` 自动换行。
+    public static func splitLogicalLines(_ raw: String) -> [String] {
+        let repaired = repairControlEscapedLatex(raw)
+        var logicalLines: [String] = []
+        var current = ""
+        var envDepth = 0
+        var idx = repaired.startIndex
+
+        func flushLine(allowEmpty: Bool) {
+            let trimmed = current.trimmingCharacters(in: .whitespaces)
+            if trimmed == "$$" || trimmed == "$" || trimmed == "\\[" || trimmed == "\\]" || trimmed == "\\(" || trimmed == "\\)" {
+                current = ""
+                return
+            }
+            if allowEmpty || !trimmed.isEmpty {
+                logicalLines.append(current)
+            }
+            current = ""
+        }
+
+        while idx < repaired.endIndex {
+            // 识别 \left<delim> 后跨行紧跟 \begin{...}，保持在同一逻辑行中
+            if envDepth == 0, let leftMatch = matchLeftOrRightDelimiter(in: repaired, at: idx, isLeft: true) {
+                var probe = leftMatch.nextIndex
+                skipWhitespaceAndNewlines(in: repaired, index: &probe)
+                if matchBeginOrEnd(in: repaired, at: probe)?.isBegin == true {
+                    current.append(contentsOf: repaired[idx..<probe])
+                    idx = probe
+                    continue
+                }
+            }
+
+            if let envToken = matchBeginOrEnd(in: repaired, at: idx) {
+                current.append(contentsOf: repaired[idx..<envToken.nextIndex])
+                if envToken.isBegin {
+                    envDepth += 1
+                    idx = envToken.nextIndex
+                } else {
+                    envDepth = max(0, envDepth - 1)
+                    idx = envToken.nextIndex
+                    // 若 \end{...} 后跨空格/换行紧跟 \right<delim>，将其并入同一逻辑行
+                    if envDepth == 0 {
+                        var probe = idx
+                        skipWhitespaceAndNewlines(in: repaired, index: &probe)
+                        if let rightMatch = matchLeftOrRightDelimiter(in: repaired, at: probe, isLeft: false) {
+                            current.append(contentsOf: repaired[idx..<rightMatch.nextIndex])
+                            idx = rightMatch.nextIndex
+                        }
+                    }
+                }
+                continue
+            }
+
+            let ch = repaired[idx]
+            if envDepth == 0 {
+                // 顶层 `\\`（带可选 `*` 与 `[4pt]` 间距）自动折为新逻辑行
+                if ch == "\\", let afterRowBreak = matchLatexRowBreak(in: repaired, at: idx) {
+                    flushLine(allowEmpty: false)
+                    idx = afterRowBreak
+                    while idx < repaired.endIndex, repaired[idx] == " " {
+                        idx = repaired.index(after: idx)
+                    }
+                    if idx < repaired.endIndex, repaired[idx] == "\n" {
+                        idx = repaired.index(after: idx)
+                    }
+                    continue
+                }
+                if ch == "\n" {
+                    flushLine(allowEmpty: true)
+                    idx = repaired.index(after: idx)
+                    continue
+                }
+            }
+
+            current.append(ch)
+            idx = repaired.index(after: idx)
+        }
+
+        if !current.isEmpty || logicalLines.isEmpty {
+            let trimmed = current.trimmingCharacters(in: .whitespaces)
+            if trimmed != "$$" && trimmed != "$" && trimmed != "\\[" && trimmed != "\\]" && trimmed != "\\(" && trimmed != "\\)" {
+                logicalLines.append(current)
+            }
+        }
+        return logicalLines
+    }
+
     /// 将标准 LaTeX 或口述数学式解析为结构化排版树：
-    /// - `\frac{a}{b}` 与 `1/2` / `3/4` -> 上下分式 `.fraction`
+    /// - `\begin{cases}...\end{cases}`、`\begin{dcases}`、`\left\{\begin{aligned}...\end{aligned}\right.`、`\left\{\begin{array}{...}...\end{array}\right.` -> 带标准大括号的多行方程组 `.matrix`
+    /// - `\begin{aligned}`/`align`/`gather`/`equation`/`split`/`pmatrix`/`bmatrix`/`vmatrix`/`Vmatrix`/`Bmatrix`/`matrix`/`array` -> 多行对齐/矩阵 `.matrix`
+    /// - `\frac`/`\dfrac`/`\tfrac`/`\cfrac` 与 `1/2` / `3/4` -> 上下分式 `.fraction`
     /// - `x^2` / `x^{n+1}` / `a_1` / `a_{ij}` -> 标准上下标 `.script`
-    /// - `\sqrt{x+1}` -> 扩展横杠根号 `.sqrt`
-    /// - `<=`, `>=`, `!=`, `*`, `\times`, `\cdot`, `\div`, `\pi`, `\theta`, `\alpha`, `\beta`, `\Delta`, `\pm`, `\approx`, `\angle`, `\perp`, `\triangle` -> 标准数学符号
+    /// - `\sqrt{x+1}` / `\sqrt[3]{x}` -> 扩展横杠根号 `.sqrt` / `.nthRoot`
+    /// - `\boxed{...}` -> 带方框公式 `.boxed`；`\overline`/`\vec`/`\hat`/`\tilde`/`\underline` -> 数学修饰 `.accent`
+    /// - 全部未知 LaTeX 命令与半残缺环境标签均安全清理，确保零 `begincases`/`endcases`/`left`/`right`/`text`/`quad` 等残字泄漏。
     public static func parse(_ raw: String) -> [MathInkNode] {
+        let repaired = repairControlEscapedLatex(raw)
+        let stripped = stripOuterMathDelimiters(repaired)
+        if containsEnvironmentOrTopLevelRowBreak(stripped) {
+            return parseWithEnvironments(stripped)
+        }
+        return parseInlineSegment(stripped)
+    }
+
+    private static func stripOuterMathDelimiters(_ input: String) -> String {
+        // 单遍扫描：
+        // 1) 优先把 `\\` 与 `\$` 作为整体保留，严防 `\\[6pt]`、`\\(x+1)`、`\$100`、`\$x` 被误破坏；
+        // 2) 剥离 `$$`、`\[`、`\]`、`\(`、`\)`；
+        // 3) 对未转义单个 `$`，仅当它与同行后续 `$` 构成合法成对行内数学定界符 `$...$`（非货币如 `$100`、`从 $100 到 $200`）时剥离，否则保留 `$`。
+        var out = ""
+        out.reserveCapacity(input.count)
+        var idx = input.startIndex
+        var activeInlineMathClosing: String.Index?
+
+        func findClosingInlineMathDollar(after openDollar: String.Index) -> String.Index? {
+            let contentStart = input.index(after: openDollar)
+            guard contentStart < input.endIndex else { return nil }
+            // 行内数学公式开头若是空格且紧接货币或空内容，仍按 Pandoc 规则检查闭合条件
+            var scan = contentStart
+            while scan < input.endIndex {
+                let c = input[scan]
+                if c == "\n" { return nil }
+                if c == "\\" {
+                    let next = input.index(after: scan)
+                    scan = next < input.endIndex ? input.index(after: next) : next
+                    continue
+                }
+                if c == "$" {
+                    let nextAfterClose = input.index(after: scan)
+                    // 遇到 `$$` 不算行内单 `$` 闭合
+                    if nextAfterClose < input.endIndex, input[nextAfterClose] == "$" {
+                        return nil
+                    }
+                    // 闭合 `$` 前不得是空白，闭合 `$` 后不得紧接数字（保护「从 $100 到 $200」「$50 + $30」）
+                    let inner = input[contentStart..<scan]
+                    guard !inner.isEmpty,
+                          inner.last?.isWhitespace == false,
+                          !(nextAfterClose < input.endIndex && input[nextAfterClose].isNumber) else {
+                        return nil
+                    }
+                    return scan
+                }
+                scan = input.index(after: scan)
+            }
+            return nil
+        }
+
+        while idx < input.endIndex {
+            let ch = input[idx]
+            if let closeIdx = activeInlineMathClosing, idx == closeIdx {
+                activeInlineMathClosing = nil
+                idx = input.index(after: idx)
+                continue
+            }
+            if ch == "\\" {
+                let next = input.index(after: idx)
+                if next < input.endIndex {
+                    let nch = input[next]
+                    if nch == "\\" || nch == "$" {
+                        out.append("\\")
+                        out.append(nch)
+                        idx = input.index(after: next)
+                        continue
+                    }
+                    if nch == "[" || nch == "]" || nch == "(" || nch == ")" {
+                        idx = input.index(after: next)
+                        continue
+                    }
+                }
+            }
+            if ch == "$" {
+                let next = input.index(after: idx)
+                if next < input.endIndex, input[next] == "$" {
+                    // 展示公式定界符 `$$`
+                    idx = input.index(after: next)
+                    continue
+                }
+                if activeInlineMathClosing == nil, let closeIdx = findClosingInlineMathDollar(after: idx) {
+                    activeInlineMathClosing = closeIdx
+                    idx = next
+                    continue
+                }
+                // 独立或货币符号 `$`（如 `$100`、`从 $100 到 $200`）原样保留
+                out.append("$")
+                idx = next
+                continue
+            }
+            out.append(ch)
+            idx = input.index(after: idx)
+        }
+        return out
+    }
+
+    private static func containsEnvironmentOrTopLevelRowBreak(_ text: String) -> Bool {
+        if text.contains("\\begin") || text.contains("\\end") || text.contains("\\\\") || text.contains("\\cr") || text.contains("\\newline") {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - 环境级递归解析（\begin{...}...\end{...}、\left...\right 配对、多行方程组与矩阵）
+
+    private static func parseWithEnvironments(_ text: String) -> [MathInkNode] {
+        var result: [MathInkNode] = []
+        var plainBuffer = ""
+        var idx = text.startIndex
+
+        func flushPlain() {
+            guard !plainBuffer.isEmpty else { return }
+            result.append(contentsOf: parseInlineSegment(plainBuffer))
+            plainBuffer = ""
+        }
+
+        // 若整体不含 \begin / \end，仅含顶层 `\\`（例如直接调用 MathInkParser.parse("a = 1 \\\\ b = 2")），按多行堆叠为无括号公式组
+        if !text.contains("\\begin") && !text.contains("\\end") {
+            let rows = splitEnvironmentRowsAndCols(text, allowSingleSlashFallback: false)
+            if rows.count >= 2 {
+                let parsedRows = rows.map { row in row.map { parse($0) } }
+                return [.matrix(rows: parsedRows, leftDelimiter: .none, rightDelimiter: .none, style: .gathered)]
+            }
+        }
+
+        while idx < text.endIndex {
+            // 1) \left<delim> 紧跟 \begin{...}...\end{...}（带可选 \right<delim>）
+            if let leftMatch = matchLeftOrRightDelimiter(in: text, at: idx, isLeft: true) {
+                var probe = leftMatch.nextIndex
+                skipWhitespaceAndNewlines(in: text, index: &probe)
+                if let beginMatch = matchBeginOrEnd(in: text, at: probe), beginMatch.isBegin {
+                    flushPlain()
+                    idx = beginMatch.nextIndex
+                    let envNode = parseMatchedEnvironment(
+                        envName: beginMatch.envName,
+                        outerLeft: leftMatch.delimiter,
+                        in: text,
+                        index: &idx
+                    )
+                    if let envNode { result.append(envNode) }
+                    continue
+                }
+            }
+
+            // 2) 直接出现的 \begin{...} 或孤立 \end{...}
+            if let envToken = matchBeginOrEnd(in: text, at: idx) {
+                flushPlain()
+                idx = envToken.nextIndex
+                if envToken.isBegin {
+                    if let envNode = parseMatchedEnvironment(
+                        envName: envToken.envName,
+                        outerLeft: nil,
+                        in: text,
+                        index: &idx
+                    ) {
+                        result.append(envNode)
+                    }
+                }
+                // 孤立 \end{...} 直接静默丢弃，绝不泄漏 endcases / endaligned
+                continue
+            }
+
+            plainBuffer.append(text[idx])
+            idx = text.index(after: idx)
+        }
+        flushPlain()
+        return result
+    }
+
+    private static func parseMatchedEnvironment(
+        envName: String,
+        outerLeft: MathInkDelimiter?,
+        in text: String,
+        index: inout String.Index
+    ) -> MathInkNode? {
+        let arrayColSpec = consumeEnvHeaderArgs(envName: envName, in: text, index: &index)
+        let body = extractEnvironmentBody(in: text, index: &index)
+
+        var outerRight: MathInkDelimiter?
+        if outerLeft != nil {
+            var probe = index
+            skipWhitespaceAndNewlines(in: text, index: &probe)
+            if let rightMatch = matchLeftOrRightDelimiter(in: text, at: probe, isLeft: false) {
+                outerRight = rightMatch.delimiter
+                index = rightMatch.nextIndex
+            }
+        }
+
+        let (envLeft, envRight, style) = resolveEnvironmentPresentation(
+            envName: envName,
+            outerLeft: outerLeft,
+            outerRight: outerRight,
+            arrayColSpec: arrayColSpec
+        )
+        let allowSingleSlashRowFallback = (style == .cases || style == .aligned || style == .gathered)
+        let rawRows = splitEnvironmentRowsAndCols(body, allowSingleSlashFallback: allowSingleSlashRowFallback)
+        guard !rawRows.isEmpty else { return nil }
+
+        let parsedRows: [[[MathInkNode]]] = rawRows.compactMap { cols in
+            let parsedCols = cols.map { cellText -> [MathInkNode] in
+                parse(cellText)
+            }
+            if parsedCols.allSatisfy({ $0.isEmpty }) {
+                return nil
+            }
+            return parsedCols
+        }
+        guard !parsedRows.isEmpty else { return nil }
+
+        // 单行单列且无外框定界符的 equation / displaymath 直接作为组节点返回，保持自然行内基线
+        if parsedRows.count == 1, parsedRows[0].count == 1, envLeft == .none, envRight == .none, style == .gathered {
+            return .group(parsedRows[0][0])
+        }
+
+        return .matrix(
+            rows: parsedRows,
+            leftDelimiter: envLeft,
+            rightDelimiter: envRight,
+            style: style
+        )
+    }
+
+    private static func resolveEnvironmentPresentation(
+        envName: String,
+        outerLeft: MathInkDelimiter?,
+        outerRight: MathInkDelimiter?,
+        arrayColSpec: String?
+    ) -> (MathInkDelimiter, MathInkDelimiter, MathInkMatrixStyle) {
+        let strippedStar = envName.hasSuffix("*") ? String(envName.dropLast()) : envName
+        let baseLeft: MathInkDelimiter
+        let baseRight: MathInkDelimiter
+        let style: MathInkMatrixStyle
+
+        switch strippedStar {
+        case "Bmatrix", "Bsmallmatrix":
+            (baseLeft, baseRight, style) = (.brace, .brace, .matrix)
+        case "Vmatrix", "Vsmallmatrix":
+            (baseLeft, baseRight, style) = (.doublePipe, .doublePipe, .matrix)
+        default:
+            switch strippedStar.lowercased() {
+            case "cases", "dcases":
+                (baseLeft, baseRight, style) = (.brace, .none, .cases)
+            case "rcases", "drcases":
+                (baseLeft, baseRight, style) = (.none, .brace, .cases)
+            case "aligned", "align", "alignat", "alignedat", "flalign", "split", "eqnarray":
+                (baseLeft, baseRight, style) = (.none, .none, .aligned)
+            case "gather", "gathered", "equation", "multline", "subequations", "displaymath", "math":
+                (baseLeft, baseRight, style) = (.none, .none, .gathered)
+            case "pmatrix", "psmallmatrix":
+                (baseLeft, baseRight, style) = (.paren, .paren, .matrix)
+            case "bmatrix", "bsmallmatrix":
+                (baseLeft, baseRight, style) = (.bracket, .bracket, .matrix)
+            case "vmatrix", "vsmallmatrix":
+                (baseLeft, baseRight, style) = (.pipe, .pipe, .matrix)
+            case "matrix", "smallmatrix":
+                (baseLeft, baseRight, style) = (.none, .none, .matrix)
+            case "array", "tabular":
+                let alignLetters = (arrayColSpec ?? "").lowercased().filter { $0 == "l" || $0 == "c" || $0 == "r" }
+                let isLeftAlignedSystem = !alignLetters.isEmpty && alignLetters.allSatisfy({ $0 == "l" })
+                    && (outerLeft == .brace || alignLetters.count == 1)
+                (baseLeft, baseRight, style) = (.none, .none, isLeftAlignedSystem ? .cases : .matrix)
+            default:
+                (baseLeft, baseRight, style) = (.none, .none, .gathered)
+            }
+        }
+
+        let finalLeft: MathInkDelimiter = {
+            if let outerLeft, outerLeft != .none { return outerLeft }
+            return baseLeft
+        }()
+        let finalRight: MathInkDelimiter = {
+            if let outerRight, outerRight != .none { return outerRight }
+            return baseRight
+        }()
+        return (finalLeft, finalRight, style)
+    }
+
+    private static func skipWhitespaceAndNewlines(in text: String, index: inout String.Index) {
+        while index < text.endIndex, text[index].isWhitespace || text[index].isNewline {
+            index = text.index(after: index)
+        }
+    }
+
+    private static func matchLeftOrRightDelimiter(
+        in text: String,
+        at start: String.Index,
+        isLeft: Bool
+    ) -> (delimiter: MathInkDelimiter, nextIndex: String.Index)? {
+        let keyword = isLeft ? "\\left" : "\\right"
+        guard text[start...].hasPrefix(keyword) else { return nil }
+        var idx = text.index(start, offsetBy: keyword.count)
+        // 严防匹配 \leftarrow / \rightarrow 等前缀命令
+        if idx < text.endIndex, text[idx].isLetter { return nil }
+        while idx < text.endIndex, text[idx] == " " || text[idx] == "\t" {
+            idx = text.index(after: idx)
+        }
+        guard idx < text.endIndex else { return nil }
+        let ch = text[idx]
+        if ch == "." {
+            return (.none, text.index(after: idx))
+        }
+        if ch == "(" || ch == ")" {
+            return (.paren, text.index(after: idx))
+        }
+        if ch == "[" || ch == "]" {
+            return (.bracket, text.index(after: idx))
+        }
+        if ch == "|" {
+            return (.pipe, text.index(after: idx))
+        }
+        if ch == "{" || ch == "}" {
+            return (.brace, text.index(after: idx))
+        }
+        if ch == "\\" {
+            let afterSlash = text.index(after: idx)
+            guard afterSlash < text.endIndex else { return nil }
+            let nextCh = text[afterSlash]
+            if nextCh == "{" || nextCh == "}" {
+                return (.brace, text.index(after: afterSlash))
+            }
+            if nextCh == "|" {
+                return (.doublePipe, text.index(after: afterSlash))
+            }
+            if nextCh.isLetter {
+                var wIdx = afterSlash
+                let cmd = readWord(in: text, index: &wIdx)
+                switch cmd {
+                case "lbrace", "rbrace": return (.brace, wIdx)
+                case "lbrack", "rbrack": return (.bracket, wIdx)
+                case "vert", "lvert", "rvert": return (.pipe, wIdx)
+                case "Vert", "lVert", "rVert": return (.doublePipe, wIdx)
+                case "langle", "rangle": return (.angle, wIdx)
+                default: return nil
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func matchBeginOrEnd(
+        in text: String,
+        at start: String.Index
+    ) -> (isBegin: Bool, envName: String, nextIndex: String.Index)? {
+        let isBegin: Bool
+        let keyword: String
+        if text[start...].hasPrefix("\\begin") {
+            isBegin = true
+            keyword = "\\begin"
+        } else if text[start...].hasPrefix("\\end") {
+            isBegin = false
+            keyword = "\\end"
+        } else {
+            return nil
+        }
+        var idx = text.index(start, offsetBy: keyword.count)
+        if idx < text.endIndex, text[idx].isLetter { return nil }
+        while idx < text.endIndex, text[idx] == " " || text[idx] == "\t" {
+            idx = text.index(after: idx)
+        }
+        guard idx < text.endIndex, text[idx] == "{" else { return nil }
+        idx = text.index(after: idx)
+        let nameStart = idx
+        while idx < text.endIndex, text[idx] != "}", text[idx] != "\n" {
+            // 防止半残缺 `\begin{cases 16a` 吞掉整行
+            if text[idx].isWhitespace { break }
+            idx = text.index(after: idx)
+        }
+        let envName = String(text[nameStart..<idx]).trimmingCharacters(in: .whitespaces)
+        if idx < text.endIndex, text[idx] == "}" {
+            idx = text.index(after: idx)
+        }
+        return (isBegin, envName, idx)
+    }
+
+    private static func consumeEnvHeaderArgs(
+        envName: String,
+        in text: String,
+        index: inout String.Index
+    ) -> String? {
+        let strippedStar = envName.hasSuffix("*") ? String(envName.dropLast()) : envName
+        let lower = strippedStar.lowercased()
+        // 可选定位参数 [t] / [b] / [c]
+        var probe = index
+        while probe < text.endIndex, text[probe] == " " || text[probe] == "\t" {
+            probe = text.index(after: probe)
+        }
+        if probe < text.endIndex, text[probe] == "[" {
+            let afterOpen = text.index(after: probe)
+            if let closeIdx = text[afterOpen...].firstIndex(of: "]") {
+                let opt = String(text[afterOpen..<closeIdx]).trimmingCharacters(in: .whitespaces)
+                if opt == "t" || opt == "b" || opt == "c" {
+                    index = text.index(after: closeIdx)
+                }
+            }
+        }
+        // array / tabular / alignat / alignedat 的必选花括号配置参数（如 {ll}、{|c|c|}、{2}）
+        if lower == "array" || lower == "tabular" || lower == "alignat" || lower == "alignedat" {
+            var p = index
+            while p < text.endIndex, text[p] == " " || text[p] == "\t" {
+                p = text.index(after: p)
+            }
+            if p < text.endIndex, text[p] == "{" {
+                let contentStart = text.index(after: p)
+                var depth = 1
+                var scan = contentStart
+                while scan < text.endIndex, depth > 0 {
+                    if text[scan] == "{" { depth += 1 }
+                    else if text[scan] == "}" { depth -= 1 }
+                    if depth > 0 { scan = text.index(after: scan) }
+                }
+                let spec = String(text[contentStart..<scan])
+                index = scan < text.endIndex ? text.index(after: scan) : scan
+                return spec
+            }
+        }
+        return nil
+    }
+
+    private static func extractEnvironmentBody(
+        in text: String,
+        index: inout String.Index
+    ) -> String {
+        let bodyStart = index
+        var depth = 0
+        var scan = index
+        while scan < text.endIndex {
+            if let token = matchBeginOrEnd(in: text, at: scan) {
+                if token.isBegin {
+                    depth += 1
+                    scan = token.nextIndex
+                    continue
+                } else {
+                    if depth == 0 {
+                        let body = String(text[bodyStart..<scan])
+                        index = token.nextIndex
+                        return body
+                    }
+                    depth -= 1
+                    scan = token.nextIndex
+                    continue
+                }
+            }
+            scan = text.index(after: scan)
+        }
+        // 半残缺未闭合环境：优雅截取到文末，绝不泄漏 begin/end
+        index = text.endIndex
+        return String(text[bodyStart..<text.endIndex])
+    }
+
+    private static func matchLatexRowBreak(in text: String, at start: String.Index) -> String.Index? {
+        guard start < text.endIndex, text[start] == "\\" else { return nil }
+        let second = text.index(after: start)
+        guard second < text.endIndex else { return nil }
+        var after: String.Index
+        if text[second] == "\\" {
+            after = text.index(after: second)
+            if after < text.endIndex, text[after] == "*" {
+                after = text.index(after: after)
+            }
+        } else if text[second].isLetter {
+            var w = second
+            let word = readWord(in: text, index: &w)
+            guard word == "cr" || word == "newline" else { return nil }
+            after = w
+        } else {
+            return nil
+        }
+        // 消费可选行距方括号（仅当括号内确实是 TeX 长度，如 [4pt]、[0.5em]，绝不误吞区间 [a, b]）
+        var probe = after
+        while probe < text.endIndex, text[probe] == " " || text[probe] == "\t" {
+            probe = text.index(after: probe)
+        }
+        if probe < text.endIndex, text[probe] == "[" {
+            let contentStart = text.index(after: probe)
+            if let closeIdx = text[contentStart...].firstIndex(of: "]") {
+                let inside = String(text[contentStart..<closeIdx])
+                if let rx = texDimBracketRegex,
+                   rx.firstMatch(in: inside, range: NSRange(inside.startIndex..., in: inside)) != nil {
+                    after = text.index(after: closeIdx)
+                }
+            }
+        }
+        return after
+    }
+
+    private static func splitEnvironmentRowsAndCols(
+        _ body: String,
+        allowSingleSlashFallback: Bool
+    ) -> [[String]] {
+        // 1) 按嵌套深度 0 的 `\\` / `\cr` / `\newline` 分行
+        var rawRows = splitAtDepthZero(body) { text, idx in
+            matchLatexRowBreak(in: text, at: idx)
+        }
+
+        // 2) 若某行内部仍包含深度 0 的 `\n` 且分隔出多段非空子式，也继续按 `\n` 拆分（兼容模型用换行代替 `\\`）
+        var expandedRows: [String] = []
+        for row in rawRows {
+            let byNewline = splitAtDepthZero(row) { text, idx in
+                text[idx] == "\n" ? text.index(after: idx) : nil
+            }
+            let nonEmpty = byNewline.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if nonEmpty.count >= 2 {
+                expandedRows.append(contentsOf: nonEmpty)
+            } else if let only = nonEmpty.first {
+                expandedRows.append(only)
+            }
+        }
+        rawRows = expandedRows
+
+        // 3) 兼容模型在 JSON 中将 `\\\\` 少打成 `\\`（解码后变为单反斜杠 + 空格 `\ `）：仅在当前只有 1 行时启用
+        if allowSingleSlashFallback, rawRows.count == 1 {
+            let single = rawRows[0]
+            let bySingleSlashSpace = splitAtDepthZero(single) { text, idx in
+                guard text[idx] == "\\" else { return nil }
+                let next = text.index(after: idx)
+                guard next < text.endIndex, text[next] == " " || text[next] == "\t" else { return nil }
+                return text.index(after: next)
+            }.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if bySingleSlashSpace.count >= 2 {
+                rawRows = bySingleSlashSpace
+            }
+        }
+
+        // 4) 过滤纯表格线行（\hline / \cline{...}）与空行，再按深度 0 的非转义 `&` 分列
+        var table: [[String]] = []
+        for rawRow in rawRows {
+            let cleanedRow = stripRowControlMacros(rawRow)
+            if cleanedRow.isEmpty { continue }
+            let cols = splitAtDepthZero(cleanedRow) { text, idx in
+                guard text[idx] == "&" else { return nil }
+                if idx > text.startIndex, text[text.index(before: idx)] == "\\" {
+                    return nil
+                }
+                return text.index(after: idx)
+            }.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if cols.allSatisfy({ $0.isEmpty }) { continue }
+            table.append(cols)
+        }
+        return table
+    }
+
+    private static func stripRowControlMacros(_ row: String) -> String {
+        var s = row.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rx = try? NSRegularExpression(pattern: #"\\(?:hline|toprule|midrule|bottomrule|nonumber|notag)(?![A-Za-z])"#) {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
+        if let rx = try? NSRegularExpression(pattern: #"\\(?:cline|label)\{[^{}]*\}"#) {
+            s = rx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func splitAtDepthZero(
+        _ text: String,
+        separatorMatch: (String, String.Index) -> String.Index?
+    ) -> [String] {
+        var parts: [String] = []
+        var partStart = text.startIndex
+        var idx = text.startIndex
+        var braceDepth = 0
+        var envDepth = 0
+
+        while idx < text.endIndex {
+            if let envToken = matchBeginOrEnd(in: text, at: idx) {
+                envDepth = envToken.isBegin ? (envDepth + 1) : max(0, envDepth - 1)
+                idx = envToken.nextIndex
+                continue
+            }
+            if braceDepth == 0, envDepth == 0, let afterSep = separatorMatch(text, idx) {
+                parts.append(String(text[partStart..<idx]))
+                idx = afterSep
+                partStart = idx
+                continue
+            }
+            let ch = text[idx]
+            if ch == "\\" {
+                let next = text.index(after: idx)
+                if next < text.endIndex, (text[next] == "{" || text[next] == "}" || text[next] == "\\") {
+                    idx = text.index(after: next)
+                    continue
+                }
+            } else if ch == "{" {
+                braceDepth += 1
+            } else if ch == "}" {
+                braceDepth = max(0, braceDepth - 1)
+            }
+            idx = text.index(after: idx)
+        }
+        parts.append(String(text[partStart..<text.endIndex]))
+        return parts
+    }
+
+    // MARK: - 行内公式规范化与递归下降解析
+
+    private static func parseInlineSegment(_ raw: String) -> [MathInkNode] {
+        var source = raw
         // 和答疑板书共用分式识别规则。先解析完整的带空格、小数或上下标的分子分母，
         // 再交给原生笔迹排版，避免把 x² / 2.25 写成 (x² / 2).25。
-        var source = raw
-        if raw.contains(where: { "/／⁄∕".contains($0) }) {
-            let pieces = LessonMathTextFormatter.tokenizeLine(raw)
+        // 传入前先用私有区占位符保护非分式 LaTeX 命令（如 \cdots / \leqslant / \geqslant / \simeq / \sqrt），
+        // 彻底杜绝 formatPlainMath 前缀替换造成 ·s / ≤slant / ≥slant / ∽eq 残字泄漏。
+        if source.contains(where: { "/／⁄∕".contains($0) }) {
+            var savedCommands: [String] = []
+            var masked = source
+            if source.contains("\\"), let rx = maskLatexCommandRegex {
+                let ns = source as NSString
+                let matches = rx.matches(in: source, range: NSRange(location: 0, length: ns.length))
+                if !matches.isEmpty {
+                    var rebuilt = ""
+                    rebuilt.reserveCapacity(source.count)
+                    var cursor = 0
+                    for m in matches {
+                        let full = m.range(at: 0)
+                        let name = ns.substring(with: m.range(at: 1))
+                        if full.location > cursor {
+                            rebuilt.append(ns.substring(with: NSRange(location: cursor, length: full.location - cursor)))
+                        }
+                        if name == "frac" || name == "dfrac" || name == "tfrac" {
+                            rebuilt.append(ns.substring(with: full))
+                        } else {
+                            let tokenIdx = savedCommands.count
+                            savedCommands.append(ns.substring(with: full))
+                            rebuilt.append("\u{E000}\(tokenIdx)\u{E001}")
+                        }
+                        cursor = full.location + full.length
+                    }
+                    if cursor < ns.length {
+                        rebuilt.append(ns.substring(from: cursor))
+                    }
+                    masked = rebuilt
+                }
+            }
+            let pieces = LessonMathTextFormatter.tokenizeLine(masked)
             if pieces.contains(where: {
                 if case .fraction = $0 { return true }
                 return false
             }) {
-                source = pieces.map { part in
+                var joined = pieces.map { part in
                     switch part {
                     case .text(let p): return p.text
                     case .fraction(let n, let d): return "\\frac{\(n.text)}{\(d.text)}"
                     }
                 }.joined()
+                for (i, original) in savedCommands.enumerated() {
+                    joined = joined.replacingOccurrences(of: "\u{E000}\(i)\u{E001}", with: original)
+                }
+                source = joined
             }
         }
         let preNormalized = normalizeInlineOperators(source)
@@ -6422,55 +7257,115 @@ public enum MathInkParser {
         "phi": "φ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
         // 希腊字母（大写）
         "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ",
-        "Xi": "Ξ", "Pi": "Π", "Sigma": "Σ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+        "Xi": "Ξ", "Pi": "Π", "Sigma": "Σ", "Upsilon": "Υ",
+        "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
         // 比较、推理与箭头
         "le": "≤", "leq": "≤", "leqslant": "≤",
         "ge": "≥", "geq": "≥", "geqslant": "≥",
         "ne": "≠", "neq": "≠",
-        "approx": "≈", "equiv": "≡", "sim": "∼", "cong": "≅", "propto": "∝",
-        "Rightarrow": "⇒", "implies": "⇒",
-        "Leftarrow": "⇐",
-        "Leftrightarrow": "⇔", "iff": "⇔",
-        "rightarrow": "→", "to": "→",
-        "leftarrow": "←", "gets": "←",
-        "leftrightarrow": "↔", "mapsto": "↦",
-        // 算符、集合、微积分与几何
-        "times": "×", "cdot": "·", "div": "÷", "pm": "±", "mp": "∓",
-        "infty": "∞", "angle": "∠", "perp": "⊥", "parallel": "∥",
-        "triangle": "△", "circ": "°", "degree": "°",
+        "ll": "≪", "gg": "≫",
+        "approx": "≈", "equiv": "≡", "sim": "∼", "simeq": "≃", "cong": "≅",
+        "propto": "∝", "doteq": "≐", "asymp": "≍",
+        "prec": "≺", "succ": "≻", "preceq": "⪯", "succeq": "⪰",
+        "mid": "|", "nmid": "∤", "colon": ":",
+        "Rightarrow": "⇒", "implies": "⇒", "Longrightarrow": "⇒",
+        "Leftarrow": "⇐", "impliedby": "⇐", "Longleftarrow": "⇐",
+        "Leftrightarrow": "⇔", "iff": "⇔", "Longleftrightarrow": "⇔",
+        "rightarrow": "→", "longrightarrow": "→", "to": "→",
+        "leftarrow": "←", "longleftarrow": "←", "gets": "←",
+        "leftrightarrow": "↔", "longleftrightarrow": "↔",
+        "mapsto": "↦", "longmapsto": "↦",
+        "uparrow": "↑", "downarrow": "↓", "updownarrow": "↕",
+        "nearrow": "↗", "searrow": "↘",
+        // 算符、逻辑、集合、微积分、省略号与几何
+        "times": "×", "cdot": "·", "cdotp": "·", "bullet": "·", "ast": "·", "star": "·",
+        "div": "÷", "pm": "±", "mp": "∓",
+        "oplus": "⊕", "otimes": "⊗",
+        "infty": "∞", "angle": "∠", "measuredangle": "∠", "sphericalangle": "∠",
+        "perp": "⊥", "bot": "⊥", "top": "⊤", "parallel": "∥",
+        "triangle": "△", "bigtriangleup": "△",
+        "square": "□", "Box": "□", "qed": "□",
+        "circ": "°", "degree": "°", "prime": "′",
         "therefore": "∴", "because": "∵",
-        "in": "∈", "notin": "∉", "subset": "⊂", "subseteq": "⊆",
-        "cup": "∪", "cap": "∩", "emptyset": "∅", "varnothing": "∅",
-        "partial": "∂", "nabla": "∇", "forall": "∀", "exists": "∃",
-        "sum": "∑", "int": "∫", "prod": "∏",
-        // 排版修饰符直接剥离为空或空格
-        "left": "", "right": "", "big": "", "Big": "", "bigg": "", "Bigg": "",
-        "displaystyle": "", "textstyle": "", "limits": "", "nolimits": "",
-        "quad": " ", "qquad": "  ", "enspace": " "
+        "in": "∈", "notin": "∉", "ni": "∋", "owns": "∋",
+        "subset": "⊂", "subseteq": "⊆", "supset": "⊃", "supseteq": "⊇",
+        "subsetneq": "⊊", "supsetneq": "⊋",
+        "cup": "∪", "bigcup": "∪", "cap": "∩", "bigcap": "∩",
+        "setminus": "\\", "smallsetminus": "\\",
+        "emptyset": "∅", "varnothing": "∅",
+        "land": "∧", "wedge": "∧", "lor": "∨", "vee": "∨", "lnot": "¬", "neg": "¬",
+        "partial": "∂", "nabla": "∇", "forall": "∀", "exists": "∃", "nexists": "∄",
+        "ell": "ℓ", "hbar": "ℏ", "aleph": "ℵ",
+        "sum": "∑", "int": "∫", "iint": "∬", "iiint": "∭", "oint": "∮",
+        "prod": "∏", "coprod": "∐",
+        "cdots": "…", "ldots": "…", "dots": "…", "dotsb": "…", "dotsc": "…", "dotsm": "…", "dotsi": "…",
+        "vdots": "⋮", "ddots": "⋱",
+        "vert": "|", "lvert": "|", "rvert": "|",
+        "Vert": "∥", "lVert": "∥", "rVert": "∥",
+        "langle": "⟨", "rangle": "⟩",
+        "lfloor": "⌊", "rfloor": "⌋", "lceil": "⌈", "rceil": "⌉",
+        "lbrace": "{", "rbrace": "}", "lbrack": "[", "rbrack": "]",
+        "backslash": "\\",
+        // 间距命令
+        "quad": " ", "qquad": "  ", "enspace": " ",
+        "thinspace": " ", "medspace": " ", "thickspace": " ", "space": " ",
+        "negthinspace": "", "negmedspace": "", "negthickspace": ""
     ]
 
-    private static let structuralLatexCommands: Set<String> = ["frac", "dfrac", "tfrac", "sqrt"]
+    private static let mathFunctionNames: Set<String> = [
+        "sin", "cos", "tan", "cot", "sec", "csc",
+        "arcsin", "arccos", "arctan",
+        "sinh", "cosh", "tanh", "coth",
+        "log", "ln", "lg", "exp",
+        "lim", "limsup", "liminf",
+        "max", "min", "sup", "inf",
+        "arg", "deg", "det", "dim", "gcd", "lcm",
+        "hom", "ker", "Pr", "sgn", "mod", "bmod",
+        "Re", "Im", "rank", "tr", "diag", "span"
+    ]
+
+    private static let unwrapSingleArgCommands: Set<String> = [
+        "text", "textrm", "textbf", "textit", "textsf", "texttt", "textnormal",
+        "hbox", "mbox",
+        "mathrm", "mathbf", "mathit", "mathcal", "mathbb", "mathfrak", "mathscr",
+        "mathsf", "mathtt", "mathnormal", "mathring", "boldsymbol", "bm", "pmb",
+        "operatorname", "underbrace", "overbrace",
+        "mathord", "mathbin", "mathrel", "mathopen", "mathclose", "mathpunct", "mathinner", "mathop",
+        "intertext", "shortintertext", "substack"
+    ]
+
+    private static let delimiterSizingCommands: Set<String> = [
+        "left", "right", "middle",
+        "big", "Big", "bigg", "Bigg",
+        "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr",
+        "bigm", "Bigm", "biggm", "Biggm"
+    ]
+
+    private static let silentNoArgCommands: Set<String> = [
+        "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle",
+        "limits", "nolimits", "hline", "toprule", "midrule", "bottomrule",
+        "nonumber", "notag", "noindent", "centering", "allowbreak", "displaybreak",
+        "smallskip", "medskip", "bigskip", "strut", "mathstrut", "relax",
+        "rm", "bf", "it", "sf", "tt", "cal",
+        "tiny", "scriptsize", "footnotesize", "small", "normalsize", "large", "Large", "LARGE", "huge", "Huge"
+    ]
+
+    private static let discardSingleArgCommands: Set<String> = [
+        "color", "label", "cline", "vphantom", "vspace"
+    ]
+
+    private static let spaceSingleArgCommands: Set<String> = [
+        "phantom", "hphantom", "hspace"
+    ]
 
     private static func normalizeInlineOperators(_ input: String) -> String {
         var s = input
-            // 1) 修复 JSON 单反斜杠被误转义为控制字符的常见 LaTeX 片段（例如 `\frac` → `\u{000C}rac`、`\times` → `\t`+`imes`）
-            .replacingOccurrences(of: "\u{000C}rac", with: "\\frac")
-            .replacingOccurrences(of: "\u{0009}imes", with: "\\times")
-            .replacingOccurrences(of: "\u{0009}heta", with: "\\theta")
-            .replacingOccurrences(of: "\u{0009}riangle", with: "\\triangle")
-            .replacingOccurrences(of: "\u{0009}herefore", with: "\\therefore")
-            .replacingOccurrences(of: "\u{0009}au", with: "\\tau")
-            .replacingOccurrences(of: "\u{0009}ext", with: "\\text")
-            .replacingOccurrences(of: "\u{0009}o", with: "\\to")
-            .replacingOccurrences(of: "\u{0008}eta", with: "\\beta")
-            .replacingOccurrences(of: "\u{0008}ecause", with: "\\because")
-            .replacingOccurrences(of: "\u{000D}ightarrow", with: "\\rightarrow")
-            .replacingOccurrences(of: "\u{000D}ight", with: "\\right")
-            .replacingOccurrences(of: "\u{000D}ho", with: "\\rho")
-            .replacingOccurrences(of: "$", with: "")
-            // 2) 多字符 ASCII 算符优先长匹配替换
-            .replacingOccurrences(of: "<=>", with: "⇔")
+            // 角度符号 ^{\circ} / ^\circ 直接归一为标准 °，避免被二次缩小上移
+            .replacingOccurrences(of: "^{\\circ}", with: "°")
+            .replacingOccurrences(of: "^\\circ", with: "°")
+            // 多字符 ASCII 算符优先长匹配替换
             .replacingOccurrences(of: "<==>", with: "⇔")
+            .replacingOccurrences(of: "<=>", with: "⇔")
             .replacingOccurrences(of: "==>", with: "⇒")
             .replacingOccurrences(of: "=>", with: "⇒")
             .replacingOccurrences(of: "<=", with: "≤")
@@ -6479,60 +7374,14 @@ public enum MathInkParser {
             .replacingOccurrences(of: "->", with: "→")
             .replacingOccurrences(of: "<-", with: "←")
             .replacingOccurrences(of: "+-", with: "±")
-            // 3) 常见 LaTeX 符号转义（非字母尾缀）
-            .replacingOccurrences(of: "\\|", with: "∥")
-            .replacingOccurrences(of: "\\,", with: " ")
-            .replacingOccurrences(of: "\\;", with: " ")
-            .replacingOccurrences(of: "\\:", with: " ")
-            .replacingOccurrences(of: "\\!", with: "")
-            .replacingOccurrences(of: "\\{", with: "{")
-            .replacingOccurrences(of: "\\}", with: "}")
 
-        // 4) 展开 `\text{...}` / `\mathrm{...}` / `\mathbf{...}` / `\operatorname{...}`
-        if let textCmdRegex = try? NSRegularExpression(pattern: #"\\(?:text|mathrm|mathbf|mathit|operatorname|boldsymbol)\{([^{}]*)\}"#) {
-            let range = NSRange(s.startIndex..., in: s)
-            s = textCmdRegex.stringByReplacingMatches(in: s, range: range, withTemplate: "$1")
-        }
-
-        // 5) 整词正则替换所有 `\\[A-Za-z]+` 命令，彻底杜绝 `\le` 误切 `\left` / `\in` 误切 `\infty` 的前缀污染 bug
-        if let cmdRegex = try? NSRegularExpression(pattern: #"\\([A-Za-z]+)"#) {
-            let ns = s as NSString
-            let matches = cmdRegex.matches(in: s, range: NSRange(location: 0, length: ns.length))
-            if !matches.isEmpty {
-                var rebuilt = ""
-                rebuilt.reserveCapacity(s.count)
-                var cursor = 0
-                for m in matches {
-                    let fullRange = m.range(at: 0)
-                    let nameRange = m.range(at: 1)
-                    if fullRange.location > cursor {
-                        rebuilt.append(ns.substring(with: NSRange(location: cursor, length: fullRange.location - cursor)))
-                    }
-                    let cmdName = ns.substring(with: nameRange)
-                    if structuralLatexCommands.contains(cmdName) {
-                        rebuilt.append(ns.substring(with: fullRange))
-                    } else if let mapped = latexCommandSymbolMap[cmdName] {
-                        rebuilt.append(mapped)
-                    } else {
-                        // 未知命令原样交给 parseSequence 处理
-                        rebuilt.append(ns.substring(with: fullRange))
-                    }
-                    cursor = fullRange.location + fullRange.length
-                }
-                if cursor < ns.length {
-                    rebuilt.append(ns.substring(from: cursor))
-                }
-                s = rebuilt
-            }
-        }
-
-        // 6) 兜底修复模型忘写反斜杠的常见裸几何/推理关键字（仅按整词边界匹配，避免误伤普通英文单词）
+        // 兜底修复模型忘写反斜杠的常见裸几何/推理关键字（仅按整词边界且前无反斜杠匹配，严防把 \kappa 改写成 \κ）
         let bareTokenReplacements: [(String, String)] = [
-            (#"\bRightarrow\b"#, "⇒"),
-            (#"\bLeftarrow\b"#, "⇐"),
-            (#"\bLeftrightarrow\b"#, "⇔"),
-            (#"\bparallel\b"#, "∥"),
-            (#"\bkappa\b"#, "κ")
+            (#"(?<!\\)\bRightarrow\b"#, "⇒"),
+            (#"(?<!\\)\bLeftarrow\b"#, "⇐"),
+            (#"(?<!\\)\bLeftrightarrow\b"#, "⇔"),
+            (#"(?<!\\)\bparallel\b"#, "∥"),
+            (#"(?<!\\)\bkappa\b"#, "κ")
         ]
         for (pattern, sym) in bareTokenReplacements {
             if let rx = try? NSRegularExpression(pattern: pattern) {
@@ -6541,11 +7390,41 @@ public enum MathInkParser {
             }
         }
 
-        // 乘号 * 转为标准 ·
-        s = s.replacingOccurrences(of: "*", with: "·")
+        // 乘号 * 转为标准 ·（保护带星号的 LaTeX 命令如 \operatorname* / \hspace* / \tag*）
+        s = replaceStandaloneAsterisks(in: s)
         // 把所有 Unicode 上下标（如 y=x²、a₁₂、2ⁿ⁺¹）统一转为结构化 ^{...} / _{...}，确保以清晰单线手写字形渲染且零空洞
         s = expandUnicodeScripts(s)
         return s
+    }
+
+    private static func replaceStandaloneAsterisks(in input: String) -> String {
+        guard input.contains("*") else { return input }
+        var out = ""
+        out.reserveCapacity(input.count)
+        let chars = Array(input)
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "\\" {
+                out.append("\\")
+                i += 1
+                while i < chars.count, chars[i].isLetter {
+                    out.append(chars[i])
+                    i += 1
+                }
+                if i < chars.count, chars[i] == "*" {
+                    out.append("*")
+                    i += 1
+                }
+                continue
+            }
+            if chars[i] == "*" {
+                out.append("·")
+            } else {
+                out.append(chars[i])
+            }
+            i += 1
+        }
+        return out
     }
 
     private static let unicodeSuperscriptMap: [Character: Character] = [
@@ -6607,21 +7486,27 @@ public enum MathInkParser {
             }
 
             if ch == "\\" {
-                index = text.index(after: index)
-                let cmd = readWord(in: text, index: &index)
-                if cmd == "frac" || cmd == "dfrac" || cmd == "tfrac" {
-                    let num = readGroupOrAtom(in: text, index: &index)
-                    let den = readGroupOrAtom(in: text, index: &index)
-                    nodes.append(.fraction(numerator: num, denominator: den))
-                    continue
+                let parsed = parseBackslashCommand(in: text, index: &index)
+                if parsed.isEmpty {
+                    // 静默剥离修饰符（如 \displaystyle、\left、\right.）后，清理行首或重复空格，避免产生残余前导空白
+                    if nodes.isEmpty || nodes.last == .glyph(" ") {
+                        while index < text.endIndex, text[index] == " " {
+                            index = text.index(after: index)
+                        }
+                    }
+                } else {
+                    // 合并 \text{ 时} / \text{if } 边界处与相邻字符叠加的多余双空格（保留 \qquad 自身的两格间距）
+                    var toAppend = parsed
+                    if nodes.last == .glyph(" "), toAppend.first == .glyph(" "), toAppend.count > 1, toAppend != [.glyph(" "), .glyph(" ")] {
+                        toAppend.removeFirst()
+                    }
+                    nodes.append(contentsOf: toAppend)
+                    if toAppend.last == .glyph(" "), toAppend.count > 1, toAppend != [.glyph(" "), .glyph(" ")] {
+                        while index < text.endIndex, text[index] == " " {
+                            index = text.index(after: index)
+                        }
+                    }
                 }
-                if cmd == "sqrt" {
-                    let inner = readGroupOrAtom(in: text, index: &index)
-                    nodes.append(.sqrt(inner))
-                    continue
-                }
-                // 其余未知命令保留字母
-                for c in cmd { nodes.append(.glyph(c)) }
                 continue
             }
 
@@ -6629,6 +7514,10 @@ public enum MathInkParser {
                 let isSuper = (ch == "^")
                 index = text.index(after: index)
                 let scriptNodes = readGroupOrAtom(in: text, index: &index)
+                if isSuper, scriptNodes == [.glyph("°")] {
+                    nodes.append(.glyph("°"))
+                    continue
+                }
                 if let last = nodes.popLast() {
                     switch last {
                     case .script(let base, let sup, let sub):
@@ -6672,9 +7561,14 @@ public enum MathInkParser {
 
             if ch == "√" {
                 index = text.index(after: index)
+                let optIdx = readOptionalBracketGroup(in: text, index: &index)
                 let inner = readGroupOrAtom(in: text, index: &index)
                 if !inner.isEmpty {
-                    nodes.append(.sqrt(inner))
+                    if let optIdx, !optIdx.isEmpty {
+                        nodes.append(.nthRoot(index: optIdx, radicand: inner))
+                    } else {
+                        nodes.append(.sqrt(inner))
+                    }
                     continue
                 }
             }
@@ -6686,10 +7580,247 @@ public enum MathInkParser {
                 continue
             }
 
+            // 孤立多余的 `}` 或孤立对齐符 `&` 绝不原样污染手写板书
+            if ch == "}" {
+                index = text.index(after: index)
+                continue
+            }
+            if ch == "&" {
+                index = text.index(after: index)
+                if let last = nodes.last, last != .glyph(" ") {
+                    nodes.append(.glyph(" "))
+                }
+                continue
+            }
+
             nodes.append(.glyph(ch))
             index = text.index(after: index)
         }
         return nodes
+    }
+
+    private static func parseBackslashCommand(
+        in text: String,
+        index: inout String.Index
+    ) -> [MathInkNode] {
+        guard index < text.endIndex, text[index] == "\\" else { return [] }
+        let slashIdx = index
+        index = text.index(after: index)
+        guard index < text.endIndex else { return [] }
+
+        let nextCh = text[index]
+        // 1) 非字母转义控制符号（如 \{、\}、\|、\,、\;、\:、\!、\%、\&、\_、\(、\)、\[、\]、\\）
+        if !nextCh.isLetter {
+            if nextCh == "\\" {
+                if let afterBreak = matchLatexRowBreak(in: text, at: slashIdx) {
+                    index = afterBreak
+                } else {
+                    index = text.index(after: index)
+                }
+                return [.glyph(" ")]
+            }
+            index = text.index(after: index)
+            switch nextCh {
+            case "{", "}", "%", "$", "&", "#", "_":
+                return [.glyph(nextCh)]
+            case "|":
+                return [.glyph("∥")]
+            case ",", ";", ":", " ":
+                return [.glyph(" ")]
+            case "!", "(", ")", "[", "]":
+                return []
+            default:
+                return []
+            }
+        }
+
+        // 2) 完整字母命令名（含可选星号尾缀如 \operatorname* / \hspace* / \tag*）
+        let cmd = readWord(in: text, index: &index)
+        if index < text.endIndex, text[index] == "*" {
+            index = text.index(after: index)
+        }
+
+        // 2.1) 结构化命令：分式、二项式、根式、方框、修饰符
+        if cmd == "frac" || cmd == "dfrac" || cmd == "tfrac" || cmd == "cfrac" {
+            let num = readGroupOrAtom(in: text, index: &index)
+            let den = readGroupOrAtom(in: text, index: &index)
+            return [.fraction(numerator: num, denominator: den)]
+        }
+        if cmd == "binom" || cmd == "dbinom" || cmd == "tbinom" {
+            let top = readGroupOrAtom(in: text, index: &index)
+            let bot = readGroupOrAtom(in: text, index: &index)
+            return [.matrix(rows: [[top], [bot]], leftDelimiter: .paren, rightDelimiter: .paren, style: .matrix)]
+        }
+        if cmd == "sqrt" {
+            let optIdx = readOptionalBracketGroup(in: text, index: &index)
+            let inner = readGroupOrAtom(in: text, index: &index)
+            if let optIdx, !optIdx.isEmpty {
+                return [.nthRoot(index: optIdx, radicand: inner)]
+            }
+            return [.sqrt(inner)]
+        }
+        if cmd == "boxed" || cmd == "fbox" {
+            let inner = readGroupOrAtom(in: text, index: &index)
+            return inner.isEmpty ? [] : [.boxed(inner)]
+        }
+        if let accentKind = accentKind(for: cmd) {
+            let body = readGroupOrAtom(in: text, index: &index)
+            return body.isEmpty ? [] : [.accent(kind: accentKind, body: body)]
+        }
+
+        // 2.2) 文本/字体/算子名包装命令：支持任意层嵌套花括号
+        if unwrapSingleArgCommands.contains(cmd) {
+            return readGroupOrAtom(in: text, index: &index)
+        }
+        if cmd == "textcolor" {
+            _ = readRawBraceGroup(in: text, index: &index)
+            return readGroupOrAtom(in: text, index: &index)
+        }
+        if cmd == "overset" || cmd == "stackrel" || cmd == "underset" {
+            _ = readGroupOrAtom(in: text, index: &index)
+            return readGroupOrAtom(in: text, index: &index)
+        }
+        if cmd == "pmod" {
+            let inner = readGroupOrAtom(in: text, index: &index)
+            return [.glyph(" "), .glyph("("), .glyph("m"), .glyph("o"), .glyph("d"), .glyph(" ")] + inner + [.glyph(")")]
+        }
+        if cmd == "tag" {
+            let inner = readGroupOrAtom(in: text, index: &index)
+            guard !inner.isEmpty else { return [] }
+            return [.glyph(" "), .glyph("(")] + inner + [.glyph(")")]
+        }
+        if discardSingleArgCommands.contains(cmd) {
+            _ = readRawBraceGroup(in: text, index: &index)
+            return []
+        }
+        if spaceSingleArgCommands.contains(cmd) {
+            _ = readRawBraceGroup(in: text, index: &index)
+            return [.glyph(" ")]
+        }
+
+        // 2.3) 括号尺寸修饰符（含吞掉不可见占位点 \left. / \right.）
+        if delimiterSizingCommands.contains(cmd) {
+            var probe = index
+            while probe < text.endIndex, text[probe] == " " || text[probe] == "\t" {
+                probe = text.index(after: probe)
+            }
+            if probe < text.endIndex, text[probe] == "." {
+                index = text.index(after: probe)
+            }
+            return []
+        }
+
+        // 2.4) 否定前缀 \not
+        if cmd == "not" {
+            while index < text.endIndex, text[index] == " " {
+                index = text.index(after: index)
+            }
+            guard index < text.endIndex else { return [] }
+            if text[index] == "=" {
+                index = text.index(after: index)
+                return [.glyph("≠")]
+            }
+            if text[index] == "<" {
+                index = text.index(after: index)
+                return [.glyph("≮")]
+            }
+            if text[index] == ">" {
+                index = text.index(after: index)
+                return [.glyph("≯")]
+            }
+            if text[index] == "\\" {
+                var probe = text.index(after: index)
+                let nextCmd = readWord(in: text, index: &probe)
+                switch nextCmd {
+                case "in":
+                    index = probe
+                    return [.glyph("∉")]
+                case "equiv":
+                    index = probe
+                    return [.glyph("≢")]
+                case "subset":
+                    index = probe
+                    return [.glyph("⊄")]
+                case "subseteq":
+                    index = probe
+                    return [.glyph("⊈")]
+                default:
+                    return []
+                }
+            }
+            return []
+        }
+
+        // 2.5) 兜底吞掉任何残留的 \begin{...} / \end{...}（如深层花括号内的异常残留）
+        if cmd == "begin" || cmd == "end" {
+            let envName = readRawBraceGroup(in: text, index: &index) ?? ""
+            if cmd == "begin" {
+                _ = consumeEnvHeaderArgs(envName: envName, in: text, index: &index)
+            }
+            return []
+        }
+
+        // 2.6) 无参排版修饰符直接静默剥离
+        if silentNoArgCommands.contains(cmd) {
+            return []
+        }
+
+        // 2.7) 标准符号映射表
+        if let mapped = latexCommandSymbolMap[cmd] {
+            return mapped.map { .glyph($0) }
+        }
+
+        // 2.8) 标准命名数学函数白名单（sin, cos, tan, log, ln, lim, max, min 等）
+        if mathFunctionNames.contains(cmd) {
+            return cmd.map { .glyph($0) }
+        }
+
+        // 2.9) 未知 LaTeX 命令安全静默忽略，彻底杜绝任何源码命令词泄漏到笔迹画布
+        return []
+    }
+
+    private static func accentKind(for cmd: String) -> MathInkAccentKind? {
+        switch cmd {
+        case "overline", "bar": return .overline
+        case "underline": return .underline
+        case "vec", "overrightarrow": return .vec
+        case "overleftarrow": return .overleftarrow
+        case "overleftrightarrow": return .overleftrightarrow
+        case "hat", "widehat": return .hat
+        case "tilde", "widetilde": return .tilde
+        case "dot": return .dot
+        case "ddot": return .ddot
+        default: return nil
+        }
+    }
+
+    private static func readOptionalBracketGroup(in text: String, index: inout String.Index) -> [MathInkNode]? {
+        var probe = index
+        while probe < text.endIndex, text[probe] == " " {
+            probe = text.index(after: probe)
+        }
+        guard probe < text.endIndex, text[probe] == "[" else { return nil }
+        index = text.index(after: probe)
+        return parseSequence(in: text, index: &index, stopAt: "]")
+    }
+
+    private static func readRawBraceGroup(in text: String, index: inout String.Index) -> String? {
+        var probe = index
+        while probe < text.endIndex, text[probe] == " " {
+            probe = text.index(after: probe)
+        }
+        guard probe < text.endIndex, text[probe] == "{" else { return nil }
+        let start = text.index(after: probe)
+        var scan = start
+        var depth = 1
+        while scan < text.endIndex, depth > 0 {
+            if text[scan] == "{" { depth += 1 }
+            else if text[scan] == "}" { depth -= 1 }
+            if depth > 0 { scan = text.index(after: scan) }
+        }
+        let content = String(text[start..<scan])
+        index = scan < text.endIndex ? text.index(after: scan) : scan
+        return content
     }
 
     private static func readWord(in text: String, index: inout String.Index) -> String {
@@ -6712,6 +7843,9 @@ public enum MathInkParser {
         if text[index] == "(" {
             index = text.index(after: index)
             return parseSequence(in: text, index: &index, stopAt: ")")
+        }
+        if text[index] == "\\" {
+            return parseBackslashCommand(in: text, index: &index)
         }
         let atom = text[index]
         index = text.index(after: index)
@@ -7099,6 +8233,486 @@ public enum MathInkLayoutEngine {
                 ascent: inner.ascent + topPad,
                 descent: inner.descent
             )
+
+        case .nthRoot(let indexNodes, let radicandNodes):
+            let idxSize = max(10, fontSize * 0.48)
+            let idxBox = renderNodes(indexNodes, fontSize: idxSize, glyphProvider: glyphProvider)
+            let inner = renderNodes(radicandNodes, fontSize: fontSize * 0.92, glyphProvider: glyphProvider)
+            let hookW = max(fontSize * 0.48, idxBox.width + fontSize * 0.26)
+            let topPad = max(fontSize * 0.16, idxBox.height * 0.50)
+            let innerX = hookW + fontSize * 0.08
+            let totalH = inner.height + topPad
+            let radicalStroke: [CGPoint] = [
+                CGPoint(x: max(0, hookW - fontSize * 0.42), y: totalH * 0.64),
+                CGPoint(x: hookW - fontSize * 0.28, y: totalH * 0.58),
+                CGPoint(x: hookW - fontSize * 0.14, y: totalH * 0.96),
+                CGPoint(x: hookW, y: 0),
+                CGPoint(x: innerX + inner.width + fontSize * 0.08, y: 0)
+            ]
+            var paths: [MathInkStrokePath] = []
+            let idxY = max(0, totalH * 0.42 - idxBox.height)
+            for path in idxBox.paths {
+                paths.append(MathInkStrokePath(
+                    points: path.points.map { CGPoint(x: $0.x, y: $0.y + idxY) },
+                    isCJK: path.isCJK
+                ))
+            }
+            paths.append(MathInkStrokePath(points: radicalStroke, isCJK: false))
+            for path in inner.paths {
+                paths.append(MathInkStrokePath(
+                    points: path.points.map { CGPoint(x: $0.x + innerX, y: $0.y + topPad) },
+                    isCJK: path.isCJK
+                ))
+            }
+            return BoxOutput(
+                paths: paths,
+                width: innerX + inner.width + fontSize * 0.12,
+                ascent: inner.ascent + topPad,
+                descent: inner.descent
+            )
+
+        case .boxed(let innerNodes):
+            let inner = renderNodes(innerNodes, fontSize: fontSize, glyphProvider: glyphProvider)
+            let padX = fontSize * 0.24
+            let padY = fontSize * 0.18
+            let boxW = inner.width + padX * 2
+            let boxH = inner.height + padY * 2
+            let rectStroke: [CGPoint] = [
+                CGPoint(x: 0, y: 0),
+                CGPoint(x: boxW, y: 0),
+                CGPoint(x: boxW, y: boxH),
+                CGPoint(x: 0, y: boxH),
+                CGPoint(x: 0, y: 0)
+            ]
+            var paths: [MathInkStrokePath] = [MathInkStrokePath(points: rectStroke, isCJK: false)]
+            for path in inner.paths {
+                paths.append(MathInkStrokePath(
+                    points: path.points.map { CGPoint(x: $0.x + padX, y: $0.y + padY) },
+                    isCJK: path.isCJK
+                ))
+            }
+            return BoxOutput(
+                paths: paths,
+                width: boxW,
+                ascent: inner.ascent + padY,
+                descent: inner.descent + padY
+            )
+
+        case .accent(let kind, let bodyNodes):
+            let body = renderNodes(bodyNodes, fontSize: fontSize, glyphProvider: glyphProvider)
+            let w = max(body.width, fontSize * 0.36)
+            switch kind {
+            case .underline:
+                let barY = body.height + fontSize * 0.10
+                var paths = body.paths
+                paths.append(MathInkStrokePath(points: [CGPoint(x: 0, y: barY), CGPoint(x: w, y: barY)], isCJK: false))
+                return BoxOutput(paths: paths, width: w, ascent: body.ascent, descent: body.descent + fontSize * 0.16)
+            default:
+                let isArrow = (kind == .vec || kind == .overleftarrow || kind == .overleftrightarrow)
+                let topPad = fontSize * (isArrow ? 0.28 : 0.20)
+                var paths: [MathInkStrokePath] = []
+                switch kind {
+                case .overline:
+                    paths.append(MathInkStrokePath(points: [CGPoint(x: 0, y: topPad * 0.35), CGPoint(x: w, y: topPad * 0.35)], isCJK: false))
+                case .vec:
+                    let ay = topPad * 0.48
+                    let head = min(fontSize * 0.18, max(3.0, w * 0.28))
+                    paths.append(MathInkStrokePath(points: [CGPoint(x: 0, y: ay), CGPoint(x: w, y: ay)], isCJK: false))
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: w - head, y: max(0, ay - head * 0.65)),
+                        CGPoint(x: w, y: ay),
+                        CGPoint(x: w - head, y: ay + head * 0.65)
+                    ], isCJK: false))
+                case .overleftarrow:
+                    let ay = topPad * 0.48
+                    let head = min(fontSize * 0.18, max(3.0, w * 0.28))
+                    paths.append(MathInkStrokePath(points: [CGPoint(x: 0, y: ay), CGPoint(x: w, y: ay)], isCJK: false))
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: head, y: max(0, ay - head * 0.65)),
+                        CGPoint(x: 0, y: ay),
+                        CGPoint(x: head, y: ay + head * 0.65)
+                    ], isCJK: false))
+                case .overleftrightarrow:
+                    let ay = topPad * 0.48
+                    let head = min(fontSize * 0.16, max(2.8, w * 0.22))
+                    paths.append(MathInkStrokePath(points: [CGPoint(x: 0, y: ay), CGPoint(x: w, y: ay)], isCJK: false))
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: head, y: max(0, ay - head * 0.65)),
+                        CGPoint(x: 0, y: ay),
+                        CGPoint(x: head, y: ay + head * 0.65)
+                    ], isCJK: false))
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: w - head, y: max(0, ay - head * 0.65)),
+                        CGPoint(x: w, y: ay),
+                        CGPoint(x: w - head, y: ay + head * 0.65)
+                    ], isCJK: false))
+                case .hat:
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: w * 0.12, y: topPad * 0.72),
+                        CGPoint(x: w * 0.50, y: topPad * 0.10),
+                        CGPoint(x: w * 0.88, y: topPad * 0.72)
+                    ], isCJK: false))
+                case .tilde:
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: w * 0.08, y: topPad * 0.58),
+                        CGPoint(x: w * 0.34, y: topPad * 0.16),
+                        CGPoint(x: w * 0.66, y: topPad * 0.70),
+                        CGPoint(x: w * 0.92, y: topPad * 0.28)
+                    ], isCJK: false))
+                case .dot:
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: w * 0.47, y: topPad * 0.35),
+                        CGPoint(x: w * 0.53, y: topPad * 0.45)
+                    ], isCJK: false))
+                case .ddot:
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: w * 0.33, y: topPad * 0.35),
+                        CGPoint(x: w * 0.39, y: topPad * 0.45)
+                    ], isCJK: false))
+                    paths.append(MathInkStrokePath(points: [
+                        CGPoint(x: w * 0.61, y: topPad * 0.35),
+                        CGPoint(x: w * 0.67, y: topPad * 0.45)
+                    ], isCJK: false))
+                case .underline:
+                    break
+                }
+                for path in body.paths {
+                    paths.append(MathInkStrokePath(
+                        points: path.points.map { CGPoint(x: $0.x, y: $0.y + topPad) },
+                        isCJK: path.isCJK
+                    ))
+                }
+                return BoxOutput(paths: paths, width: w, ascent: body.ascent + topPad, descent: body.descent)
+            }
+
+        case .matrix(let rows, let leftDelimiter, let rightDelimiter, let style):
+            return renderMatrix(
+                rows: rows,
+                leftDelimiter: leftDelimiter,
+                rightDelimiter: rightDelimiter,
+                style: style,
+                fontSize: fontSize,
+                glyphProvider: glyphProvider
+            )
+        }
+    }
+
+    private static func renderMatrix(
+        rows: [[[MathInkNode]]],
+        leftDelimiter: MathInkDelimiter,
+        rightDelimiter: MathInkDelimiter,
+        style: MathInkMatrixStyle,
+        fontSize: CGFloat,
+        glyphProvider: StrokeSynthesizer.ExternalGlyphProvider
+    ) -> BoxOutput {
+        guard !rows.isEmpty else {
+            return BoxOutput(paths: [], width: 0, ascent: fontSize * 0.78, descent: fontSize * 0.22)
+        }
+        let rowFontSize: CGFloat = {
+            switch style {
+            case .cases, .aligned, .gathered:
+                return max(13, fontSize * 0.94)
+            case .matrix:
+                return max(12, fontSize * (rows.count >= 3 ? 0.84 : 0.90))
+            }
+        }()
+
+        let maxCols = rows.map(\.count).max() ?? 1
+        var cellBoxes: [[BoxOutput]] = []
+        cellBoxes.reserveCapacity(rows.count)
+        var rowAscents = Array(repeating: rowFontSize * 0.76, count: rows.count)
+        var rowDescents = Array(repeating: rowFontSize * 0.22, count: rows.count)
+        var colWidths = Array(repeating: CGFloat(0), count: maxCols)
+
+        for (r, row) in rows.enumerated() {
+            var renderedRow: [BoxOutput] = []
+            renderedRow.reserveCapacity(row.count)
+            for (c, cellNodes) in row.enumerated() {
+                let box = renderNodes(cellNodes, fontSize: rowFontSize, glyphProvider: glyphProvider)
+                renderedRow.append(box)
+                rowAscents[r] = max(rowAscents[r], box.ascent)
+                rowDescents[r] = max(rowDescents[r], box.descent)
+                colWidths[c] = max(colWidths[c], box.width)
+            }
+            cellBoxes.append(renderedRow)
+        }
+
+        // 判断 aligned 风格中第 c+1 列是否以关系算符开头（如 &=、&\le），若是则采用紧凑算符间距实现标准公式等号对齐
+        let relationStarters: Set<Character> = ["=", "≤", "≥", "<", ">", "≠", "≈", "≡", "⇒", "⇔", "+", "-", "−"]
+        func colGapAfter(_ col: Int) -> CGFloat {
+            switch style {
+            case .aligned:
+                if col % 2 == 0, col + 1 < maxCols {
+                    let startsWithRelation = rows.contains { row in
+                        guard col + 1 < row.count else { return false }
+                        let firstChar: Character? = row[col + 1].first.flatMap { node in
+                            if case .glyph(let ch) = node { return ch }
+                            return nil
+                        }
+                        return firstChar.map(relationStarters.contains) ?? false
+                    }
+                    return startsWithRelation ? fontSize * 0.44 : fontSize * 0.58
+                }
+                return fontSize * 0.90
+            case .cases:
+                return fontSize * 0.92
+            case .gathered:
+                return fontSize * 0.70
+            case .matrix:
+                return fontSize * 0.78
+            }
+        }
+
+        var colOriginX = Array(repeating: CGFloat(0), count: maxCols)
+        var contentW: CGFloat = 0
+        for c in 0..<maxCols {
+            colOriginX[c] = contentW
+            contentW += colWidths[c]
+            if c + 1 < maxCols {
+                contentW += colGapAfter(c)
+            }
+        }
+
+        let rowGap = max(fontSize * 0.34, 8.0)
+        let padY = fontSize * 0.12
+        let rowHeights = zip(rowAscents, rowDescents).map { $0 + $1 }
+        let contentH = rowHeights.reduce(0, +) + CGFloat(max(0, rows.count - 1)) * rowGap
+        let totalH = max(fontSize * 1.15, contentH + padY * 2)
+
+        let leftW = delimiterWidth(for: leftDelimiter, totalHeight: totalH, fontSize: fontSize)
+        let rightW = delimiterWidth(for: rightDelimiter, totalHeight: totalH, fontSize: fontSize)
+        let delimGap = fontSize * 0.24
+        let contentX = leftW > 0 ? (leftW + delimGap) : 0
+        let rightDelimX = contentX + contentW + (rightW > 0 ? delimGap : 0)
+        let totalW = rightDelimX + rightW
+
+        var allPaths: [MathInkStrokePath] = []
+        if leftDelimiter != .none, leftW > 0 {
+            let strokes = makeTallDelimiterStrokes(
+                kind: leftDelimiter,
+                isLeft: true,
+                originX: 0,
+                width: leftW,
+                height: totalH,
+                fontSize: fontSize
+            )
+            allPaths.append(contentsOf: strokes.map { MathInkStrokePath(points: $0, isCJK: false) })
+        }
+
+        var currentRowY = padY
+        for r in 0..<rows.count {
+            let row = cellBoxes[r]
+            let rowAsc = rowAscents[r]
+            for c in 0..<row.count {
+                let cell = row[c]
+                let alignOffsetX: CGFloat = {
+                    switch style {
+                    case .cases, .gathered:
+                        return 0
+                    case .aligned:
+                        // 成对对齐列：偶数且存在配对右列时右对齐（例如 16a - 4b + 4 &= 0 的左端贴齐等号）
+                        if c % 2 == 0, c + 1 < row.count {
+                            return max(0, colWidths[c] - cell.width)
+                        }
+                        return 0
+                    case .matrix:
+                        return max(0, (colWidths[c] - cell.width) * 0.5)
+                    }
+                }()
+                let cellX = contentX + colOriginX[c] + alignOffsetX
+                let cellY = currentRowY + (rowAsc - cell.ascent)
+                for path in cell.paths {
+                    allPaths.append(MathInkStrokePath(
+                        points: path.points.map { CGPoint(x: $0.x + cellX, y: $0.y + cellY) },
+                        isCJK: path.isCJK
+                    ))
+                }
+            }
+            currentRowY += rowHeights[r] + rowGap
+        }
+
+        if rightDelimiter != .none, rightW > 0 {
+            let strokes = makeTallDelimiterStrokes(
+                kind: rightDelimiter,
+                isLeft: false,
+                originX: rightDelimX,
+                width: rightW,
+                height: totalH,
+                fontSize: fontSize
+            )
+            allPaths.append(contentsOf: strokes.map { MathInkStrokePath(points: $0, isCJK: false) })
+        }
+
+        // 将多行方程组/矩阵的垂直中心对齐到数学主轴（与前后「解：」「解得」「=」自然居中对齐）
+        let mathAxisOffset = fontSize * 0.32
+        let ascent = totalH * 0.5 + mathAxisOffset
+        let descent = max(fontSize * 0.25, totalH - ascent)
+        return BoxOutput(
+            paths: allPaths,
+            width: totalW + fontSize * 0.06,
+            ascent: ascent,
+            descent: descent
+        )
+    }
+
+    private static func delimiterWidth(
+        for kind: MathInkDelimiter,
+        totalHeight: CGFloat,
+        fontSize: CGFloat
+    ) -> CGFloat {
+        switch kind {
+        case .none:
+            return 0
+        case .brace:
+            return min(max(fontSize * 0.50, totalHeight * 0.16), fontSize * 0.76)
+        case .paren:
+            return min(max(fontSize * 0.36, totalHeight * 0.11), fontSize * 0.56)
+        case .bracket:
+            return fontSize * 0.36
+        case .pipe:
+            return fontSize * 0.26
+        case .doublePipe:
+            return fontSize * 0.44
+        case .angle:
+            return min(max(fontSize * 0.40, totalHeight * 0.12), fontSize * 0.60)
+        }
+    }
+
+    private static func sampleCubicBezier(
+        _ p0: CGPoint, _ p1: CGPoint, _ p2: CGPoint, _ p3: CGPoint,
+        steps: Int,
+        includeStart: Bool
+    ) -> [CGPoint] {
+        let startStep = includeStart ? 0 : 1
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(steps + 1)
+        for s in startStep...steps {
+            let t = CGFloat(s) / CGFloat(steps)
+            let mt = 1 - t
+            let x = mt * mt * mt * p0.x + 3 * mt * mt * t * p1.x + 3 * mt * t * t * p2.x + t * t * t * p3.x
+            let y = mt * mt * mt * p0.y + 3 * mt * mt * t * p1.y + 3 * mt * t * t * p2.y + t * t * t * p3.y
+            pts.append(CGPoint(x: x, y: y))
+        }
+        return pts
+    }
+
+    private static func makeTallDelimiterStrokes(
+        kind: MathInkDelimiter,
+        isLeft: Bool,
+        originX: CGFloat,
+        width w: CGFloat,
+        height h: CGFloat,
+        fontSize: CGFloat
+    ) -> [[CGPoint]] {
+        func mapX(_ normalizedX: CGFloat) -> CGFloat {
+            let lx = isLeft ? normalizedX : (1.0 - normalizedX)
+            return originX + lx * w
+        }
+
+        switch kind {
+        case .none:
+            return []
+
+        case .brace:
+            // 标准手写大花括号 `{`（或镜像 `}`）：顶钩 -> 竖干 -> 中尖喙 -> 竖干 -> 底钩，一笔流畅成型
+            let xOuter = mapX(0.92)
+            let xStem = mapX(0.50)
+            let xTip = mapX(0.06)
+            let yTop: CGFloat = 0
+            let yMid = h * 0.5
+            let yBot = h
+            let hookH = min(h * 0.20, fontSize * 0.44)
+
+            var pts: [CGPoint] = []
+            // 1) 上圆弧钩
+            pts.append(contentsOf: sampleCubicBezier(
+                CGPoint(x: xOuter, y: yTop),
+                CGPoint(x: xStem, y: yTop),
+                CGPoint(x: xStem, y: yTop + hookH * 0.42),
+                CGPoint(x: xStem, y: yTop + hookH),
+                steps: 6,
+                includeStart: true
+            ))
+            // 2) 上竖干到中尖喙起点
+            if yMid - hookH > yTop + hookH + 1.0 {
+                pts.append(CGPoint(x: xStem, y: yMid - hookH))
+            }
+            // 3) 上半中尖喙
+            pts.append(contentsOf: sampleCubicBezier(
+                CGPoint(x: xStem, y: yMid - hookH),
+                CGPoint(x: xStem, y: yMid - hookH * 0.30),
+                CGPoint(x: (xStem + xTip) * 0.5, y: yMid),
+                CGPoint(x: xTip, y: yMid),
+                steps: 6,
+                includeStart: false
+            ))
+            // 4) 下半中尖喙
+            pts.append(contentsOf: sampleCubicBezier(
+                CGPoint(x: xTip, y: yMid),
+                CGPoint(x: (xStem + xTip) * 0.5, y: yMid),
+                CGPoint(x: xStem, y: yMid + hookH * 0.30),
+                CGPoint(x: xStem, y: yMid + hookH),
+                steps: 6,
+                includeStart: false
+            ))
+            // 5) 下竖干到底钩起点
+            if yBot - hookH > yMid + hookH + 1.0 {
+                pts.append(CGPoint(x: xStem, y: yBot - hookH))
+            }
+            // 6) 下圆弧钩
+            pts.append(contentsOf: sampleCubicBezier(
+                CGPoint(x: xStem, y: yBot - hookH),
+                CGPoint(x: xStem, y: yBot - hookH * 0.42),
+                CGPoint(x: xStem, y: yBot),
+                CGPoint(x: xOuter, y: yBot),
+                steps: 6,
+                includeStart: false
+            ))
+            return [pts]
+
+        case .paren:
+            let xOuter = mapX(0.88)
+            let xInner = mapX(0.14)
+            let pts = sampleCubicBezier(
+                CGPoint(x: xOuter, y: 0),
+                CGPoint(x: xInner, y: h * 0.24),
+                CGPoint(x: xInner, y: h * 0.76),
+                CGPoint(x: xOuter, y: h),
+                steps: 14,
+                includeStart: true
+            )
+            return [pts]
+
+        case .bracket:
+            let xOuter = mapX(0.90)
+            let xBar = mapX(0.22)
+            return [[
+                CGPoint(x: xOuter, y: 0),
+                CGPoint(x: xBar, y: 0),
+                CGPoint(x: xBar, y: h),
+                CGPoint(x: xOuter, y: h)
+            ]]
+
+        case .pipe:
+            let xMid = originX + w * 0.5
+            return [[CGPoint(x: xMid, y: 0), CGPoint(x: xMid, y: h)]]
+
+        case .doublePipe:
+            let x1 = originX + w * 0.30
+            let x2 = originX + w * 0.70
+            return [
+                [CGPoint(x: x1, y: 0), CGPoint(x: x1, y: h)],
+                [CGPoint(x: x2, y: 0), CGPoint(x: x2, y: h)]
+            ]
+
+        case .angle:
+            let xOuter = mapX(0.88)
+            let xTip = mapX(0.12)
+            return [[
+                CGPoint(x: xOuter, y: 0),
+                CGPoint(x: xTip, y: h * 0.5),
+                CGPoint(x: xOuter, y: h)
+            ]]
         }
     }
 }
@@ -7140,8 +8754,11 @@ public enum SingleStrokeGlyphLibrary {
         "·": Glyph(advance: 0.34, strokes: [[p(0.46, 0.50), p(0.54, 0.54)]]),
         "÷": Glyph(advance: 0.60, strokes: [[p(0.14, 0.52), p(0.86, 0.52)], [p(0.48, 0.24), p(0.52, 0.28)], [p(0.48, 0.78), p(0.52, 0.82)]]),
         "±": Glyph(advance: 0.60, strokes: [[p(0.14, 0.42), p(0.86, 0.42)], [p(0.5, 0.14), p(0.5, 0.70)], [p(0.14, 0.84), p(0.86, 0.84)]]),
+        "∓": Glyph(advance: 0.60, strokes: [[p(0.14, 0.20), p(0.86, 0.20)], [p(0.14, 0.62), p(0.86, 0.62)], [p(0.5, 0.34), p(0.5, 0.90)]]),
         "<": Glyph(advance: 0.56, strokes: [[p(0.82, 0.22), p(0.18, 0.52), p(0.82, 0.82)]]),
         ">": Glyph(advance: 0.56, strokes: [[p(0.18, 0.22), p(0.82, 0.52), p(0.18, 0.82)]]),
+        "≪": Glyph(advance: 0.74, strokes: [[p(0.56, 0.22), p(0.14, 0.52), p(0.56, 0.82)], [p(0.88, 0.22), p(0.46, 0.52), p(0.88, 0.82)]]),
+        "≫": Glyph(advance: 0.74, strokes: [[p(0.12, 0.22), p(0.54, 0.52), p(0.12, 0.82)], [p(0.44, 0.22), p(0.86, 0.52), p(0.44, 0.82)]]),
         "≤": Glyph(advance: 0.58, strokes: [[p(0.82, 0.16), p(0.18, 0.44), p(0.82, 0.70)], [p(0.18, 0.86), p(0.82, 0.86)]]),
         "≥": Glyph(advance: 0.58, strokes: [[p(0.18, 0.16), p(0.82, 0.44), p(0.18, 0.70)], [p(0.18, 0.86), p(0.82, 0.86)]]),
         "≈": Glyph(advance: 0.62, strokes: [
@@ -7202,6 +8819,37 @@ public enum SingleStrokeGlyphLibrary {
         "∈": Glyph(advance: 0.58, strokes: [[p(0.80, 0.24), p(0.36, 0.24), p(0.16, 0.52), p(0.36, 0.80), p(0.80, 0.80)], [p(0.18, 0.52), p(0.76, 0.52)]]),
         "∉": Glyph(advance: 0.58, strokes: [[p(0.80, 0.24), p(0.36, 0.24), p(0.16, 0.52), p(0.36, 0.80), p(0.80, 0.80)], [p(0.18, 0.52), p(0.76, 0.52)], [p(0.72, 0.14), p(0.28, 0.90)]]),
         "⊂": Glyph(advance: 0.58, strokes: [[p(0.82, 0.26), p(0.38, 0.26), p(0.16, 0.52), p(0.38, 0.78), p(0.82, 0.78)]]),
+        "⊆": Glyph(advance: 0.58, strokes: [[p(0.82, 0.20), p(0.38, 0.20), p(0.16, 0.46), p(0.38, 0.70), p(0.82, 0.70)], [p(0.16, 0.86), p(0.82, 0.86)]]),
+        "⊃": Glyph(advance: 0.58, strokes: [[p(0.18, 0.26), p(0.62, 0.26), p(0.84, 0.52), p(0.62, 0.78), p(0.18, 0.78)]]),
+        "⊇": Glyph(advance: 0.58, strokes: [[p(0.18, 0.20), p(0.62, 0.20), p(0.84, 0.46), p(0.62, 0.70), p(0.18, 0.70)], [p(0.18, 0.86), p(0.84, 0.86)]]),
+        "∀": Glyph(advance: 0.62, strokes: [[p(0.12, 0.10), p(0.50, 0.92), p(0.88, 0.10)], [p(0.24, 0.40), p(0.76, 0.40)]]),
+        "∃": Glyph(advance: 0.56, strokes: [[p(0.16, 0.12), p(0.82, 0.12), p(0.82, 0.90), p(0.16, 0.90)], [p(0.26, 0.50), p(0.82, 0.50)]]),
+        "∧": Glyph(advance: 0.56, strokes: [[p(0.16, 0.82), p(0.50, 0.22), p(0.84, 0.82)]]),
+        "∨": Glyph(advance: 0.56, strokes: [[p(0.16, 0.22), p(0.50, 0.82), p(0.84, 0.22)]]),
+        "¬": Glyph(advance: 0.58, strokes: [[p(0.12, 0.44), p(0.84, 0.44), p(0.84, 0.76)]]),
+        "∏": Glyph(advance: 0.66, strokes: [[p(0.10, 0.12), p(0.90, 0.12)], [p(0.28, 0.12), p(0.28, 0.92)], [p(0.72, 0.12), p(0.72, 0.92)]]),
+        "↦": Glyph(advance: 0.78, strokes: [[p(0.14, 0.34), p(0.14, 0.70)], [p(0.14, 0.52), p(0.90, 0.52)], [p(0.68, 0.30), p(0.90, 0.52), p(0.68, 0.74)]]),
+        "∝": Glyph(advance: 0.70, strokes: [[p(0.88, 0.32), p(0.62, 0.42), p(0.32, 0.74), p(0.12, 0.52), p(0.32, 0.30), p(0.62, 0.62), p(0.88, 0.72)]]),
+        "≃": Glyph(advance: 0.62, strokes: [[p(0.12, 0.40), p(0.34, 0.28), p(0.66, 0.48), p(0.88, 0.36)], [p(0.12, 0.72), p(0.88, 0.72)]]),
+        "↑": Glyph(advance: 0.50, strokes: [[p(0.50, 0.92), p(0.50, 0.10)], [p(0.26, 0.34), p(0.50, 0.10), p(0.74, 0.34)]]),
+        "↓": Glyph(advance: 0.50, strokes: [[p(0.50, 0.10), p(0.50, 0.92)], [p(0.26, 0.68), p(0.50, 0.92), p(0.74, 0.68)]]),
+        "⟨": Glyph(advance: 0.36, strokes: [[p(0.78, 0.08), p(0.24, 0.52), p(0.78, 0.96)]]),
+        "⟩": Glyph(advance: 0.36, strokes: [[p(0.22, 0.08), p(0.76, 0.52), p(0.22, 0.96)]]),
+        "′": Glyph(advance: 0.22, strokes: [[p(0.64, 0.08), p(0.36, 0.38)]]),
+        "□": Glyph(advance: 0.58, strokes: [[p(0.16, 0.20), p(0.84, 0.20), p(0.84, 0.88), p(0.16, 0.88), p(0.16, 0.20)]]),
+        "τ": Glyph(advance: 0.52, strokes: [[p(0.14, 0.36), p(0.86, 0.36)], [p(0.52, 0.36), p(0.46, 0.84), p(0.62, 0.94), p(0.76, 0.88)]]),
+        "η": Glyph(advance: 0.54, strokes: [[p(0.18, 0.38), p(0.18, 0.92)], [p(0.18, 0.54), p(0.48, 0.36), p(0.76, 0.48), p(0.74, 1.12)]]),
+        "ν": Glyph(advance: 0.50, strokes: [[p(0.16, 0.38), p(0.44, 0.92), p(0.84, 0.36)]]),
+        "ψ": Glyph(advance: 0.64, strokes: [[p(0.16, 0.36), p(0.22, 0.72), p(0.50, 0.84), p(0.78, 0.72), p(0.84, 0.36)], [p(0.50, 0.14), p(0.50, 1.08)]]),
+        "χ": Glyph(advance: 0.56, strokes: [[p(0.18, 0.36), p(0.82, 1.04)], [p(0.82, 0.36), p(0.18, 1.04)]]),
+        "Σ": Glyph(advance: 0.62, strokes: [[p(0.84, 0.10), p(0.16, 0.10), p(0.56, 0.52), p(0.16, 0.92), p(0.84, 0.92)]]),
+        "Π": Glyph(advance: 0.64, strokes: [[p(0.12, 0.10), p(0.88, 0.10)], [p(0.28, 0.10), p(0.28, 0.92)], [p(0.72, 0.10), p(0.72, 0.92)]]),
+        "Ω": Glyph(advance: 0.68, strokes: [[p(0.10, 0.92), p(0.32, 0.92), p(0.18, 0.64), p(0.20, 0.30), p(0.50, 0.10), p(0.80, 0.30), p(0.82, 0.64), p(0.68, 0.92), p(0.90, 0.92)]]),
+        "Φ": Glyph(advance: 0.64, strokes: [[p(0.50, 0.08), p(0.50, 0.94)], [p(0.50, 0.24), p(0.20, 0.36), p(0.18, 0.66), p(0.50, 0.78), p(0.82, 0.66), p(0.80, 0.36), p(0.50, 0.24)]]),
+        "Ψ": Glyph(advance: 0.66, strokes: [[p(0.50, 0.08), p(0.50, 0.94)], [p(0.16, 0.22), p(0.20, 0.56), p(0.50, 0.70), p(0.80, 0.56), p(0.84, 0.22)]]),
+        "Λ": Glyph(advance: 0.62, strokes: [[p(0.12, 0.92), p(0.50, 0.08), p(0.88, 0.92)]]),
+        "Θ": Glyph(advance: 0.64, strokes: [[p(0.50, 0.08), p(0.18, 0.24), p(0.14, 0.76), p(0.50, 0.94), p(0.86, 0.76), p(0.82, 0.24), p(0.50, 0.08)], [p(0.28, 0.50), p(0.72, 0.50)]]),
+        "Γ": Glyph(advance: 0.54, strokes: [[p(0.82, 0.10), p(0.22, 0.10), p(0.22, 0.92)]]),
         "∪": Glyph(advance: 0.58, strokes: [[p(0.18, 0.20), p(0.18, 0.68), p(0.36, 0.86), p(0.64, 0.86), p(0.82, 0.68), p(0.82, 0.20)]]),
         "∩": Glyph(advance: 0.58, strokes: [[p(0.18, 0.86), p(0.18, 0.38), p(0.36, 0.20), p(0.64, 0.20), p(0.82, 0.38), p(0.82, 0.86)]]),
         "∅": Glyph(advance: 0.58, strokes: [[p(0.50, 0.18), p(0.22, 0.30), p(0.16, 0.52), p(0.24, 0.76), p(0.50, 0.86), p(0.76, 0.76), p(0.84, 0.52), p(0.78, 0.30), p(0.50, 0.18)], [p(0.80, 0.14), p(0.20, 0.90)]]),
@@ -8613,9 +10261,13 @@ public enum PageLandmarkResolver {
 
     internal static func normalizeMathAndText(_ raw: String) -> String {
         guard !raw.isEmpty else { return "" }
-        var s = raw.lowercased()
+        var s = MathInkParser.repairControlEscapedLatex(raw).lowercased()
+        if let envRx = try? NSRegularExpression(pattern: #"\\(?:begin|end)\{[^{}]*\}(?:\{[^{}]*\})?"#) {
+            s = envRx.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        }
         let replacements: [(String, String)] = [
-            ("\\left", ""), ("\\right", ""), ("\\displaystyle", ""),
+            ("\\left", ""), ("\\right", ""), ("\\displaystyle", ""), ("\\textstyle", ""),
+            ("\\quad", ""), ("\\qquad", ""), ("\\\\", ""), ("&", ""),
             ("²", "^2"), ("³", "^3"), ("⁴", "^4"),
             ("₀", "_0"), ("₁", "_1"), ("₂", "_2"), ("₃", "_3"),
             ("−", "-"), ("—", "-"), ("–", "-"), ("×", "*"), ("·", "*"),

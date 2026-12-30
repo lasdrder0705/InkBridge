@@ -296,6 +296,7 @@ struct LibraryRootView: View {
             sceneID = $0
             window.scene = $0
         })
+        .background(ExternalDisplayStandbyAccessoryAnchor())
         .background(VerticalBarReader { verticalBar = $0 })
         .background(TopBandReader { topBand = $0 })
         .keyboardShortcut(for: { creating = true }, enabled: libraryInFront)
@@ -318,8 +319,16 @@ struct LibraryRootView: View {
                 window.beside = nil
                 window.active = nil
                 libraryWaits = false
+                if openHTMLCourseware == nil {
+                    ExternalDisplay.shared.ensureStandbyDisplayIfConnected()
+                }
             }
             rememberWindow()
+        }
+        .onChange(of: openHTMLCourseware) { _, newValue in
+            if newValue == nil && open == nil {
+                ExternalDisplay.shared.ensureStandbyDisplayIfConnected()
+            }
         }
         .onChange(of: window.isLeaving) { if $1 { libraryWaits = false } }
         .onChange(of: window.selected) { rememberWindow() }
@@ -336,6 +345,9 @@ struct LibraryRootView: View {
             window.openNotebook = { id, page in Task { await perform(.open(id, page: page)) } }
             incoming.open = { id, page in window.openNotebook?(id, page) }
             incoming.isOnShow = { id in shownID == id || window.beside?.id == id }
+            if open == nil && openHTMLCourseware == nil {
+                ExternalDisplay.shared.ensureStandbyDisplayIfConnected()
+            }
         }
         .task { await shareLaunchPDFs() }
         .task(id: app.phase) { await openWhatWaits() }

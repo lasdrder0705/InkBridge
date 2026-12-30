@@ -1125,6 +1125,16 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     private var latestHTMLPageLandmarks: [RealtimePageLandmark] = []
     private var latestLandmarksGeometrySignature: String?
     private var currentProjectionLayout: ProjectionLayoutResult?
+    /// 最近一帧已推送至外屏的 HTML 合成帧锚点，供滚动/捏合期间 0ms 实时偏移外屏视口（不等异步截图完成或手指抬起）。
+    private struct PresentedHTMLSnapshotAnchor {
+        let cropRect: CGRect
+        let contentToScreen: CGAffineTransform
+        let sceneKey: String
+        let layerKey: String
+    }
+    private var lastPresentedHTMLSnapshot: PresentedHTMLSnapshotAnchor?
+    private var lastInnerScrollEventAt: CFTimeInterval = 0
+    nonisolated(unsafe) private var innerScrollSettleWorkItem: DispatchWorkItem?
     /// 上一次以高清矢量写入 `inkCanvasView` 时使用的 `contentToScreen` 变换矩阵（驱动 120Hz GPU 增量同步）。
     private var lastRenderedTransform: CGAffineTransform = .identity
     private var lastLayoutBoundsSize: CGSize = .zero
@@ -1398,8 +1408,11 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         #endif
         vectorSettleWorkItem?.cancel()
         vectorSettleWorkItem = nil
+        innerScrollSettleWorkItem?.cancel()
+        innerScrollSettleWorkItem = nil
         windowResizeCalibrateWorkItem?.cancel()
         windowResizeCalibrateWorkItem = nil
+        lastPresentedHTMLSnapshot = nil
         resizeAnchor = nil
         if controller.hostViewController === self {
             controller.pencilController.handleBarrelPhase(.cancelled, location: nil)
@@ -1893,6 +1906,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     }
 
     private func startProjectionIfRequested() {
+        guard isViewCurrentlyVisible, let window = viewIfLoaded?.window, !window.isHidden else { return }
         let ext = ExternalDisplay.shared
         guard ext.isConnected, ext.canStartAutomatically, InkBridgePreferencesStore.shared.autoEnterScreenSharingOnMirror,
               !isPresentingExternal, !userStoppedExternalPresentation else { return }
@@ -2416,6 +2430,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             }
             if scrollLayout.regions != activeRegions {
                 controller.aiCoordinator.invalidatePendingViewport()
+                lastInnerScrollEventAt = CACurrentMediaTime()
                 if scrollLayout.hasAnchors {
                     pencilCaptureRecognizer.cancelForLayerChange()
                     overlayView.cancelEraserPreview()
@@ -2429,14 +2444,15 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                 } else {
                     handleNativeScrollViewGeometryDidChange()
                 }
+                scheduleInnerScrollExternalSettle()
             } else {
                 // 同页的 resize / ready 也可能来自捏合。不要重画整页，更不能重置选区。
                 handleNativeScrollViewGeometryDidChange()
             }
         }
 
-        if !isPinchingWebPage || effect.didChangeScene {
-            refreshProjectionLayout()
+        refreshProjectionLayout()
+        if isPresentingExternal {
             triggerExternalMirrorRefresh()
         }
         pushObservedStateToController()
@@ -2491,6 +2507,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         }
         controller.setDamageNotice(damaged, for: key)
         scrollLayout = CoursewareScrollLayout(regions: activeRegions, drawing: currentContentDrawing, stored: layer.scrollAnchors)
+        lastPresentedHTMLSnapshot = nil
         syncScrollLayout()
         applyCurrentTransformToAllLayers()
         pushObservedStateToController()
@@ -2625,10 +2642,24 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             }
         }
 
-        if isPresentingExternal && !scaling {
+        if isPresentingExternal {
+            // 120Hz 零延迟实时同步外屏视口（手指拖动、惯性滑行与捏合缩放期间均立即跟滑，不等手停），并并发刷新高清网页像素帧。
+            syncLiveExternalViewportIfPresenting(transform: transform)
             refreshProjectionLayout()
             triggerExternalMirrorRefresh()
         }
+    }
+
+    private func scheduleInnerScrollExternalSettle() {
+        innerScrollSettleWorkItem?.cancel()
+        guard isPresentingExternal else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isPresentingExternal else { return }
+            self.innerScrollSettleWorkItem = nil
+            self.triggerExternalMirrorRefresh()
+        }
+        innerScrollSettleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(180), execute: work)
     }
 
     private func scheduleVectorCanvasSettle() {
@@ -4098,6 +4129,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     func didYieldExternalDisplay() {
         userStoppedExternalPresentation = true
         isPresentingExternal = false
+        lastPresentedHTMLSnapshot = nil
+        innerScrollSettleWorkItem?.cancel()
+        innerScrollSettleWorkItem = nil
         refreshProjectionLayout()
         pushObservedStateToController()
     }
@@ -4106,6 +4140,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         userStoppedExternalPresentation = false
         guard !isPresentingExternal else { return }
         isPresentingExternal = true
+        lastPresentedHTMLSnapshot = nil
         ExternalDisplay.shared.begin(for: self)
         refreshProjectionLayout()
         ExternalDisplay.shared.startLiveMirror(for: self, interval: 0.12) { [weak self] in
@@ -4119,10 +4154,81 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         userStoppedExternalPresentation = manually
         guard isPresentingExternal else { return }
         isPresentingExternal = false
+        lastPresentedHTMLSnapshot = nil
+        innerScrollSettleWorkItem?.cancel()
+        innerScrollSettleWorkItem = nil
         ExternalDisplay.shared.stopLiveMirror(for: self)
         ExternalDisplay.shared.end(for: self)
         refreshProjectionLayout()
         pushObservedStateToController()
+    }
+
+    /// 纯函数计算：根据最近一次已推送 HTML 合成帧的 `contentToScreen` 与当前实时 `contentToScreen`，
+    /// 求出外接屏应立即呈现的归一化视口（0ms 跟手平移/缩放，不等异步 `WKWebView.takeSnapshot` 回调）。
+    static func liveHTMLViewport(
+        fromSnapshotTransform snapshotTransform: CGAffineTransform,
+        snapshotCropRect: CGRect,
+        toCurrentTransform currentTransform: CGAffineTransform,
+        currentCropRect: CGRect
+    ) -> CGRect {
+        guard snapshotCropRect.width > 1, snapshotCropRect.height > 1,
+              currentCropRect.width > 1, currentCropRect.height > 1 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let det = currentTransform.a * currentTransform.d - currentTransform.b * currentTransform.c
+        guard abs(det) > 1e-6 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let currentToSnapshot = currentTransform.inverted().concatenating(snapshotTransform)
+        let mappedRect = currentCropRect.applying(currentToSnapshot)
+        let viewport = PresentationStage.paperViewport(guide: mappedRect, page: snapshotCropRect)
+        if abs(viewport.minX) < 1e-4 && abs(viewport.minY) < 1e-4
+            && abs(viewport.width - 1) < 1e-4 && abs(viewport.height - 1) < 1e-4 {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        return viewport
+    }
+
+    /// 静止高清截图期间（`afterScreenUpdates == true`）若用户突然起滑/捏合/滚动内部分栏，
+    /// WebKit 返回的像素对应新位置而前置捕获的笔迹变换对应旧位置，需丢弃该过期静止帧以防笔迹错位与双倍过冲。
+    /// 活跃滚动帧（`afterScreenUpdates == false`）则直接读取当前合成器缓冲，绝不因滑动而丢帧。
+    static func shouldDiscardStaticHTMLSnapshot(
+        afterScreenUpdates: Bool,
+        capturedTransform: CGAffineTransform,
+        currentTransform: CGAffineTransform,
+        capturedRegions: [HTMLBridgeScrollRegion],
+        currentRegions: [HTMLBridgeScrollRegion]
+    ) -> Bool {
+        guard afterScreenUpdates else { return false }
+        return currentTransform != capturedTransform || currentRegions != capturedRegions
+    }
+
+    private func projectionCropRect(for layout: ProjectionLayoutResult, in bounds: CGRect) -> CGRect {
+        switch layout.mode {
+        case .fitToProjectorAspect:
+            let intersected = layout.projectionGuideRect.intersection(bounds)
+            return (intersected.isNull || intersected.isEmpty) ? bounds : intersected
+        case .fullPage:
+            return bounds
+        }
+    }
+
+    private func syncLiveExternalViewportIfPresenting(transform: InkAnchorTransform) {
+        guard isPresentingExternal,
+              let anchor = lastPresentedHTMLSnapshot,
+              anchor.sceneKey == anchorEngine.lastWebSceneKey,
+              anchor.layerKey == anchorEngine.activeEditingLayerKey else { return }
+        let bounds = workspaceContainerView.bounds
+        guard bounds.width > 10, bounds.height > 10 else { return }
+        let layout = effectiveProjectionLayout(for: bounds)
+        let cropRect = projectionCropRect(for: layout, in: bounds)
+        let liveViewport = Self.liveHTMLViewport(
+            fromSnapshotTransform: anchor.contentToScreen,
+            snapshotCropRect: anchor.cropRect,
+            toCurrentTransform: transform.contentToScreen,
+            currentCropRect: cropRect
+        )
+        ExternalDisplay.shared.setViewport(liveViewport, by: self)
     }
 
     /// 统一计算外接投屏布局：确保激光笔坐标换算与 `renderCleanExternalFrame()` 截取的实际画面区域严格共享同一份尺寸与变换。
@@ -4221,35 +4327,48 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         let layout = effectiveProjectionLayout(for: bounds)
         currentProjectionLayout = layout
 
-        let cropRect: CGRect
-        switch layout.mode {
-        case .fitToProjectorAspect:
-            let intersected = layout.projectionGuideRect.intersection(bounds)
-            cropRect = intersected.isNull || intersected.isEmpty ? bounds : intersected
-        case .fullPage:
-            cropRect = bounds
-        }
+        let cropRect = projectionCropRect(for: layout, in: bounds)
 
         // WKSnapshot 的宽度以点为单位，WebKit 会再乘设备 scale。按目标屏幕像素取样，
         // 防止 2x iPad 先生成三倍超大帧再缩至投影分辨率。
         let targetPixels = ExternalDisplay.shared.externalDisplayPixelSize ?? layout.projectorSize
         let scale = min(3, max(1, min(targetPixels.width / cropRect.width, targetPixels.height / cropRect.height)))
+        let scroll = webView.scrollView
+        let isInnerScrolling = (CACurrentMediaTime() - lastInnerScrollEventAt) < 0.18
+        let isActivelyMoving = scroll.isDragging || scroll.isDecelerating || scroll.isTracking
+            || isPinchingWebPage || hasActiveWebScrollLayerAnimation || vectorSettleWorkItem != nil || isInnerScrolling
+
         let snapConfig = WKSnapshotConfiguration()
         snapConfig.rect = webView.convert(cropRect, from: workspaceContainerView).intersection(webView.bounds)
         snapConfig.snapshotWidth = NSNumber(value: Double(cropRect.width * scale / max(1, webView.traitCollection.displayScale)))
-        // 异步截图期间可能翻页或手动换层。跳过过期帧，避免把新页笔迹投到旧页面上。
+        // 滚动/捏合/分栏滑动进行中直接读取当前合成器缓冲（afterScreenUpdates = false），严禁等待重排阻塞导致滑动停滞；
+        // 静止回落帧保留 afterScreenUpdates = true 确保最终定格清晰锐利。
+        snapConfig.afterScreenUpdates = !isActivelyMoving
+
+        // 异步截图期间只跳过真正发生章节/图层/窗口尺寸切换的过期帧；
+        // 严禁因滚动偏移、缩放或分栏滚动位置变化而丢弃帧（否则滑动全程外屏静止、手停才跳）。
         let webScene = anchorEngine.lastWebSceneKey
         let editingLayer = anchorEngine.activeEditingLayerKey
-        let regions = scrollLayout.regions
-        let transform = effectiveAnchorTransform()
+        let capturedScrollLayout = scrollLayout
+        let capturedTransform = effectiveAnchorTransform()
         guard let webImage = try? await webView.takeSnapshot(configuration: snapConfig),
               isViewCurrentlyVisible, !presentingSourceEditor, authoringNavigation == nil,
               workspaceContainerView.bounds == bounds,
-              layout == effectiveProjectionLayout(for: bounds),
-              transform.contentToScreen == effectiveAnchorTransform().contentToScreen,
-              regions == scrollLayout.regions,
+              ExternalDisplay.shared.alignmentMode == layout.mode,
               webScene == anchorEngine.lastWebSceneKey,
               editingLayer == anchorEngine.activeEditingLayerKey else { return nil }
+        let postTransform = effectiveAnchorTransform()
+        if Self.shouldDiscardStaticHTMLSnapshot(
+            afterScreenUpdates: snapConfig.afterScreenUpdates,
+            capturedTransform: capturedTransform.contentToScreen,
+            currentTransform: postTransform.contentToScreen,
+            capturedRegions: capturedScrollLayout.regions,
+            currentRegions: scrollLayout.regions
+        ) {
+            return nil
+        }
+        let transform = capturedTransform
+        let frameScrollLayout = capturedScrollLayout
 
         let tapes = anchorEngine.currentEditingLayer.tapes
         let format = UIGraphicsImageRendererFormat()
@@ -4283,7 +4402,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                     transform: shiftedTransform,
                     visibleRect: CGRect(origin: .zero, size: cropRect.size),
                     in: ctx.cgContext,
-                    scrollLayout: scrollLayout
+                    scrollLayout: frameScrollLayout
                 )
             }
 
@@ -4295,12 +4414,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
             // 4. 记忆胶带遮盖条（忠实反映遮盖/揭晓态）
             for tape in tapes {
-                let screenRect = scrollLayout.displayed(tape.rect, id: tape.id).applying(transform.contentToScreen)
+                let screenRect = frameScrollLayout.displayed(tape.rect, id: tape.id).applying(transform.contentToScreen)
                 let shifted = screenRect.offsetBy(dx: -cropRect.minX, dy: -cropRect.minY)
                 if shifted.intersects(CGRect(origin: .zero, size: cropRect.size)) {
                     ctx.cgContext.saveGState()
                     defer { ctx.cgContext.restoreGState() }
-                    if let clip = scrollLayout.clip(for: tape.id) {
+                    if let clip = frameScrollLayout.clip(for: tape.id) {
                         guard !clip.isEmpty else { continue }
                         ctx.cgContext.clip(to: clip.applying(transform.contentToScreen).offsetBy(dx: -cropRect.minX, dy: -cropRect.minY))
                     }
@@ -4311,12 +4430,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             // 4b. 可揭开纸质便签（含手写笔迹与揭开/盖回态）
             let stickyNotes = anchorEngine.currentEditingLayer.stickyNotes
             for note in stickyNotes {
-                let screenRect = scrollLayout.displayed(note.rect, id: note.id).applying(transform.contentToScreen)
+                let screenRect = frameScrollLayout.displayed(note.rect, id: note.id).applying(transform.contentToScreen)
                 let shifted = screenRect.offsetBy(dx: -cropRect.minX, dy: -cropRect.minY)
                 guard shifted.intersects(CGRect(origin: .zero, size: cropRect.size)) else { continue }
                 ctx.cgContext.saveGState()
                 defer { ctx.cgContext.restoreGState() }
-                if let clip = scrollLayout.clip(for: note.id) {
+                if let clip = frameScrollLayout.clip(for: note.id) {
                     guard !clip.isEmpty else { continue }
                     ctx.cgContext.clip(to: clip.applying(transform.contentToScreen).offsetBy(dx: -cropRect.minX, dy: -cropRect.minY))
                 }
@@ -4327,12 +4446,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             let textBoxes = anchorEngine.currentEditingLayer.textBoxes
             let canvasZoom = max(hypot(transform.contentToScreen.a, transform.contentToScreen.b), 0.1)
             for box in textBoxes {
-                let screenRect = scrollLayout.displayed(box.rect, id: box.id).applying(transform.contentToScreen)
+                let screenRect = frameScrollLayout.displayed(box.rect, id: box.id).applying(transform.contentToScreen)
                 let shifted = screenRect.offsetBy(dx: -cropRect.minX, dy: -cropRect.minY)
                 guard shifted.intersects(CGRect(origin: .zero, size: cropRect.size)) else { continue }
 
                 ctx.cgContext.saveGState()
-                if let clip = scrollLayout.clip(for: box.id) {
+                if let clip = frameScrollLayout.clip(for: box.id) {
                     guard !clip.isEmpty else { ctx.cgContext.restoreGState(); continue }
                     ctx.cgContext.clip(to: clip.applying(transform.contentToScreen).offsetBy(dx: -cropRect.minX, dy: -cropRect.minY))
                 }
@@ -4358,7 +4477,22 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             }
         }
 
-        return (image, cropRect.size, CGRect(x: 0, y: 0, width: 1, height: 1))
+        if isPresentingExternal {
+            lastPresentedHTMLSnapshot = PresentedHTMLSnapshotAnchor(
+                cropRect: cropRect,
+                contentToScreen: transform.contentToScreen,
+                sceneKey: webScene,
+                layerKey: editingLayer
+            )
+        }
+        let currentTransform = effectiveAnchorTransform().contentToScreen
+        let liveViewport = Self.liveHTMLViewport(
+            fromSnapshotTransform: transform.contentToScreen,
+            snapshotCropRect: cropRect,
+            toCurrentTransform: currentTransform,
+            currentCropRect: cropRect
+        )
+        return (image, cropRect.size, liveViewport)
     }
 
     // MARK: - 书架缩略图更新与状态回传
@@ -6119,6 +6253,7 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
                 stickyNotes: anchorEngine.currentEditingLayer.stickyNotes,
                 transform: transform
             )
+            triggerExternalMirrorRefresh()
             return true
         }
 

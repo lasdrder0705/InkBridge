@@ -254,7 +254,7 @@ private struct InkBridgeProjectionSettingsView: View {
                     .foregroundStyle(IBColor.textPrimary)
                 Text(
                     externalDisplay.isConnected
-                        ? "\(externalDisplay.screenSharingDisplayName) · \(externalDisplay.externalAspectBadge ?? "") \(externalDisplay.isShowing ? "正在独立演示" : "可独立演示")"
+                        ? "\(externalDisplay.screenSharingDisplayName) · \(externalDisplay.externalAspectBadge ?? "") \(externalDisplay.isShowing ? "正在独立演示" : (externalDisplay.isShowingStandbyWallpaper ? "待机壁纸保护中" : "可独立演示"))"
                         : (externalDisplay.isSystemScreenCaptured
                             ? "仅检测到镜像或录屏，尚未获得独立外屏"
                             : "在笔记或课件中接入 HDMI 或 AirPlay 后可独立演示")

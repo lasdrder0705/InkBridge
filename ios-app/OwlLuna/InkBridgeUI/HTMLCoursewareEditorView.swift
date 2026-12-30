@@ -118,6 +118,12 @@ struct HTMLCoursewareEditorView: View {
         !isFullscreen && projectedCanvasSize == nil && prefs.editorChromeStyle == .notabilityFloating
     }
 
+    /// HTML 课件无论是否正在外接投屏，均在 iPad 操作端保留 Skydive（实时语音）入口。
+    static func shouldShowLiveVoicePill(isProjecting: Bool = false) -> Bool {
+        _ = isProjecting
+        return true
+    }
+
     private var isAnyProjectionOrSharingActive: Bool {
         controller.isPresentingExternal || isPreviewProjectionOn
     }
@@ -503,18 +509,6 @@ struct HTMLCoursewareEditorView: View {
                     )
                     .zIndex(40)
                 }
-
-                // 12. 实时语音看屏协同微囊（Skydive 风格，左下角零焦点抢占）
-                if projectedCanvasSize == nil {
-                    LiveVoiceFloatingPill(
-                        controller: liveVoice,
-                        compact: stageWidth < 540
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                    .padding(.leading, 16)
-                    .padding(.bottom, 16)
-                    .zIndex(21)
-                }
             }
             // 窄窗下抽屉或投影菜单可能比画布更宽，不能让它们把网页往左上方挤。
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
@@ -546,6 +540,20 @@ struct HTMLCoursewareEditorView: View {
             .projectorViewport(projectedCanvasSize)
         }
         .background(IBColor.bgCanvas.ignoresSafeArea())
+        // 实时语音看屏协同微囊（Skydive 入口）：置于 projectorViewport 之外的 iPad 操作端左下角，
+        // 无论是否处于外接投屏模式均稳定可见可用，且绝不被截取或投射到外接观众屏。
+        .overlay(alignment: .bottomLeading) {
+            if Self.shouldShowLiveVoicePill(isProjecting: projectedCanvasSize != nil) {
+                LiveVoiceFloatingPill(
+                    controller: liveVoice,
+                    compact: stageWidth < 540
+                )
+                .background(LiveVoiceEntryMountProbe(controller: liveVoice))
+                .padding(.leading, 16)
+                .padding(.bottom, 16)
+                .accessibilityIdentifier("editor.liveVoice.pill")
+            }
+        }
         .statusBarHidden(Device.isPad || isFullscreen)
         .interactiveDismissDisabled(controller.hasUnsavedChanges)
         .alert(

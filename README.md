@@ -2,13 +2,14 @@
 
 面向 **iPadOS + Apple Pencil** 与 **Mac 浏览器测试版（墨页 Studio）** 的交互式 HTML 课件手写笔记与 AI 协同工作台。
 
-> 当前发布版本：**v1.4.0**（iPadOS Build 16），完整更新日志见 [GitHub Releases](https://github.com/lasdrder0705/InkBridge/releases)。
+> 当前发布版本：**v1.5.0**（iPadOS Build 17），完整更新日志见 [GitHub Releases](https://github.com/lasdrder0705/InkBridge/releases)。
 
 ## 核心特性
 
 - **跨画布统一五级手写笔内核与 HTML 锚定手写**：HTML 课件、PDF、空白纸张与无限白板共用 `UnifiedInkStrokeSession` 与 `LiveStrokePreviewView`（One-Euro 曲率自适应稳笔、4 档压感物理曲线、实/虚/点线与 Draw & Hold 几何拉直），通过 `.directUnifiedRenderer` / `.nativePencilKit` 双口径编码彻底杜绝 Skydive 落盘隐形与 HTML 端笔宽撑粗，并内建防掌压泄漏守卫、胶带/放大框/双指滚屏避让与起笔拒认防死锁机制；HTML 课件同时支持多章节 / 多分栏滚动锚定、双指缩放零漂移（`HTMLCoursewareNativeZoomResolver`）、套索整组跨区重锚定、遮挡胶带与外接屏幕演示。
 - **可揭开物理便签（Sticky Note）**：HTML 课件与纸张/PDF 双端通用，提供 5 款纸感配色、整条顶栏自由拖移、右下角卷边一键揭开/盖回，手写笔迹归属便签图层随纸联动，超长推导支持便签内滚动。
-- **Skydive 双 AI 并行语音协同**：同模型并发运行「内容与教学 AI + 视觉排版导演 AI（带私有 `0..1000` 标尺网格与 DOM 语义锚点）」，支持激光笔圈选定位、原生单线中轴骨架中文手写、标准上下分式、圆锥曲线自动带坐标轴、便签内手写推导与免费端侧自然中文人声。
+- **Skydive 双 AI 并行语音协同**：同模型并发运行「内容与教学 AI + 视觉排版导演 AI（带私有 `0..1000` 标尺网格与 DOM 语义锚点）」，支持激光笔圈选定位、原生单线中轴骨架中文手写、标准上下分式、圆锥曲线自动带坐标轴、便签内手写推导、免费端侧自然中文人声，以及完整 LaTeX 多行环境与矩阵渲染（`\begin{cases}`、`\left\{\begin{aligned}...\end{aligned}\right.`、`array`/`pmatrix`/`bmatrix`/`vmatrix`/`gather`/`split` 与 120+ 数学符号，手绘三次贝塞尔大花括号自动对齐行高、JSON 单反斜杠/控制字符自动修复与 TTS 整词清洗，杜绝源码残字泄漏）。
+- **外接屏幕独立投屏与 120Hz 实时跟滑**：支持 HDMI / AirPlay 独立观众屏演示；在主页/书架及锁屏隐私态下持续保活外屏并切换为矢量暖墨书斋待机壁纸（`ExternalDisplayStandbyWallpaperView`），阻断 iPadOS 自动镜像暴露书架或加密笔记，打开笔记原位无缝切回内容页；投屏状态下 iPad 操作端左下角常驻保留 Skydive（实时语音）入口，外接观众屏纯净隔离且实时同步落墨刷新；纸张/PDF/无限白板采用多页连续栈 + 8 页 LRU 缓存与邻页预渲染，HTML 课件通过 `liveHTMLViewport` 与活跃滚动合成帧直读实现 120Hz 跟手滑动与捏合缩放同步。
 - **内置离线 AI 课件工坊（Harness）**：自带离线 KaTeX 自动数学渲染（`MutationObserver` 动态 DOM 零漏渲染）、全交互态一键巡检、跨轮上下文持久化与自动压缩、大工程跨文件检索与编辑工具。
 - **动态二维几何引擎与拍题实时 AI 讲题**：内置离线 JSXGraph 1.14.4 动态几何运行时（含静态 SVG 兜底）与拍题答疑台（双路并发备图 + 讲写同步、矢量白板重构与椭圆/多图域对齐、中点仿射不变量确定性纠偏与花括号下标规整、运行期防锚点覆写、逐拍续画、题面量值同步标注、旋转三角板几何校正、避让防遮挡排版、双向几何引用高亮与离线历史重绑回放）。
 - **本地端侧离线语音引擎（NeuTTS Mini 1 + SenseVoice-Small）**：
