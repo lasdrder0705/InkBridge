@@ -5,6 +5,8 @@
  * bridge sends a live text preview and a single authoritative response body.
  * Only the latter can supply completed tool calls to the SDK.
  */
+import {withTimeoutAndAbort} from '../bridge.js';
+
 export const object=v=>v!==null && typeof v==='object' && !Array.isArray(v);
 const failures={
   limit:'模型达到单轮输出上限，回复被截断。',
@@ -278,7 +280,7 @@ export async function chatCompletion(transmit,payload,signal){
   const input=parse(payload);
   if(!object(input))invalid();
   const streamed={...input,stream:true,stream_options:{...input.stream_options,include_usage:true}};
-  let response=await transmit(JSON.stringify(streamed),signal);
+  let response=await withTimeoutAndAbort(transmit(JSON.stringify(streamed),signal),{signal});
   check(signal);
   const rejected=response&&rejectedParameter(response);
   if(rejected){
@@ -287,7 +289,7 @@ export async function chatCompletion(transmit,payload,signal){
     // Keep streaming there, with the same single pre-generation retry budget.
     const retry=rejected==='usage'?JSON.stringify({...original,stream:true})
       :stream==null&&stream_options==null?payload:JSON.stringify(original);
-    response=await transmit(retry,signal);
+    response=await withTimeoutAndAbort(transmit(retry,signal),{signal});
     check(signal);
   }
   if(!response||response.status<200||response.status>=300)return response;

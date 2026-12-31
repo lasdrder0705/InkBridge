@@ -5,6 +5,7 @@
  * supply tool inputs. Validate the whole response before releasing any call.
  */
 import {ChatResponseError,canRetryBody,check,frames,invalid,object,parse,rejectedParameter} from './chat-stream.js';
+import {withTimeoutAndAbort} from '../bridge.js';
 
 const text=s=>typeof s==='string'&&s.trim().length>0;
 const index=n=>Number.isSafeInteger(n)&&n>=0;
@@ -312,12 +313,12 @@ export async function gatewayCompletion(provider,transmit,payload,signal){
   check(signal);
   const input=parse(payload);
   if(!Object.hasOwn(decoders,provider)||!object(input))invalid();
-  let response=await transmit(JSON.stringify({...input,stream:true}),signal);
+  let response=await withTimeoutAndAbort(transmit(JSON.stringify({...input,stream:true}),signal),{signal});
   check(signal);
   if(response&&(rejectedParameter(response)==='stream'||
       (provider==='google'&&[404,405].includes(response.status)&&canRetryBody(response.body)))){
     const {stream,...original}=input;
-    response=await transmit(stream===undefined?payload:JSON.stringify(original),signal);
+    response=await withTimeoutAndAbort(transmit(stream===undefined?payload:JSON.stringify(original),signal),{signal});
     check(signal);
   }
   if(!response||response.status<200||response.status>=300)return response;

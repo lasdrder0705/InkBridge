@@ -1739,6 +1739,7 @@ const MAX_SUITE_INTERACTIVE_CHECKS = 8;
 const MAX_AUTO_FIX_ROUNDS = 3;
 export const MAX_CRITIC_ROUNDS = 2;
 const DEFAULT_MAX_LIMIT_RECOVERIES = 2;
+const MAX_STEER_CONTINUATIONS = 8;
 export const CRITIC_STEP_BUDGET = { 'visual-critic': 5, 'qa-verifier': 6 };
 export const CRITIC_BROWSER_BUDGET = { 'visual-critic': 2, 'qa-verifier': 3 };
 export const CRITIC_TOOL_BUDGET = { 'visual-critic': 5, 'qa-verifier': 7 };
@@ -2026,14 +2027,19 @@ export async function runTask(options) {
     const effectiveConfig = initial.activeConfig;
     let rolling = initial.rollingContext.slice();
     let activeSession = res.sessionState || null;
-    while (!res.stopped && hasPendingSteer()) {
+    let steerRounds = 0;
+    while (hasPendingSteer() && steerRounds < MAX_STEER_CONTINUATIONS) {
       checkAbort(signal);
       const steers = takePendingSteers();
       if (!steers.length) break;
+      steerRounds++;
       rolling = [...rolling, { role: 'user', text: options.prompt }, { role: 'assistant', text: res.text }];
       const offset = res.toolsUsed, stepOffset = res.steps;
+      const stoppedNote = res.stopped
+        ? `\n（上一阶段因「${res.stopReason || '未完成响应'}」中断，请换用正确方式响应下方用户实时纠偏，避免重复先前失败的调用）`
+        : '';
       const steerPrompt = '【用户实时纠偏指令（最高优先级，请立即按此调整）】\n' + steers.join('\n') +
-        '\n原要求\n' + limit(options.prompt, 2400);
+        stoppedNote + '\n原要求\n' + limit(options.prompt, 2400);
       const cont = await execute({
         ...options,
         config: effectiveConfig,
@@ -2060,6 +2066,7 @@ export async function runTask(options) {
         cacheWriteTokens: (res.cacheWriteTokens != null || cont.cacheWriteTokens != null) ? (res.cacheWriteTokens || 0) + (cont.cacheWriteTokens || 0) : undefined
       };
     }
+    if (steerRounds >= MAX_STEER_CONTINUATIONS && hasPendingSteer()) takePendingSteers();
     return res;
   }
 
@@ -2178,13 +2185,20 @@ export async function runTask(options) {
     }
   };
 
+  let steerContinuations = 0;
+  const canInterruptForSteer = () => steerContinuations < MAX_STEER_CONTINUATIONS && hasPendingSteer();
   const runSteerContinuation = async () => {
+    if (steerContinuations >= MAX_STEER_CONTINUATIONS) return false;
     const steers = takePendingSteers();
     if (!steers.length) return false;
+    steerContinuations++;
     checkAbort(signal);
     const offset = result.toolsUsed, stepOffset = result.steps;
+    const stoppedNote = result.stopped
+      ? `\n（上一阶段因「${result.stopReason || '未完成响应'}」中断，请先核对现有文件状态，换用正确方式响应用户指令，避免重复先前失败的调用）`
+      : '';
     const steerPrompt = '【用户实时纠偏指令（最高优先级，请立即按此调整，保留已写好的有效代码并验证）】\n' +
-      steers.join('\n') + '\n原用户要求：\n' + limit(options.prompt, 2400);
+      steers.join('\n') + stoppedNote + '\n原用户要求：\n' + limit(options.prompt, 2400);
     const steered = await runAgent({
       ...handlers,
       context: rollingContext,
@@ -2203,7 +2217,7 @@ export async function runTask(options) {
     const html = materializeOffline(snapshot, { onlyIfNeeded: true });
     for (const [id, o] of suite) {
       checkAbort(signal);
-      if (hasPendingSteer()) return { interruptedBySteer: true };
+      if (canInterruptForSteer()) return { interruptedBySteer: true };
       if (finalChecks.has(id)) continue;
       if (!o.actions?.length && [...finalChecks.entries()].some(([k, rep]) => {
         if (isFailingReport(rep)) return false;
@@ -2248,15 +2262,20 @@ export async function runTask(options) {
     return { interruptedBySteer: false };
   };
 
-  // 若用户在开发结束前刚刚发来实时纠偏，先响应纠偏再进入复查与验收
-  if (hasPendingSteer()) await runSteerContinuation();
-  if (!result.changed && !(goalRun && result.reports.length)) return result;
+  // 若用户在开发结束前刚刚发来实时纠偏，先响应纠偏（受 MAX_STEER_CONTINUATIONS 限制）再进入复查与验收
+  while (canInterruptForSteer()) {
+    if (!(await runSteerContinuation())) break;
+  }
+  if (!result.changed && !(goalRun && result.reports.length)) {
+    if (steerContinuations >= MAX_STEER_CONTINUATIONS && hasPendingSteer()) takePendingSteers();
+    return result;
+  }
 
-  // 外层循环：若复查或 Critic 期间收到用户实时 steer 纠偏，立刻打断回到开发并重新验证
+  // 外层循环：若复查或 Critic 期间收到用户实时 steer 纠偏，在未达续跑上限时立刻打断回到开发并重新验证
   outerLoop: for (;;) {
     checkAbort(signal);
     const valRes = await validate();
-    if (valRes.interruptedBySteer) {
+    if (valRes.interruptedBySteer && canInterruptForSteer()) {
       if (await runSteerContinuation()) continue outerLoop;
     }
 
@@ -2265,7 +2284,7 @@ export async function runTask(options) {
     let autoFixCount = 0;
     while (autoFixCount < MAX_AUTO_FIX_ROUNDS && result.changed && !result.stopped && !result.incomplete && isFailingReport(result.report)) {
       checkAbort(signal);
-      if (hasPendingSteer()) {
+      if (canInterruptForSteer()) {
         if (await runSteerContinuation()) continue outerLoop;
       }
       const diagnostics = result.reports.filter(isFailingReport).map(reportForAgent);
@@ -2289,7 +2308,7 @@ export async function runTask(options) {
       });
       mergeFollowUp(fixed, fixPrompt);
       const afterFixVal = await validate();
-      if (afterFixVal.interruptedBySteer) {
+      if (afterFixVal.interruptedBySteer && canInterruptForSteer()) {
         if (await runSteerContinuation()) continue outerLoop;
       }
       if (!fixed.changed) break;
@@ -2317,7 +2336,7 @@ export async function runTask(options) {
 
       for (let round = 1; round <= MAX_CRITIC_ROUNDS && critics.length; round++) {
         checkAbort(signal);
-        if (hasPendingSteer()) {
+        if (canInterruptForSteer()) {
           if (await runSteerContinuation()) continue outerLoop;
         }
         // 铁护栏 2：单用户回合验收轮次硬上限（常规 1 轮通过即止，最多复验 1 轮共 2 轮）
@@ -2349,7 +2368,7 @@ export async function runTask(options) {
         const needsVisualShots = pendingCritics.some(a => resolveAgentID(a.id) === 'visual-critic');
         if (needsVisualShots) {
           for (const [w, h, label] of requestedViewports) {
-            if (hasPendingSteer()) break;
+            if (canInterruptForSteer()) break;
             try {
               const snapReport = await options.runTests(html, {
                 width: w, height: h, ...(reference?.page > 0 ? { page: reference.page } : {}),
@@ -2371,7 +2390,7 @@ export async function runTask(options) {
           }
         }
         checkAbort(signal);
-        if (hasPendingSteer()) {
+        if (canInterruptForSteer()) {
           if (await runSteerContinuation()) continue outerLoop;
         }
 
@@ -2392,11 +2411,13 @@ export async function runTask(options) {
           };
         });
 
-        // 独立的中断控制器：用户发送实时 steer 时立即取消在途 Critic 请求，绝不让用户干等
+        // 独立的中断控制器：用户发送实时 steer 时立即取消在途 Critic 请求，绝不让用户干等（达续跑上限后不再打断验收）
         const gateAbort = new AbortController();
         const forwardAbort = () => gateAbort.abort();
         signal?.addEventListener('abort', forwardAbort, { once: true });
-        const unregisterSteer = options.registerSteerInterrupt?.(() => gateAbort.abort());
+        const unregisterSteer = options.registerSteerInterrupt?.(() => {
+          if (steerContinuations < MAX_STEER_CONTINUATIONS) gateAbort.abort();
+        });
 
         const criticEvidence = new Map();
         const peerStepIds = new Map();
@@ -2526,7 +2547,7 @@ export async function runTask(options) {
                 options.onPeer?.(peer);
                 return sub.text;
               } catch (err) {
-                const steeredOut = gateAbort.signal.aborted && !signal?.aborted && hasPendingSteer();
+                const steeredOut = gateAbort.signal.aborted && !signal?.aborted && canInterruptForSteer();
                 criticEvidence.set(agent.id, { error: steeredOut ? 'steered' : (err?.message || String(err)) });
                 peer.status = steeredOut ? 'ok' : 'error';
                 peer.text = steeredOut ? '收到用户实时纠偏，已提前结束本轮验收并切回修改。' : limit(err.message, 4000);
@@ -2537,7 +2558,7 @@ export async function runTask(options) {
             }
           });
         } catch (err) {
-          if (gateAbort.signal.aborted && !signal?.aborted && hasPendingSteer()) {
+          if (gateAbort.signal.aborted && !signal?.aborted && canInterruptForSteer()) {
             peerResults = [];
           } else {
             throw err;
@@ -2548,7 +2569,7 @@ export async function runTask(options) {
         }
 
         checkAbort(signal);
-        if (hasPendingSteer()) {
+        if (canInterruptForSteer()) {
           if (await runSteerContinuation()) continue outerLoop;
         }
 
@@ -2590,8 +2611,8 @@ export async function runTask(options) {
         }
 
         result.criticRounds = criticRegistry.gateRoundsUsed;
-        const roundPassed = rejections.length === 0 && degradedNotes.length === 0;
-        const roundDegraded = degradedNotes.length > 0;
+        const roundPassed = peerResults.length > 0 && rejections.length === 0 && degradedNotes.length === 0;
+        const roundDegraded = degradedNotes.length > 0 || (pendingCritics.length > 0 && peerResults.length === 0);
         criticRegistry.gateByHash.set(snapHash, { passed: roundPassed, degraded: roundDegraded, round: result.criticRounds });
 
         if (!rejections.length) {
@@ -2628,7 +2649,7 @@ export async function runTask(options) {
         });
         mergeFollowUp(reworked, reworkPrompt);
         const postReworkVal = await validate();
-        if (postReworkVal.interruptedBySteer || hasPendingSteer()) {
+        if ((postReworkVal.interruptedBySteer || canInterruptForSteer()) && canInterruptForSteer()) {
           if (await runSteerContinuation()) continue outerLoop;
         }
         const hashAfterRework = projectFingerprint(snapshot);
@@ -2637,11 +2658,12 @@ export async function runTask(options) {
       }
     }
 
-    if (hasPendingSteer()) {
+    if (canInterruptForSteer()) {
       if (await runSteerContinuation()) continue outerLoop;
     }
     break;
   }
 
+  if (steerContinuations >= MAX_STEER_CONTINUATIONS && hasPendingSteer()) takePendingSteers();
   return result;
 }

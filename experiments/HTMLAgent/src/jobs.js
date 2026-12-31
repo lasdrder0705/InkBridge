@@ -92,3 +92,189 @@ export function transcript(blocks,cap=80000) {
   }
   return rows;
 }
+
+// 为正在运行的任务提供「首次优雅停止 + 超时/二次点击强制脱困」保险：
+// 即使底层网络或原生桥接异常挂死，也绝不允许 jobs 泄漏把界面永久锁死在「生成中」。
+export function createRunStopper({
+  job,
+  jobs,
+  chatID,
+  token,
+  graceMs = 2500,
+  onAbort = null,
+  onNativeStop = null,
+  onBeforeDelete = null,
+  onForceRelease = null
+}) {
+  let graceTimer = null;
+  let forceReleased = false;
+  let stopRequested = false;
+
+  const cancelGraceTimer = () => {
+    if (graceTimer != null) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+  };
+
+  const forceRelease = () => {
+    cancelGraceTimer();
+    if (forceReleased || job.settled) return false;
+    forceReleased = true;
+    job.settling = true;
+    job.settled = true;
+    try { onBeforeDelete?.(); } catch {}
+    if (jobs.get(chatID) === job) jobs.delete(chatID);
+    try { onForceRelease?.(); } catch {}
+    return true;
+  };
+
+  const stop = () => {
+    if (job.settled) {
+      if (jobs.get(chatID) === job) jobs.delete(chatID);
+      return;
+    }
+    const repeated = stopRequested;
+    stopRequested = true;
+    job.stopRequested = true;
+    try { token.abort(); } catch {}
+    try { onAbort?.(); } catch {}
+    try { Promise.resolve(onNativeStop?.()).catch(() => {}); } catch {}
+    if (repeated) {
+      forceRelease();
+      return;
+    }
+    if (graceTimer == null && Number.isFinite(graceMs) && graceMs > 0) {
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        if (!job.settled && jobs.get(chatID) === job) forceRelease();
+      }, graceMs);
+    }
+  };
+
+  return {
+    stop,
+    cancelGraceTimer,
+    forceRelease,
+    get forceReleased() { return forceReleased; }
+  };
+}
+
+// 三段式铁壁结算：任意一步抛错或超时都绝不阻断最终的 jobs 释放与 UI 状态恢复。
+export async function settleJobLifecycle({
+  job,
+  jobs,
+  chatID,
+  cancelGraceTimer = null,
+  wasForceReleased = () => false,
+  beforeCleanup = null,
+  cleanupSteps = [],
+  onCleanupError = null,
+  guaranteeRelease = null
+}) {
+  job.settling = true;
+  try { cancelGraceTimer?.(); } catch {}
+  try {
+    try { beforeCleanup?.(); } catch (err) { onCleanupError?.(err); }
+    for (const step of cleanupSteps) {
+      if (typeof step !== 'function') continue;
+      try { await step(); }
+      catch (err) { onCleanupError?.(err); }
+    }
+  } finally {
+    job.settled = true;
+    try { cancelGraceTimer?.(); } catch {}
+    const replaced = jobs.has(chatID) && jobs.get(chatID) !== job;
+    if (!replaced && jobs.get(chatID) === job) jobs.delete(chatID);
+    if (!wasForceReleased() && !replaced) {
+      try { guaranteeRelease?.(); } catch (err) { onCleanupError?.(err); }
+    }
+  }
+}
+
+// 排队续发调度器：仅当任务正常结束（!aborted）且因 busy==='file' 延后时才登记 deferredFollowUpChats，
+// 确保手动停止后留在队列中的待发消息，绝不会在后续「保留版本/撤回/导出/切换对话」等任意 fileOperation 结束时意外发出。
+export function createFollowUpScheduler({
+  followUpQueues,
+  jobs,
+  getBusy,
+  isLeaving = () => false,
+  getBook,
+  getChatID,
+  canSubmitNow,
+  onDispatch
+}) {
+  const deferredFollowUpChats = new Set();
+  const pendingMicrotasks = new Map();
+
+  const clearDeferred = chatID => {
+    if (!chatID) return;
+    deferredFollowUpChats.delete(chatID);
+    pendingMicrotasks.delete(chatID);
+  };
+
+  const schedule = ({
+    targetOwner = getBook(),
+    targetChatID = getChatID(),
+    aborted = false,
+    canSubmit = canSubmitNow()
+  } = {}) => {
+    if (!targetChatID) return;
+    if (aborted || !canSubmit || !targetOwner || !followUpQueues.list(targetChatID).length) {
+      clearDeferred(targetChatID);
+      return;
+    }
+    if (getBusy() === 'file') {
+      pendingMicrotasks.delete(targetChatID);
+      deferredFollowUpChats.add(targetChatID);
+      return;
+    }
+    const token = Symbol('follow-up');
+    pendingMicrotasks.set(targetChatID, token);
+    queueMicrotask(() => {
+      if (pendingMicrotasks.get(targetChatID) !== token) return;
+      pendingMicrotasks.delete(targetChatID);
+      if (isLeaving() || getBook() !== targetOwner || getChatID() !== targetChatID || !canSubmitNow()) {
+        return;
+      }
+      if (jobs.has(targetChatID) || !followUpQueues.list(targetChatID).length) {
+        deferredFollowUpChats.delete(targetChatID);
+        return;
+      }
+      if (getBusy() === 'file') {
+        deferredFollowUpChats.add(targetChatID);
+        return;
+      }
+      if (getBusy()) return;
+      deferredFollowUpChats.delete(targetChatID);
+      const nextItem = followUpQueues.shiftNext(targetChatID, {
+        aborted: false,
+        leaving: isLeaving(),
+        canSubmit: canSubmitNow()
+      });
+      if (!nextItem) return;
+      onDispatch(nextItem, targetChatID);
+    });
+  };
+
+  const onFileOperationFinished = () => {
+    const activeChatID = getChatID();
+    const shouldResume = !getBusy() && !!activeChatID && deferredFollowUpChats.delete(activeChatID);
+    deferredFollowUpChats.clear();
+    if (shouldResume) {
+      schedule({
+        targetOwner: getBook(),
+        targetChatID: activeChatID,
+        aborted: false,
+        canSubmit: canSubmitNow()
+      });
+    }
+  };
+
+  return {
+    schedule,
+    onFileOperationFinished,
+    clearDeferred,
+    hasDeferred: chatID => deferredFollowUpChats.has(chatID)
+  };
+}

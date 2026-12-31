@@ -13,28 +13,44 @@ final class ModelGateway: NSObject {
     private var configuration: ModelConfiguration?
     // 支持同一 runID 下按 requestID 并发隔离（供并行 Critic / send_parallel 使用）；未传或重复 requestID 仍拒绝并发。
     private var modelTransfers: [TransferKey: ModelTransfer] = [:]
+    private var retrySleeps: [TransferKey: Task<Void, Error>] = [:]
+    private var activeRunRequests: [String: Int] = [:]
+    private var runGenerations: [String: UInt64] = [:]
+    private var globalGeneration: UInt64 = 0
+    var trackedRunGenerationCountForTest: Int { runGenerations.count }
     private let catalogTransfer = ModelTransfer()
     private var discoveryID:String?
     private let testProtocol: URLProtocol.Type?
     private let responseLimit: Int
     private let firstOutputTimeout: TimeInterval
     private let streamStallTimeout: TimeInterval
+    private let maxRequestDuration: TimeInterval
+    private let cancelGraceTimeout: TimeInterval
+    private let testRetryDelays: [Duration]?
 
     override init() {
         testProtocol = nil
         responseLimit = 8 * 1024 * 1024
         firstOutputTimeout = 120
         streamStallTimeout = 60
+        maxRequestDuration = 600
+        cancelGraceTimeout = 2.0
+        testRetryDelays = nil
         super.init()
     }
 
     // 仅原生测试可传入拦截全部请求的模拟协议与自定义停滞超时，不通过网页开放。
     init(testProtocol: URLProtocol.Type, responseLimit: Int = 8 * 1024 * 1024,
-         firstOutputTimeout: TimeInterval = 120, streamStallTimeout: TimeInterval = 60) {
+         firstOutputTimeout: TimeInterval = 120, streamStallTimeout: TimeInterval = 60,
+         maxRequestDuration: TimeInterval = 600, cancelGraceTimeout: TimeInterval = 2.0,
+         retryDelays: [Duration]? = nil) {
         self.testProtocol = testProtocol
         self.responseLimit = responseLimit
         self.firstOutputTimeout = firstOutputTimeout
         self.streamStallTimeout = streamStallTimeout
+        self.maxRequestDuration = maxRequestDuration
+        self.cancelGraceTimeout = cancelGraceTimeout
+        self.testRetryDelays = retryDelays
         super.init()
     }
 
@@ -49,7 +65,9 @@ final class ModelGateway: NSObject {
     func makeSibling() -> ModelGateway {
         testProtocol.map {
             ModelGateway(testProtocol: $0, responseLimit: responseLimit,
-                         firstOutputTimeout: firstOutputTimeout, streamStallTimeout: streamStallTimeout)
+                         firstOutputTimeout: firstOutputTimeout, streamStallTimeout: streamStallTimeout,
+                         maxRequestDuration: maxRequestDuration, cancelGraceTimeout: cancelGraceTimeout,
+                         retryDelays: testRetryDelays)
         } ?? ModelGateway()
     }
 
@@ -81,12 +99,26 @@ final class ModelGateway: NSObject {
             requestID=id
         } else {requestID=""}
         let key = TransferKey(runID: runID, requestID: requestID)
-        guard modelTransfers[key]==nil else {throw ModelGatewayError.busy}
+        guard modelTransfers[key] == nil, retrySleeps[key] == nil else { throw ModelGatewayError.busy }
         let request=try configuration.makeRequest(text)
-        let retryDelays: [Duration] = testProtocol != nil ? [.milliseconds(10), .milliseconds(20)] : [.milliseconds(1200), .milliseconds(2800)]
+        let retryDelays: [Duration] = testRetryDelays ?? (testProtocol != nil ? [.milliseconds(10), .milliseconds(20)] : [.milliseconds(1200), .milliseconds(2800)])
+        activeRunRequests[runID, default: 0] += 1
+        defer {
+            let remaining = (activeRunRequests[runID] ?? 1) - 1
+            if remaining <= 0 {
+                activeRunRequests.removeValue(forKey: runID)
+                runGenerations.removeValue(forKey: runID)
+            } else {
+                activeRunRequests[runID] = remaining
+            }
+        }
+        let startRunGen = runGenerations[runID] ?? 0
+        let startGlobalGen = globalGeneration
         var attempt = 0
         while true {
-            guard !Task.isCancelled else { throw ModelGatewayError.cancelled }
+            guard !Task.isCancelled, self.configuration != nil,
+                  (runGenerations[runID] ?? 0) == startRunGen,
+                  globalGeneration == startGlobalGen else { throw ModelGatewayError.cancelled }
             let transfer=ModelTransfer()
             modelTransfers[key]=transfer
             var emittedOutput = false
@@ -103,6 +135,8 @@ final class ModelGateway: NSObject {
                                                   showAnswer: showAnswer,
                                                   firstOutputTimeout: firstOutputTimeout,
                                                   streamStallTimeout: streamStallTimeout,
+                                                  maxRequestDuration: maxRequestDuration,
+                                                  cancelGraceTimeout: cancelGraceTimeout,
                                                   progress: trackedProgress)
             } catch {
                 if modelTransfers[key] === transfer { modelTransfers[key] = nil }
@@ -110,7 +144,9 @@ final class ModelGateway: NSObject {
             }
             let stillActive = modelTransfers[key] === transfer
             if stillActive { modelTransfers[key] = nil }
-            guard stillActive else { throw ModelGatewayError.cancelled }
+            guard stillActive,
+                  (runGenerations[runID] ?? 0) == startRunGen,
+                  globalGeneration == startGlobalGen else { throw ModelGatewayError.cancelled }
             let retryableStatus = result.status == 429 || (500...599).contains(result.status)
             if retryableStatus && !emittedOutput && attempt < retryDelays.count {
                 var delay = retryDelays[attempt]
@@ -118,9 +154,20 @@ final class ModelGateway: NSObject {
                     delay = .milliseconds(Int(min(retryAfter, 10.0) * 1000))
                 }
                 attempt += 1
-                do { try await Task.sleep(for: delay) }
-                catch { throw ModelGatewayError.cancelled }
-                guard !Task.isCancelled, self.configuration != nil else { throw ModelGatewayError.cancelled }
+                let sleepDuration = delay
+                let sleepTask = Task { try await Task.sleep(for: sleepDuration) }
+                retrySleeps[key] = sleepTask
+                defer { if retrySleeps[key] == sleepTask { retrySleeps[key] = nil } }
+                do {
+                    try await withTaskCancellationHandler {
+                        try await sleepTask.value
+                    } onCancel: {
+                        sleepTask.cancel()
+                    }
+                } catch { throw ModelGatewayError.cancelled }
+                guard !Task.isCancelled, self.configuration != nil,
+                      (runGenerations[runID] ?? 0) == startRunGen,
+                      globalGeneration == startGlobalGen else { throw ModelGatewayError.cancelled }
                 continue
             }
             return ["status": result.status, "body": result.body]
@@ -164,14 +211,25 @@ final class ModelGateway: NSObject {
     }
 
     func cancel(runID:String) {
+        if (activeRunRequests[runID] ?? 0) > 0 {
+            runGenerations[runID, default: 0] &+= 1
+        }
         let matched = modelTransfers.keys.filter { $0.runID == runID }
         for key in matched {
             modelTransfers.removeValue(forKey: key)?.cancel()
         }
+        let matchedRetries = retrySleeps.keys.filter { $0.runID == runID }
+        for key in matchedRetries {
+            retrySleeps.removeValue(forKey: key)?.cancel()
+        }
     }
     func cancel() {
+        globalGeneration &+= 1
+        runGenerations.removeAll()
         for transfer in modelTransfers.values {transfer.cancel()}
         modelTransfers.removeAll()
+        for sleepTask in retrySleeps.values {sleepTask.cancel()}
+        retrySleeps.removeAll()
     }
     func stopDiscovery(_ id:String?=nil) {
         guard id==nil || id==discoveryID else {return}
@@ -183,8 +241,13 @@ final class ModelGateway: NSObject {
 
 @MainActor
 final class ModelTransfer {
-    private var current:(id:UUID,task:URLSessionDataTask,reported:Int,relay:ModelDisplayRelay?)?
-    func cancel() {current?.relay?.close();current?.task.cancel();current=nil}
+    private var current:(id:UUID,task:URLSessionDataTask,receiver:ModelReplyReceiver,reported:Int,relay:ModelDisplayRelay?)?
+    func cancel() {
+        current?.relay?.close()
+        current?.receiver.beginCancelFallback(error: .cancelled)
+        current?.task.cancel()
+        current=nil
+    }
 
     static func sessionConfiguration(for request: URLRequest) -> URLSessionConfiguration {
         let options=URLSessionConfiguration.ephemeral
@@ -206,6 +269,7 @@ final class ModelTransfer {
                display: ModelDisplay? = nil, showThoughts: Bool = true, showAnswer: Bool = true,
                captureRedirects: Bool = false, allowBinary: Bool = false,
                firstOutputTimeout: TimeInterval = 120, streamStallTimeout: TimeInterval = 60,
+               maxRequestDuration: TimeInterval = 600, cancelGraceTimeout: TimeInterval = 2.0,
                progress: ModelProgress? = nil) async throws -> ModelReply {
         guard current==nil else {throw ModelGatewayError.busy}
         let id=UUID()
@@ -227,14 +291,15 @@ final class ModelTransfer {
                                                 showThoughts:showThoughts,showAnswer:showAnswer,
                                                 captureRedirects:captureRedirects,allowBinary:allowBinary,
                                                 firstOutputTimeout:firstOutputTimeout,streamStallTimeout:streamStallTimeout,
+                                                maxRequestDuration:maxRequestDuration,cancelGraceTimeout:cancelGraceTimeout,
                                                 progress:report)
                 let delegateQueue = OperationQueue()
                 delegateQueue.maxConcurrentOperationCount = 1
                 delegateQueue.name = "com.inkbridge.model-gateway.receiver"
                 let session=URLSession(configuration:options,delegate:receiver,delegateQueue:delegateQueue)
                 let task=session.dataTask(with:request)
-                receiver.attach(task: task, queue: delegateQueue)
-                current=(id,task,0,relay)
+                receiver.attach(task: task, session: session, queue: delegateQueue)
+                current=(id,task,receiver,0,relay)
                 task.resume()
             }
         } onCancel: { [weak self] in
@@ -258,7 +323,8 @@ struct ModelReply {
 
 // URLSession 默认使用串行委托队列。只在回调中累积数据，超出上限时立即取消。
 private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let continuation: CheckedContinuation<ModelReply, Error>
+    private let resumeLock = NSLock()
+    private var continuation: CheckedContinuation<ModelReply, Error>?
     private let limit: Int
     private let credential: ModelCredentialCheck
     private var bytes = Data()
@@ -277,9 +343,14 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
     private var lastReport: ContinuousClock.Instant?
     private let firstOutputTimeout: TimeInterval
     private let streamStallTimeout: TimeInterval
+    private let maxRequestDuration: TimeInterval
+    private let cancelGraceTimeout: TimeInterval
     private weak var activeTask: URLSessionDataTask?
+    private weak var activeSession: URLSession?
     private var watchdogQueue: OperationQueue?
     private var watchdogTimer: DispatchSourceTimer?
+    private var totalDurationTimer: DispatchSourceTimer?
+    private var fallbackTimer: DispatchSourceTimer?
     private var completed = false
 
     // 逐个 token 的事件重复携带 JSON 结构。只放宽事件流传输开销，不放宽正文或普通请求。
@@ -293,6 +364,7 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
          stream: Bool, relay: ModelDisplayRelay?, showThoughts: Bool, showAnswer: Bool,
          captureRedirects: Bool = false, allowBinary: Bool = false,
          firstOutputTimeout: TimeInterval = 120, streamStallTimeout: TimeInterval = 60,
+         maxRequestDuration: TimeInterval = 600, cancelGraceTimeout: TimeInterval = 2.0,
          progress: @escaping ModelProgress) {
         self.continuation = continuation
         self.limit = limit
@@ -304,38 +376,173 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
         self.stream=stream ? ModelEventStream(provider:provider,credential:credential,display:display) : nil
         self.firstOutputTimeout = firstOutputTimeout
         self.streamStallTimeout = streamStallTimeout
+        self.maxRequestDuration = maxRequestDuration
+        self.cancelGraceTimeout = cancelGraceTimeout
         self.progress=progress
     }
 
-    // 必须在 task.resume() 前调用；此后所有看门狗重置/取消均严格在 URLSession 串行 delegateQueue 执行。
-    func attach(task: URLSessionDataTask, queue: OperationQueue) {
-        guard stream != nil, firstOutputTimeout > 0, streamStallTimeout > 0 else { return }
-        activeTask = task
-        watchdogQueue = queue
-        armWatchdog(after: firstOutputTimeout)
+    // Darwin libdispatch 释放处于 suspended 态的已取消 DispatchSourceTimer 会触发 SIGTRAP；
+    // 未曾 resume 的 timer 必须先清空回调、cancel 再 resume 后方可释放。
+    private static func discardSuspendedTimer(_ timer: DispatchSourceTimer) {
+        timer.setEventHandler {}
+        timer.cancel()
+        timer.resume()
+    }
+
+    // 线程安全一次性结算 continuation，防止看门狗兜底与 URLSession 回调竞态导致双重 resume 或永久挂起。
+    private func finishContinuation(_ result: Result<ModelReply, Error>, invalidateSession: Bool = false) {
+        let (pending, wd, total, fb, session): (
+            CheckedContinuation<ModelReply, Error>?,
+            DispatchSourceTimer?,
+            DispatchSourceTimer?,
+            DispatchSourceTimer?,
+            URLSession?
+        ) = resumeLock.withLock {
+            guard let current = continuation else { return (nil, nil, nil, nil, nil) }
+            continuation = nil
+            completed = true
+            let timers = (watchdogTimer, totalDurationTimer, fallbackTimer)
+            watchdogTimer = nil
+            totalDurationTimer = nil
+            fallbackTimer = nil
+            watchdogQueue = nil
+            activeTask = nil
+            let sess = activeSession
+            activeSession = nil
+            return (current, timers.0, timers.1, timers.2, sess)
+        }
+        guard let pending else { return }
+        wd?.cancel()
+        total?.cancel()
+        fb?.cancel()
+        if invalidateSession {
+            session?.invalidateAndCancel()
+        }
+        pending.resume(with: result)
+    }
+
+    // 在看门狗超时或外部取消后挂接短兜底定时器：若底层半开 TCP/挂起连接未回调 didCompleteWithError，超时即强行释放 continuation。
+    func beginCancelFallback(error: ModelGatewayError) {
+        let shouldArm: Bool = resumeLock.withLock {
+            guard continuation != nil, !completed, fallbackTimer == nil else { return false }
+            if failure == nil { failure = error }
+            return true
+        }
+        guard shouldArm else { return }
+        guard cancelGraceTimeout > 0 else {
+            finishContinuation(.failure(error), invalidateSession: true)
+            return
+        }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let nanoseconds = Int(max(0.01, cancelGraceTimeout) * 1_000_000_000)
+        timer.schedule(deadline: .now() + .nanoseconds(nanoseconds), leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let err = self.resumeLock.withLock { self.failure } ?? error
+            self.finishContinuation(.failure(err), invalidateSession: true)
+        }
+        let installed: Bool = resumeLock.withLock {
+            guard continuation != nil, !completed, fallbackTimer == nil else { return false }
+            fallbackTimer = timer
+            timer.resume()
+            return true
+        }
+        if !installed { Self.discardSuspendedTimer(timer) }
+    }
+
+    // 必须在 task.resume() 前调用；此后所有看门狗重置/取消均严格线程安全受控。
+    func attach(task: URLSessionDataTask, session: URLSession, queue: OperationQueue) {
+        resumeLock.withLock {
+            activeTask = task
+            activeSession = session
+            watchdogQueue = queue
+        }
+        guard stream != nil else { return }
+        if firstOutputTimeout > 0 && streamStallTimeout > 0 {
+            armWatchdog(after: firstOutputTimeout)
+        }
+        if maxRequestDuration > 0 {
+            armTotalDurationTimer(after: maxRequestDuration)
+        }
     }
 
     private func cancelWatchdog() {
-        watchdogTimer?.cancel()
-        watchdogTimer = nil
+        let existing: DispatchSourceTimer? = resumeLock.withLock {
+            let t = watchdogTimer
+            watchdogTimer = nil
+            return t
+        }
+        existing?.cancel()
+    }
+
+    private func triggerTimeout() {
+        let taskToCancel: URLSessionDataTask? = resumeLock.withLock {
+            guard continuation != nil, !completed else { return nil }
+            if failure == nil { failure = .timeout }
+            return activeTask
+        }
+        cancelWatchdog()
+        beginCancelFallback(error: .timeout)
+        taskToCancel?.cancel()
+    }
+
+    private func armTotalDurationTimer(after seconds: TimeInterval) {
+        guard seconds > 0 else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let nanoseconds = Int(max(0.01, seconds) * 1_000_000_000)
+        timer.schedule(deadline: .now() + .nanoseconds(nanoseconds), leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            self?.triggerTimeout()
+        }
+        let (installed, old): (Bool, DispatchSourceTimer?) = resumeLock.withLock {
+            guard continuation != nil, !completed else { return (false, nil) }
+            let prev = totalDurationTimer
+            totalDurationTimer = timer
+            timer.resume()
+            return (true, prev)
+        }
+        if installed {
+            old?.cancel()
+        } else {
+            Self.discardSuspendedTimer(timer)
+        }
     }
 
     private func armWatchdog(after seconds: TimeInterval) {
         cancelWatchdog()
-        guard !completed, failure == nil, seconds > 0, let queue = watchdogQueue else { return }
+        let canArm: Bool = resumeLock.withLock {
+            continuation != nil && !completed && failure == nil && seconds > 0 && watchdogQueue != nil
+        }
+        guard canArm else { return }
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         let nanoseconds = Int(max(0.01, seconds) * 1_000_000_000)
         timer.schedule(deadline: .now() + .nanoseconds(nanoseconds), leeway: .milliseconds(25))
-        timer.setEventHandler { [weak self, weak queue] in
-            queue?.addOperation { [weak self] in
-                guard let self, !self.completed, self.failure == nil else { return }
-                self.cancelWatchdog()
-                self.failure = .timeout
-                self.activeTask?.cancel()
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let queue = self.resumeLock.withLock { self.watchdogQueue }
+            if let queue {
+                queue.addOperation { [weak self] in self?.triggerTimeout() }
+            } else {
+                self.triggerTimeout()
             }
         }
-        watchdogTimer = timer
-        timer.resume()
+        let installed: Bool = resumeLock.withLock {
+            guard continuation != nil, !completed, failure == nil else { return false }
+            watchdogTimer = timer
+            timer.resume()
+            return true
+        }
+        if !installed { Self.discardSuspendedTimer(timer) }
+    }
+
+    private func setFailure(_ error: ModelGatewayError) {
+        resumeLock.withLock {
+            if failure == nil { failure = error }
+        }
+    }
+
+    private var hasFailure: Bool {
+        resumeLock.withLock { failure != nil }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -347,7 +554,7 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
             completionHandler(nil)
             return
         }
-        failure = .redirect
+        setFailure(.redirect)
         completionHandler(nil)
         task.cancel()
     }
@@ -355,7 +562,7 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let http = response as? HTTPURLResponse else {
-            failure = .invalidResponse
+            setFailure(.invalidResponse)
             completionHandler(.cancel)
             return
         }
@@ -373,16 +580,16 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
                 completionHandler(.cancel)
                 return
             }
-            failure = .redirect
+            setFailure(.redirect)
         }
-        if response.expectedContentLength > Int64(wireLimit) { failure = .responseSize }
-        completionHandler(failure == nil ? .allow : .cancel)
+        if response.expectedContentLength > Int64(wireLimit) { setFailure(.responseSize) }
+        completionHandler(hasFailure ? .cancel : .allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard failure == nil else { return }
+        guard !hasFailure else { return }
         guard data.count <= wireLimit - bytes.count else {
-            failure = .responseSize
+            setFailure(.responseSize)
             dataTask.cancel()
             return
         }
@@ -390,13 +597,13 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
         guard let before=stream?.outputBytes else {return}
         stream?.consume(bytes)
         if stream?.rejected==true {
-            failure = .secretEcho
+            setFailure(.secretEcho)
             dataTask.cancel()
             return
         }
         guard let count=stream?.outputBytes else {return}
         guard count<=limit else {
-            failure = .responseSize
+            setFailure(.responseSize)
             dataTask.cancel()
             return
         }
@@ -418,16 +625,14 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        completed = true
-        cancelWatchdog()
-        activeTask = nil
         defer { session.finishTasksAndInvalidate() }
         if captureRedirects, let redirectLocation, (300..<400).contains(status) {
-            continuation.resume(returning: ModelReply(status: status, body: "", rawData: Data(), mime: mime,
-                                                      redirectLocation: redirectLocation, retryAfterSeconds: nil, progress: nil))
+            finishContinuation(.success(ModelReply(status: status, body: "", rawData: Data(), mime: mime,
+                                                   redirectLocation: redirectLocation, retryAfterSeconds: nil, progress: nil)))
             return
         }
-        if let failure { continuation.resume(throwing: failure); return }
+        let recordedFailure = resumeLock.withLock { failure }
+        if let recordedFailure { finishContinuation(.failure(recordedFailure)); return }
         if let error {
             let safe: ModelGatewayError
             switch (error as? URLError)?.code {
@@ -435,36 +640,36 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
             case .timedOut: safe = .timeout
             default: safe = .network
             }
-            continuation.resume(throwing: safe)
+            finishContinuation(.failure(safe))
             return
         }
         stream?.consume(bytes,final:true)
         let count=stream?.outputBytes ?? 0
         guard count<=limit, bytes.count<=limit || stream?.isEventStream==true else {
-            continuation.resume(throwing:ModelGatewayError.responseSize)
+            finishContinuation(.failure(ModelGatewayError.responseSize))
             return
         }
         guard status > 0 else {
-            continuation.resume(throwing: ModelGatewayError.invalidResponse)
+            finishContinuation(.failure(ModelGatewayError.invalidResponse))
             return
         }
         if allowBinary {
-            continuation.resume(returning: ModelReply(status: status, body: "", rawData: bytes, mime: mime,
-                                                      redirectLocation: nil, retryAfterSeconds: retryAfterSeconds, progress: nil))
+            finishContinuation(.success(ModelReply(status: status, body: "", rawData: bytes, mime: mime,
+                                                   redirectLocation: nil, retryAfterSeconds: retryAfterSeconds, progress: nil)))
             return
         }
         guard let text = String(data: bytes, encoding: .utf8) else {
-            continuation.resume(throwing: ModelGatewayError.invalidResponse)
+            finishContinuation(.failure(ModelGatewayError.invalidResponse))
             return
         }
         guard stream?.rejected != true, !containsSecret(text) else {
-            continuation.resume(throwing: ModelGatewayError.secretEcho)
+            finishContinuation(.failure(ModelGatewayError.secretEcho))
             return
         }
         let timing=(200...299).contains(status) && count>0
             ? (count, firstMS ?? Int(started.duration(to:.now) / .milliseconds(1))) : nil
-        continuation.resume(returning: ModelReply(status: status, body: text, rawData: bytes, mime: mime,
-                                                  redirectLocation: nil, retryAfterSeconds: retryAfterSeconds, progress: timing))
+        finishContinuation(.success(ModelReply(status: status, body: text, rawData: bytes, mime: mime,
+                                               redirectLocation: nil, retryAfterSeconds: retryAfterSeconds, progress: timing)))
     }
 
     private func containsSecret(_ text: String) -> Bool {

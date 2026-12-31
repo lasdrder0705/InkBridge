@@ -12,13 +12,13 @@ import {gatewayCompletion} from './dsh-go/gateway-stream.js';
 import {renderDetail} from './dsh-go/detail.js';
 import {conversationMenu} from './dsh-go/conversations.js';
 import {applyAppearance} from './dsh-go/preferences.js';
-import {editingTask,recoverAssistantDraft} from './jobs.js';
+import {editingTask,recoverAssistantDraft,createRunStopper,settleJobLifecycle,createFollowUpScheduler} from './jobs.js';
 import {newID} from './revisions.js';
 import {activeAgent,enabledSkills} from './harness.js';
 import {harnessPanel} from './harness-panel.js';
 import {canFinalize,finishGoal} from './development.js';
 import {sourceFiles} from './project.js';
-import { native } from './bridge.js';
+import { native, withTimeoutAndAbort } from './bridge.js';
 import { $, all, el, icon, btn, field, box, toast, dateText, showError, input } from './ui.js';
 import { openProject, fromHTML, fromFiles, updateProjectFiles, exportProjectZip, normalizeSource, materialize, addImage, attachImages, missingImages, assetToken } from './project.js';
 import { listScaffolds, createScaffold } from './scaffolds.js';
@@ -278,7 +278,7 @@ function manageOne(chat){
   conversationMenu({book,chat,modal,close,saveSoon,refresh:()=>{drawer.refresh();taskTabs()},
     choose:changeChat,busy:jobs.has(chat.id),remove:id=>{
       if(id===chatID()||jobs.has(id))return;
-      deleteChat(book,id);inputs.delete(id);followUpQueues.clear(id);saveSoon(0);taskTabs();
+      deleteChat(book,id);inputs.delete(id);followUpQueues.clear(id);followUpScheduler.clearDeferred(id);saveSoon(0);taskTabs();
     }});
 }
 function manageRemote(item){
@@ -314,7 +314,7 @@ function manageRemote(item){
           }
           deleteChat(owner,id);
         }
-        inputs.delete(id);followUpQueues.clear(id);
+        inputs.delete(id);followUpQueues.clear(id);followUpScheduler.clearDeferred(id);
         await save(owner);
       },
       deleteProject:item.canDeleteProject?{
@@ -478,7 +478,11 @@ async function fileOperation(operation,navigation=false) {
   if(navigation)navigationReady();else noBusy();
   busy='file';controls();
   try {return await operation()}
-  finally {syncBusy();drawComposer()}
+  finally {
+    syncBusy();
+    drawComposer();
+    followUpScheduler.onFileOperationFinished();
+  }
 }
 function allChecks(){
   return previewReport && (!reports.length || !previewReport.ok) ? [...reports,previewReport] : reports;
@@ -1169,8 +1173,19 @@ const checkAPI={
     const token=new AbortController(),runID=newID();
     const owner=book,chat=currentChat(owner),project=current(),checks=reports;
     const visible=()=>book===owner&&chatID()===chat.id;
-    const stop=()=>{token.abort();native('stop',{runID}).catch(showError)};
-    const job={owner,chat,checks,stop,kind:'test',startedAt:Date.now(),runID};
+    const job={owner,chat,checks,stop:()=>{},kind:'test',startedAt:Date.now(),runID,settling:false,settled:false};
+    const stopper=createRunStopper({
+      job,jobs,chatID:chat.id,token,graceMs:2500,
+      onNativeStop:()=>native('stop',{runID}).catch(showError),
+      onBeforeDelete:()=>{ notebookTasks.finished(job,true,false).catch(()=>{}); },
+      onForceRelease:()=>{
+        if(busy!=='file')syncBusy();
+        updateStatus();
+        if(visible()&&tab==='checks')switchTab('checks');
+        toast('已强制停止检查并恢复界面。');
+      }
+    });
+    job.stop=stopper.stop;
     jobs.set(chat.id,job);
     syncBusy();
     showWork('checks');
@@ -1178,12 +1193,12 @@ const checkAPI={
     try{
       const sizes=target==='projection'?[[1920,1080]]:target==='portrait'?[[768,1024]]:target==='landscape'?[[1194,834]]:[[1194,834],[768,1024]];
       const page=pageOptions(),html=materialize(project);
-      await native('beginRun',{runID});
+      await native('beginRun',{runID},{timeoutMs:5000,signal:token.signal});
       for(const [width,height] of sizes) {
         if(token.signal.aborted)break;
         const options={width,height,actions:[],...page};
         try {
-          const result=await native('check',{html,options,runID});
+          const result=await native('check',{html,options,runID},{signal:token.signal});
           if(!token.signal.aborted)rememberCheck(checks,result,options);
         } catch(e){
           if(!token.signal.aborted)rememberCheck(checks,{ok:false,width,height,checks:[],errors:[limit(e.message,250)],warnings:[]},options);
@@ -1191,23 +1206,45 @@ const checkAPI={
         if(visible()&&tab==='checks') showChecks(allChecks(),checkAPI);
       }
       complete=!token.signal.aborted;
+    }catch(e){
+      if(!token.signal.aborted)showError(e);
     }finally{
-      await native('endRun',{runID}).catch(()=>{complete=false});
       let failed=!complete||checks.some(r=>!r.ok);
-      if(active(owner)===project&&complete&&!token.signal.aborted){
-        taskReports.set(chat,{project,checks});
-        if(failed)invalidateGoal(owner);
-        if(owner.pending)owner.pending.needsCheck=failed;
-      }
       let saved=false;
-      if(owner.pending||failed||notebookTasks.active){
-        try{await save(owner);saved=true}catch(error){failed=true;showError(error)}
-      }
-      await notebookTasks.finished(job,failed||token.signal.aborted,saved).catch(showError);
-      if(busy!=='file')syncBusy();
-      updateStatus();
-      if(visible()&&tab==='checks')switchTab('checks');
-      if(token.signal.aborted)toast('已停止检查。');
+      await settleJobLifecycle({
+        job,jobs,chatID:chat.id,
+        cancelGraceTimer:stopper.cancelGraceTimer,
+        wasForceReleased:()=>stopper.forceReleased,
+        onCleanupError:showError,
+        cleanupSteps:[
+          async()=>{
+            await native('endRun',{runID},{timeoutMs:3000}).catch(()=>{complete=false});
+            failed=!complete||checks.some(r=>!r.ok);
+            if(active(owner)===project&&complete&&!token.signal.aborted){
+              taskReports.set(chat,{project,checks});
+              if(failed)invalidateGoal(owner);
+              if(owner.pending)owner.pending.needsCheck=failed;
+            }
+          },
+          async()=>{
+            if(owner.pending||failed||notebookTasks.active){
+              try{
+                await withTimeoutAndAbort(save(owner),{timeoutMs:10000,timeoutMessage:'检查记录保存超时。'});
+                saved=true;
+              }catch(error){failed=true;showError(error)}
+            }
+          },
+          async()=>{
+            await withTimeoutAndAbort(notebookTasks.finished(job,failed||token.signal.aborted,saved),{timeoutMs:4000}).catch(showError);
+          }
+        ],
+        guaranteeRelease:()=>{
+          if(busy!=='file')syncBusy();
+          updateStatus();
+          if(visible()&&tab==='checks')switchTab('checks');
+          if(token.signal.aborted)toast('已停止检查。');
+        }
+      });
     }
   },
   fix(result) {
@@ -1768,11 +1805,13 @@ function enqueueFollowUp(id,text){
 }
 function cancelQueued(id,itemId){
   if(!followUpQueues.cancel(id,itemId))return;
+  followUpScheduler.clearDeferred(id);
   if(id===chatID())renderQueuedInThread();
 }
 function promoteQueuedToSteer(id,itemId){
   const item=followUpQueues.take(id,itemId);
   if(!item)return;
+  followUpScheduler.clearDeferred(id);
   if(id===chatID())renderQueuedInThread();
   const activeJob=jobs.get(id);
   if(activeJob?.kind==='agent'){
@@ -1780,6 +1819,24 @@ function promoteQueuedToSteer(id,itemId){
   }else if(!busy&&id===chatID()){
     submit(false,false,item.text).catch(showError);
   }
+}
+const followUpScheduler=createFollowUpScheduler({
+  followUpQueues,
+  jobs,
+  getBusy:()=>busy,
+  isLeaving:()=>!!ink?.leaving,
+  getBook:()=>book,
+  getChatID:chatID,
+  canSubmitNow:()=>!!session.config,
+  onDispatch:nextItem=>{
+    renderQueuedInThread();
+    submit(false,false,nextItem.text).catch(showError);
+  }
+});
+// 仅在微任务执行且目标会话确实空闲无并发任务时才出队发送，防止 busy==='file' 期间误弹丢消息；
+// 若因 busy==='file' 延后，由 followUpScheduler 精准登记并在 fileOperation 结束时只补发合法延后的会话。
+function scheduleQueuedFollowUp(opts){
+  followUpScheduler.schedule(opts);
 }
 function patchSteer(answer,steer){
   const view=liveViews.get(answer);
@@ -1797,6 +1854,11 @@ function patchSteer(answer,steer){
 function steerJob(job,text){
   const clean=text.trim();
   if(!clean||!job||job.kind!=='agent')return;
+  // 任务已进入 finally 收尾阶段或已完成时，绝不塞入无人消费的 steerQueue，改为自动排队在结算后立即接力。
+  if(job.settling||job.settled){
+    enqueueFollowUp(job.chat.id,clean);
+    return;
+  }
   const steer={id:newID(),text:clean,at:Date.now()};
   job.steerQueue.push(clean);
   job.answer.steers=job.answer.steers||[];
@@ -2442,7 +2504,7 @@ function makeStatelessTransport(cfg,compactRunID){
       requestID,
       showThoughts:false,
       showAnswer:false
-    });
+    },{signal});
     if(['openai','deepseek','alibaba'].includes(cfg.provider))return chatCompletion(send,payload,signal);
     if(cfg.provider==='responses'||cfg.provider==='anthropic'||(cfg.provider==='google'&&!cfg.generationPath)){
       return gatewayCompletion(cfg.provider,send,payload,signal);
@@ -2542,19 +2604,60 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
   const projectPrompt=owner.workspace.instructions;
   const checks=[];
   let verified=false;
-  const stop=()=>{
-    token.abort();
-    live?.discard();
-    disposeLiveView(liveViews.get(answer));
-    if(visible())drawThread(false);
-    native('stop',{runID}).catch(showError);
+  let result,updatedSession=false,limitFailureMeta=null;
+  let editCommitted=false;
+  const answer={role:'assistant',text:demo?'在本机执行固定示例…':planMode?'正在制定计划…':'正在分析任务…',demo,plan:planMode,goalRun,status:'busy',steps:[],reasoning:[],peers:[],steers:[],agent:agent?.name};
+  const job={owner,chat,checks,stop:()=>{},kind:'agent',startedAt:Date.now(),runID,usage,live,answer,steerQueue:[],steerInterrupts:new Set(),settling:false,settled:false};
+  const commitEditOnce=isVerified=>{
+    if(editCommitted)return {branch:null,entry:null};
+    editCommitted=true;
+    const branch=edit.protect(isVerified);
+    const entry=!branch&&edit.complete(isVerified);
+    if(entry){
+      answer.version=entry.n;
+      if(book===owner&&tab==='changes')showChanges(owner);
+    }
+    return {branch,entry};
   };
-  const job={owner,chat,checks,stop,kind:'agent',startedAt:Date.now(),runID,usage,live,steerQueue:[],steerInterrupts:new Set()};
+  const stopper=createRunStopper({
+    job,jobs,chatID:chat.id,token,graceMs:2500,
+    onAbort:()=>{
+      live?.discard();
+      disposeLiveView(liveViews.get(answer));
+      if(visible())drawThread(false);
+    },
+    onNativeStop:()=>native('stop',{runID}).catch(showError),
+    onBeforeDelete:()=>{ notebookTasks.finished(job,true,false).catch(()=>{}); },
+    onForceRelease:()=>{
+      followUpScheduler.clearDeferred(chat.id);
+      live?.discard();
+      disposeLiveView(liveViews.get(answer));
+      liveViews.delete(answer);
+      if(answer.status==='busy'){
+        answer.status='error';
+        answer.failure='stopped';
+        answer.text='任务已强制停止。';
+      }
+      try{
+        const {branch}=commitEditOnce(false);
+        if(branch)answer.text+='\n课件已有其他修改。本次结果已单独保留在 Git 分支「'+branch+'」，没有覆盖当前稿。';
+      }catch{}
+      for(const s of answer.steps) if(s.status==='busy')s.status='error';
+      if(!Number.isFinite(answer.elapsedMs))answer.elapsedMs=Math.max(0,Date.now()-job.startedAt);
+      chat.updatedAt=Date.now();
+      save(owner).catch(()=>{});
+      if(busy!=='file')syncBusy();
+      if(visible()){updateStatus();drawThread();}
+      else if(book===owner)updateStatus();
+      else taskTabs();
+      toast('已强制停止当前任务并恢复界面。');
+    }
+  });
+  job.stop=stopper.stop;
+  followUpScheduler.clearDeferred(chat.id);
   jobs.set(chat.id,job);
   reports=checks;
   syncBusy();
-  const answer={role:'assistant',text:demo?'在本机执行固定示例…':planMode?'正在制定计划…':'正在分析任务…',demo,plan:planMode,goalRun,status:'busy',steps:[],reasoning:[],peers:[],steers:[],agent:agent?.name};
-  job.answer=answer;
   chat.updatedAt=Date.now();
   if(!chat.customName&&chat.name==='新对话')chat.name=limit(prompt.replace(/\s+/g,' '),26);
   book.messages.push({role:'user',text:visiblePrompt,promptOffset:visiblePrompt.length-prompt.length},answer);
@@ -2582,7 +2685,10 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
       requestID,
       showThoughts: cfg.showReasoning ?? config.showReasoning,
       showAnswer: cfg.mode !== 'text'
-    }).catch(error => { transportFailure = error; throw error; });
+    }, { signal: signal || token.signal }).catch(error => {
+      if (error?.name !== 'AbortError') transportFailure = error;
+      throw error;
+    });
     if (['openai', 'deepseek', 'alibaba'].includes(cfg.provider)) return chatCompletion(send, payload, signal);
     if (cfg.provider === 'responses' || cfg.provider === 'anthropic' || (cfg.provider === 'google' && !cfg.generationPath)) {
       return gatewayCompletion(cfg.provider, send, payload, signal);
@@ -2600,19 +2706,22 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
       includeImage: params?.includeImage !== false,
       includeOCR: params?.includeOCR !== false,
       includeShapes: params?.includeShapes !== false
-    }),
-    listPages: () => native('inkListNotePages'),
-    importImage: itemID => native('inkImportNoteImage', { itemID })
+    }, { timeoutMs: 8000, signal: token.signal, timeoutMessage: '读取笔记画布超时，已继续处理。' }),
+    listPages: () => native('inkListNotePages', {}, { timeoutMs: 5000, signal: token.signal }),
+    importImage: itemID => native('inkImportNoteImage', { itemID }, { timeoutMs: 8000, signal: token.signal })
   } : null;
   try{
-    await native('beginRun',{runID});
+    await native('beginRun',{runID},{timeoutMs:5000,signal:token.signal,timeoutMessage:'初始化任务通道超时，请重试。'});
     token.signal.throwIfAborted();
     let taskData = data;
     let taskImages = images;
     // 若已绑定笔记画布且开启「发送时自动同步」，发送前先自动拉取最新画布双通道快照
     if (canvasBridge && options.prefs.autoSyncCanvas !== false && (!canvasState?.lastSyncedRevision || canvasState.dirty)) {
       try {
-        const snap = await canvasBridge.read({ scope: 'viewport', includeImage: !!config.vision, includeOCR: true, includeShapes: true });
+        const snap = await withTimeoutAndAbort(
+          canvasBridge.read({ scope: 'viewport', includeImage: !!config.vision, includeOCR: true, includeShapes: true }),
+          { timeoutMs: 8000, signal: token.signal, timeoutMessage: '自动同步笔记画布超时。' }
+        );
         if (snap) {
           canvasState = {
             ...(canvasState || {}),
@@ -2631,12 +2740,15 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
             taskImages = [...taskImages, snap.imageDataURL];
           }
         }
-      } catch { /* 画布读取失败不阻断正常对话 */ }
+      } catch (canvasErr) {
+        if (token.signal.aborted || canvasErr?.name === 'AbortError') throw canvasErr;
+        /* 画布读取失败或超时不阻断正常对话 */
+      }
     }
     let pageRef=requestedRef;
     if(fromNotebook&&pageRef?.automatic&&visible()&&rendered===prior&&tab==='preview'){
       try{
-        const loc=await native('reference');
+        const loc=await native('reference',{},{timeoutMs:3500,signal:token.signal,timeoutMessage:'读取当前页位置超时。'});
         if(loc.page>0&&rendered===prior&&visible()){
           pageRef={page:loc.page,anchor:loc.anchor,title:loc.title||owner.name,automatic:true};
           if(reference===requestedRef){
@@ -2650,7 +2762,10 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
             }
           }
         }
-      }catch{ /* Some imported HTML has no readable slide controls. */ }
+      }catch(refErr){
+        if (token.signal.aborted || refErr?.name === 'AbortError') throw refErr;
+        /* Some imported HTML has no readable slide controls. */
+      }
     }
     token.signal.throwIfAborted();
     const autoCompactEnabled=!demo&&options.prefs.autoCompact!==false&&harness?.autoCompact!==false&&isAutoCompactPluginEnabled(harness?.plugins);
@@ -2774,7 +2889,7 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
       attachments:taskData,images:taskImages,research,plan:planMode,goal,suggest:!demo&&options.prefs.suggest,
       onGoal:(item,note)=>{if(!token.signal.aborted&&edit.owns()){recordGoal(goal,item,note);if(visible()){drawComposer();saveSoon()}}},
       signal:token.signal,transmit,
-      runTests:(html,options)=>native('check',{html,options,runID}),
+      runTests:(html,options)=>native('check',{html,options,runID},{signal:token.signal}),
       onStep: step=>{
         if(token.signal.aborted)return;
         let i=-1;
@@ -2816,7 +2931,6 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
       }
       };
     };
-    let result,updatedSession=false,limitFailureMeta=null;
     for(let attempt=0;attempt<2;attempt++){
       try{
         result=await runTask(runTaskOptions());
@@ -2932,108 +3046,136 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
     answer.usage=demo?'离线演示 · 未调用模型':`${result.steps} 轮 · ${result.toolsUsed} 次工具调用`+
       (result.inputTokens!=null?` · ${result.inputTokens} 输入${cachePct?` (缓存 ${cachePct}%)`:''} / ${result.outputTokens??'–'} 输出 tokens`:'');
   }catch(error){
-    answer.status='error';
-    if(!demo){
-      if(visible()&&!$('prompt').value)$('prompt').value=prompt;
-      else if(!inputs.get(chat.id))inputs.set(chat.id,prompt);
+    const staleAfterForce=stopper.forceReleased||(jobs.has(chat.id)&&jobs.get(chat.id)!==job);
+    if(!staleAfterForce){
+      answer.status='error';
+      if(!demo){
+        if(visible()&&!$('prompt').value)$('prompt').value=prompt;
+        else if(!inputs.get(chat.id))inputs.set(chat.id,prompt);
+      }
+      let why=limit(error?.message||String(error),320);
+      if(token.signal.aborted){why='任务已停止。';answer.failure='stopped'}
+      else if(error instanceof ChatResponseError&&error.reason!=='blocked')answer.failure=error.reason;
+      else if(transportFailure&&error===transportFailure)answer.failure='transport';
+      else if(error?.statusCode===401||error?.statusCode===403)why='模型服务拒绝授权，请核对密钥、地址和模型权限。';
+      else if(error?.statusCode===400||error?.statusCode===422)why='模型未接受请求。请核对接口协议、上下文长度与工具调用支持。';
+      else if(error?.statusCode===404)why='找不到模型或接口。请核对服务基础地址和模型 ID。';
+      else if(error?.statusCode===429)why='模型服务已限流或额度不足，请核对提供商的限制。';
+      else if(error?.statusCode>=500)why='模型服务暂时不可用，已自动重试仍失败，请稍后再试。';
+      else if(error?.statusCode || error?.name?.startsWith('AI_'))why='模型响应格式或协议不符。请核对服务地址、模型 ID 与工具调用支持。';
+      else if(why.includes('No output generated'))why='没有收到有效的模型输出，请检查模型是否支持工具调用。';
+      answer.text=why;
+      for(const s of answer.steps) if(s.status==='busy')s.status='error';
     }
-    let why=limit(error?.message||String(error),320);
-    if(token.signal.aborted){why='任务已停止。';answer.failure='stopped'}
-    else if(error instanceof ChatResponseError&&error.reason!=='blocked')answer.failure=error.reason;
-    else if(transportFailure&&error===transportFailure)answer.failure='transport';
-    else if(error?.statusCode===401||error?.statusCode===403)why='模型服务拒绝授权，请核对密钥、地址和模型权限。';
-    else if(error?.statusCode===400||error?.statusCode===422)why='模型未接受请求。请核对接口协议、上下文长度与工具调用支持。';
-    else if(error?.statusCode===404)why='找不到模型或接口。请核对服务基础地址和模型 ID。';
-    else if(error?.statusCode===429)why='模型服务已限流或额度不足，请核对提供商的限制。';
-    else if(error?.statusCode>=500)why='模型服务暂时不可用，已自动重试仍失败，请稍后再试。';
-    else if(error?.statusCode || error?.name?.startsWith('AI_'))why='模型响应格式或协议不符。请核对服务地址、模型 ID 与工具调用支持。';
-    else if(why.includes('No output generated'))why='没有收到有效的模型输出，请检查模型是否支持工具调用。';
-    answer.text=why;
-    for(const s of answer.steps) if(s.status==='busy')s.status='error';
   }finally{
-    live?.discard();
-    disposeLiveView(liveViews.get(answer));
-    liveViews.delete(answer);
-    await native('endRun',{runID}).catch(()=>{});
-    if(usage){
-      usage.finish();
-      const {context:finalContext,input,output,cacheRead,cacheWrite,speed,average,approximate}=usage.snapshot();
-      const finalCacheRead=answer.metrics?.cacheRead??cacheRead;
-      const finalCacheWrite=answer.metrics?.cacheWrite??cacheWrite;
-      const resolvedContext=answer.metrics?.context??(Number.isSafeInteger(finalContext)&&finalContext>0?finalContext:undefined);
-      answer.metrics={
-        ...answer.metrics,
-        input:answer.metrics?.input??input,
-        output:answer.metrics?.output??output,
-        ...(resolvedContext>0?{context:resolvedContext}:{}),
-        ...(finalCacheRead>0?{cacheRead:finalCacheRead}:{}),
-        ...(finalCacheWrite>0?{cacheWrite:finalCacheWrite}:{}),
-        speed,average,approximate
-      };
-      if(updatedSession&&chat.sessionState&&resolvedContext>0){
-        chat.contextTokens=resolvedContext;
-        chat.sessionState.contextTokens=resolvedContext;
-      }
-    }
     let saved=false;
-    try{
-      const branch=edit.protect(verified);
-      const entry=!branch&&edit.complete(verified);
-      if(entry){
-        answer.version=entry.n;
-        if(book===owner&&tab==='changes')showChanges(owner);
-      }
-      if(answer.failure){
-        const appendNote=line=>{
-          if(answer.status==='warn'){answer.notice=(answer.notice?answer.notice+'\n':'')+line}
-          else answer.text+=line;
-        };
-        if(answer.failure==='limit'){
-          const finalCap=(limitFailureMeta?.output||config.output).toLocaleString('zh-CN');
-          if(limitFailureMeta?.recoveries>0){
-            appendNote(` 已自动降档续写 ${limitFailureMeta.recoveries} 次仍触发单轮上限（当前上限 ${finalCap} tokens），建议调低思考强度或拆分为多步提问。`);
-          }else{
-            appendNote(' 本次设置为 '+finalCap+' tokens。');
+    await settleJobLifecycle({
+      job,jobs,chatID:chat.id,
+      cancelGraceTimer:stopper.cancelGraceTimer,
+      wasForceReleased:()=>stopper.forceReleased,
+      onCleanupError:showError,
+      beforeCleanup:()=>{
+        live?.discard();
+        disposeLiveView(liveViews.get(answer));
+        liveViews.delete(answer);
+      },
+      cleanupSteps:[
+        async()=>{
+          await native('endRun',{runID},{timeoutMs:3000}).catch(()=>{});
+        },
+        async()=>{
+          if(!usage||stopper.forceReleased)return;
+          usage.finish();
+          const {context:finalContext,input,output,cacheRead,cacheWrite,speed,average,approximate}=usage.snapshot();
+          const finalCacheRead=answer.metrics?.cacheRead??cacheRead;
+          const finalCacheWrite=answer.metrics?.cacheWrite??cacheWrite;
+          const resolvedContext=answer.metrics?.context??(Number.isSafeInteger(finalContext)&&finalContext>0?finalContext:undefined);
+          answer.metrics={
+            ...answer.metrics,
+            input:answer.metrics?.input??input,
+            output:answer.metrics?.output??output,
+            ...(resolvedContext>0?{context:resolvedContext}:{}),
+            ...(finalCacheRead>0?{cacheRead:finalCacheRead}:{}),
+            ...(finalCacheWrite>0?{cacheWrite:finalCacheWrite}:{}),
+            speed,average,approximate
+          };
+          if(updatedSession&&chat.sessionState&&resolvedContext>0){
+            chat.contextTokens=resolvedContext;
+            chat.sessionState.contextTokens=resolvedContext;
+          }
+        },
+        async()=>{
+          // 若已被强制释放或新任务已接管该对话，严禁再触碰 owner.pending / taskReports / 原位同步，防止破坏新任务工作副本。
+          if(stopper.forceReleased||(jobs.has(chat.id)&&jobs.get(chat.id)!==job))return;
+          try{
+            const {branch,entry}=commitEditOnce(verified);
+            if(answer.failure){
+              const appendNote=line=>{
+                if(answer.status==='warn'){answer.notice=(answer.notice?answer.notice+'\n':'')+line}
+                else answer.text+=line;
+              };
+              if(answer.failure==='limit'){
+                const finalCap=(limitFailureMeta?.output||config.output).toLocaleString('zh-CN');
+                if(limitFailureMeta?.recoveries>0){
+                  appendNote(` 已自动降档续写 ${limitFailureMeta.recoveries} 次仍触发单轮上限（当前上限 ${finalCap} tokens），建议调低思考强度或拆分为多步提问。`);
+                }else{
+                  appendNote(' 本次设置为 '+finalCap+' tokens。');
+                }
+              }
+              if(entry)appendNote('\n前面完成的修改已保留在版本 '+entry.n+'，请继续补全并检查。');
+              else if(!edit.modified)appendNote('\n本次任务没有改动课件。');
+            }
+            if(branch)answer.text+='\n课件已有其他修改。本次结果已单独保留在 Git 分支「'+branch+'」，没有覆盖当前稿。';
+            if(!branch&&checks.length)taskReports.set(chat,{project:active(owner),checks});
+            chat.updatedAt=Date.now();chat.unread=!visible();answer.elapsedMs=Math.max(0,chat.updatedAt-job.startedAt);
+            await withTimeoutAndAbort(save(owner),{timeoutMs:12000,timeoutMessage:'保存工作副本超时。'});
+            saved=true;
+            if(!demo&&!branch&&entry&&answer.status==='ok'&&!token.signal.aborted&&options.prefs.autoSyncBoundHTML!==false&&linkedTo(ink,owner)){
+              const syncRes=await withTimeoutAndAbort(
+                autoSyncBoundHTML(owner,{silent:true}),
+                {timeoutMs:10000,timeoutMessage:'自动同步原 HTML 超时。'}
+              ).catch(()=>null);
+              if(syncRes?.synced&&!syncRes.unchanged&&visible()){
+                toast('已自动原位同步至原 HTML。');
+              }
+            }
+          }catch(e){answer.status='error';answer.text+='\n保存未完成。'+limit(e.message,180);showError(e)}
+        },
+        async()=>{
+          if(stopper.forceReleased||(jobs.has(chat.id)&&jobs.get(chat.id)!==job))return;
+          const needsReview=answer.status!=='ok'||token.signal.aborted||answer.peers.some(peer=>peer.status!=='ok');
+          await withTimeoutAndAbort(
+            notebookTasks.finished(job,needsReview,saved),
+            {timeoutMs:4000,timeoutMessage:'同步后台任务状态超时。'}
+          ).catch(showError);
+        }
+      ],
+      guaranteeRelease:()=>{
+        if(answer.status==='busy'){
+          answer.status='error';
+          if(!answer.text?.trim()||answer.text==='正在分析任务…'||answer.text==='正在制定计划…'){
+            answer.text=token.signal.aborted?'任务已停止。':'任务已结束，请查看当前状态。';
           }
         }
-        if(entry)appendNote('\n前面完成的修改已保留在版本 '+entry.n+'，请继续补全并检查。');
-        else if(!edit.modified)appendNote('\n本次任务没有改动课件。');
-      }
-      if(branch)answer.text+='\n课件已有其他修改。本次结果已单独保留在 Git 分支「'+branch+'」，没有覆盖当前稿。';
-      if(!branch&&checks.length)taskReports.set(chat,{project:active(owner),checks});
-      chat.updatedAt=Date.now();chat.unread=!visible();answer.elapsedMs=Math.max(0,chat.updatedAt-job.startedAt);
-      await save(owner);saved=true;
-      if(!demo&&!branch&&entry&&answer.status==='ok'&&!token.signal.aborted&&options.prefs.autoSyncBoundHTML!==false&&linkedTo(ink,owner)){
-        const syncRes=await autoSyncBoundHTML(owner,{silent:true}).catch(()=>null);
-        if(syncRes?.synced&&!syncRes.unchanged&&visible()){
-          toast('已自动原位同步至原 HTML。');
+        for(const s of answer.steps||[]) if(s.status==='busy')s.status='error';
+        if(!Number.isFinite(answer.elapsedMs))answer.elapsedMs=Math.max(0,Date.now()-job.startedAt);
+        if(busy!=='file')syncBusy();
+        if(visible()){
+          updateStatus();drawThread();
+          if(tab==='preview'&&!rendered)preview().catch(showError);
+          scheduleQueuedFollowUp({
+            targetOwner:owner,
+            targetChatID:chat.id,
+            aborted:token.signal.aborted,
+            canSubmit:!demo&&!!session.config
+          });
+        }else{
+          if(book===owner)updateStatus();else taskTabs();
+          const pendingQ=followUpQueues.list(chat.id).length;
+          toast('「'+chat.name+'」'+(answer.status==='ok'?'已完成':'已停止或需复核')+(pendingQ?'（还有 '+pendingQ+' 条排队待发）':''),answer.status==='error');
         }
       }
-    }catch(e){answer.status='error';answer.text+='\n保存未完成。'+limit(e.message,180);showError(e)}
-    const needsReview=answer.status!=='ok'||token.signal.aborted||answer.peers.some(peer=>peer.status!=='ok');
-    await notebookTasks.finished(job,needsReview,saved).catch(showError);
-    if(busy!=='file')syncBusy();
-    if(visible()){
-      updateStatus();drawThread();
-      if(tab==='preview'&&!rendered)preview().catch(showError);
-      const nextItem=followUpQueues.shiftNext(chat.id,{
-        aborted:token.signal.aborted,
-        leaving:!!ink?.leaving,
-        canSubmit:!demo&&!!session.config
-      });
-      if(nextItem){
-        renderQueuedInThread();
-        queueMicrotask(()=>{
-          if(!busy&&!ink?.leaving&&book===owner&&chatID()===chat.id){
-            submit(false,false,nextItem.text).catch(showError);
-          }
-        });
-      }
-    }else{
-      if(book===owner)updateStatus();else taskTabs();
-      const pendingQ=followUpQueues.list(chat.id).length;
-      toast('「'+chat.name+'」'+(answer.status==='ok'?'已完成':'已停止或需复核')+(pendingQ?'（还有 '+pendingQ+' 条排队待发）':''),answer.status==='error');
-    }
+    });
   }
 }
 async function about(){
@@ -3335,7 +3477,7 @@ const commands={
   export:()=>exportCopy(false),save:async()=>{await save(book,{explicit:true});toast('已保存本机工作副本。')},
   test:()=>requestStop?requestStop():checkAPI.test(),clearChat:()=>{noBusy();if(!book.messages.length)return;
     confirmChoice('清空当前对话？','只移除当前课件的对话记录，保留所有已保存版本和未确认改动。','清空对话',()=>{
-      inputs.delete(chatID());followUpQueues.clear(chatID());book.messages=[];currentChat(book).items=[];delete currentChat(book).compaction;delete currentChat(book).sessionState;delete currentChat(book).contextTokens;currentChat(book).name='新对话';currentChat(book).customName=false;resetChat();
+      inputs.delete(chatID());followUpQueues.clear(chatID());followUpScheduler.clearDeferred(chatID());book.messages=[];currentChat(book).items=[];delete currentChat(book).compaction;delete currentChat(book).sessionState;delete currentChat(book).contextTokens;currentChat(book).name='新对话';currentChat(book).customName=false;resetChat();
     },true);
   },
   toggleChat,pin,unpin,

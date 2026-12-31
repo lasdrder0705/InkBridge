@@ -12,6 +12,7 @@ import {requestEstimate} from './runtime.js';
 import {wantsReasoning,withReasoning} from './reasoning.js';
 import {sanitizeGeminiSchema} from './dsh-go/gateway-translate.js';
 import {ChatResponseError,canRetryBody,validateChatChoice} from './dsh-go/chat-stream.js';
+import {withTimeoutAndAbort} from './bridge.js';
 
 const MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4;
 const disabledCacheConnections = new Set();
@@ -404,13 +405,13 @@ export function createModel(config,transmit,limit) {
     }
     if(new TextEncoder().encode(payload).length>limit)throw new Error('本轮上下文已满，请把任务分为更小的修改。');
     try{
-      let r=await transmit(payload,options.signal,config.displayAgent);
+      let r=await withTimeoutAndAbort(transmit(payload,options.signal,config.displayAgent),{signal:options.signal});
       check(options.signal);
       if(cacheApplied && r && rejectedCacheField(r.status, r.body)){
         disabledCacheConnections.add(cacheConnectionKey(config));
         stripPromptCacheOptions(config.provider, body);
         payload=JSON.stringify(body);
-        r=await transmit(payload,options.signal,config.displayAgent);
+        r=await withTimeoutAndAbort(transmit(payload,options.signal,config.displayAgent),{signal:options.signal});
         check(options.signal);
       }
       if(!r||r.status<200||r.status>=300) {

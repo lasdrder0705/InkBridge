@@ -7,6 +7,7 @@ private final class MockModelProtocol: URLProtocol, @unchecked Sendable {
         case text(Int, String)
         case data([Data], length: Int?)
         case stream([Data], finish: Bool)
+        case trickle(Data, intervalMS: Int, count: Int)
         case redirect
         case error(URLError)
         case hold
@@ -49,6 +50,17 @@ private final class MockModelProtocol: URLProtocol, @unchecked Sendable {
         case .text(let status, let body): reply(status, [Data(body.utf8)], nil)
         case .data(let chunks, let length): reply(200, chunks, length)
         case .stream(let chunks, let finish): reply(200,chunks,nil,type:"text/event-stream; charset=utf-8",finish:finish)
+        case .trickle(let chunk, let intervalMS, let count):
+            let headers = ["Content-Type": "text/event-stream; charset=utf-8"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                for _ in 0..<count {
+                    guard let self, self.stopped == false else { return }
+                    self.client?.urlProtocol(self, didLoad: chunk)
+                    Thread.sleep(forTimeInterval: Double(intervalMS) / 1000.0)
+                }
+            }
         case .redirect:
             let target = URL(string: "http://127.0.0.1:9/forbidden")!
             let response = HTTPURLResponse(url: url, statusCode: 307, httpVersion: "HTTP/1.1",
@@ -59,7 +71,30 @@ private final class MockModelProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    override func stopLoading() {}
+    private var stopped = false
+    override func stopLoading() { stopped = true }
+}
+
+// 模拟 iPad 切后台/半开 TCP 导致 stopLoading() 后底层迟迟不回调 didFailWithError 的场景。
+private final class HalfOpenStubbornProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var startedCount = 0
+    static var count: Int { lock.withLock { startedCount } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.withLock { Self.startedCount += 1 }
+        // 发送响应头后故意挂住，且 stopLoading 不上报任何错误以验证 cancelGraceTimeout 兜底
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "text/event-stream; charset=utf-8"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    }
+
+    override func stopLoading() {
+        // 故意保持静默模拟半开连接僵死
+    }
 }
 
 @MainActor
@@ -433,7 +468,96 @@ private struct GatewayTests {
         MockModelProtocol.prepare(.stream([Data(partialReasoning.utf8)], finish: false))
         await rejected("超时") { try await fastGateway.request(streamPayload) }
 
-        print("通过空 finish_reason 兼容、隐藏思考实时阶段计数、密钥拦截与流式停滞看门狗测试。")
+        // 4c. 慢速持续滴流不断刷新 stall 看门狗，仍受单次请求总时长上限（maxRequestDuration）硬收敛
+        let totalCapGateway = ModelGateway(
+            testProtocol: MockModelProtocol.self,
+            responseLimit: 1024 * 1024,
+            firstOutputTimeout: 0.5,
+            streamStallTimeout: 0.5,
+            maxRequestDuration: 0.12,
+            cancelGraceTimeout: 0.05
+        )
+        _ = try totalCapGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
+        let tickChunk = Data("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\r\n\r\n".utf8)
+        MockModelProtocol.prepare(.trickle(tickChunk, intervalMS: 20, count: 40))
+        await rejected("超时") { try await totalCapGateway.request(streamPayload) }
+
+        // 4d. 半开连接僵死：看门狗超时与显式 cancel(runID:) 均通过 cancelGraceTimeout 兜底在短时间内释放 continuation
+        let stubbornGateway = ModelGateway(
+            testProtocol: HalfOpenStubbornProtocol.self,
+            responseLimit: 1024 * 1024,
+            firstOutputTimeout: 0.06,
+            streamStallTimeout: 0.06,
+            maxRequestDuration: 5.0,
+            cancelGraceTimeout: 0.05
+        )
+        _ = try stubbornGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
+        await rejected("超时") { try await stubbornGateway.request(streamPayload) }
+
+        let cancelStubbornGateway = ModelGateway(
+            testProtocol: HalfOpenStubbornProtocol.self,
+            responseLimit: 1024 * 1024,
+            firstOutputTimeout: 5.0,
+            streamStallTimeout: 5.0,
+            maxRequestDuration: 5.0,
+            cancelGraceTimeout: 0.05
+        )
+        _ = try cancelStubbornGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
+        let stubbornBefore = HalfOpenStubbornProtocol.count
+        let stubbornTask = Task { try await cancelStubbornGateway.request(["body": #"{"model":"test-model","stream":true}"#, "runID": "half-open"]) }
+        for _ in 0..<200 where HalfOpenStubbornProtocol.count == stubbornBefore {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        cancelStubbornGateway.cancel(runID: "half-open")
+        await rejected("取消") { try await stubbornTask.value }
+
+        // 4e. 429 重试退避 Task.sleep 期间调用 cancel(runID:)：立即取消且绝不发出下一次重试请求
+        let retryGateway = ModelGateway(
+            testProtocol: MockModelProtocol.self,
+            responseLimit: 1024 * 1024,
+            retryDelays: [.milliseconds(600), .milliseconds(600)]
+        )
+        _ = try retryGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
+        let retryBefore = MockModelProtocol.count
+        MockModelProtocol.queue([
+            .text(429, #"{"error":"rate_limit"}"#),
+            .text(200, #"{"ok":"should_never_be_requested"}"#)
+        ])
+        let retryStarted = ContinuousClock.now
+        let retryPending = Task { try await retryGateway.request(["body": #"{"model":"test-model"}"#, "runID": "retry-cancel"]) }
+        try await waitForStart(after: retryBefore)
+        try await Task.sleep(for: .milliseconds(30))
+        retryGateway.cancel(runID: "retry-cancel")
+        await rejected("取消") { try await retryPending.value }
+        precondition(retryStarted.duration(to: .now) < .milliseconds(400), "重试退避期间 cancel(runID:) 应立即打断睡眠")
+        try await Task.sleep(for: .milliseconds(40))
+        precondition(MockModelProtocol.count == retryBefore + 1, "取消后绝不能再发起后续重试请求")
+        precondition(retryGateway.trackedRunGenerationCountForTest == 0, "任务结束后 runGenerations 必须清零不泄漏")
+
+        // 4f. 高并发流分片重置 armWatchdog 与 cancel(runID:) 压测：验证无未 resume 定时器释放触发 SIGTRAP，且 runGenerations 零泄漏
+        let stressGateway = ModelGateway(
+            testProtocol: MockModelProtocol.self,
+            responseLimit: 1024 * 1024,
+            firstOutputTimeout: 0.04,
+            streamStallTimeout: 0.04,
+            maxRequestDuration: 0.05,
+            cancelGraceTimeout: 0.03
+        )
+        _ = try stressGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
+        for idx in 0..<40 {
+            let runID = "stress-\(idx)"
+            MockModelProtocol.prepare(.trickle(tickChunk, intervalMS: 2, count: 30))
+            let reqTask = Task { try await stressGateway.request(["body": #"{"model":"test-model","stream":true}"#, "runID": runID]) }
+            try await Task.sleep(for: .milliseconds(idx % 7))
+            stressGateway.cancel(runID: runID)
+            _ = try? await reqTask.value
+            // 模拟 Host.endRun 对已结束 runID 再次调用 cancel(runID:)：绝不能向 runGenerations 注入孤儿键
+            stressGateway.cancel(runID: runID)
+            stressGateway.cancel(runID: "never-started-\(idx)")
+        }
+        precondition(stressGateway.trackedRunGenerationCountForTest == 0, "高并发取消与 endRun 清理后 runGenerations 必须保持为空")
+
+        print("通过空 finish_reason 兼容、隐藏思考实时阶段计数、密钥拦截、总时长上限、半开连接兜底、重试退避取消与并发定时器压测全部看门狗测试。")
     }
 
     @MainActor

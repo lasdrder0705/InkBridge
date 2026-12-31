@@ -84,9 +84,60 @@ final class PreviewEngine: NSObject {
         }
     }
 
-    func reference() async throws -> [String: Any] {
+    @MainActor
+    private final class PendingReference {
+        private var continuation: CheckedContinuation<Any?, Error>?
+        private var timer: Task<Void, Never>?
+        private var cancelled = false
+
+        func attach(_ continuation: CheckedContinuation<Any?, Error>, timeoutMS: Int, start: () -> Void) {
+            if cancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.continuation = continuation
+            self.timer = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: UInt64(max(100, timeoutMS)) * 1_000_000) }
+                catch { return }
+                self?.finish(.failure(PreviewFailure("当前预览没有响应，请刷新后再引用。")))
+            }
+            start()
+        }
+
+        func cancel() {
+            cancelled = true
+            finish(.failure(CancellationError()))
+        }
+
+        func finish(_ result: Result<Any?, Error>) {
+            guard let continuation else { return }
+            self.continuation = nil
+            timer?.cancel()
+            timer = nil
+            continuation.resume(with: result)
+        }
+    }
+
+    func reference(timeoutMS: Int = 3_500) async throws -> [String: Any] {
         let target = view
-        let value = try await target.callAsyncJavaScript(PreviewScripts.reference,arguments:[:], in:nil,contentWorld:.defaultClient)
+        let pending = PendingReference()
+        let value: Any? = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pending.attach(continuation, timeoutMS: timeoutMS) {
+                    target.callAsyncJavaScript(PreviewScripts.reference, arguments: [:], in: nil, in: .defaultClient) { result in
+                        switch result {
+                        case .success(let val): pending.finish(.success(val))
+                        case .failure(let err): pending.finish(.failure(err))
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak pending] in
+                pending?.cancel()
+            }
+        }
         guard view === target, let result = value as? [String:Any], JSONSerialization.isValidJSONObject(result) else {
             throw PreviewFailure("当前页面已变更，请重新引用。")
         }

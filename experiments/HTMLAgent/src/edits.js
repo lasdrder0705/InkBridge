@@ -243,14 +243,24 @@ export function replaceInFiles(fileMap, options = {}) {
 // Every edit in a batch targets the same revision. A mismatch rejects the entire batch.
 export function applyEdits(source, changes) {
   if (!changes.length || changes.length > 40) throw new Error('一次可提交 1 至 40 个修改。');
-  const edits = changes.map(({ before, after, index }) => {
+  let cachedLineStarts = null;
+  const lineOf = pos => {
+    if (!cachedLineStarts) cachedLineStarts = buildLineIndex(source);
+    return lineNumberAt(cachedLineStarts, pos);
+  };
+  const edits = changes.map(({ before, after, index }, idx) => {
     if (!before || typeof after !== 'string') throw new Error('需要原文和新文字。');
     const start = index == null ? source.indexOf(before) : index;
     if (!Number.isSafeInteger(start) || start < 0 || !source.startsWith(before, start)) {
-      throw new Error('原文不匹配。请重新搜索当前源码，照抄对应片段。');
+      const probe = before.split(/\r?\n/).map(s => s.trim()).find(s => s.length >= 6)?.slice(0, 80);
+      const nearPos = probe ? source.indexOf(probe) : -1;
+      const hint = nearPos >= 0
+        ? `（相近首行位于第 ${lineOf(nearPos)} 行附近，请先用 read_file / find_text 读取最新原文，或改用 replace_lines 按行号替换）`
+        : '（请先用 read_file / find_text 重新搜索当前源码，或改用 replace_lines 按行号替换）';
+      throw new Error(`第 ${idx + 1} 项原文不匹配。${hint}`);
     }
     if (index == null && source.indexOf(before, start + 1) !== -1) {
-      throw new Error('原文出现多次。请补全上下文，或提供搜索得到的精确起点 index。');
+      throw new Error(`第 ${idx + 1} 项原文出现多次（首次位于第 ${lineOf(start)} 行）。请补全上下文，提供搜索得到的精确起点 index，或改用 replace_lines 按行号替换。`);
     }
     return { start, end: start + before.length, after };
   }).sort((a, b) => a.start - b.start);
@@ -261,7 +271,15 @@ export function applyEdits(source, changes) {
     end = edit.end;
   }
   result += source.slice(end);
-  if (result === source) throw new Error('本批未产生修改。');
+  if (result === source) {
+    const noopIndices = changes
+      .map((c, i) => (c.before === c.after ? i + 1 : -1))
+      .filter(i => i > 0);
+    if (noopIndices.length) {
+      throw new Error(`本批未产生修改：第 ${noopIndices.join('、')} 项的 before 与 after 完全相同（当前源码已是目标内容）。请勿重复提交，直接继续下一步或调用 run_browser 验证。`);
+    }
+    throw new Error('本批未产生修改（替换结果与当前源码完全一致）。请勿重复提交，先用 read_file 核对最新内容或直接继续下一步。');
+  }
   return result;
 }
 
@@ -324,7 +342,7 @@ export function applyLineEdits(source, operations) {
   for (let i = cursor; i < totalLines; i++) out.push(lines[i]);
 
   const result = out.join(eol);
-  if (result === source) throw new Error('本批按行操作未产生修改。');
+  if (result === source) throw new Error('本批按行操作未产生修改（目标行内容已与新内容完全一致）。请勿重复提交，直接继续下一步或调用 run_browser 验证。');
   return result;
 }
 
