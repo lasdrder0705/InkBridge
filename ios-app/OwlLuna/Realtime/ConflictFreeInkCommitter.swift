@@ -41,6 +41,36 @@ protocol HTMLLiveInkCommitDelegate: AnyObject {
     /// 原子增量追加一组 AI 合成的原生 `PKStroke` 到目标 `sceneKey`（内部走 `commitIncrementalStrokes` 自动完成多滚动窗格锚定 + 单步撤销）。
     @discardableResult
     func commitAIHTMLStrokes(_ strokes: [PKStroke], targetSceneKey: String, actionName: String, replacing: Set<Date>) -> Bool
+
+    // MARK: Wave A/B 扩展工具桥接（默认实现保障未触碰的 HTMLCoursewareWorkspace.swift 在 Wave A 零报错编译）
+
+    func deleteHTMLStickyNote(id stickyNoteID: UUID?) -> UUID?
+    func deleteAllHTMLStickyNotes() -> Int
+    func moveHTMLStickyNote(id stickyNoteID: UUID?, toViewportRect viewportRect: CGRect) -> Bool
+    func updateHTMLStickyNoteMetadata(id stickyNoteID: UUID?, title: String?, style: StickyNotePaperStyle?) -> Bool
+    func performHTMLLassoAction(_ command: LassoActionCommand) async -> (ok: Bool, detail: String, extra: [String: String])
+    func performHTMLEntityAction(_ command: CanvasEntityActionCommand) async -> (ok: Bool, detail: String)
+    func moveHTMLAIStrokes(creationDates: Set<Date>, deltaInContent: CGPoint, actionName: String) -> Bool
+    func deleteHTMLAIStrokes(creationDates: Set<Date>, actionName: String) -> Int
+    func survivingHTMLStrokeDates() -> Set<Date>?
+    func forwardHTMLLaserToExternalDisplay(viewportPoint: CGPoint?)
+}
+
+extension HTMLLiveInkCommitDelegate {
+    func deleteHTMLStickyNote(id stickyNoteID: UUID?) -> UUID? { nil }
+    func deleteAllHTMLStickyNotes() -> Int { 0 }
+    func moveHTMLStickyNote(id stickyNoteID: UUID?, toViewportRect viewportRect: CGRect) -> Bool { false }
+    func updateHTMLStickyNoteMetadata(id stickyNoteID: UUID?, title: String?, style: StickyNotePaperStyle?) -> Bool { false }
+    func performHTMLLassoAction(_ command: LassoActionCommand) async -> (ok: Bool, detail: String, extra: [String: String]) {
+        (false, "HTML 扩展套索桥接等待绑定", [:])
+    }
+    func performHTMLEntityAction(_ command: CanvasEntityActionCommand) async -> (ok: Bool, detail: String) {
+        (false, "HTML 实体管理桥接等待绑定")
+    }
+    func moveHTMLAIStrokes(creationDates: Set<Date>, deltaInContent: CGPoint, actionName: String) -> Bool { false }
+    func deleteHTMLAIStrokes(creationDates: Set<Date>, actionName: String) -> Int { 0 }
+    func survivingHTMLStrokeDates() -> Set<Date>? { nil }
+    func forwardHTMLLaserToExternalDisplay(viewportPoint: CGPoint?) {}
 }
 
 /// 按 `HTMLCoursewareWorkspaceController` 实例隔离的轻量弱引用注册表（无需改动禁止修改的 `HTMLCoursewareWorkspace.swift` 即可预留完整契约）。
@@ -466,6 +496,8 @@ final class ConflictFreeInkCommitter {
 
     let stagingOverlayView = AIStagingStrokeOverlayView()
     private(set) var plotInk = LiveVoicePlotInkIndex()
+    /// 会话级 AI 落墨对象台账（登记每一项 AI 写入的短 ID `AI1/AI2...`、文案、内容系包围盒与精确 `PKStroke` 时间指纹）。
+    var itemRegistry = CommittedAIItemRegistry()
 
     /// 纸张端待提交队列（按 `pageID` 隔离，并发写入排队串行合并）。
     private var pendingPaperBatches: [UUID: [(stagingID: UUID, strokes: [PKStroke], actionName: String)]] = [:]
@@ -609,11 +641,13 @@ final class ConflictFreeInkCommitter {
     /// 清空指定纸张页已记录的 AI 笔迹指纹（在 `erase_ink(ai_all / all)` 完成后调用）。
     func clearTrackedAIStrokes(forPageID pageID: UUID) {
         committedAIStrokeDatesByPage.removeValue(forKey: pageID)
+        itemRegistry.removeAll(onPaperPageID: pageID)
     }
 
     /// 清空指定 HTML 场景已记录的 AI 笔迹指纹。
     func clearTrackedAIStrokes(forHTMLScene sceneKey: String) {
         committedAIStrokeDatesByHTMLScene.removeValue(forKey: sceneKey)
+        itemRegistry.removeAll(onHTMLSceneKey: sceneKey)
     }
 
     private func recordCommittedAIStrokes(_ strokes: [PKStroke], forPageID pageID: UUID) {
@@ -637,6 +671,17 @@ final class ConflictFreeInkCommitter {
 
     // MARK: 1. 纸张 / PDF / 无限白板无冲突提交
 
+    /// 供 `stageAndCommitToPaper` / `stageAndCommitToHTML` 登记台账的可选元数据。
+    struct CommittedItemRegistrationSpec {
+        let kind: CommittedAIItem.Kind
+        let text: String
+        let colorHex: String?
+        let fontSizePt: Double?
+        let tool: RealtimeInkTool?
+        let verticalAlign: WriteInkVerticalAlign?
+        let turnID: Int
+    }
+
     @discardableResult
     func stageAndCommitToPaper(
         synthesized: [SynthesizedStroke],
@@ -644,7 +689,9 @@ final class ConflictFreeInkCommitter {
         actionName: String = "AI 书写",
         targetPageIndex: Int? = nil,
         plot: DrawAxesPlotCommand? = nil,
-        captions: [String: Range<Int>] = [:]
+        captions: [String: Range<Int>] = [:],
+        registration: CommittedItemRegistrationSpec? = nil,
+        registeredItemOut: ((CommittedAIItem) -> Void)? = nil
     ) -> Bool {
         guard !synthesized.isEmpty, !session.document.isReadOnly,
               let pageStack = session.canvas as? PageStackController, pageStack.isViewLoaded else {
@@ -685,6 +732,22 @@ final class ConflictFreeInkCommitter {
         )
         guard !pkStrokes.isEmpty else { return false }
         plotInk.register(pkStrokes, plot: plot, captions: captions)
+        if let registration {
+            let strokeBounds = pkStrokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
+            let item = itemRegistry.register(
+                kind: registration.kind,
+                text: registration.text,
+                colorHex: registration.colorHex,
+                fontSizePt: registration.fontSizePt,
+                tool: registration.tool,
+                verticalAlign: registration.verticalAlign,
+                surface: .paper(pageID: targetPageID, pageIndex: pageIndex),
+                contentBounds: strokeBounds.isNull ? localBounds : strokeBounds,
+                strokeCreationDates: pkStrokes.map(\.path.creationDate),
+                turnID: registration.turnID
+            )
+            registeredItemOut?(item)
+        }
 
         // 若 Staging 覆盖层已上树则启动 120Hz 拟真书写动画；否则直接无等待进入静止栅栏落盘
         let stagingID = UUID()
@@ -815,7 +878,9 @@ final class ConflictFreeInkCommitter {
         fallbackSceneKey: String,
         actionName: String = "AI 书写",
         plot: DrawAxesPlotCommand? = nil,
-        captions: [String: Range<Int>] = [:]
+        captions: [String: Range<Int>] = [:],
+        registration: CommittedItemRegistrationSpec? = nil,
+        registeredItemOut: ((CommittedAIItem) -> Void)? = nil
     ) {
         guard !synthesized.isEmpty else { return }
         let stagingID = UUID()
@@ -848,6 +913,22 @@ final class ConflictFreeInkCommitter {
         }
 
         plotInk.register(pkStrokes, plot: plot, captions: captions)
+        if let registration {
+            let strokeBounds = pkStrokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
+            let item = itemRegistry.register(
+                kind: registration.kind,
+                text: registration.text,
+                colorHex: registration.colorHex,
+                fontSizePt: registration.fontSizePt,
+                tool: registration.tool,
+                verticalAlign: registration.verticalAlign,
+                surface: .html(sceneKey: targetSceneKey),
+                contentBounds: strokeBounds.isNull ? .zero : strokeBounds,
+                strokeCreationDates: pkStrokes.map(\.path.creationDate),
+                turnID: registration.turnID
+            )
+            registeredItemOut?(item)
+        }
         animatingHTML[stagingID] = (targetSceneKey, pkStrokes, actionName)
         animatingHTMLOrder.append(stagingID)
         Task { @MainActor [weak self, weak controller] in
@@ -1399,6 +1480,282 @@ final class ConflictFreeInkCommitter {
         return max(0.25, min(4.0, hypot(p1.x - p0.x, p1.y - p0.y) / 100.0))
     }
 
+    // MARK: 2C. AI 落墨对象级精确修正（move / replace / delete，基于 strokeCreationDates 零残笔、零误伤用户手写）
+
+    /// 按台账 `itemID` 精确平移纸张页内指定 AI 对象全部笔迹（单步可撤销，自动更新台账包围盒）。
+    func moveAIItemOnPaper(
+        itemID: String,
+        deltaInViewport: CGPoint,
+        session: EditorSession
+    ) async -> (ok: Bool, detail: String, updatedItem: CommittedAIItem?) {
+        guard !session.document.isReadOnly,
+              let pageStack = session.canvas as? PageStackController, pageStack.isViewLoaded,
+              let item = itemRegistry.item(id: itemID),
+              case .paper(let pageID, let storedIdx) = item.surface else {
+            return (false, "未找到目标 AI 落墨项 \(itemID)", nil)
+        }
+        await flushPendingPaperCommits(for: session)
+        let pageIndex = session.document.index(of: pageID) ?? storedIdx
+        guard session.document.pages.indices.contains(pageIndex),
+              let p0 = pageStack.convertViewportPointToPage(.zero, pageIndex: pageIndex),
+              let p1 = pageStack.convertViewportPointToPage(deltaInViewport, pageIndex: pageIndex) else {
+            return (false, "无法映射目标页面坐标", nil)
+        }
+        let dxPage = p1.x - p0.x
+        let dyPage = p1.y - p0.y
+        if session.document.loadedInk(pageID) == nil {
+            _ = await session.document.ink(pageID)
+        }
+        guard let current = session.document.loadedInk(pageID) else {
+            return (false, "当前页笔迹尚未加载", nil)
+        }
+        let targetDates = item.strokeDateSet
+        let pageRect = CGRect(origin: .zero, size: session.document.pages[pageIndex].size)
+        let shift = CGAffineTransform(translationX: dxPage, y: dyPage)
+        var matched = 0
+        var newUnion = CGRect.null
+        var updatedStrokes: [PKStroke] = []
+        updatedStrokes.reserveCapacity(current.strokes.count)
+        for stroke in current.strokes {
+            if targetDates.contains(stroke.path.creationDate) {
+                matched += 1
+                var moved = stroke
+                moved.transform = moved.transform.concatenating(shift)
+                guard pageRect.insetBy(dx: -4, dy: -4).contains(moved.renderBounds) else {
+                    return (false, "移动后将超出当前纸面边界，已保留原位", nil)
+                }
+                newUnion = newUnion.union(moved.renderBounds)
+                updatedStrokes.append(moved)
+            } else {
+                updatedStrokes.append(stroke)
+            }
+        }
+        guard matched > 0 else {
+            itemRegistry.remove(id: item.id)
+            return (false, "该 AI 项笔迹已不存在", nil)
+        }
+        let committed = session.document.undoManager.withInkUndoStep {
+            session.document.updateInk([pageID: PKDrawing(strokes: updatedStrokes)], actionName: "AI 移动落墨")
+        }
+        guard committed else { return (false, "写入页面笔迹失败", nil) }
+        session.refreshUndoState()
+        let updated = itemRegistry.update(
+            id: item.id,
+            contentBounds: newUnion.isNull ? item.contentBounds.offsetBy(dx: dxPage, dy: dyPage) : newUnion,
+            strokeCreationDates: item.strokeCreationDates
+        )
+        return (true, "已精准移动 \(item.id)（\(matched) 笔）", updated)
+    }
+
+    /// 按台账 `itemID` 精确删除纸张页内指定 AI 项全部笔迹（单步可撤销，零残笔，100% 保留用户手写）。
+    func deleteAIItemOnPaper(
+        itemID: String,
+        session: EditorSession
+    ) async -> (ok: Bool, detail: String, removedCount: Int) {
+        guard !session.document.isReadOnly,
+              let item = itemRegistry.item(id: itemID),
+              case .paper(let pageID, _) = item.surface else {
+            return (false, "未找到目标 AI 项 \(itemID)", 0)
+        }
+        await flushPendingPaperCommits(for: session)
+        if session.document.loadedInk(pageID) == nil {
+            _ = await session.document.ink(pageID)
+        }
+        guard let current = session.document.loadedInk(pageID) else {
+            return (false, "当前页笔迹尚未加载", 0)
+        }
+        let targetDates = item.strokeDateSet
+        let kept = current.strokes.filter { !targetDates.contains($0.path.creationDate) }
+        let removed = current.strokes.count - kept.count
+        guard removed > 0 else {
+            itemRegistry.remove(id: item.id)
+            return (false, "该 AI 项笔迹已不存在", 0)
+        }
+        let committed = session.document.undoManager.withInkUndoStep {
+            session.document.updateInk([pageID: PKDrawing(strokes: kept)], actionName: "AI 删除落墨")
+        }
+        guard committed else { return (false, "删除笔迹失败", 0) }
+        if var tracked = committedAIStrokeDatesByPage[pageID] {
+            tracked.subtract(targetDates)
+            committedAIStrokeDatesByPage[pageID] = tracked
+        }
+        itemRegistry.remove(id: item.id)
+        session.refreshUndoState()
+        return (true, "已精准删除 \(item.id)（\(removed) 笔）", removed)
+    }
+
+    /// 按台账 `itemID` 在单步撤销事务内原子替换纸张页内指定 AI 项（先删旧指纹笔迹、同事务写入新笔迹、沿用同一 `itemID`）。
+    func replaceAIItemOnPaper(
+        itemID: String,
+        synthesized: [SynthesizedStroke],
+        newText: String?,
+        newColorHex: String?,
+        newFontSizePt: Double?,
+        newVerticalAlign: WriteInkVerticalAlign?,
+        session: EditorSession
+    ) async -> (ok: Bool, detail: String, updatedItem: CommittedAIItem?) {
+        guard !synthesized.isEmpty, !session.document.isReadOnly,
+              let pageStack = session.canvas as? PageStackController, pageStack.isViewLoaded,
+              let item = itemRegistry.item(id: itemID),
+              case .paper(let pageID, let storedIdx) = item.surface else {
+            return (false, "无法替换目标 AI 项 \(itemID)", nil)
+        }
+        await flushPendingPaperCommits(for: session)
+        let pageIndex = session.document.index(of: pageID) ?? storedIdx
+        guard session.document.pages.indices.contains(pageIndex),
+              let origin = pageStack.convertViewportPointToPage(.zero, pageIndex: pageIndex),
+              let axis = pageStack.convertViewportPointToPage(CGPoint(x: 100, y: 0), pageIndex: pageIndex) else {
+            return (false, "页面坐标换算失败", nil)
+        }
+        let targetPage = session.document.pages[pageIndex]
+        let pageIsDark = targetPage.isDark(night: pageStack.isNightActive)
+        let forceLight = pageIsDark && (targetPage.inkAppearance(night: pageStack.isNightActive) == .light)
+        let widthScale = (axis.x - origin.x) / 100
+        guard widthScale.isFinite, widthScale > 0 else { return (false, "缩放比例异常", nil) }
+        let toPage = CGAffineTransform(a: widthScale, b: 0, c: 0, d: widthScale, tx: origin.x, ty: origin.y)
+        let newPKStrokes = Self.convertToPKStrokes(
+            synthesized,
+            pointTransform: { $0.applying(toPage) },
+            widthScale: widthScale,
+            forceLightInkOnDarkPaper: forceLight
+        )
+        guard !newPKStrokes.isEmpty else { return (false, "生成新笔迹失败", nil) }
+        let newBounds = newPKStrokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
+        let pageBounds = CGRect(origin: .zero, size: targetPage.size).insetBy(dx: -4, dy: -4)
+        guard !newBounds.isNull, pageBounds.contains(newBounds) else {
+            return (false, "新位置超出纸面范围，已保留原内容", nil)
+        }
+        if session.document.loadedInk(pageID) == nil {
+            _ = await session.document.ink(pageID)
+        }
+        guard let current = session.document.loadedInk(pageID) else {
+            return (false, "当前页笔迹尚未加载", nil)
+        }
+        let oldDates = item.strokeDateSet
+        let kept = current.strokes.filter { !oldDates.contains($0.path.creationDate) }
+        let merged = PKDrawing(strokes: kept + newPKStrokes)
+        let committed = session.document.undoManager.withInkUndoStep {
+            session.document.updateInk([pageID: merged], actionName: "AI 修正落墨")
+        }
+        guard committed else { return (false, "写入替换笔迹失败", nil) }
+        if var tracked = committedAIStrokeDatesByPage[pageID] {
+            tracked.subtract(oldDates)
+            committedAIStrokeDatesByPage[pageID] = tracked
+        }
+        recordCommittedAIStrokes(newPKStrokes, forPageID: pageID)
+        let updated = itemRegistry.update(
+            id: item.id,
+            contentBounds: newBounds,
+            strokeCreationDates: newPKStrokes.map(\.path.creationDate),
+            text: newText,
+            colorHex: newColorHex,
+            fontSizePt: newFontSizePt,
+            verticalAlign: newVerticalAlign
+        )
+        session.refreshUndoState()
+        onStrokesCommitted?(newPKStrokes.count, "AI 修正落墨")
+        return (true, "已精准修正 \(item.id)（\(newPKStrokes.count) 笔）", updated)
+    }
+
+    /// 按台账 `itemID` 精确移动 HTML 画布上的指定 AI 项笔迹。
+    func moveAIItemOnHTML(
+        itemID: String,
+        deltaInViewport: CGPoint,
+        controller: AnyObject
+    ) async -> (ok: Bool, detail: String, updatedItem: CommittedAIItem?) {
+        guard let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller),
+              let item = itemRegistry.item(id: itemID),
+              case .html = item.surface else {
+            return (false, "未找到 HTML 目标 AI 项 \(itemID)", nil)
+        }
+        await flushPendingHTMLCommits(for: controller)
+        let c0 = delegate.convertHTMLViewportPointToContent(.zero)
+        let c1 = delegate.convertHTMLViewportPointToContent(deltaInViewport)
+        let deltaContent = CGPoint(x: c1.x - c0.x, y: c1.y - c0.y)
+        let ok = delegate.moveHTMLAIStrokes(creationDates: item.strokeDateSet, deltaInContent: deltaContent, actionName: "AI 移动落墨")
+        guard ok else {
+            return (false, "HTML 精准移动 AI 项需要 Wave B 画布代理或目标笔迹不存在", nil)
+        }
+        let updated = itemRegistry.offsetItem(id: item.id, dx: deltaContent.x, dy: deltaContent.y)
+        return (true, "已精准移动 \(item.id)", updated)
+    }
+
+    /// 按台账 `itemID` 精确删除 HTML 画布上的指定 AI 项笔迹。
+    func deleteAIItemOnHTML(
+        itemID: String,
+        controller: AnyObject
+    ) async -> (ok: Bool, detail: String, removedCount: Int) {
+        guard let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller),
+              let item = itemRegistry.item(id: itemID),
+              case .html(let sceneKey) = item.surface else {
+            return (false, "未找到 HTML 目标 AI 项 \(itemID)", 0)
+        }
+        await flushPendingHTMLCommits(for: controller)
+        let removed = delegate.deleteHTMLAIStrokes(creationDates: item.strokeDateSet, actionName: "AI 删除落墨")
+        if removed > 0 {
+            if var tracked = committedAIStrokeDatesByHTMLScene[sceneKey] {
+                tracked.subtract(item.strokeDateSet)
+                committedAIStrokeDatesByHTMLScene[sceneKey] = tracked
+            }
+            itemRegistry.remove(id: item.id)
+            return (true, "已精准删除 \(item.id)（\(removed) 笔）", removed)
+        }
+        return (false, "未找到可删除的 HTML AI 笔迹", 0)
+    }
+
+    /// 按台账 `itemID` 原子替换 HTML 画布上的指定 AI 项（直接复用既有 `commitAIHTMLStrokes(..., replacing:)` 单步可撤销！）。
+    func replaceAIItemOnHTML(
+        itemID: String,
+        synthesized: [SynthesizedStroke],
+        newText: String?,
+        newColorHex: String?,
+        newFontSizePt: Double?,
+        newVerticalAlign: WriteInkVerticalAlign?,
+        controller: AnyObject
+    ) async -> (ok: Bool, detail: String, updatedItem: CommittedAIItem?) {
+        guard !synthesized.isEmpty,
+              let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller),
+              let item = itemRegistry.item(id: itemID),
+              case .html(let sceneKey) = item.surface else {
+            return (false, "无法替换 HTML 目标 AI 项 \(itemID)", nil)
+        }
+        await flushPendingHTMLCommits(for: controller)
+        let p0 = delegate.convertHTMLViewportPointToContent(.zero)
+        let p1 = delegate.convertHTMLViewportPointToContent(CGPoint(x: 100, y: 0))
+        let widthScale = max(0.25, min(4.0, hypot(p1.x - p0.x, p1.y - p0.y) / 100.0))
+        let newPKStrokes = Self.convertToPKStrokes(
+            synthesized,
+            pointTransform: { delegate.convertHTMLViewportPointToContent($0) },
+            widthScale: widthScale,
+            encoding: .directUnifiedRenderer
+        )
+        guard !newPKStrokes.isEmpty else { return (false, "生成新笔迹失败", nil) }
+        let committed = delegate.commitAIHTMLStrokes(
+            newPKStrokes,
+            targetSceneKey: sceneKey,
+            actionName: "AI 修正落墨",
+            replacing: item.strokeDateSet
+        )
+        guard committed else { return (false, "HTML 替换笔迹失败", nil) }
+        if var tracked = committedAIStrokeDatesByHTMLScene[sceneKey] {
+            tracked.subtract(item.strokeDateSet)
+            committedAIStrokeDatesByHTMLScene[sceneKey] = tracked
+        }
+        recordCommittedAIStrokes(newPKStrokes, forHTMLScene: sceneKey)
+        let newBounds = newPKStrokes.reduce(CGRect.null) { $0.union($1.renderBounds) }
+        let updated = itemRegistry.update(
+            id: item.id,
+            contentBounds: newBounds.isNull ? item.contentBounds : newBounds,
+            strokeCreationDates: newPKStrokes.map(\.path.creationDate),
+            text: newText,
+            colorHex: newColorHex,
+            fontSizePt: newFontSizePt,
+            verticalAlign: newVerticalAlign
+        )
+        onStrokesCommitted?(newPKStrokes.count, "AI 修正落墨")
+        return (true, "已精准修正 \(item.id)（\(newPKStrokes.count) 笔）", updated)
+    }
+
     func reset() {
         htmlFenceTask?.cancel()
         htmlFenceTask = nil
@@ -1411,6 +1768,7 @@ final class ConflictFreeInkCommitter {
         pendingHTMLBatches.removeAll()
         committedAIStrokeDatesByPage.removeAll()
         committedAIStrokeDatesByHTMLScene.removeAll()
+        itemRegistry.reset()
         stagingOverlayView.clearAll()
     }
 

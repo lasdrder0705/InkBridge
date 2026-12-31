@@ -407,6 +407,13 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
         try? await client.send(.string(json))
     }
 
+    public func sendObservationTurn(text: String, visualFrame: RealtimeVisualFrame?) async {
+        if let visualFrame {
+            await sendVisualFrame(visualFrame)
+        }
+        await sendTextUtterance(text)
+    }
+
     public func interrupt() async {
         // Gemini Live 会在收到新语音时自动服务端打断；客户端侧同步清空在途工具批次并通知音频播放层立即清缓冲。
         stateLock.withLock {

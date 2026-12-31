@@ -182,6 +182,155 @@ enum PageRenderer {
         }
     }
 
+    /// 仅光栅化页面静态背景（纸张模板 / PDF 页面 / 底图 / 底部贴图与文本框），供外接投屏缓存复用，
+    /// 彻底避免每次落笔重绘整页 PDF 与底纸。Thread-safe.
+    static func backgroundImage(
+        of page: NotebookPage,
+        assets: URL,
+        width: CGFloat,
+        scale: CGFloat = 1,
+        links: LinkTitles? = nil,
+        night: Bool = false,
+        paper: Bool = true
+    ) -> UIImage {
+        let factor = width / max(page.size.width, 1)
+        let size = CGSize(width: width, height: (page.size.height * factor).rounded())
+        let format = UIGraphicsImageRendererFormat(scale: scale, opaque: paper)
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            drawBackground(page, assets: assets, in: context.cgContext, size: size, links: links, night: night, paper: paper)
+        }
+    }
+
+    /// 线程安全的前缀笔迹指纹（FNV-1a）：同时覆盖 creationDate、点数、renderBounds、transform、inkType 与 RGBA 颜色，
+    /// 彻底防堵「原地改色/套索移动/AI 移笔后再追加新笔」以及「像素橡皮将末笔拆成两段同 creationDate」造成的增量缓存脏图。
+    static func strokePrefixFingerprint(of strokes: [PKStroke], count: Int) -> UInt64 {
+        let limit = min(max(count, 0), strokes.count)
+        guard limit > 0 else { return 0 }
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        @inline(__always) func mix(_ value: UInt64) {
+            hash ^= value
+            hash &*= 1_099_511_628_211
+        }
+        let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+        for idx in 0..<limit {
+            let stroke = strokes[idx]
+            mix(stroke.path.creationDate.timeIntervalSinceReferenceDate.bitPattern)
+            mix(UInt64(bitPattern: Int64(stroke.path.count)))
+            let b = stroke.renderBounds
+            if !b.isNull, b.minX.isFinite, b.minY.isFinite, b.width.isFinite, b.height.isFinite {
+                mix(UInt64(bitPattern: Int64((b.minX * 100).rounded())))
+                mix(UInt64(bitPattern: Int64((b.minY * 100).rounded())))
+                mix(UInt64(bitPattern: Int64((b.width * 100).rounded())))
+                mix(UInt64(bitPattern: Int64((b.height * 100).rounded())))
+            }
+            let t = stroke.transform
+            mix(UInt64(bitPattern: Int64((t.a * 1000).rounded())))
+            mix(UInt64(bitPattern: Int64((t.b * 1000).rounded())))
+            mix(UInt64(bitPattern: Int64((t.c * 1000).rounded())))
+            mix(UInt64(bitPattern: Int64((t.d * 1000).rounded())))
+            mix(UInt64(bitPattern: Int64((t.tx * 100).rounded())))
+            mix(UInt64(bitPattern: Int64((t.ty * 100).rounded())))
+            for byte in stroke.ink.inkType.rawValue.utf8 {
+                mix(UInt64(byte))
+            }
+            var r: CGFloat = 0, g: CGFloat = 0, bl: CGFloat = 0, a: CGFloat = 0
+            let resolved = stroke.ink.color.resolvedColor(with: lightTraits)
+            if !resolved.getRed(&r, green: &g, blue: &bl, alpha: &a) {
+                var w: CGFloat = 0
+                if resolved.getWhite(&w, alpha: &a) { r = w; g = w; bl = w }
+            }
+            mix(UInt64(bitPattern: Int64((r * 1000).rounded())))
+            mix(UInt64(bitPattern: Int64((g * 1000).rounded())))
+            mix(UInt64(bitPattern: Int64((bl * 1000).rounded())))
+            mix(UInt64(bitPattern: Int64((a * 1000).rounded())))
+        }
+        return hash
+    }
+
+    /// 外接投屏专用分层增量合成（超低内存双图模型：`background` 纯净底页 + `bakedCanvas` 已合入全部历史笔迹但无胶带便签的页面）：
+    /// - 复用已缓存的静态底页 `background`（0 次重绘 PDF/底纸）；
+    /// - 当提供 `previousBakedCanvas` 且仅新增少量非荧光笔迹 `appendedNonMarkerStrokes` 时，
+    ///   $O(1)$ 直接把新增笔迹叠绘至 `previousBakedCanvas`（彻底跳过前 $N-1$ 条旧笔与荧光笔重算，色准 100% 一致）；
+    /// - 无限白板未裁切全幅模式（`page.isBoard && page.cut == nil`）因 `Whiteboard.whole` 会随笔迹动态重算原点，
+    ///   强制走全量绘制以防坐标原点偏移错位；
+    /// - 无胶带/便签时直接零拷贝返回 `bakedCanvas` 作为最终外屏帧。Thread-safe.
+    static func compositeProjectedPage(
+        page: NotebookPage,
+        ink: PKDrawing,
+        cachedBackground: UIImage?,
+        previousBakedCanvas: UIImage?,
+        appendedNonMarkerStrokes: [PKStroke]?,
+        assets: URL,
+        width: CGFloat,
+        scale: CGFloat = 1,
+        links: LinkTitles? = nil,
+        lifted: Set<UUID> = [],
+        night: Bool = false,
+        paper: Bool = true,
+        evenHighlights: Bool = EvenHighlights.isOn,
+        softHighlights: Bool = false
+    ) -> (background: UIImage, bakedCanvas: UIImage, composite: UIImage, usedIncrementalInk: Bool) {
+        let isDynamicWholeBoard = page.isBoard && page.cut == nil
+        let page = Whiteboard.whole(page, ink: ink)
+        let factor = width / max(page.size.width, 1)
+        let size = CGSize(width: width, height: (page.size.height * factor).rounded())
+        let appearance = UITraitCollection(userInterfaceStyle: paper ? page.inkAppearance(night: night) : .light)
+        let onDark = paper && page.isDark(night: night)
+
+        let bg: UIImage
+        if !isDynamicWholeBoard,
+           let cachedBackground,
+           abs(cachedBackground.size.width - size.width) < 1,
+           abs(cachedBackground.size.height - size.height) < 1 {
+            bg = cachedBackground
+        } else {
+            bg = backgroundImage(of: page, assets: assets, width: width, scale: scale, links: links, night: night, paper: paper)
+        }
+
+        let canUseIncremental: Bool
+        if !isDynamicWholeBoard,
+           let prevCanvas = previousBakedCanvas,
+           let appended = appendedNonMarkerStrokes,
+           !appended.isEmpty,
+           abs(prevCanvas.size.width - size.width) < 1,
+           abs(prevCanvas.size.height - size.height) < 1,
+           !appended.contains(where: { $0.ink.inkType == .marker }) {
+            canUseIncremental = true
+        } else {
+            canUseIncremental = false
+        }
+
+        let format = UIGraphicsImageRendererFormat(scale: scale, opaque: paper)
+        let bakedCanvas: UIImage
+        if canUseIncremental, let prevCanvas = previousBakedCanvas, let appended = appendedNonMarkerStrokes {
+            let deltaDrawing = PKDrawing(strokes: appended)
+            bakedCanvas = UIGraphicsImageRenderer(size: size, format: format).image { context in
+                prevCanvas.draw(in: CGRect(origin: .zero, size: size))
+                drawInk(deltaDrawing, within: page.inkRect, in: context.cgContext, size: size, scale: scale,
+                        appearance: appearance, onDark: onDark, even: false, seeThrough: !paper, softHighlights: false)
+            }
+        } else {
+            bakedCanvas = UIGraphicsImageRenderer(size: size, format: format).image { context in
+                bg.draw(in: CGRect(origin: .zero, size: size))
+                drawInk(ink, within: page.inkRect, in: context.cgContext, size: size, scale: scale,
+                        appearance: appearance, onDark: onDark,
+                        even: evenHighlights, seeThrough: !paper, softHighlights: softHighlights)
+            }
+        }
+
+        let hasOverInkContent = page.hasStickyNotes || (page.hasItems && page.items.contains(where: { $0.isOverInk && !lifted.contains($0.id) }))
+        let composite: UIImage
+        if hasOverInkContent {
+            composite = UIGraphicsImageRenderer(size: size, format: format).image { context in
+                bakedCanvas.draw(in: CGRect(origin: .zero, size: size))
+                drawOverInk(page, assets: assets, in: context.cgContext, size: size, lifted: lifted)
+            }
+        } else {
+            composite = bakedCanvas
+        }
+        return (bg, bakedCanvas, composite, canUseIncremental)
+    }
+
     /// Lays `rect` of the ink over what a context running down the page holds, filling `size` of it, `scale` pixels a point.
     /// With `even` the highlights go first as flat layers and the rest of the ink over them. `seeThrough`, for a picture
     /// without paper, multiplies them in as their ink at their strength, so what the picture is laid on still shows through.

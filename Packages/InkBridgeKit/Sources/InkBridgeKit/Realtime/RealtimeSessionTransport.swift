@@ -279,8 +279,19 @@ public protocol RealtimeSessionTransport: AnyObject, Sendable {
     func sendVisualFrame(_ frame: RealtimeVisualFrame) async
     func sendTextUtterance(_ text: String) async
     func sendToolResult(callID: String, outputJSON: String) async
+    /// 向模型回传流水线执行回执与最新视觉观察帧，驱动多轮 Observe-Act-Verify 循环。
+    func sendObservationTurn(text: String, visualFrame: RealtimeVisualFrame?) async
     func interrupt() async
     func disconnect() async
+}
+
+public extension RealtimeSessionTransport {
+    func sendObservationTurn(text: String, visualFrame: RealtimeVisualFrame?) async {
+        if let visualFrame {
+            await sendVisualFrame(visualFrame)
+        }
+        await sendTextUtterance(text)
+    }
 }
 
 /// 实时传输层工厂：根据 `UnifiedAIServiceStore` 自动组装最优传输引擎。

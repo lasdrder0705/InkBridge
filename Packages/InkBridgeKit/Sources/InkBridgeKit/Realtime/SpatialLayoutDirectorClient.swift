@@ -545,6 +545,10 @@ public struct SpatialLayoutSceneSummary: Sendable {
     public var recentAIFigureBox1000: [Int]?
     public var recentAIFigureKind: String?
     public var canvasGeometryJSON: String?
+    /// 当前页面已落墨的 AI 对象台账摘要（`AI1/AI2...`），供导演 AI 识别纠偏目标并防叠写。
+    public var committedAIItems: [RealtimeCommittedAIItemPromptSummary]
+    /// 当前页面提取出的独立填空槽位（`B1/B2...`）。
+    public var blankSlots: [RealtimeBlankSlot]
 
     public init(
         utterance: String,
@@ -559,7 +563,9 @@ public struct SpatialLayoutSceneSummary: Sendable {
         laserGesture: RealtimeLaserContextMetadata.GestureKind? = nil,
         laserIsBlank: Bool? = nil,
         recentAIFigureBox1000: [Int]? = nil,
-        recentAIFigureKind: String? = nil
+        recentAIFigureKind: String? = nil,
+        committedAIItems: [RealtimeCommittedAIItemPromptSummary] = [],
+        blankSlots: [RealtimeBlankSlot] = []
     ) {
         self.utterance = utterance
         self.surfaceKind = surfaceKind
@@ -574,6 +580,8 @@ public struct SpatialLayoutSceneSummary: Sendable {
         self.laserIsBlank = laserIsBlank
         self.recentAIFigureBox1000 = recentAIFigureBox1000
         self.recentAIFigureKind = recentAIFigureKind
+        self.committedAIItems = committedAIItems
+        self.blankSlots = blankSlots
     }
 
     public static func from(
@@ -583,7 +591,9 @@ public struct SpatialLayoutSceneSummary: Sendable {
         activeStickyNotes: [RealtimeActiveStickyNoteSummary],
         laserGesture: RealtimeLaserContextMetadata.GestureKind? = nil,
         laserIsBlank: Bool? = nil,
-        recentFigure: RecentAIFigureMemory? = nil
+        recentFigure: RecentAIFigureMemory? = nil,
+        committedAIItems: [RealtimeCommittedAIItemPromptSummary] = [],
+        blankSlots: [RealtimeBlankSlot] = []
     ) -> SpatialLayoutSceneSummary {
         let vp = context.viewportBounds
         let safe = context.effectiveSafeBounds
@@ -611,7 +621,9 @@ public struct SpatialLayoutSceneSummary: Sendable {
             laserGesture: laserGesture,
             laserIsBlank: laserIsBlank,
             recentAIFigureBox1000: fig1000,
-            recentAIFigureKind: recentFigure?.figureKind
+            recentAIFigureKind: recentFigure?.figureKind,
+            committedAIItems: Array(committedAIItems.prefix(24)),
+            blankSlots: Array((blankSlots.isEmpty ? context.blankSlots : blankSlots).prefix(24))
         )
     }
 
@@ -657,6 +669,12 @@ public struct SpatialLayoutSceneSummary: Sendable {
                 return entry
             }
         }
+        if !committedAIItems.isEmpty {
+            root["committed_ai_items"] = committedAIItems.map(\.promptJSONObject)
+        }
+        if !blankSlots.isEmpty {
+            root["blank_slots"] = blankSlots.map(\.promptJSONObject)
+        }
         if let laserBox1000 {
             var laserObj: [String: Any] = ["bbox_1000": laserBox1000]
             if let laserGesture { laserObj["gesture"] = laserGesture.rawValue }
@@ -691,7 +709,9 @@ public enum SpatialLayoutGridOverlayRenderer {
         activeStickyNotes: [RealtimeActiveStickyNoteSummary] = [],
         laserBox: RealtimeNormRect? = nil,
         laserPoints: [RealtimeNormPoint] = [],
-        recentAIFigureBox: RealtimeNormRect? = nil
+        recentAIFigureBox: RealtimeNormRect? = nil,
+        committedAIItems: [RealtimeCommittedAIItemPromptSummary] = [],
+        blankSlots: [RealtimeBlankSlot] = []
     ) -> CGImage? {
         let w = baseImage.width
         let h = baseImage.height
@@ -837,6 +857,44 @@ public enum SpatialLayoutGridOverlayRenderer {
             drawBadge("FIG", centeredAt: CGPoint(x: r.minX + badgeFontSize * 1.3, y: r.maxY - badgeFontSize * 0.65), fontSize: badgeFontSize, bgColor: figBg, textColor: whiteText, in: cg, canvasSize: fullRect.size)
         }
 
+        // 5b) 已落墨 AI 对象青色虚线框（AI1/AI2...），方便模型视觉核验自己填的位置是否压等号/偏移
+        let aiStroke = (r: CGFloat(0.05), g: CGFloat(0.58), b: CGFloat(0.76))
+        let aiPillBg = CGColor(colorSpace: colorSpace, components: [aiStroke.r, aiStroke.g, aiStroke.b, 0.92])!
+        for item in committedAIItems.prefix(24) {
+            let r = toCGRect(item.bounds)
+            guard r.width >= 3, r.height >= 3 else { continue }
+            cg.saveGState()
+            cg.setStrokeColor(red: aiStroke.r, green: aiStroke.g, blue: aiStroke.b, alpha: 0.88)
+            cg.setLineWidth(1.6)
+            cg.setLineDash(phase: 0, lengths: [4, 3])
+            cg.stroke(r)
+            cg.restoreGState()
+            let badgeCenter = CGPoint(
+                x: min(max(r.minX + badgeFontSize * 1.15, badgeFontSize), cw - badgeFontSize),
+                y: min(max(r.maxY + badgeFontSize * 0.55, badgeFontSize), ch - badgeFontSize)
+            )
+            drawBadge(item.id, centeredAt: badgeCenter, fontSize: max(8.5, badgeFontSize - 1), bgColor: aiPillBg, textColor: whiteText, in: cg, canvasSize: fullRect.size)
+        }
+
+        // 5c) 检测到的填空槽（B1/B2...）绿色细基线与标号
+        let blankStroke = (r: CGFloat(0.12), g: CGFloat(0.64), b: CGFloat(0.34))
+        let blankPillBg = CGColor(colorSpace: colorSpace, components: [blankStroke.r, blankStroke.g, blankStroke.b, 0.85])!
+        for slot in blankSlots.prefix(24) {
+            let r = toCGRect(slot.bounds)
+            guard r.width >= 6, r.height >= 4 else { continue }
+            cg.saveGState()
+            cg.setStrokeColor(red: blankStroke.r, green: blankStroke.g, blue: blankStroke.b, alpha: 0.65)
+            cg.setLineWidth(1.2)
+            cg.setLineDash(phase: 0, lengths: [3, 3])
+            cg.stroke(r)
+            cg.restoreGState()
+            let badgeCenter = CGPoint(
+                x: min(max(r.maxX - badgeFontSize * 0.9, badgeFontSize), cw - badgeFontSize),
+                y: min(max(r.minY - badgeFontSize * 0.5, badgeFontSize), ch - badgeFontSize)
+            )
+            drawBadge(slot.id, centeredAt: badgeCenter, fontSize: max(8.5, badgeFontSize - 1), bgColor: blankPillBg, textColor: whiteText, in: cg, canvasSize: fullRect.size)
+        }
+
         // 6) 活跃红激光轨迹与红虚线框（LASER）
         if laserPoints.count >= 2 {
             cg.saveGState()
@@ -875,6 +933,8 @@ public enum SpatialLayoutGridOverlayRenderer {
         laserBox: RealtimeNormRect? = nil,
         laserPoints: [RealtimeNormPoint] = [],
         recentAIFigureBox: RealtimeNormRect? = nil,
+        committedAIItems: [RealtimeCommittedAIItemPromptSummary] = [],
+        blankSlots: [RealtimeBlankSlot] = [],
         compressionQuality: CGFloat = 0.68
     ) -> Data? {
         guard let baseImage = decodeImage(from: jpegData),
@@ -884,7 +944,9 @@ public enum SpatialLayoutGridOverlayRenderer {
                   activeStickyNotes: activeStickyNotes,
                   laserBox: laserBox,
                   laserPoints: laserPoints,
-                  recentAIFigureBox: recentAIFigureBox
+                  recentAIFigureBox: recentAIFigureBox,
+                  committedAIItems: committedAIItems,
+                  blankSlots: blankSlots
               ) else {
             return nil
         }
@@ -1016,9 +1078,9 @@ public final class SpatialLayoutDirectorClient: @unchecked Sendable {
         决策准则：
         画图位置由你结合用户指向和可见内容决定，safe_bounds_1000 和 blank_zones 是建议。纸张上以 visible_pages 的实际边界为准。内切圆、内接圆、外接圆等补图要与 visible_polygons 原图同层同位置，严禁另找空白区或另建便签。
         用户要分别标注多个图像时，每张图按 visible_plots 独立定位，返回 placement_mode="none"，不要用统一 write_region 把多个解析式挤到同一列。
-        1. 纯语音问答、翻页/滚动/点击/调滑块/擦除/揭盖便签等无需落笔任务，或「先翻页/跳页/新建页再在新页面画图写字」类跨页复合指令（因当前截图为旧页而非目标新页）→ placement_mode="none"。
+        1. 纯语音问答、翻页/滚动/点击/调滑块/擦除/删除或揭盖便签/套索/投屏等无需单区落笔任务，或「先翻页/跳页/新建页再在新页面画图写字」类跨页复合指令，以及**批量多空填空、公式默写、位置纠偏/移动已有 AI 项（AI1/AI2...）**任务 → 务必返回 placement_mode="none"（交由精确空格坐标或 ai_item_action 处理，严禁把多空答案或待挪移的旧答案死锁进单个 write_region 或红激光框内！）。
         2. 圈出/框出/下划线/高亮/箭头指向页面已有公式或文字 → placement_mode="overlay_target"，填 overlay_target_landmark_id（优先 L1..Ln）与 overlay_rect_1000，选用醒目红 #E0453A 或荧光黄 #F2C230。
-        3. 有活跃红激光圈且圈内为空白或用户要求写在/画在圈里 → placement_mode="laser_region"，write_region_1000/plot_region_1000 对齐红圈内部。
+        3. 有活跃红激光圈且圈内为空白且用户不是在纠偏/挪走圈内错位笔迹 → placement_mode="laser_region"，write_region_1000/plot_region_1000 对齐红圈内部。
         4. 页面干净空白区充足（参考网格与 blank_zones，且避开工具栏、标题与正文）→ placement_mode="blank_canvas"，亲自选定靠近关联题目的 write_region_1000 和/或 plot_region_1000，并自主决定合适字号（16~32pt）、笔粗（1.2~3.5pt）、笔刷与墨色。
         5. 用户要求用便签写/画，或页面文字密集空间不足以工整容纳多步推导与配图 → placement_mode="sticky_note", should_create_sticky_note=true，自主选定不遮挡原题/关联公式的 sticky_note_plan（rect_1000、五款纸色、标题）与便签内 typography；若已有未揭开便签适合同题续写或继续画图，选 placement_mode="existing_sticky_note" + target_sticky_note_id（如 "S1"）。
            - 便签内画图规则：只要用户要求把推导与图像（如双曲线/椭圆/函数/几何图）一起写画进便签，或未要求在便签外画图，务必令 draw_diagram_in_sticky_note=true 且 plot_region_1000=null、write_region_1000=null，系统会按便签局部坐标把图工整画在便签内文字正下方；
@@ -1715,11 +1777,15 @@ public struct RealtimeDualAITurnRouter: Sendable {
         let typo = directive?.typography
 
         switch action {
-        case .eraseInk, .toolboxAction, .uiAction, .coursewareLiveAction:
+        case .eraseInk, .toolboxAction, .uiAction, .coursewareLiveAction,
+             .aiItemAction, .lassoAction, .projectionAction, .entityAction, .pipelineControl, .teachingAction:
             return .passthrough(action)
 
         case .stickyNote(let cmd):
             switch cmd.op {
+            case .delete, .deleteAll, .move, .resize, .updateTitle, .restyle, .list:
+                return .passthrough(.stickyNote(cmd))
+
             case .peel, .unpeel:
                 let resolvedID = cmd.stickyNoteID.flatMap { Self.resolveStickyNoteID(requested: $0, in: existingNotes) }
                     ?? activeTurnStickyNoteID

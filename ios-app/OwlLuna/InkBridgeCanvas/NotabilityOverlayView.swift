@@ -10096,6 +10096,52 @@ final class NotabilityOverlayView: UIView {
         onTransformPreviewStrokesChanged?([])
     }
 
+    /// 供 Skydive / 自动化测试以编程方式真实拉起 HTML 画布套索选区（自由套索选笔迹或方形框选底图），与手绘套索共享完全一致的命中逻辑与选区框 UI。
+    @discardableResult
+    func selectLassoProgrammatically(
+        mode: IBLassoSelectionMode,
+        contentRect: CGRect?,
+        contentPolygon: [CGPoint]
+    ) -> CanvasLassoSelectionSnapshot? {
+        clearLassoSelection()
+        lassoMode = mode
+        if mode == .rectangle {
+            let resolvedRect: CGRect? = {
+                if let r = contentRect, !r.isNull, !r.isEmpty { return r }
+                guard contentPolygon.count >= 3 else { return nil }
+                return ShapeRecognizer.bounds(of: contentPolygon)
+            }()
+            guard let rect = resolvedRect, !rect.isNull, !rect.isEmpty else { return nil }
+            selectedRegionContentRect = rect
+            selectedStrokeIndices = strokeIndices(inContentRect: rect)
+            updateLassoSelectionBoxFrame(notify: true)
+            return currentLassoSelectionSnapshot
+        } else {
+            let polygon: [CGPoint]
+            if contentPolygon.count >= 3 {
+                polygon = contentPolygon
+            } else if let r = contentRect, !r.isNull, !r.isEmpty {
+                polygon = [
+                    CGPoint(x: r.minX, y: r.minY),
+                    CGPoint(x: r.maxX, y: r.minY),
+                    CGPoint(x: r.maxX, y: r.maxY),
+                    CGPoint(x: r.minX, y: r.maxY)
+                ]
+            } else {
+                return nil
+            }
+            selectedRegionContentRect = nil
+            selectedStrokeIndices = InkLasso.strokes(
+                in: contentDrawing,
+                inside: polygon,
+                includingShapeCorners: false,
+                cornerClip: { [scrollLayout] in scrollLayout.clip(for: $0) }
+            )
+            updateLassoSelectionBoxFrame(notify: true)
+            return currentLassoSelectionSnapshot
+        }
+    }
+
     func clearLassoSelection() {
         guard !selectedStrokeIndices.isEmpty || selectedRegionContentRect != nil || !lassoSelectionBoxView.isHidden else { return }
         clearPreviewUnclippedIfNeeded()

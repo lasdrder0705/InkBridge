@@ -26,6 +26,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     private var activeLocalTTSCount: Int = 0
     private var history: [(role: String, text: String)] = []
     private var isConnected = false
+    private var isDisconnected = false
     private struct RequestOptions: Sendable {
         var allowImage = true
         var allowThinkingHint = true
@@ -132,7 +133,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
 
             var body: [String: Any] = [
                 "model": config.model,
-                "max_tokens": 1200,
+                "max_tokens": 4096,
                 "stream": true,
                 "system": systemText,
                 "messages": messages
@@ -144,7 +145,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
                 let budget = AIModelThinkingCapabilities.anthropicThinkingBudget(for: effort.asThinkingLevel, realtimeMode: true)
                 if budget > 0 {
                     body["thinking"] = ["type": "enabled", "budget_tokens": budget]
-                    body["max_tokens"] = max(2400, budget + 1200)
+                    body["max_tokens"] = max(4096, budget + 2048)
                     body.removeValue(forKey: "temperature")
                 }
             }
@@ -427,7 +428,10 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     // MARK: - 生命周期方法
 
     public func connect() async throws {
-        stateLock.withLock { isConnected = true }
+        stateLock.withLock {
+            isConnected = true
+            isDisconnected = false
+        }
         continuation.yield(.stateChanged(.listening))
     }
 
@@ -445,13 +449,15 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let (frame, currentHistory) = stateLock.withLock { () -> (RealtimeVisualFrame?, [(String, String)]) in
+        let (allowed, frame, currentHistory) = stateLock.withLock { () -> (Bool, RealtimeVisualFrame?, [(String, String)]) in
+            guard !self.isDisconnected else { return (false, nil, []) }
             self.activeTask?.cancel()
             self.cancelAllTTSTasksLocked()
             // 每次发话前宿主均发送本轮画面，失效或抓帧失败时不可沿用其他页面。
             defer { self.latestVisualFrame = nil }
-            return (self.latestVisualFrame, self.history)
+            return (true, self.latestVisualFrame, self.history)
         }
+        guard allowed else { return }
         continuation.yield(.userTranscript(text: trimmed, isFinal: true))
         continuation.yield(.stateChanged(.thinking))
 
@@ -459,11 +465,47 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
             guard let self else { return }
             await self.runStreamingTurn(utterance: trimmed, frame: frame, history: currentHistory)
         }
-        stateLock.withLock { self.activeTask = task }
+        stateLock.withLock {
+            if !self.isDisconnected {
+                self.activeTask = task
+            } else {
+                task.cancel()
+                self.activeTask = nil
+            }
+        }
     }
 
     public func sendToolResult(callID: String, outputJSON: String) async {
-        // 兜底通道为单轮流式直出，无需二次工具回传握手。
+        // 工具回执由流水线在整批落盘后通过 `sendObservationTurn(text:visualFrame:)` 统一附带最新画面回传模型。
+    }
+
+    /// 多轮流水线 Observe-Act-Verify 续跑入口：不发出重复用户字幕，携带最新落盘画面帧与工具回执立刻发起下一轮 SSE 请求。
+    public func sendObservationTurn(text: String, visualFrame: RealtimeVisualFrame?) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        let (allowed, frame, currentHistory) = stateLock.withLock { () -> (Bool, RealtimeVisualFrame?, [(String, String)]) in
+            guard !self.isDisconnected else { return (false, nil, []) }
+            self.activeTask?.cancel()
+            let resolvedFrame = visualFrame ?? self.latestVisualFrame
+            self.latestVisualFrame = nil
+            return (true, resolvedFrame, self.history)
+        }
+        guard allowed else { return }
+        continuation.yield(.stateChanged(.thinking))
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runStreamingTurn(utterance: trimmed, frame: frame, history: currentHistory)
+        }
+        stateLock.withLock {
+            if !self.isDisconnected {
+                self.activeTask = task
+            } else {
+                task.cancel()
+                self.activeTask = nil
+            }
+        }
     }
 
     public func interrupt() async {
@@ -479,6 +521,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     public func disconnect() async {
         stateLock.withLock {
             self.isConnected = false
+            self.isDisconnected = true
             self.activeTask?.cancel()
             self.activeTask = nil
             self.cancelAllTTSTasksLocked()

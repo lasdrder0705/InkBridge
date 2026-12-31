@@ -22,6 +22,10 @@ struct LiveVoiceFloatingPill: View {
             if let error = controller.lastError, !error.isEmpty {
                 errorNoticeStrip(error)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let pipelineText = controller.pipelineProgressText, !pipelineText.isEmpty {
+                // 1.5 多步/循环/自检流水线极简进度条（零 emoji、单行液态玻璃，附一键中止按钮）
+                pipelineProgressStrip(pipelineText)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if let hint = controller.activeActionHint, !hint.isEmpty {
                 // 2. 动作与切换结果提示（如“已自动切至流式极速模式”“正在书写”“已落笔（12 笔）”）
                 captionStrip(prefix: nil, text: hint, tint: IBColor.accent, translucent: false)
@@ -82,6 +86,7 @@ struct LiveVoiceFloatingPill: View {
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.assistantLiveTranscript)
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.showSubtitles)
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.lastError)
+        .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.pipelineProgressText)
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: showQuickInput)
     }
 
@@ -338,6 +343,42 @@ struct LiveVoiceFloatingPill: View {
     }
 
     // MARK: - 单行克制字幕与错误提示条
+
+    private func pipelineProgressStrip(_ text: String) -> some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(IBColor.accent)
+                .frame(width: 5, height: 5)
+            Text(text)
+                .font(IBFont.caption)
+                .foregroundStyle(IBColor.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                controller.abortActivePipeline()
+            } label: {
+                Text("中止")
+                    .font(IBFont.caption2)
+                    .fontWeight(.medium)
+                    .foregroundStyle(IBColor.danger)
+                    .padding(.horizontal, 7)
+                    .frame(height: 20)
+                    .background(Capsule().fill(IBColor.dangerSoft))
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("中止当前指令流水线")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
+        .frame(height: 28)
+        .frame(maxWidth: 350, alignment: .leading)
+        .ibLiquidGlass(in: Capsule(), style: .regular, interactive: false)
+        .overlay(
+            Capsule().stroke(IBColor.accent.opacity(0.28), lineWidth: 1)
+        )
+    }
 
     private func captionStrip(prefix: String?, text: String, tint: Color, translucent: Bool) -> some View {
         HStack(spacing: 6) {

@@ -296,7 +296,6 @@ struct LibraryRootView: View {
             sceneID = $0
             window.scene = $0
         })
-        .background(ExternalDisplayStandbyAccessoryAnchor())
         .background(VerticalBarReader { verticalBar = $0 })
         .background(TopBandReader { topBand = $0 })
         .keyboardShortcut(for: { creating = true }, enabled: libraryInFront)

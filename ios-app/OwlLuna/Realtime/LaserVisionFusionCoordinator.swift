@@ -82,6 +82,8 @@ final class LaserVisionFusionCoordinator {
         let laserBox: RealtimeNormRect?
         let laserPoints: [RealtimeNormPoint]
         let recentAIFigureBox: RealtimeNormRect?
+        let committedAIItems: [RealtimeCommittedAIItemPromptSummary]
+        let blankSlots: [RealtimeBlankSlot]
     }
 
     private struct OffscreenFrameArtifacts: @unchecked Sendable {
@@ -100,6 +102,7 @@ final class LaserVisionFusionCoordinator {
     private var cachedFrameGeometrySignature: String?
     private var cachedCanvasGeometry: String?
     private var cachedStickyNotesSignature: String?
+    private var cachedCommittedItemsSignature: String?
     private var cacheVersion = 0
     private var anchorGeometrySignature: String?
     private var isWarmingCache = false
@@ -128,6 +131,10 @@ final class LaserVisionFusionCoordinator {
     var recentAIFigureContextProvider: (@MainActor () -> RecentAIFigureMemory?)?
     /// 供宿主注入当前页面已有的可揭开便签摘要（`active_sticky_notes`），供模型跨轮续写、揭开或盖回便签。
     var activeStickyNotesProvider: (@MainActor () -> [RealtimeActiveStickyNoteSummary])?
+    /// 供宿主注入当前视口可见的已落墨 AI 对象台账摘要（`committed_ai_items`，含短 ID `AI1..AIn` 与实时视口坐标）。
+    var committedAIItemsProvider: (@MainActor (CGRect) -> [RealtimeCommittedAIItemPromptSummary])?
+    /// 供宿主注入当前视口可见的精确填空槽位（`blank_slots`，含每空独立 `bbox_1000` 与 `baseline_y_1000`）。
+    var blankSlotsProvider: (@MainActor (CGRect) -> [RealtimeBlankSlot])?
     /// 过滤激光事件是否属于当前编辑器窗口/视图。
     var ownsLaserSourceView: (@MainActor (UIView) -> Bool)?
     /// 当激光笔触发高优先级视觉帧合成完成后回调。
@@ -155,6 +162,13 @@ final class LaserVisionFusionCoordinator {
         pendingLaserCaptureTask = nil
         pendingLaserRecaptureAfterInFlight = false
         latestLaserAnchor = nil
+    }
+
+    /// 当用户用激光笔圈出写偏的旧笔迹并已完成一轮纠偏/挪动后，立即消费并清除旧红圈，防止 12 秒内连续锁死后续轮次。
+    func consumeLatestAnchorAfterCorrection() {
+        guard latestLaserAnchor != nil else { return }
+        clearAnchor()
+        invalidateCachedFrame()
     }
 
     /// 当用户开口说出「写在这里/圈里」等指令时，结合最新口述意图与页面占用区即时重评现有激光圈策略。
@@ -201,6 +215,7 @@ final class LaserVisionFusionCoordinator {
         cachedFrameGeometrySignature = nil
         cachedCanvasGeometry = nil
         cachedStickyNotesSignature = nil
+        cachedCommittedItemsSignature = nil
     }
 
     /// 0ms 主线程打包导演网格图输入快照，实际 CoreGraphics 标尺叠加与 JPEG 编码在后台线程执行，零阻塞主线程。
@@ -209,7 +224,9 @@ final class LaserVisionFusionCoordinator {
         activeStickyNotes: [RealtimeActiveStickyNoteSummary],
         recentAIFigureBox: RealtimeNormRect?,
         viewportBounds: CGRect,
-        fallbackJPEGData: Data? = nil
+        fallbackJPEGData: Data? = nil,
+        committedAIItems: [RealtimeCommittedAIItemPromptSummary] = [],
+        blankSlots: [RealtimeBlankSlot] = []
     ) -> DirectorGridRenderInput {
         let activeAnchor = (latestLaserAnchor?.isFresh == true) ? latestLaserAnchor : nil
         let effectiveVP = activeAnchor?.viewportBounds ?? viewportBounds
@@ -231,11 +248,13 @@ final class LaserVisionFusionCoordinator {
             activeStickyNotes: activeStickyNotes,
             laserBox: laserBoxNorm,
             laserPoints: laserPointsNorm,
-            recentAIFigureBox: recentAIFigureBox
+            recentAIFigureBox: recentAIFigureBox,
+            committedAIItems: committedAIItems,
+            blankSlots: blankSlots
         )
     }
 
-    /// 纯线程安全离屏渲染 `0..1000` 标尺网格图（可在任意后台线程执行）。
+    /// 纯线程安全离屏渲染 `0..1000` 标尺网格图（含 `AI1..AIn` 青色已落墨框与 `B1..Bn` 空格框，可在任意后台线程执行）。
     nonisolated static func renderDirectorGridJPEG(from input: DirectorGridRenderInput) -> Data? {
         if let rawCG = input.baseCGImage,
            let overlaid = SpatialLayoutGridOverlayRenderer.renderGridOverlay(
@@ -244,7 +263,9 @@ final class LaserVisionFusionCoordinator {
                activeStickyNotes: input.activeStickyNotes,
                laserBox: input.laserBox,
                laserPoints: input.laserPoints,
-               recentAIFigureBox: input.recentAIFigureBox
+               recentAIFigureBox: input.recentAIFigureBox,
+               committedAIItems: input.committedAIItems,
+               blankSlots: input.blankSlots
            ) {
             return SpatialLayoutGridOverlayRenderer.encodeJPEG(overlaid, quality: 0.68)
         }
@@ -256,10 +277,63 @@ final class LaserVisionFusionCoordinator {
                 laserBox: input.laserBox,
                 laserPoints: input.laserPoints,
                 recentAIFigureBox: input.recentAIFigureBox,
+                committedAIItems: input.committedAIItems,
+                blankSlots: input.blankSlots,
                 compressionQuality: 0.68
             )
         }
         return nil
+    }
+
+    /// 供流水线 `inspect_canvas` 与落墨后视觉复核使用：现场抓最新真实帧，按需局部裁切放大（最高 1024px）并叠绘 `0..1000` 标尺与 `AI1..AIn` 青框！
+    func captureVerificationFrame(
+        region1000: [Int]? = nil,
+        pageLandmarks: [RealtimePageLandmark] = [],
+        activeStickyNotes: [RealtimeActiveStickyNoteSummary] = []
+    ) async -> RealtimeVisualFrame? {
+        invalidateCachedFrame()
+        guard let baseFrame = await captureAndFuseFrame(force: true) else { return nil }
+        let vp = CGRect(origin: .zero, size: baseFrame.viewportSize)
+        let aiItems = committedAIItemsProvider?(vp) ?? []
+        let slots = blankSlotsProvider?(vp) ?? []
+        let gridInput = prepareDirectorGridRenderInput(
+            pageLandmarks: pageLandmarks,
+            activeStickyNotes: activeStickyNotes,
+            recentAIFigureBox: recentAIFigureContextProvider?()?.normalizedBounds,
+            viewportBounds: vp,
+            fallbackJPEGData: baseFrame.jpegData,
+            committedAIItems: aiItems,
+            blankSlots: slots
+        )
+        let renderedJPEG: Data? = await Task.detached(priority: .userInitiated) {
+            guard let fullGridJPEG = Self.renderDirectorGridJPEG(from: gridInput) else {
+                return baseFrame.jpegData
+            }
+            guard let region = region1000, region.count == 4,
+                  let fullCG = SpatialLayoutGridOverlayRenderer.decodeImage(from: fullGridJPEG) else {
+                return fullGridJPEG
+            }
+            let w = CGFloat(fullCG.width)
+            let h = CGFloat(fullCG.height)
+            let x0 = max(0, min(1000, region[0]))
+            let y0 = max(0, min(1000, region[1]))
+            let x1 = max(0, min(1000, region[2]))
+            let y1 = max(0, min(1000, region[3]))
+            guard x1 - x0 >= 80, y1 - y0 >= 60 else { return fullGridJPEG }
+            let cropRect = CGRect(
+                x: CGFloat(x0) / 1000.0 * w,
+                y: CGFloat(y0) / 1000.0 * h,
+                width: CGFloat(x1 - x0) / 1000.0 * w,
+                height: CGFloat(y1 - y0) / 1000.0 * h
+            ).integral
+            guard let cropped = fullCG.cropping(to: cropRect) else { return fullGridJPEG }
+            return SpatialLayoutGridOverlayRenderer.encodeJPEG(cropped, quality: 0.78) ?? fullGridJPEG
+        }.value
+        var outFrame = baseFrame
+        if let renderedJPEG {
+            outFrame.jpegData = renderedJPEG
+        }
+        return outFrame
     }
 
     /// 为伴生「视觉排版导演 AI」生成叠加了 `0..1000` 10×10 标尺网格、页面元素标号 `L1/L2`、
@@ -304,6 +378,8 @@ final class LaserVisionFusionCoordinator {
         let currentKey = currentSceneKeyProvider?()
         let currentGeometrySig = viewportGeometrySignatureProvider?()
         let currentStickySig = Self.stickyNotesSignature(activeStickyNotesProvider?() ?? [])
+        let currentVP = viewportBoundsProvider?() ?? cachedFrame.map { CGRect(origin: .zero, size: $0.viewportSize) } ?? .zero
+        let currentItemsSig = Self.committedItemsSignature(committedAIItemsProvider?(currentVP) ?? [])
         let cachedTimestamp = cachedFrame?.capturedAt.timeIntervalSince1970 ?? 0
         let hasNewLaser = latestLaserAnchor.map { $0.isFresh && $0.capturedAt.timeIntervalSince1970 > cachedTimestamp } ?? false
         let hasNewFigure = recentAIFigureContextProvider?().map { $0.updatedAt.timeIntervalSince1970 > cachedTimestamp } ?? false
@@ -314,6 +390,7 @@ final class LaserVisionFusionCoordinator {
            cachedFrameSceneKey == currentKey,
            cachedFrameGeometrySignature == currentGeometrySig,
            cachedStickyNotesSignature == currentStickySig,
+           cachedCommittedItemsSignature == currentItemsSig,
            now - cachedFrameAt <= 6.0,
            canvasGeometryMatches(cached) {
             // 0ms 立即返回缓存帧，后台异步刷新以备下一句使用
@@ -440,6 +517,30 @@ final class LaserVisionFusionCoordinator {
 
         let recentFigure = recentAIFigureContextProvider?()
         let activeStickyNotes = activeStickyNotesProvider?() ?? []
+        let committedAIItems = committedAIItemsProvider?(viewportRect) ?? []
+        let blankSlots = blankSlotsProvider?(viewportRect) ?? []
+        let committedItemsSnippet: String? = {
+            guard !committedAIItems.isEmpty,
+                  let data = try? JSONSerialization.data(
+                      withJSONObject: ["committed_ai_items": committedAIItems.map(\.promptJSONObject)],
+                      options: [.sortedKeys]
+                  ),
+                  let json = String(data: data, encoding: .utf8) else {
+                return nil
+            }
+            return "[committed_ai_items_rule: 以下是你已落盘的 AI 对象台账（AI1/AI2...）与实时视口 bbox_1000。纠偏/移动/修改/删除时必须直接调用 ai_item_action(op=\"move\"/\"replace\"/\"delete\", item_id=\"AI...\")，零残笔绝不盲猜矩形擦除！]\n\(json)"
+        }()
+        let blankSlotsSnippet: String? = {
+            guard !blankSlots.isEmpty,
+                  let data = try? JSONSerialization.data(
+                      withJSONObject: ["blank_slots": blankSlots.map(\.promptJSONObject)],
+                      options: [.sortedKeys]
+                  ),
+                  let json = String(data: data, encoding: .utf8) else {
+                return nil
+            }
+            return "[blank_slots_rule: 以下为当前页提取出的独立填空槽（B1/B2...）精确坐标与横线 baseline_y_1000，填空请直接传 target_blank_id=\"B...\" 与 vertical_align=\"above_line\"，严禁压住等号「=」！]\n\(json)"
+        }()
         let stickyNotesSnippet: String? = {
             guard !activeStickyNotes.isEmpty,
                   let data = try? JSONSerialization.data(
@@ -449,7 +550,7 @@ final class LaserVisionFusionCoordinator {
                   let json = String(data: data, encoding: .utf8) else {
                 return nil
             }
-            return "[active_sticky_notes_rule: 当前页面已有可揭开便签，续写下一步用 sticky_note(action=\"append\", sticky_note_id=...)，揭开看原文用 peel，盖回用 unpeel]\n\(json)"
+            return "[active_sticky_notes_rule: 当前页面已有可揭开便签，支持 append/peel/unpeel/delete/delete_all/move/resize/update_title/restyle，删除请调 sticky_note(action=\"delete\")]\n\(json)"
         }()
         let hasPageLandmarks = structuredSnippet?.contains("\"page_landmarks\"") == true
         let landmarkDirective = hasPageLandmarks
@@ -459,12 +560,14 @@ final class LaserVisionFusionCoordinator {
         if let activeAnchor {
             let anchorHint: String
             if activeAnchor.recommendedAnchorMode == .laserInside {
-                anchorHint = "[laser_anchor_hint: recommended_anchor_mode=laser_inside, 激光红圈内部为空白区域，新内容优先放在圈内。suggested_write_zone 是建议，补图对齐原图实际顶点。]"
+                anchorHint = "[laser_anchor_hint: recommended_anchor_mode=laser_inside, 激光红圈内部为空白区域，新内容优先放在圈内。若用户圈出的是写偏的旧笔迹要求移走，则只以此圈锁定待修正项并移至新目标空位。]"
             } else {
-                anchorHint = "[laser_anchor_hint: recommended_anchor_mode=\(activeAnchor.recommendedAnchorMode.rawValue), 激光红圈内包含已有内容，新内容可选附近空白处，补图或标注按实际目标位置。]"
+                anchorHint = "[laser_anchor_hint: recommended_anchor_mode=\(activeAnchor.recommendedAnchorMode.rawValue), 激光红圈内包含已有内容，若用户在圈选待修正的旧 AI 笔迹，请结合 committed_ai_items 调用 ai_item_action 移至目标空位。]"
             }
             var snippetParts = [anchorHint]
             if let geometry { snippetParts.append(geometry) }
+            if let committedItemsSnippet { snippetParts.append(committedItemsSnippet) }
+            if let blankSlotsSnippet { snippetParts.append(blankSlotsSnippet) }
             if let landmarkDirective {
                 snippetParts.append(landmarkDirective)
             }
@@ -484,10 +587,12 @@ final class LaserVisionFusionCoordinator {
                 pageOrSceneKey: sceneKey,
                 structuredSnippet: snippetParts.joined(separator: "\n")
             )
-        } else if geometry != nil || recentFigure != nil || !activeStickyNotes.isEmpty || (structuredSnippet?.isEmpty == false) {
-            // 无活跃激光圈时严禁伪造屏幕正中 (450,450,100,100) 假红框误导模型；置零 laserBox 并显式提供上一图形位置记忆、便签清单与页面锚点指引
+        } else if geometry != nil || recentFigure != nil || !activeStickyNotes.isEmpty || !committedAIItems.isEmpty || !blankSlots.isEmpty || (structuredSnippet?.isEmpty == false) {
+            // 无活跃激光圈时严禁伪造屏幕正中 (450,450,100,100) 假红框误导模型；置零 laserBox 并显式提供 AI 对象台账、填空槽、便签清单与页面锚点指引
             var snippetParts = ["[no_active_laser: 当前无用户激光圈，请自主选位]"]
             if let geometry { snippetParts.append(geometry) }
+            if let committedItemsSnippet { snippetParts.append(committedItemsSnippet) }
+            if let blankSlotsSnippet { snippetParts.append(blankSlotsSnippet) }
             if let landmarkDirective {
                 snippetParts.append(landmarkDirective)
             }
@@ -524,12 +629,18 @@ final class LaserVisionFusionCoordinator {
         cachedFrameGeometrySignature = viewportGeometrySignatureProvider?()
         cachedCanvasGeometry = geometry
         cachedStickyNotesSignature = Self.stickyNotesSignature(activeStickyNotes)
+        cachedCommittedItemsSignature = Self.committedItemsSignature(committedAIItems)
         return frame
     }
 
     private static func stickyNotesSignature(_ notes: [RealtimeActiveStickyNoteSummary]) -> String {
         guard !notes.isEmpty else { return "" }
         return notes.map { "\($0.id)|\($0.title)|\($0.isPeeled)|\($0.bbox1000)" }.joined(separator: ";")
+    }
+
+    private static func committedItemsSignature(_ items: [RealtimeCommittedAIItemPromptSummary]) -> String {
+        guard !items.isEmpty else { return "" }
+        return items.map { "\($0.id)|\($0.bbox1000)|\($0.strokeCount)" }.joined(separator: ";")
     }
 
     // MARK: - 激光笔轨迹解析与智能空白落笔区探测

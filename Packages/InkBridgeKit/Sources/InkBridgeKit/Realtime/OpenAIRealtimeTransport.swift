@@ -447,6 +447,13 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
         }
     }
 
+    public func sendObservationTurn(text: String, visualFrame: RealtimeVisualFrame?) async {
+        if let visualFrame {
+            await sendVisualFrame(visualFrame)
+        }
+        await sendTextUtterance(text)
+    }
+
     public func interrupt() async {
         stateLock.withLock {
             self.resetResponseAndToolTrackingLocked()

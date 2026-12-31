@@ -70,6 +70,7 @@ struct ClassicPaperEditorView: View {
     @State private var previewPreset: IBProjectorAspectPreset = IBProjectorAspectPreset.allPresets[0]
     private var isExternalProjectionOn: Bool { session.ownsExternalProjection }
     @State private var userDismissedScreenSharing = false
+    @State private var isLeavingEditor = false
     @State private var isPreviewProjectionOn = false
 
     // AI 光栅化贴入状态、实时语音看屏协同（Skydive）与每窗口独立实时讲题控制器
@@ -1670,6 +1671,7 @@ struct ClassicPaperEditorView: View {
     }
 
     private func handleOnAppear() {
+        isLeavingEditor = false
         writingStyle = prefs.initialWritingStyle(favorites: coursewareStore.favoriteToolBar)
         session.topFloatingChromeInset = activeTopChromeHeight
         session.onInteractivePlacementCompleted = {
@@ -1734,6 +1736,15 @@ struct ClassicPaperEditorView: View {
                 case "ruler":
                     applyToolSelection(.ruler, togglePopoverIfSame: false)
                     return true
+                case "hand", "browse", "scroll":
+                    openStylePopoverTool = nil
+                    session.canvas?.setLaserModeActive(false)
+                    session.canvas?.setPaperInteractiveToolMode(.none)
+                    session.canvas?.clearInkSelection()
+                    paperAnchoredRectSelection = nil
+                    session.drawingInput = .pencilOnly
+                    if session.mode == .selecting { session.enter(.writing) }
+                    return true
                 default:
                     return false
                 }
@@ -1781,9 +1792,256 @@ struct ClassicPaperEditorView: View {
                 return true
             }
         )
+        liveVoice.visiblePDFBlankSlotsProvider = { [weak session] in
+            guard let stack = session?.canvas as? PageStackController else { return [] }
+            return await stack.visiblePDFFillBlankSlots()
+        }
         liveVoice.onRequestEnterTeachingMode = { utterance, laserRect in
             guard UnifiedAIServiceStore.shared.bindings.teaching.isEnabled else { return }
             startTeachingFromPaperVoiceHandoff(utterance: utterance, laserRect: laserRect)
+        }
+        liveVoice.onRequestStopTeachingMode = {
+            lessonController.endSession()
+            externalDisplay.clearLessonProjectionOverlay()
+        }
+        liveVoice.onProjectionAction = { command in
+            let ext = externalDisplay
+            var extra: [String: String] = [:]
+            switch command.op {
+            case .status:
+                let modeStr = (ext.alignmentMode == .fullPage) ? "full_page" : "fit_to_projector_aspect"
+                extra["connected"] = ext.isConnected ? "true" : "false"
+                extra["showing"] = (ext.isShowing || isPreviewProjectionOn) ? "true" : "false"
+                extra["standby_wallpaper"] = ext.isShowingStandbyWallpaper ? "true" : "false"
+                extra["alignment_mode"] = modeStr
+                if let badge = ext.externalAspectBadge { extra["aspect"] = badge }
+                let detail: String
+                if ext.isConnected {
+                    detail = ext.isShowing ? "正在外接投屏（\(ext.externalAspectBadge ?? modeStr)）" : "外接屏已连接，当前为隐私待机壁纸"
+                } else if isPreviewProjectionOn {
+                    detail = "已开启本地投屏参考框预演"
+                } else {
+                    detail = "未连接外接显示器"
+                }
+                return (true, detail, extra)
+            case .start:
+                if !ext.isConnected && command.enabled != true {
+                    setPaperProjectionActive(true)
+                    return (true, "未检测到外接屏，已开启 16:9 投屏对齐预演框", ["preview": "true"])
+                }
+                setPaperProjectionActive(true)
+                return (true, ext.isConnected ? "已开启外接投屏" : "已开启投屏参考框预演", extra)
+            case .stop, .standbyWallpaper:
+                // setPaperProjectionActive(false) 内部先 pauseAutomaticStart 再 end(for:)，自动切隐私待机壁纸并保持 automaticStartSuspended == true
+                setPaperProjectionActive(false)
+                if ext.isConnected {
+                    return (true, "已切换外接屏为隐私待机壁纸", ["standby_wallpaper": "true"])
+                }
+                return (true, "已关闭外接投屏", extra)
+            case .setAlignment:
+                let mode: ProjectionAlignmentMode = (command.alignmentMode == "full_page") ? .fullPage : .fitToProjectorAspect
+                ext.alignmentMode = mode
+                return (true, mode == .fullPage ? "已切换为全页投屏模式" : "已切换为贴合投影仪比例模式", ["alignment_mode": mode == .fullPage ? "full_page" : "fit_to_projector_aspect"])
+            case .fitGuide:
+                ext.alignmentMode = .fitToProjectorAspect
+                ext.showAlignmentGuideOnIPad = true
+                return (true, "已对齐投影仪比例并显示参考框", extra)
+            case .toggleGuideOverlay:
+                if let explicit = command.enabled {
+                    ext.showAlignmentGuideOnIPad = explicit
+                } else {
+                    ext.showAlignmentGuideOnIPad.toggle()
+                }
+                return (true, ext.showAlignmentGuideOnIPad ? "已显示投屏参考框" : "已隐藏投屏参考框", extra)
+            case .setPresentationMode:
+                let enable = command.enabled ?? true
+                session.enter(enable ? .presenting : .writing)
+                return (true, enable ? "已进入全屏演示模式" : "已退出全屏演示模式", extra)
+            }
+        }
+        liveVoice.onPaperLassoAction = { command, viewportBounds in
+            @MainActor func makeAnchoredRect(from vpRect: CGRect) -> PaperAnchoredRectSelection? {
+                guard let stack = session.canvas as? PageStackController,
+                      let pageIdx = stack.liveVoiceTargetPageIndex(
+                        forViewportPoint: CGPoint(x: vpRect.midX, y: vpRect.midY),
+                        fallbackPageIndex: session.currentPage
+                      ),
+                      document.pages.indices.contains(pageIdx),
+                      let pageRect = stack.convertViewportRectToPage(vpRect, pageIndex: pageIdx) else {
+                    return nil
+                }
+                return PaperAnchoredRectSelection(
+                    pageIndex: pageIdx,
+                    pageID: document.pages[pageIdx].id,
+                    pageRect: pageRect,
+                    viewportRect: vpRect
+                )
+            }
+
+            @MainActor func ensurePaperSelection(preferRect: Bool) -> (rectSelection: PaperAnchoredRectSelection?, strokeCount: Int, bounds: CGRect?) {
+                if let existingRect = activeVisiblePaperRectSelection, command.bounds == nil && command.points.isEmpty {
+                    return (existingRect, session.inkSelectionCount, existingRect.viewportRect)
+                }
+                if session.inkSelectionCount > 0, command.bounds == nil && command.points.isEmpty {
+                    return (nil, session.inkSelectionCount, session.inkSelectionViewportRect)
+                }
+                let wantRect: Bool = {
+                    switch command.mode?.lowercased() {
+                    case "rectangle", "rect", "box": return true
+                    case "freehand", "freeform", "lasso": return false
+                    default: return preferRect
+                    }
+                }()
+                let vpRect: CGRect? = command.bounds?.toRect(in: viewportBounds) ?? {
+                    guard command.points.count >= 3 else { return nil }
+                    return ShapeRecognizer.bounds(of: command.points.map { $0.toPoint(in: viewportBounds) })
+                }()
+                if wantRect, let vpRect, let anchored = makeAnchoredRect(from: vpRect) {
+                    applyToolSelection(.lasso, togglePopoverIfSame: false)
+                    prefs.lassoMode = .rectangle
+                    session.canvas?.clearInkSelection()
+                    paperAnchoredRectSelection = anchored
+                    return (anchored, 0, vpRect)
+                }
+                if let canvas = session.canvas {
+                    applyToolSelection(.lasso, togglePopoverIfSame: false)
+                    prefs.lassoMode = .freeform
+                    paperAnchoredRectSelection = nil
+                    let poly = command.points.map { $0.toPoint(in: viewportBounds) }
+                    let res = canvas.selectLassoRegionForLiveVoice(mode: "freehand", viewportRect: vpRect, viewportPolygon: poly)
+                    if res.ok {
+                        return (nil, res.strokeCount, res.bounds)
+                    }
+                }
+                if let vpRect, let anchored = makeAnchoredRect(from: vpRect) {
+                    applyToolSelection(.lasso, togglePopoverIfSame: false)
+                    prefs.lassoMode = .rectangle
+                    paperAnchoredRectSelection = anchored
+                    return (anchored, 0, vpRect)
+                }
+                return (nil, 0, nil)
+            }
+
+            switch command.op {
+            case .select:
+                let preferRect = (command.targetLandmarkID != nil || command.targetText != nil)
+                let sel = ensurePaperSelection(preferRect: preferRect)
+                guard sel.rectSelection != nil || sel.strokeCount > 0 else {
+                    return (false, "未在指定区域找到可选中的笔迹或底图区域", [:])
+                }
+                var extra: [String: String] = ["stroke_count": "\(sel.strokeCount)"]
+                if let b = sel.bounds {
+                    extra["selection_bbox_1000"] = "\(SpatialLayoutSceneSummary.bbox1000(for: b, in: viewportBounds))"
+                }
+                let detail = sel.rectSelection != nil ? "已方形框选指定区域" : "已套索选中 \(sel.strokeCount) 笔"
+                return (true, detail, extra)
+
+            case .clear:
+                paperAnchoredRectSelection = nil
+                session.canvas?.clearInkSelection()
+                return (true, "已取消套索选区", [:])
+
+            case .duplicate:
+                guard session.inkSelectionCount > 0 || ensurePaperSelection(preferRect: false).strokeCount > 0 else {
+                    return (false, "当前没有可复制的套索笔迹", [:])
+                }
+                session.canvas?.duplicateInkSelection()
+                return (true, "已复制套索选区", [:])
+
+            case .copySnapshot:
+                let sel = ensurePaperSelection(preferRect: true)
+                guard let rect = sel.bounds, !rect.isNull, !rect.isEmpty else {
+                    return (false, "当前无活跃套索选区可截图", [:])
+                }
+                copyPaperRectSnapshot(rect)
+                return (true, "已复制选区截图到剪贴板", [:])
+
+            case .convertMath:
+                let sel = ensurePaperSelection(preferRect: false)
+                guard sel.rectSelection != nil || sel.strokeCount > 0 else {
+                    return (false, "请先套索选中手写公式", [:])
+                }
+                if !aiCoordinator.isAIEnabled {
+                    mathRecognitionGuard.noteManualUserToggle()
+                    aiCoordinator.isAIEnabled = true
+                }
+                triggerNativeAIAnalysis(taskModeOverride: .typeset)
+                return (true, "已发送套索选区转标准公式", [:])
+
+            case .askAI:
+                let sel = ensurePaperSelection(preferRect: true)
+                guard sel.rectSelection != nil || sel.strokeCount > 0 else {
+                    return (false, "请先框选要发给 AI 的区域", [:])
+                }
+                if !aiCoordinator.isAIEnabled {
+                    mathRecognitionGuard.noteManualUserToggle()
+                    aiCoordinator.isAIEnabled = true
+                }
+                let mode: AITaskMode? = {
+                    switch command.aiMode?.lowercased() {
+                    case "typeset": return .typeset
+                    case "detailed", "explain", "solve": return .detailed
+                    case "grade", "check": return .grade
+                    case "practice": return .practice
+                    case "plot", "plotonly", "plot_only": return .plotOnly
+                    case "concise": return .concise
+                    default: return nil
+                    }
+                }()
+                triggerNativeAIAnalysis(taskModeOverride: mode)
+                return (true, "已将套索选区发给 AI 分析", [:])
+
+            case .teach:
+                guard UnifiedAIServiceStore.shared.bindings.teaching.isEnabled else {
+                    return (false, "尚未启用实时 AI 讲题功能", [:])
+                }
+                let attachMode: LessonMaterialAttachMode = (command.attachMode == "ink_only") ? .inkOnly : .composite
+                let sel = ensurePaperSelection(preferRect: attachMode == .composite)
+                liveVoice.suspendForTeachingSession(windowID: lessonController.windowID)
+                if let rectSel = sel.rectSelection {
+                    startTeachingFromPaperRect(rectSel)
+                    return (true, "已携框选区域连底图进入讲题", [:])
+                } else if sel.strokeCount > 0 {
+                    startTeachingFromPaperLasso(preferredMode: attachMode)
+                    return (true, "已携套索笔迹进入讲题", [:])
+                } else {
+                    startTeachingFromPaperVoiceHandoff(utterance: "", laserRect: sel.bounds)
+                    return (true, "已进入实时 AI 讲题", [:])
+                }
+
+            case .move, .delete, .recolor, .rotate, .scale:
+                let effectiveBounds: RealtimeNormRect? = command.bounds
+                    ?? session.inkSelectionViewportRect.map { RealtimeNormRect.from(rect: $0, in: viewportBounds) }
+                    ?? activeVisiblePaperRectSelection.map { RealtimeNormRect.from(rect: $0.viewportRect, in: viewportBounds) }
+                let mappedOp: ToolboxActionCommand.Operation = {
+                    switch command.op {
+                    case .move: return .lassoMove
+                    case .delete: return .lassoDelete
+                    case .recolor: return .lassoRecolor
+                    case .rotate: return .lassoRotate
+                    default: return .lassoScale
+                    }
+                }()
+                let legacy = ToolboxActionCommand(
+                    id: command.id,
+                    op: mappedOp,
+                    bounds: effectiveBounds,
+                    point: command.pivot,
+                    endPoint: command.endPoint,
+                    colorHex: command.colorHex,
+                    angleDeg: command.angleDeg,
+                    scaleFactor: command.scaleFactor
+                )
+                guard let stack = session.canvas as? PageStackController else {
+                    return (false, "纸张画布不可用", [:])
+                }
+                let res = await stack.performLiveVoiceToolboxAction(legacy, session: session, brushStyleHandler: nil)
+                if res.ok && command.op == .delete {
+                    paperAnchoredRectSelection = nil
+                    session.canvas?.clearInkSelection()
+                }
+                return (res.ok, res.detail, [:])
+            }
         }
     }
 
@@ -2748,6 +3006,7 @@ struct ClassicPaperEditorView: View {
     }
 
     private func syncSystemScreenSharingState() {
+        guard !isLeavingEditor else { return }
         guard !isCovered else {
             session.canvas?.setExternalProjectionActive(false)
             return
@@ -3190,6 +3449,7 @@ struct ClassicPaperEditorView: View {
     }
 
     private func leaveEditor() {
+        isLeavingEditor = true
         paperAnchoredRectSelection = nil
         lessonController.endSession()
         liveVoice.stop()

@@ -3,6 +3,14 @@ import PDFKit
 import PencilKit
 import Vision
 
+/// PDF 单行中提取出的独立填空槽（页内点坐标系），精准区分「一行多空」中的每一个空格与印刷等号边界。
+struct PDFFillBlankSlot: Sendable, Equatable {
+    let lineText: String
+    let slotIndexInLine: Int
+    let rect: CGRect
+    let baselineY: CGFloat
+}
+
 /// What is selected of a PDF page's own text: the words, and a rectangle for each line of them, in page points.
 struct TextSelection: Sendable, Equatable {
     let text: String
@@ -323,6 +331,167 @@ actor PDFTextReader {
             guard let text = line.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
             return (String(text.prefix(80)), line.bounds(for: page).applying(transform).standardized)
         }
+    }
+
+    /// 提取 PDF 页内全部独立填空槽（页内点坐标系）：
+    /// - 支持显式下划线字符段（`__{2,}` / `＿{2,}` / `—{2,}`）；
+    /// - 支持「一行多空」等号分段（如 `5. cos 2α = ___ = ___ = ___` 即使横线是矢量路径而非文字，也能按每个 `=` 后的真实空白间隙切分出 3 个独立空格，并向右留安全边距彻底避免压住 `=` 号！）；
+    /// - 支持空括号 `（    ）` / `(    )`。
+    func fillBlankLandmarks(file: URL, index: Int, pageSize: CGSize) -> [PDFFillBlankSlot] {
+        guard let page = page(file, index),
+              let fullSelection = page.selection(for: page.bounds(for: .cropBox)) else { return [] }
+        let transform = NotebookFind.transform(of: page, to: pageSize)
+        var slots: [PDFFillBlankSlot] = []
+
+        for line in fullSelection.selectionsByLine() {
+            guard let rawString = line.string else { continue }
+            let trimmedLine = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty else { continue }
+            let lineRect = line.bounds(for: page).applying(transform).standardized
+            guard lineRect.width >= 16, lineRect.height >= 6 else { continue }
+
+            // 采集本行所有文字段中每个字符的精确页内包围盒（依赖 PDFPage.characterBounds）
+            var charEntries: [(char: Character, rect: CGRect)] = []
+            let rangeCount = line.numberOfTextRanges(on: page)
+            if let fullPageNS = page.string as NSString?, rangeCount > 0 {
+                for rIdx in 0..<rangeCount {
+                    let nsRange = line.range(at: rIdx, on: page)
+                    guard nsRange.location != NSNotFound, nsRange.length > 0,
+                          nsRange.location + nsRange.length <= fullPageNS.length else { continue }
+                    for offset in 0..<nsRange.length {
+                        let idx = nsRange.location + offset
+                        let unit = fullPageNS.character(at: idx)
+                        guard let scalar = UnicodeScalar(unit) else { continue }
+                        let ch = Character(scalar)
+                        let cb = page.characterBounds(at: idx).applying(transform).standardized
+                        if cb.width > 0.1 || cb.height > 0.1 {
+                            charEntries.append((ch, cb))
+                        }
+                    }
+                }
+            }
+
+            let detected = Self.extractBlankSlotsFromLine(
+                lineText: trimmedLine,
+                lineRect: lineRect,
+                charEntries: charEntries,
+                pageSize: pageSize
+            )
+            slots.append(contentsOf: detected)
+            if slots.count >= 32 {
+                return Array(slots.prefix(32))
+            }
+        }
+        return slots
+    }
+
+    /// 纯算法行内填空槽切分器（不依赖 PDFKit 渲染环境，便于精确复用与回归测试）。
+    nonisolated static func extractBlankSlotsFromLine(
+        lineText: String,
+        lineRect: CGRect,
+        charEntries: [(char: Character, rect: CGRect)],
+        pageSize: CGSize
+    ) -> [PDFFillBlankSlot] {
+        guard !lineText.isEmpty, lineRect.width >= 16, lineRect.height >= 6 else { return [] }
+        let baselineY = lineRect.maxY
+        let slotHeight = max(lineRect.height * 1.45, 22.0)
+        let slotTopY = max(4.0, baselineY - slotHeight)
+        let rightPageMargin = max(lineRect.maxX, pageSize.width - max(36.0, pageSize.width * 0.06))
+        let equalPad: CGFloat = 8.0
+        var out: [PDFFillBlankSlot] = []
+
+        func appendSlot(minX: CGFloat, maxX: CGFloat) {
+            let clampedMin = max(4.0, minX)
+            let clampedMax = min(pageSize.width - 8.0, maxX)
+            guard clampedMax - clampedMin >= 36.0 else { return }
+            out.append(PDFFillBlankSlot(
+                lineText: String(lineText.prefix(80)),
+                slotIndexInLine: out.count + 1,
+                rect: CGRect(x: clampedMin, y: slotTopY, width: clampedMax - clampedMin, height: slotHeight),
+                baselineY: baselineY
+            ))
+        }
+
+        // 1) 优先从字符级几何提取显式连续下划线 `__{2,}` / `＿{2,}` / `—{2,}`
+        if !charEntries.isEmpty {
+            let underlineChars = Set<Character>(["_", "＿", "—", "―"])
+            var runStart: Int?
+            for i in 0...charEntries.count {
+                let isUnderline = i < charEntries.count && underlineChars.contains(charEntries[i].char)
+                if isUnderline {
+                    if runStart == nil { runStart = i }
+                } else if let start = runStart {
+                    let count = i - start
+                    if count >= 2 {
+                        let firstRect = charEntries[start].rect
+                        let lastRect = charEntries[i - 1].rect
+                        appendSlot(minX: firstRect.minX + 2.0, maxX: lastRect.maxX - 2.0)
+                    }
+                    runStart = nil
+                }
+            }
+            if !out.isEmpty {
+                return out
+            }
+
+            // 2) 无字符下划线（矢量横线 PDF，如典型数学默写卷）→ 按行内所有 `=` 号精确切分空白槽！
+            let visibleEntries = charEntries.filter { !$0.char.isWhitespace }
+            let equalIndices = visibleEntries.indices.filter { visibleEntries[$0].char == "=" || visibleEntries[$0].char == "＝" }
+            if !equalIndices.isEmpty {
+                for (eqOrder, visIdx) in equalIndices.enumerated() {
+                    let eqRect = visibleEntries[visIdx].rect
+                    let startX = eqRect.maxX + equalPad
+                    let nextVisibleX: CGFloat? = (visIdx + 1 < visibleEntries.count)
+                        ? visibleEntries[visIdx + 1].rect.minX
+                        : nil
+                    if let nextX = nextVisibleX {
+                        let gap = nextX - startX
+                        // 两个等号之间或等号与下一个非空字符间存在真实空格（>= 42pt）
+                        if gap >= 42.0 {
+                            appendSlot(minX: startX, maxX: nextX - 6.0)
+                        }
+                    } else {
+                        // 本行最后一个 `=` 之后到右侧页边距（留出右侧空白横线区）
+                        let endX: CGFloat
+                        if eqOrder > 0, let prevSlot = out.last {
+                            endX = min(rightPageMargin, startX + max(prevSlot.rect.width, 110.0))
+                        } else {
+                            endX = rightPageMargin
+                        }
+                        if endX - startX >= 48.0 {
+                            appendSlot(minX: startX, maxX: endX)
+                        }
+                    }
+                }
+                if !out.isEmpty {
+                    return out
+                }
+            }
+
+            // 3) 空括号 `(    )` / `（    ）` 检测
+            let openParens = Set<Character>(["(", "（"])
+            let closeParens = Set<Character>([")", "）"])
+            for i in 0..<visibleEntries.count {
+                guard openParens.contains(visibleEntries[i].char), i + 1 < visibleEntries.count,
+                      closeParens.contains(visibleEntries[i + 1].char) else { continue }
+                let gap = visibleEntries[i + 1].rect.minX - visibleEntries[i].rect.maxX
+                if gap >= 28.0 {
+                    appendSlot(minX: visibleEntries[i].rect.maxX + 4.0, maxX: visibleEntries[i + 1].rect.minX - 4.0)
+                }
+            }
+            if !out.isEmpty {
+                return out
+            }
+        }
+
+        // 4) 兜底：若字符级几何不可用但文本行以 `=` 或连续下划线结尾，利用行右端至页右缘构造单槽
+        if lineText.hasSuffix("=") || lineText.hasSuffix("＝") || lineText.contains("___") {
+            let startX = lineRect.maxX + equalPad
+            if rightPageMargin - startX >= 48.0 {
+                appendSlot(minX: startX, maxX: rightPageMargin)
+            }
+        }
+        return out
     }
 
     func prepare(file: URL, index: Int) async {

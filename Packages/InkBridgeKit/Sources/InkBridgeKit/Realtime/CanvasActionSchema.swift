@@ -483,6 +483,26 @@ public enum RealtimeShapeKind: String, Codable, Hashable, Sendable {
     }
 }
 
+/// `write_ink` 相对落点的竖直对齐模式（填空题推荐使用 `aboveLine` 使上下分式整体落在横线上方，严防分母穿线）。
+public enum WriteInkVerticalAlign: String, Codable, Hashable, Sendable {
+    case top = "top"
+    case baseline = "baseline"
+    case aboveLine = "above_line"
+
+    public static func parse(_ raw: String?) -> WriteInkVerticalAlign? {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "-", with: "_")
+            .lowercased(),
+              !key.isEmpty else { return nil }
+        switch key {
+        case "top": return .top
+        case "baseline", "base": return .baseline
+        case "above_line", "aboveline", "bottom", "on_line", "underline": return .aboveLine
+        default: return nil
+        }
+    }
+}
+
 /// 在屏幕上直接以原生 PencilKit 笔迹写出文字、算式或数学公式。
 public struct WriteInkCommand: Codable, Hashable, Sendable {
     public var id: String
@@ -492,6 +512,10 @@ public struct WriteInkCommand: Codable, Hashable, Sendable {
     public var exactPlacement = false
     /// visible_plots 中的坐标系 ID，位置相对该图实际边界确定。
     public var targetPlotID: String?
+    /// 竖直对齐方式（填空题/分式传 `.aboveLine` 时自动把笔迹底边贴合在横线上方 3pt，不再穿线）。
+    public var verticalAlign: WriteInkVerticalAlign?
+    /// 可选：目标填空槽 ID（来自 `blank_slots` 如 `"B1"` / `"B5"`），命中后精准居中写入该空格横线上方且不被避让踢飞。
+    public var targetBlankID: String?
     public var anchorMode: RealtimeAnchorMode
     public var colorHex: String?
     public var fontSizePt: Double
@@ -515,7 +539,9 @@ public struct WriteInkCommand: Codable, Hashable, Sendable {
         targetLandmarkID: String? = nil,
         targetText: String? = nil,
         annotateExisting: Bool = false,
-        nearLandmarkID: String? = nil
+        nearLandmarkID: String? = nil,
+        verticalAlign: WriteInkVerticalAlign? = nil,
+        targetBlankID: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -532,11 +558,14 @@ public struct WriteInkCommand: Codable, Hashable, Sendable {
         self.annotateExisting = annotateExisting
         let trimmedNear = nearLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.nearLandmarkID = (trimmedNear?.isEmpty == false) ? trimmedNear : nil
+        self.verticalAlign = verticalAlign
+        let trimmedBlank = targetBlankID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetBlankID = (trimmedBlank?.isEmpty == false) ? trimmedBlank : nil
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, text, anchor, anchorMode, colorHex, fontSizePt, tool, lineWidth, exactPlacement, targetPlotID
-        case targetLandmarkID, targetText, annotateExisting, nearLandmarkID
+        case targetLandmarkID, targetText, annotateExisting, nearLandmarkID, verticalAlign, targetBlankID
     }
 
     public init(from decoder: Decoder) throws {
@@ -553,7 +582,9 @@ public struct WriteInkCommand: Codable, Hashable, Sendable {
             targetLandmarkID: try c.decodeIfPresent(String.self, forKey: .targetLandmarkID),
             targetText: try c.decodeIfPresent(String.self, forKey: .targetText),
             annotateExisting: try c.decodeIfPresent(Bool.self, forKey: .annotateExisting) ?? false,
-            nearLandmarkID: try c.decodeIfPresent(String.self, forKey: .nearLandmarkID)
+            nearLandmarkID: try c.decodeIfPresent(String.self, forKey: .nearLandmarkID),
+            verticalAlign: try c.decodeIfPresent(WriteInkVerticalAlign.self, forKey: .verticalAlign),
+            targetBlankID: try c.decodeIfPresent(String.self, forKey: .targetBlankID)
         )
         exactPlacement = try c.decodeIfPresent(Bool.self, forKey: .exactPlacement) ?? false
         targetPlotID = try c.decodeIfPresent(String.self, forKey: .targetPlotID)
@@ -1310,13 +1341,20 @@ public enum RealtimeStickyNoteStyle: String, Codable, Hashable, Sendable, CaseIt
     }
 }
 
-/// 可揭开便签（Sticky Note）实时协同指令：支持新建便签手写推导、续写下一步、揭开看底下书页与重新盖回。
+/// 可揭开便签（Sticky Note）实时协同指令：支持新建便签手写推导、续写、揭开、盖回、删除、移动、缩放、改标题、换纸色与列出清单。
 public struct StickyNoteActionCommand: Codable, Hashable, Sendable {
     public enum Operation: String, Codable, Hashable, Sendable {
         case create
         case append
         case peel
         case unpeel
+        case delete
+        case deleteAll = "delete_all"
+        case move
+        case resize
+        case updateTitle = "update_title"
+        case restyle
+        case list
     }
 
     public var id: String
@@ -1445,6 +1483,305 @@ public struct RealtimeActiveStickyNoteSummary: Codable, Hashable, Sendable {
     }
 }
 
+/// 已落墨 AI 对象自我识别与精确修正指令（`list` / `move` / `replace` / `delete`），按 `CommittedAIItemRegistry` 中的短 ID（如 `AI1`）与笔画指纹零残笔执行。
+public struct AIItemActionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case list
+        case move
+        case replace
+        case delete
+    }
+
+    public var id: String
+    public var op: Operation
+    /// 目标 AI 对象 ID（如 `"AI5"` / `"latest"`）或内容摘要匹配。
+    public var itemID: String?
+    /// 批量删除时可传多个 ID（如 `["AI3", "AI5"]`）。
+    public var itemIDs: [String]
+    /// `move` / `replace` 的目标视口落点（0~1000 自动归一为 0~1）。
+    public var targetAnchor: RealtimeNormPoint?
+    /// `move` / `replace` 的目标区域包围盒（优先对齐其中心或左下基线）。
+    public var targetBounds: RealtimeNormRect?
+    /// `move` 相对偏移（0~1000 千分比增量，自动转为 0~1，正右/正下）。
+    public var dx: Double?
+    public var dy: Double?
+    /// `replace` 可选新文本/公式（省略则保留原文本，仅改位置/样式）。
+    public var newText: String?
+    public var colorHex: String?
+    public var fontSizePt: Double?
+    public var verticalAlign: WriteInkVerticalAlign?
+    /// `move` / `replace` 可直接指定目标填空槽 ID（如 `"B6"`）。
+    public var targetBlankID: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        itemID: String? = nil,
+        itemIDs: [String] = [],
+        targetAnchor: RealtimeNormPoint? = nil,
+        targetBounds: RealtimeNormRect? = nil,
+        dx: Double? = nil,
+        dy: Double? = nil,
+        newText: String? = nil,
+        colorHex: String? = nil,
+        fontSizePt: Double? = nil,
+        verticalAlign: WriteInkVerticalAlign? = nil,
+        targetBlankID: String? = nil
+    ) {
+        self.id = id
+        self.op = op
+        let trimmedItem = itemID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.itemID = (trimmedItem?.isEmpty == false) ? trimmedItem : nil
+        self.itemIDs = itemIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        self.targetAnchor = targetAnchor
+        self.targetBounds = targetBounds
+        self.dx = dx.flatMap { v -> Double? in
+            guard v.isFinite else { return nil }
+            let norm = abs(v) > 1.0001 ? v / 1000.0 : v
+            return min(max(norm, -1.0), 1.0)
+        }
+        self.dy = dy.flatMap { v -> Double? in
+            guard v.isFinite else { return nil }
+            let norm = abs(v) > 1.0001 ? v / 1000.0 : v
+            return min(max(norm, -1.0), 1.0)
+        }
+        let trimmedText = newText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.newText = (trimmedText?.isEmpty == false) ? trimmedText : nil
+        let trimmedColor = colorHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.colorHex = (trimmedColor?.isEmpty == false) ? trimmedColor : nil
+        self.fontSizePt = fontSizePt.map { min(max($0, 12), 96) }
+        self.verticalAlign = verticalAlign
+        let trimmedBlank = targetBlankID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetBlankID = (trimmedBlank?.isEmpty == false) ? trimmedBlank : nil
+    }
+}
+
+/// 完整原生套索工具箱指令（支持真实可视化自由套索/矩形框选底图、移动、删改、复制、截图、转公式、发 AI、连底图讲题与取消选区）。
+public struct LassoActionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case select
+        case move
+        case delete
+        case recolor
+        case rotate
+        case scale
+        case duplicate
+        case copySnapshot = "copy_snapshot"
+        case convertMath = "convert_math"
+        case askAI = "ask_ai"
+        case teach
+        case clear
+    }
+
+    public var id: String
+    public var op: Operation
+    /// `"freehand"`（自由套索选笔迹）或 `"rectangle"`（矩形框选底图+笔迹）。
+    public var mode: String?
+    public var bounds: RealtimeNormRect?
+    public var points: [RealtimeNormPoint]
+    public var endPoint: RealtimeNormPoint?
+    public var pivot: RealtimeNormPoint?
+    public var colorHex: String?
+    public var angleDeg: Double?
+    public var scaleFactor: Double?
+    public var targetLandmarkID: String?
+    public var targetText: String?
+    public var itemIDs: [String]
+    /// `ask_ai` 模式：`"solve"` / `"explain"` / `"typeset"`。
+    public var aiMode: String?
+    /// `teach` 取材模式：`"composite"`（连底图讲） / `"ink_only"`（仅笔迹）。
+    public var attachMode: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        mode: String? = nil,
+        bounds: RealtimeNormRect? = nil,
+        points: [RealtimeNormPoint] = [],
+        endPoint: RealtimeNormPoint? = nil,
+        pivot: RealtimeNormPoint? = nil,
+        colorHex: String? = nil,
+        angleDeg: Double? = nil,
+        scaleFactor: Double? = nil,
+        targetLandmarkID: String? = nil,
+        targetText: String? = nil,
+        itemIDs: [String] = [],
+        aiMode: String? = nil,
+        attachMode: String? = nil
+    ) {
+        self.id = id
+        self.op = op
+        let m = mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.mode = (m?.isEmpty == false) ? m : nil
+        self.bounds = bounds
+        self.points = points
+        self.endPoint = endPoint
+        self.pivot = pivot
+        let c = colorHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.colorHex = (c?.isEmpty == false) ? c : nil
+        self.angleDeg = angleDeg.flatMap { $0.isFinite ? $0 : nil }
+        self.scaleFactor = scaleFactor.flatMap { ($0.isFinite && $0 > 0) ? Double(RealtimeLassoTransformMath.clampedScaleFactor($0)) : nil }
+        let lid = targetLandmarkID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetLandmarkID = (lid?.isEmpty == false) ? lid : nil
+        let tt = targetText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.targetText = (tt?.isEmpty == false) ? tt : nil
+        self.itemIDs = itemIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let am = aiMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.aiMode = (am?.isEmpty == false) ? am : nil
+        let att = attachMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.attachMode = (att?.isEmpty == false) ? att : nil
+    }
+}
+
+/// 外接投屏与课堂演示模式完整控制指令（开启/关闭投屏、隐私待机壁纸、比例模式、对齐参考框、演示模式、状态查询）。
+public struct ProjectionActionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case start
+        case stop
+        case standbyWallpaper = "standby_wallpaper"
+        case setAlignment = "set_alignment"
+        case fitGuide = "fit_guide"
+        case toggleGuideOverlay = "toggle_guide_overlay"
+        case setPresentationMode = "set_presentation_mode"
+        case status
+    }
+
+    public var id: String
+    public var op: Operation
+    /// `"fit_to_projector_aspect"`（贴合投影仪比例）或 `"full_page"`（全页适配）。
+    public var alignmentMode: String?
+    /// 开关参考框、演示模式或无外接屏预演开关。
+    public var enabled: Bool?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        alignmentMode: String? = nil,
+        enabled: Bool? = nil
+    ) {
+        self.id = id
+        self.op = op
+        let rawAlign = alignmentMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.alignmentMode = (rawAlign?.isEmpty == false) ? rawAlign : nil
+        self.enabled = enabled
+    }
+}
+
+/// 画布实体与页面管理补充指令（删除页面、切换黑板/页面层、编辑/移动/删除文本框、移除全部胶带）。
+public struct CanvasEntityActionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case deletePage = "delete_page"
+        case switchLayer = "switch_layer"
+        case editTextBox = "edit_text_box"
+        case moveTextBox = "move_text_box"
+        case deleteTextBox = "delete_text_box"
+        case removeAllTapes = "remove_all_tapes"
+    }
+
+    public var id: String
+    public var op: Operation
+    public var page: Int?
+    public var layer: String?
+    public var itemID: String?
+    public var point: RealtimeNormPoint?
+    public var endPoint: RealtimeNormPoint?
+    public var bounds: RealtimeNormRect?
+    public var text: String?
+    public var colorHex: String?
+    public var fontSizePt: Double?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        page: Int? = nil,
+        layer: String? = nil,
+        itemID: String? = nil,
+        point: RealtimeNormPoint? = nil,
+        endPoint: RealtimeNormPoint? = nil,
+        bounds: RealtimeNormRect? = nil,
+        text: String? = nil,
+        colorHex: String? = nil,
+        fontSizePt: Double? = nil
+    ) {
+        self.id = id
+        self.op = op
+        self.page = page
+        let l = layer?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.layer = (l?.isEmpty == false) ? l : nil
+        let iid = itemID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.itemID = (iid?.isEmpty == false) ? iid : nil
+        self.point = point
+        self.endPoint = endPoint
+        self.bounds = bounds
+        let t = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.text = (t?.isEmpty == false) ? t : nil
+        let c = colorHex?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.colorHex = (c?.isEmpty == false) ? c : nil
+        self.fontSizePt = fontSizePt.map { min(max($0, 10), 72) }
+    }
+}
+
+/// Skydive Agentic 指令流水线控制原语（声明多步计划、主动抓最新画面/局部放大核验、显式结束或中止）。
+public struct PipelineControlCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case setPlan = "set_plan"
+        case inspectCanvas = "inspect_canvas"
+        case complete
+        case abort
+    }
+
+    public var id: String
+    public var op: Operation
+    public var steps: [String]
+    public var region: RealtimeNormRect?
+    public var summary: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        steps: [String] = [],
+        region: RealtimeNormRect? = nil,
+        summary: String? = nil
+    ) {
+        self.id = id
+        self.op = op
+        self.steps = steps.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        self.region = region
+        let s = summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.summary = (s?.isEmpty == false) ? s : nil
+    }
+}
+
+/// 实时 AI 讲题正式工具（可作为多步复合流水线中的一步被编排调用）。
+public struct TeachingActionCommand: Codable, Hashable, Sendable {
+    public enum Operation: String, Codable, Hashable, Sendable {
+        case startLesson = "start_lesson"
+        case stopLesson = "stop_lesson"
+    }
+
+    public var id: String
+    public var op: Operation
+    public var prompt: String?
+    public var region: RealtimeNormRect?
+    public var attachMode: String?
+
+    public init(
+        id: String = UUID().uuidString,
+        op: Operation,
+        prompt: String? = nil,
+        region: RealtimeNormRect? = nil,
+        attachMode: String? = nil
+    ) {
+        self.id = id
+        self.op = op
+        let p = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.prompt = (p?.isEmpty == false) ? p : nil
+        self.region = region
+        let a = attachMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.attachMode = (a?.isEmpty == false) ? a : nil
+    }
+}
+
 /// 统一的实时画布 / 工坊动作指令枚举。
 public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
     case writeInk(WriteInkCommand)
@@ -1456,10 +1793,16 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
     case stickyNote(StickyNoteActionCommand)
     case uiAction(UIInteractionCommand)
     case coursewareLiveAction(CoursewareLiveActionCommand)
+    case aiItemAction(AIItemActionCommand)
+    case lassoAction(LassoActionCommand)
+    case projectionAction(ProjectionActionCommand)
+    case entityAction(CanvasEntityActionCommand)
+    case pipelineControl(PipelineControlCommand)
+    case teachingAction(TeachingActionCommand)
 
     public var requestsExactPlacement: Bool {
         switch self {
-        case .writeInk(let c): (c.exactPlacement && c.anchor != nil) || c.targetPlotID != nil
+        case .writeInk(let c): (c.exactPlacement && c.anchor != nil) || c.targetPlotID != nil || c.targetBlankID != nil
         case .drawShape(let c): c.exactPlacement && (c.center != nil || !c.points.isEmpty)
         case .drawPolyline(let c): c.exactPlacement
         case .drawAxesPlot(let c): c.exactPlacement && c.hasExplicitBounds
@@ -1478,6 +1821,12 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
         case .stickyNote(let cmd): return cmd.id
         case .uiAction(let cmd): return cmd.id
         case .coursewareLiveAction(let cmd): return cmd.id
+        case .aiItemAction(let cmd): return cmd.id
+        case .lassoAction(let cmd): return cmd.id
+        case .projectionAction(let cmd): return cmd.id
+        case .entityAction(let cmd): return cmd.id
+        case .pipelineControl(let cmd): return cmd.id
+        case .teachingAction(let cmd): return cmd.id
         }
     }
 
@@ -1492,6 +1841,12 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
         case .stickyNote: return "sticky_note"
         case .uiAction: return "ui_action"
         case .coursewareLiveAction: return "courseware_live_action"
+        case .aiItemAction: return "ai_item_action"
+        case .lassoAction: return "lasso_action"
+        case .projectionAction: return "projection_action"
+        case .entityAction: return "entity_action"
+        case .pipelineControl: return "pipeline_control"
+        case .teachingAction: return "teaching_action"
         }
     }
 
@@ -1560,6 +1915,20 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
                 return "揭开便签查看原文"
             case .unpeel:
                 return "盖回便签"
+            case .delete:
+                return "删除便签"
+            case .deleteAll:
+                return "清空本页便签"
+            case .move:
+                return "移动便签"
+            case .resize:
+                return "调整便签尺寸"
+            case .updateTitle:
+                return "修改便签标题"
+            case .restyle:
+                return "更换便签样式"
+            case .list:
+                return "查询当前便签"
             }
         case .uiAction(let cmd):
             switch cmd.op {
@@ -1607,6 +1976,57 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
             }
         case .coursewareLiveAction(let cmd):
             return "课件联动：\(cmd.op.rawValue)"
+        case .aiItemAction(let cmd):
+            switch cmd.op {
+            case .list: return "查询已落墨 AI 对象"
+            case .move: return "精准移动 \(cmd.itemID ?? "AI 笔迹")"
+            case .replace: return "精准修正 \(cmd.itemID ?? "AI 笔迹")"
+            case .delete: return "精准删除 \(cmd.itemID ?? "AI 笔迹")"
+            }
+        case .lassoAction(let cmd):
+            switch cmd.op {
+            case .select: return cmd.mode == "rectangle" ? "矩形框选区域" : "套索选中目标"
+            case .move: return "套索移动选区"
+            case .delete: return "套索删除选区"
+            case .recolor: return "套索改色"
+            case .rotate: return "套索旋转选区"
+            case .scale: return "套索缩放选区"
+            case .duplicate: return "套索复制选区"
+            case .copySnapshot: return "套索截图复制"
+            case .convertMath: return "套索转标准公式"
+            case .askAI: return "套索发给 AI 解析"
+            case .teach: return "套索发起 AI 讲题"
+            case .clear: return "取消套索选区"
+            }
+        case .projectionAction(let cmd):
+            switch cmd.op {
+            case .start: return "开启外接投屏"
+            case .stop: return "关闭外接投屏"
+            case .standbyWallpaper: return "切换隐私待机壁纸"
+            case .setAlignment: return cmd.alignmentMode == "full_page" ? "切至全页投屏" : "切至投影比例贴合"
+            case .fitGuide: return "贴合投屏参考框"
+            case .toggleGuideOverlay: return "切换投屏参考框"
+            case .setPresentationMode: return (cmd.enabled == false) ? "退出全屏演示" : "进入全屏演示"
+            case .status: return "查询投屏状态"
+            }
+        case .entityAction(let cmd):
+            switch cmd.op {
+            case .deletePage: return "删除页面"
+            case .switchLayer: return cmd.layer == "blackboard" ? "切至全局黑板" : "切回本页批注层"
+            case .editTextBox: return "修改文本框内容"
+            case .moveTextBox: return "移动文本框"
+            case .deleteTextBox: return "删除文本框"
+            case .removeAllTapes: return "清空本页胶带"
+            }
+        case .pipelineControl(let cmd):
+            switch cmd.op {
+            case .setPlan: return "规划 \(cmd.steps.count) 步流水线"
+            case .inspectCanvas: return "查看画布核验结果"
+            case .complete: return cmd.summary ?? "流水线执行完成"
+            case .abort: return cmd.summary ?? "中止流水线"
+            }
+        case .teachingAction(let cmd):
+            return cmd.op == .startLesson ? "进入实时 AI 讲题" : "结束 AI 讲题"
         }
     }
 
@@ -1617,6 +2037,8 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
             return [.turnPage, .scroll, .swipe, .zoom].contains(cmd.op)
         case .coursewareLiveAction(let cmd):
             return [.nextSlide, .prevSlide, .createSlide].contains(cmd.op)
+        case .entityAction(let cmd):
+            return cmd.op == .deletePage || cmd.op == .switchLayer
         default:
             return false
         }
@@ -1629,6 +2051,8 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
             return cmd.op == .turnPage
         case .coursewareLiveAction(let cmd):
             return [.nextSlide, .prevSlide, .createSlide].contains(cmd.op)
+        case .entityAction(let cmd):
+            return cmd.op == .deletePage || cmd.op == .switchLayer
         default:
             return false
         }
@@ -1637,9 +2061,9 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
     /// 是否属于画布/便签绘图、书写或笔迹编辑动作。
     public var isCanvasInkMutation: Bool {
         switch self {
-        case .writeInk, .drawShape, .drawPolyline, .drawAxesPlot, .stickyNote, .eraseInk, .toolboxAction:
+        case .writeInk, .drawShape, .drawPolyline, .drawAxesPlot, .stickyNote, .eraseInk, .toolboxAction, .aiItemAction, .lassoAction, .entityAction:
             return true
-        case .uiAction, .coursewareLiveAction:
+        case .uiAction, .coursewareLiveAction, .projectionAction, .pipelineControl, .teachingAction:
             return false
         }
     }
@@ -1665,14 +2089,15 @@ public enum RealtimeToolSchemaRegistry {
                 : "1. 静默直办且完整支持多步连续操作：禁止输出任何寒暄、解释或 speak 语音字段，直接按先后顺序输出全部所需动作指令立即执行。",
             "2. 多步复合连续指令必须按时间先后顺序发出全部动作（多条 function call 或多行 NDJSON，严禁只发最后一步而跳过前置翻页/新建页/清屏！）：例如「翻到下一页/第 N 页再画抛物线」必须先发 ui_action(op=\"turn_page\", direction=\"next\", create_if_needed=true) 或 page=N，紧接着再发 draw_axes_plot / draw_shape / write_ink；「新建一页再画图再写公式」必须先发 ui_action(op=\"turn_page\", direction=\"new\")，再发 draw_axes_plot，再发 write_ink；「先清空再画新图再写结论」按顺序连发 erase_ink → draw_axes_plot → write_ink。客户端内置严格的顺序执行与翻页稳定屏障：会先完成翻页/新建页、等待新页布局就绪并刷新新页坐标系，再在新页上顺序落笔，绝不会画回旧页。",
             "3. 严格区分「圈出/标注页面已有内容」与「新建示意图/函数图」：① 圈出、框出、划出、下划线、波浪线、高亮、箭头指出页面已有公式或文字时，从 page_landmarks 选出目标并传 target_landmark_id=\"L...\" 与 annotate_existing=true（红圈用 kind=\"ellipse\"、红框用 kind=\"rect\"、下划线用 kind=\"line\"、箭头用 kind=\"arrow\"，color=\"#E0453A\"）；② 绘制全新函数图像或解析几何曲线（双曲线/椭圆/抛物线/圆方程）时，不得传 annotate_existing=true，必须用 draw_axes_plot 连同完整直角坐标系一次画出（圆锥曲线用 conics 数组，函数用 curves 数组），并可附 near_landmark_id=\"L...\" 表明关联算式；追问补画坐标轴/渐近线/焦点时对齐 last_ai_figure_box_1000 原位补全；要求「换一个」时先调 erase_ink(scope=\"last\") 再画新图。",
-            "4. 写字与可揭开便签（sticky_note）：① 数学公式请始终使用标准 LaTeX（如 \\frac{1}{2}、x^{2}、\\sqrt{x}、\\begin{cases} a \\\\ b \\end{cases}、\\kappa、\\alpha、\\parallel、\\Rightarrow，JSON 中反斜杠双写 \\\\，方程组换行写 \\\\\\\\）；写板书、公式或解题步骤直接调用 write_ink（可附 near_landmark_id=\"L...\"）或 sticky_note，伴生视觉排版导演 AI 会自动协调精准落位与是否写入便签；② 当你主动调用 sticky_note(action=\"create\", title=\"...\", text=\"...\", style=...) 时请尽量一次性带入 text/lines（即使先建便签再跟 write_ink，客户端也会同轮绑定同一便签绝不写散）；续写用 sticky_note(action=\"append\")，揭开/盖回用 peel / unpeel。",
+            "4. 写字、填空精准落位与可揭开便签（sticky_note）：① 数学公式请始终使用标准 LaTeX；填空题优先参考上下文 blank_slots 中的独立空格 id（B1/B2...）与 baseline_y_1000，调用 write_ink 传 target_blank_id=\"B...\" 与 vertical_align=\"above_line\"（或 placement=\"viewport\" + 精确 anchor + vertical_align=\"above_line\"），严禁压住印刷等号「=」或让分母穿破下划线；② 你写下的每一项都会登记在 committed_ai_items 台账（含短 ID 如 AI1/AI2...、文本与实时 bbox_1000）。当用户要求修正、挪动、改写或删除你刚填的内容时，严禁盲猜矩形擦除重画，必须直接调用 ai_item_action（move / replace / delete / list）指定 item_id 精准修改，零残笔零误伤！③ 可揭开便签 sticky_note 完整支持 create / append / peel / unpeel / delete / delete_all / move / resize / update_title / restyle / list，用户说「删除便签」时必须立即调用 sticky_note(action=\"delete\")！",
             "5. 擦除笔迹必须调用 erase_ink（scope=\"region\"/\"last\"/\"ai_all\"/\"all\"；连续追问换画新图时优先调用 erase_ink(scope=\"ai_all\", target=\"ai_all\") 仅清空本会话 AI 临时笔迹并 100% 保留用户自己的手写内容），严禁用画白线冒充擦除。",
-            "6. 你可以自由调用全部工具箱原生能力 toolbox_action（复习胶带 add_tape/toggle_tape/reveal_all_tapes/cover_all_tapes/remove_tape、文本框 add_text_box、荧光笔 highlight、套索 lasso_delete/lasso_recolor/lasso_move/lasso_rotate/lasso_scale、直尺 toggle_ruler、激光笔 laser_point、笔刷 set_brush）。新图自行选择空白处，补图应与原图精确重合。没有用户指令不要移动或清除原图。",
-            "7. 操控 HTML 课件与界面控件统一调用 ui_action（点击 tap、调节滑块/数值必须用 set_value 传 target 与 value/delta、拖拽 drag、滚动 scroll、翻页/新建空白页 turn_page 支持 direction=\"next\"/\"prev\"/\"new\" 与 page 与 create_if_needed=true、缩放 zoom、切工具 switch_tool、撤销/重做 undo/redo）。",
-            "8. 诚实底线：用户输入明显未说完的碎片时严禁擅自乱写无关内容；凡用户要求操作画布、滑块、工具箱、翻页或便签，必须真正发出对应工具指令，绝不口头假装已完成或漏掉前置步骤。"
+            "6. 完整工具箱全能力自由调用：① 套索统一支持 lasso_action（select 真正拉起自由套索或矩形框选底图、move/delete/recolor/rotate/scale/duplicate/copy_snapshot/convert_math/ask_ai/teach/clear；同时兼容 toolbox_action 的 lasso_move/lasso_rotate/lasso_scale/lasso_recolor/lasso_delete）——用户说「用套索选中题目/笔迹」时必须调用 lasso_action(op=\"select\")，严禁用 draw_shape(ellipse) 画圈冒充套索！② 投屏控制调用 projection_action（start/stop/standby_wallpaper/set_alignment/fit_guide/toggle_guide_overlay/set_presentation_mode/status）；③ 胶带/文本框/荧光笔/直尺/激光笔/笔刷调用 toolbox_action 与 entity_action（delete_page/switch_layer/edit_text_box/move_text_box/delete_text_box/remove_all_tapes）；④ 讲题联动调用 teaching_action(op=\"start_lesson\")。",
+            "7. Agentic 指令流水线（支持长指令、多步指令、逐页/逐题循环指令与视觉自检纠偏）：复杂多步或循环任务可先调用 pipeline_control(op=\"set_plan\", steps=[...])，按步执行；每步落盘后你可调用 pipeline_control(op=\"inspect_canvas\", region=...) 获取最新真实画面与 committed_ai_items 核验结果，发现偏移立即用 ai_item_action(op=\"move\"/\"replace\") 自我修正，全部无误后调用 pipeline_control(op=\"complete\") 结束。",
+            "8. 操控 HTML 课件与界面控件统一调用 ui_action（点击 tap、调节滑块/数值必须用 set_value 传 target 与 value/delta、拖拽 drag、滚动 scroll、翻页/新建空白页 turn_page 支持 direction=\"next\"/\"prev\"/\"new\" 与 page 与 create_if_needed=true、缩放 zoom、切工具 switch_tool、撤销/重做 undo/redo）。",
+            "9. 诚实底线：用户输入明显未说完的碎片时严禁擅自乱写无关内容；凡用户要求操作画布、便签、套索、投屏、滑块、工具箱、翻页或纠偏，必须真正发出对应工具指令，绝不口头假装已完成或漏掉前置步骤。"
         ]
         if includeCoursewareTools {
-            lines.append("9. 在 Harness 课件工坊中新增/修改/纠偏课件页时，立刻调用 courseware_live_action（运行中用 steer_running，单页改用 edit_current_slide，新建用 create_slide）。")
+            lines.append("10. 在 Harness 课件工坊中新增/修改/纠偏课件页时，立刻调用 courseware_live_action（运行中用 steer_running，单页改用 edit_current_slide，新建用 create_slide）。")
         }
         return lines.joined(separator: "\n")
     }
@@ -1681,11 +2106,23 @@ public enum RealtimeToolSchemaRegistry {
     public static func ndjsonFallbackDirective(enableVoicePlayback: Bool) -> String {
         var text = """
         严格按 NDJSON 输出（每行一个独立 JSON 对象，不要输出 Markdown 围栏或多余文字，第一行必须是执行动作，每闭合一行客户端立刻执行）：
-        - 写字/公式（有空白区时写短批注/简短公式，空白红圈内用 anchor_mode="laser_inside"，严禁压住 HTML 文字；关联某算式旁写可传 near_landmark_id="L..."）：{"tool":"write_ink","text":"1 + 2 = 3","anchor":{"x":520,"y":360},"anchor_mode":"laser_inside","near_landmark_id":"L3","color":"#1E4FB8","font_size":28}
-        - 可揭开便签（用户要求用便签写过程，或页面文字密集空间不够写较长推导步骤时主动调用；支持 create / append / peel / unpeel，style 支持 warmButter/sageMint/skyMist/blushPeach/ivoryGrid）：
-          贴新便签并手写推导：{"tool":"sticky_note","action":"create","title":"椭圆推导","text":"解：由 a = 5, b = 4\\n得 c = \\\\sqrt{a^2 - b^2} = 3\\n离心率 e = \\\\frac{c}{a} = \\\\frac{3}{5}","style":"warmButter","near_landmark_id":"L3"}
-          续写下一步：{"tool":"sticky_note","action":"append","text":"焦距 2c = 6","sticky_note_id":"..."}
-          揭开/盖回便签：{"tool":"sticky_note","action":"peel"} 或 {"tool":"sticky_note","action":"unpeel"}
+        - 写字/公式/精准填空（有空白区或 blank_slots 时优先传 target_blank_id="B..." 与 vertical_align="above_line"，或 placement="viewport" + anchor + vertical_align="above_line"，分式自动贴合横线上方不压等号）：{"tool":"write_ink","text":"1-2\\\\sin^{2}\\\\alpha","target_blank_id":"B6","vertical_align":"above_line","color":"#1E4FB8","font_size":24}
+        - AI 已落墨对象自我识别与精准修正（根据上下文 committed_ai_items 中的 AI1/AI2... 直接移动/替换/删除，零残笔）：
+          {"tool":"ai_item_action","op":"move","item_id":"AI5","target_blank_id":"B6"} 或 {"tool":"ai_item_action","op":"move","item_id":"AI5","dx":120,"dy":0}
+          {"tool":"ai_item_action","op":"replace","item_id":"AI3","text":"\\\\frac{\\\\tan\\\\alpha+\\\\tan\\\\beta}{1-\\\\tan\\\\alpha\\\\tan\\\\beta}","vertical_align":"above_line"}
+          {"tool":"ai_item_action","op":"delete","item_id":"AI5"} 或 {"tool":"ai_item_action","op":"list"}
+        - 可揭开便签（完整支持 create / append / peel / unpeel / delete / delete_all / move / resize / update_title / restyle / list）：
+          贴新便签并手写推导：{"tool":"sticky_note","action":"create","title":"椭圆推导","text":"解：由 a = 5, b = 4\\n得 c = \\\\sqrt{a^2 - b^2} = 3","style":"warmButter","near_landmark_id":"L3"}
+          续写/揭开/盖回/删除/移动便签：{"tool":"sticky_note","action":"append","text":"焦距 2c = 6"} / {"tool":"sticky_note","action":"peel"} / {"tool":"sticky_note","action":"unpeel"} / {"tool":"sticky_note","action":"delete"} / {"tool":"sticky_note","action":"delete_all"} / {"tool":"sticky_note","action":"move","anchor":{"x":520,"y":240}}
+        - 完整套索（真实选中题目/笔迹必须用 lasso_action，严禁用 draw_shape 画圈冒充套索！mode 支持 freehand/rectangle）：
+          选中题目或笔迹：{"tool":"lasso_action","op":"select","mode":"rectangle","target_landmark_id":"L2"} 或 {"tool":"lasso_action","op":"select","mode":"freehand","bounds":{"x":200,"y":200,"w":400,"h":160}}
+          对选区执行操作：{"tool":"lasso_action","op":"move","end_point":{"x":600,"y":400}} / {"tool":"lasso_action","op":"delete"} / {"tool":"lasso_action","op":"recolor","color":"#E0453A"} / {"tool":"lasso_action","op":"duplicate"} / {"tool":"lasso_action","op":"convert_math"} / {"tool":"lasso_action","op":"ask_ai","ai_mode":"explain"} / {"tool":"lasso_action","op":"teach","attach_mode":"composite"} / {"tool":"lasso_action","op":"clear"}
+        - 外接投屏控制（projection_action）：
+          {"tool":"projection_action","op":"start"} / {"tool":"projection_action","op":"stop"} / {"tool":"projection_action","op":"standby_wallpaper"} / {"tool":"projection_action","op":"set_alignment","alignment_mode":"full_page"} / {"tool":"projection_action","op":"set_alignment","alignment_mode":"fit_to_projector_aspect"} / {"tool":"projection_action","op":"fit_guide"} / {"tool":"projection_action","op":"set_presentation_mode","enabled":true} / {"tool":"projection_action","op":"status"}
+        - 页面/图层/文本框/胶带扩展（entity_action）与 AI 讲题（teaching_action）：
+          {"tool":"entity_action","op":"delete_page"} / {"tool":"entity_action","op":"switch_layer","layer":"blackboard"} / {"tool":"entity_action","op":"edit_text_box","text":"新内容"} / {"tool":"entity_action","op":"delete_text_box"} / {"tool":"entity_action","op":"remove_all_tapes"} / {"tool":"teaching_action","op":"start_lesson","attach_mode":"composite"}
+        - 指令流水线控制（pipeline_control，用于多步规划、主动看图核验与显式结束）：
+          {"tool":"pipeline_control","op":"set_plan","steps":["逐题填入6空","复核位置并纠偏"]} / {"tool":"pipeline_control","op":"inspect_canvas","region":{"x":120,"y":580,"w":760,"h":120}} / {"tool":"pipeline_control","op":"complete","summary":"已完成"}
         - 圈出/框出/下划线/指向页面已有公式或文字（优先从上下文 page_landmarks 取对应 id 填入 target_landmark_id 并设 annotate_existing:true，客户端自动按真实 DOM 像素外框零误差套住）：
           红圈套住公式：{"tool":"draw_shape","kind":"ellipse","target_landmark_id":"L2","target_text":"x^2/25.00 + y^2/16.00 = 1","annotate_existing":true,"color":"#E0453A","width":2.8}
           红框/下划线/箭头指向已有元素：{"tool":"draw_shape","kind":"rect","target_landmark_id":"L4","annotate_existing":true,"color":"#E0453A"} 或 {"tool":"draw_shape","kind":"line","target_landmark_id":"L2","annotate_existing":true,"color":"#E0453A"}
@@ -1744,8 +2181,10 @@ public enum RealtimeToolSchemaRegistry {
                 description: "在屏幕上用原生手写笔迹写出数字、算式、公式（自动渲染上下分式/上下标/根号）或中文短批注。",
                 properties: [
                     "text": ["type": "string", "description": "要书写的算式或文字，支持 \\frac{a}{b}、x^2、\\sqrt{x}、\\begin{cases} a \\\\ b \\end{cases}、汉字等"],
-                    "anchor": pointSchema("落笔左上起点（0~1000 归一化视口坐标）"),
+                    "anchor": pointSchema("落笔起点（0~1000 归一化视口坐标）"),
                     "placement": ["type": "string", "enum": ["viewport", "auto"], "description": "viewport 保留独立 anchor，不接续上一段"],
+                    "target_blank_id": ["type": "string", "description": "可选：上下文 blank_slots 中的填空槽 ID（如 B1/B6），自动居中落在对应横线上方且不被避让踢飞"],
+                    "vertical_align": ["type": "string", "enum": ["top", "baseline", "above_line"], "description": "竖直对齐：填空与分式建议传 above_line 使笔迹底边紧贴横线上方，严防穿线"],
                     "target_plot_id": ["type": "string", "description": "对应图像下的解析式或图名，传 visible_plots 中的 id，每图单独调用"],
                     "anchor_mode": ["type": "string", "enum": ["viewport", "laser_inside", "laser_center", "laser_right", "laser_below", "laser_above"]],
                     "color": ["type": "string", "description": "十六进制颜色如 #1E4FB8、#E0453A、#1C1E22"],
@@ -1760,22 +2199,111 @@ public enum RealtimeToolSchemaRegistry {
             ),
             openAITool(
                 name: "sticky_note",
-                description: "在屏幕上贴一张可揭开便签（Sticky Note）并用原生高清中文/数学笔迹书写较长解题推导，或往已有便签续写下一步、揭开便签露出底下书页、重新盖回便签。当用户明确说贴便签/用便签写过程，或页面文字密集空间不足时主动调用。",
+                description: "完整操控可揭开便签（Sticky Note）：新建并手写推导（create）、续写（append）、揭开（peel）、盖回（unpeel）、删除单个或全部便签（delete / delete_all）、移动（move）、缩放（resize）、改标题（update_title）、换纸色（restyle）与查询清单（list）。",
                 properties: [
-                    "action": ["type": "string", "enum": ["create", "append", "peel", "unpeel"], "description": "create 贴新便签并手写内容；append 往最新或指定便签续写；peel 揭开便签看底下原文；unpeel 盖回便签"],
-                    "title": ["type": "string", "description": "便签短标题，如「解题过程」「椭圆推导」（create 时可选）"],
+                    "action": ["type": "string", "enum": ["create", "append", "peel", "unpeel", "delete", "delete_all", "move", "resize", "update_title", "restyle", "list"], "description": "便签操作类型；删除便签必须传 delete 或 delete_all"],
+                    "title": ["type": "string", "description": "便签短标题，如「解题过程」「椭圆推导」（create / update_title 时使用）"],
                     "text": ["type": "string", "description": "要工整手写在便签内的多行文字与数学公式过程（支持 \\frac{a}{b}、x^2、\\sqrt{x}、\\begin{cases} a \\\\ b \\end{cases} 等）"],
                     "lines": ["type": "array", "items": ["type": "string"], "description": "可选：按行拆分的推导步骤数组（与 text 二选一）"],
-                    "anchor": pointSchema("可选：便签左上角归一化位置（0~1000）；省略则由程序自动选择靠近关联主体且最少遮挡的位置"),
-                    "width": ["type": "number", "description": "可选：便签宽度（0~1000 视口比例，省略时按文字自适应）"],
-                    "height": ["type": "number", "description": "可选：便签高度（0~1000 视口比例，省略时按行数自适应并自动撑高防裁切）"],
+                    "anchor": pointSchema("可选：便签左上角归一化位置（0~1000）；create / move 时使用"),
+                    "width": ["type": "number", "description": "可选：便签宽度（0~1000 视口比例，create / resize 时使用）"],
+                    "height": ["type": "number", "description": "可选：便签高度（0~1000 视口比例，create / resize 时使用）"],
                     "style": ["type": "string", "enum": ["warmButter", "sageMint", "skyMist", "blushPeach", "ivoryGrid"], "description": "便签纸面风格，默认 warmButter"],
                     "sticky_note_id": ["type": "string", "description": "可选：目标便签 ID（来自 active_sticky_notes，省略时默认操作最新便签）"],
                     "color": ["type": "string", "description": "可选：便签内手写笔迹十六进制颜色"],
                     "font_size": ["type": "number", "description": "可选：便签内手写字号（14~40pt，默认 21）"],
-                    "near_landmark_id": ["type": "string", "description": "可选：关联算式/题目的 page_landmarks ID（如 L3），便签将优先贴在紧邻正下方或侧边，尽量保持原算式可见"]
+                    "near_landmark_id": ["type": "string", "description": "可选：关联算式/题目的 page_landmarks ID（如 L3）"]
                 ],
                 required: ["action"]
+            ),
+            openAITool(
+                name: "ai_item_action",
+                description: "识别并精确修正 Skydive 已写下的 AI 落墨对象（按上下文 committed_ai_items 中的短 ID 如 AI1/AI5 操作，零残笔、不误伤用户手写）。当用户说填偏了、往右挪、改一下刚才的答案或删掉某个 AI 填写项时必须优先调用此工具！",
+                properties: [
+                    "op": ["type": "string", "enum": ["list", "move", "replace", "delete"], "description": "list 查询全部已落墨 AI 项；move 精确平移；replace 原位替换文本/位置/样式；delete 精确删除"],
+                    "item_id": ["type": "string", "description": "目标 AI 项 ID（如 AI1、AI5 或 latest）"],
+                    "item_ids": ["type": "array", "items": ["type": "string"], "description": "批量删除时传多个 AI 项 ID"],
+                    "target_anchor": pointSchema("move / replace 的目标视口落点（0~1000）"),
+                    "target_bounds": rectSchema("move / replace 的目标区域（0~1000）"),
+                    "dx": ["type": "number", "description": "move 水平位移（0~1000 视口千分比，正向右、负向左）"],
+                    "dy": ["type": "number", "description": "move 竖直位移（0~1000 视口千分比，正向下、负向上）"],
+                    "text": ["type": "string", "description": "replace 时的最新公式或文字（省略则保留原文字仅改位置/样式）"],
+                    "color": ["type": "string", "description": "可选新颜色十六进制"],
+                    "font_size": ["type": "number", "description": "可选新字号"],
+                    "vertical_align": ["type": "string", "enum": ["top", "baseline", "above_line"]],
+                    "target_blank_id": ["type": "string", "description": "可选：直接对齐到 blank_slots 中的空格 ID（如 B6）"]
+                ],
+                required: ["op"]
+            ),
+            openAITool(
+                name: "lasso_action",
+                description: "完整原生套索工具：真正拉起可视化自由套索选笔迹或矩形框选底图题目（select），以及对选中区域执行移动、删除、改色、旋转、缩放、复制、截图、转标准公式、发 AI 解析、连底图 AI 讲题或取消选区。用户要求「用套索选中…」时必须调用本工具，严禁用 draw_shape 画圈冒充套索！",
+                properties: [
+                    "op": ["type": "string", "enum": ["select", "move", "delete", "recolor", "rotate", "scale", "duplicate", "copy_snapshot", "convert_math", "ask_ai", "teach", "clear"]],
+                    "mode": ["type": "string", "enum": ["freehand", "rectangle"], "description": "选笔迹用 freehand，框选题目/底图用 rectangle"],
+                    "bounds": rectSchema("框选矩形（0~1000）"),
+                    "points": ["type": "array", "items": pointSchema("自由套索轮廓点（0~1000）")],
+                    "end_point": pointSchema("move 移动终点中心（0~1000）"),
+                    "point": pointSchema("rotate / scale 中心点（0~1000）"),
+                    "color": ["type": "string"],
+                    "angle_deg": ["type": "number"],
+                    "scale_factor": ["type": "number"],
+                    "target_landmark_id": ["type": "string", "description": "按 page_landmarks ID（如 L2）精准框选对应题目/公式"],
+                    "target_text": ["type": "string", "description": "按题目或公式文字定位选区"],
+                    "item_ids": ["type": "array", "items": ["type": "string"], "description": "按 committed_ai_items ID 直接选中指定 AI 项"],
+                    "ai_mode": ["type": "string", "enum": ["solve", "explain", "typeset"]],
+                    "attach_mode": ["type": "string", "enum": ["composite", "ink_only"]]
+                ],
+                required: ["op"]
+            ),
+            openAITool(
+                name: "projection_action",
+                description: "完整控制外接显示器投屏与课堂演示：开启/关闭投屏、一键切隐私待机壁纸、切换比例对齐（贴合投影仪比例 vs 全页模式）、贴合参考框、开关 iPad 对齐参考框、进退全屏演示模式与查询投屏状态。",
+                properties: [
+                    "op": ["type": "string", "enum": ["start", "stop", "standby_wallpaper", "set_alignment", "fit_guide", "toggle_guide_overlay", "set_presentation_mode", "status"]],
+                    "alignment_mode": ["type": "string", "enum": ["fit_to_projector_aspect", "full_page"]],
+                    "enabled": ["type": "boolean", "description": "toggle_guide_overlay / set_presentation_mode / start(preview) 开关"]
+                ],
+                required: ["op"]
+            ),
+            openAITool(
+                name: "entity_action",
+                description: "页面与画布实体补充管理：删除页面（delete_page）、切换 HTML 本页层/全局黑板（switch_layer）、编辑/移动/删除文本框（edit_text_box/move_text_box/delete_text_box）、清空本页全部胶带（remove_all_tapes）。",
+                properties: [
+                    "op": ["type": "string", "enum": ["delete_page", "switch_layer", "edit_text_box", "move_text_box", "delete_text_box", "remove_all_tapes"]],
+                    "page": ["type": "integer", "description": "delete_page 目标页码（从 1 开始，省略为当前页）"],
+                    "layer": ["type": "string", "enum": ["page", "blackboard"], "description": "switch_layer 目标层"],
+                    "item_id": ["type": "string", "description": "可选文本框/实体 AI 项 ID"],
+                    "point": pointSchema("目标文本框坐标（0~1000）"),
+                    "end_point": pointSchema("move_text_box 终点（0~1000）"),
+                    "bounds": rectSchema("目标区域（0~1000）"),
+                    "text": ["type": "string", "description": "edit_text_box 新文本"],
+                    "color": ["type": "string"],
+                    "font_size": ["type": "number"]
+                ],
+                required: ["op"]
+            ),
+            openAITool(
+                name: "pipeline_control",
+                description: "Skydive 多步/循环/复杂指令流水线控制：set_plan 声明执行步骤、inspect_canvas 主动抓取落盘后最新画面（支持局部放大）进行视觉复核、complete 显式完成任务、abort 中止任务。",
+                properties: [
+                    "op": ["type": "string", "enum": ["set_plan", "inspect_canvas", "complete", "abort"]],
+                    "steps": ["type": "array", "items": ["type": "string"], "description": "set_plan 步骤标题列表"],
+                    "region": rectSchema("inspect_canvas 可选局部放大区域（0~1000）"),
+                    "summary": ["type": "string", "description": "完成或中止摘要"]
+                ],
+                required: ["op"]
+            ),
+            openAITool(
+                name: "teaching_action",
+                description: "在复合流水线或单步口令中启动/停止实时 AI 讲题模式。",
+                properties: [
+                    "op": ["type": "string", "enum": ["start_lesson", "stop_lesson"]],
+                    "prompt": ["type": "string", "description": "讲题需求说明"],
+                    "region": rectSchema("可选题目框选区（0~1000）"),
+                    "attach_mode": ["type": "string", "enum": ["composite", "ink_only"]]
+                ],
+                required: ["op"]
             ),
             openAITool(
                 name: "draw_shape",
@@ -2072,6 +2600,17 @@ public enum RealtimeToolSchemaRegistry {
             let targetText = parseOverlayTargetText(from: arguments)
             let annotateExisting = parseAnnotateExistingFlag(from: arguments)
             let nearLandmarkID = parseNearLandmarkID(from: arguments)
+            let verticalAlign = WriteInkVerticalAlign.parse(
+                arguments["vertical_align"] as? String
+                ?? arguments["verticalAlign"] as? String
+                ?? arguments["align"] as? String
+            )
+            let targetBlankID = (
+                arguments["target_blank_id"] as? String
+                ?? arguments["targetBlankID"] as? String
+                ?? arguments["blank_id"] as? String
+                ?? arguments["blankId"] as? String
+            )?.trimmingCharacters(in: .whitespacesAndNewlines)
             var cmd = WriteInkCommand(
                 id: commandID,
                 text: text,
@@ -2084,17 +2623,37 @@ public enum RealtimeToolSchemaRegistry {
                 targetLandmarkID: landmarkID,
                 targetText: targetText,
                 annotateExisting: annotateExisting,
-                nearLandmarkID: nearLandmarkID
+                nearLandmarkID: nearLandmarkID,
+                verticalAlign: verticalAlign,
+                targetBlankID: targetBlankID
             )
-            cmd.exactPlacement = (arguments["placement"] as? String) == "viewport"
+            cmd.exactPlacement = (arguments["placement"] as? String) == "viewport" || (cmd.targetBlankID != nil)
             if let plotID = (arguments["target_plot_id"] as? String ?? arguments["plot_id"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines), !plotID.isEmpty {
                 cmd.targetPlotID = plotID
             }
             return .writeInk(cmd)
 
-        case "sticky_note", "stickynote", "sticky", "add_sticky_note", "create_sticky_note", "append_sticky_note", "peel_sticky_note", "unpeel_sticky_note", "note_pad", "post_it":
+        case "sticky_note", "stickynote", "sticky", "add_sticky_note", "create_sticky_note", "append_sticky_note", "peel_sticky_note", "unpeel_sticky_note", "delete_sticky_note", "remove_sticky_note", "delete_all_sticky_notes", "clear_sticky_notes", "move_sticky_note", "resize_sticky_note", "list_sticky_notes", "note_pad", "post_it":
             return parseStickyNoteAction(normalizedToolName: normalized, arguments: arguments, commandID: commandID)
+
+        case "ai_item_action", "ai_item", "list_ai_items", "move_ai_item", "replace_ai_item", "delete_ai_item", "update_ai_item", "fix_ai_item":
+            return parseAIItemAction(normalizedToolName: normalized, arguments: arguments, commandID: commandID)
+
+        case "lasso_action", "lasso", "lasso_select", "select_lasso", "lasso_duplicate", "lasso_copy", "lasso_copy_snapshot", "lasso_convert_math", "lasso_to_math", "lasso_ask_ai", "lasso_teach", "lasso_clear":
+            return parseLassoAction(normalizedToolName: normalized, arguments: arguments, commandID: commandID)
+
+        case "projection_action", "projection", "external_display", "start_projection", "stop_projection", "toggle_projection", "standby_wallpaper", "privacy_wallpaper", "presentation_mode":
+            return parseProjectionAction(normalizedToolName: normalized, arguments: arguments, commandID: commandID)
+
+        case "entity_action", "delete_page", "remove_page", "switch_layer", "edit_text_box", "move_text_box", "delete_text_box", "remove_all_tapes":
+            return parseCanvasEntityAction(normalizedToolName: normalized, arguments: arguments, commandID: commandID)
+
+        case "pipeline_control", "pipeline", "set_plan", "inspect_canvas", "pipeline_complete", "pipeline_abort":
+            return parsePipelineControlAction(normalizedToolName: normalized, arguments: arguments, commandID: commandID)
+
+        case "teaching_action", "start_lesson", "stop_lesson", "teach_problem":
+            return parseTeachingAction(normalizedToolName: normalized, arguments: arguments, commandID: commandID)
 
         case "draw_shape", "shape":
             let rawKindStr = arguments["kind"] as? String ?? arguments["shape"] as? String
@@ -2325,9 +2884,15 @@ public enum RealtimeToolSchemaRegistry {
                 ?? (normalized == "toolbox_action" || normalized == "toolbox" ? (arguments["action"] as? String) : normalized)
                 ?? ""
             ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            // 兼容模型经由 toolbox_action 发起便签指令（add_sticky_note / create_sticky_note / append_sticky_note / peel_sticky_note / unpeel_sticky_note / sticky_note）
-            if ["sticky_note", "add_sticky_note", "create_sticky_note", "append_sticky_note", "peel_sticky_note", "unpeel_sticky_note", "sticky"].contains(explicitOp) {
+            // 兼容模型经由 toolbox_action 发起便签 / 扩展套索 / 文本框管理指令
+            if ["sticky_note", "add_sticky_note", "create_sticky_note", "append_sticky_note", "peel_sticky_note", "unpeel_sticky_note", "delete_sticky_note", "remove_sticky_note", "delete_all_sticky_notes", "move_sticky_note", "resize_sticky_note", "sticky"].contains(explicitOp) {
                 return parseStickyNoteAction(normalizedToolName: explicitOp, arguments: arguments, commandID: commandID)
+            }
+            if ["lasso_select", "select_lasso", "lasso_duplicate", "lasso_copy", "lasso_copy_snapshot", "lasso_convert_math", "lasso_to_math", "lasso_ask_ai", "lasso_teach", "lasso_clear"].contains(explicitOp) {
+                return parseLassoAction(normalizedToolName: explicitOp, arguments: arguments, commandID: commandID)
+            }
+            if ["edit_text_box", "move_text_box", "delete_text_box", "remove_all_tapes", "delete_page", "switch_layer"].contains(explicitOp) {
+                return parseCanvasEntityAction(normalizedToolName: explicitOp, arguments: arguments, commandID: commandID)
             }
             let op: ToolboxActionCommand.Operation? = ToolboxActionCommand.Operation(rawValue: explicitOp) ?? {
                 switch explicitOp {
@@ -2674,6 +3239,11 @@ public enum RealtimeToolSchemaRegistry {
             case "append_sticky_note": return .append
             case "peel_sticky_note": return .peel
             case "unpeel_sticky_note": return .unpeel
+            case "delete_sticky_note", "remove_sticky_note": return .delete
+            case "delete_all_sticky_notes", "clear_sticky_notes": return .deleteAll
+            case "move_sticky_note": return .move
+            case "resize_sticky_note": return .resize
+            case "list_sticky_notes": return .list
             default: return nil
             }
         }()
@@ -2689,8 +3259,22 @@ public enum RealtimeToolSchemaRegistry {
                 return .append
             case "fold", "lift", "open", "reveal", "hide", "collapse", "peel_sticky_note":
                 return .peel
-            case "unfold", "cover", "close", "restore", "flatten", "show", "expand", "unpeel_sticky_note":
+            case "unfold", "cover", "restore", "flatten", "show", "expand", "unpeel_sticky_note":
                 return .unpeel
+            case "delete", "remove", "discard", "dismiss", "destroy", "erase", "close", "delete_sticky_note", "remove_sticky_note":
+                return .delete
+            case "delete_all", "remove_all", "clear", "clear_all", "delete_all_sticky_notes", "clear_sticky_notes":
+                return .deleteAll
+            case "move", "reposition", "drag", "move_sticky_note":
+                return .move
+            case "resize", "scale", "resize_sticky_note":
+                return .resize
+            case "update_title", "rename", "set_title", "edit_title":
+                return .updateTitle
+            case "restyle", "change_style", "set_style", "change_color":
+                return .restyle
+            case "list", "get", "query", "list_sticky_notes":
+                return .list
             default:
                 return inferredFromTool
             }
@@ -2761,6 +3345,299 @@ public enum RealtimeToolSchemaRegistry {
             nearLandmarkID: parseNearLandmarkID(from: arguments) ?? parseLandmarkID(from: arguments)
         )
         return .stickyNote(cmd)
+    }
+
+    private static func parseAIItemAction(
+        normalizedToolName: String,
+        arguments: [String: Any],
+        commandID: String
+    ) -> RealtimeCanvasAction? {
+        let rawOp = (
+            arguments["op"] as? String
+            ?? arguments["action"] as? String
+            ?? arguments["operation"] as? String
+            ?? ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inferred: AIItemActionCommand.Operation? = {
+            switch normalizedToolName {
+            case "list_ai_items": return .list
+            case "move_ai_item": return .move
+            case "replace_ai_item", "update_ai_item", "fix_ai_item": return .replace
+            case "delete_ai_item": return .delete
+            default: return nil
+            }
+        }()
+        let op: AIItemActionCommand.Operation? = AIItemActionCommand.Operation(rawValue: rawOp) ?? {
+            switch rawOp {
+            case "list", "query", "get": return .list
+            case "move", "shift", "reposition", "nudge", "offset": return .move
+            case "replace", "update", "edit", "fix", "rewrite": return .replace
+            case "delete", "remove", "erase": return .delete
+            default: return inferred
+            }
+        }()
+        guard let op else { return nil }
+        let itemID = (
+            arguments["item_id"] as? String
+            ?? arguments["itemId"] as? String
+            ?? arguments["id"] as? String
+            ?? arguments["target_id"] as? String
+            ?? arguments["target"] as? String
+        )
+        let itemIDs = (arguments["item_ids"] as? [Any] ?? arguments["ids"] as? [Any] ?? []).compactMap { $0 as? String }
+        let targetAnchor = RealtimeNormPoint.parse(
+            arguments["target_anchor"] ?? arguments["anchor"] ?? arguments["point"] ?? arguments["to"] ?? arguments["end_point"]
+        ) ?? pointFromXY(arguments["x"] ?? arguments["target_x"], arguments["y"] ?? arguments["target_y"])
+        let targetBounds = RealtimeNormRect.parse(arguments["target_bounds"] ?? arguments["bounds"] ?? arguments["rect"])
+        let dx = asDouble(arguments["dx"] ?? arguments["dx_1000"] ?? arguments["delta_x"] ?? arguments["offset_x"])
+        let dy = asDouble(arguments["dy"] ?? arguments["dy_1000"] ?? arguments["delta_y"] ?? arguments["offset_y"])
+        let rawText = (arguments["text"] as? String ?? arguments["new_text"] as? String ?? arguments["latex"] as? String)
+            .map { RealtimeFallbackActionSynthesizer.sanitizeCanvasInkText(MathInkParser.repairControlEscapedLatex($0)) }
+        let verticalAlign = WriteInkVerticalAlign.parse(arguments["vertical_align"] as? String ?? arguments["align"] as? String)
+        let targetBlankID = arguments["target_blank_id"] as? String ?? arguments["blank_id"] as? String
+        return .aiItemAction(AIItemActionCommand(
+            id: commandID,
+            op: op,
+            itemID: itemID,
+            itemIDs: itemIDs,
+            targetAnchor: targetAnchor,
+            targetBounds: targetBounds,
+            dx: dx,
+            dy: dy,
+            newText: rawText,
+            colorHex: arguments["color"] as? String ?? arguments["new_color"] as? String,
+            fontSizePt: asDouble(arguments["font_size"] ?? arguments["fontSize"]),
+            verticalAlign: verticalAlign,
+            targetBlankID: targetBlankID
+        ))
+    }
+
+    private static func parseLassoAction(
+        normalizedToolName: String,
+        arguments: [String: Any],
+        commandID: String
+    ) -> RealtimeCanvasAction? {
+        let rawOp = (
+            arguments["op"] as? String
+            ?? arguments["action"] as? String
+            ?? arguments["operation"] as? String
+            ?? ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inferred: LassoActionCommand.Operation? = {
+            switch normalizedToolName {
+            case "lasso_select", "select_lasso": return .select
+            case "lasso_duplicate": return .duplicate
+            case "lasso_copy", "lasso_copy_snapshot": return .copySnapshot
+            case "lasso_convert_math", "lasso_to_math": return .convertMath
+            case "lasso_ask_ai": return .askAI
+            case "lasso_teach": return .teach
+            case "lasso_clear": return .clear
+            default: return nil
+            }
+        }()
+        let op: LassoActionCommand.Operation? = LassoActionCommand.Operation(rawValue: rawOp) ?? {
+            switch rawOp {
+            case "select", "lasso_select", "box_select", "rect_select", "pick", "highlight_select": return .select
+            case "move", "lasso_move": return .move
+            case "delete", "remove", "lasso_delete": return .delete
+            case "recolor", "color", "lasso_recolor": return .recolor
+            case "rotate", "lasso_rotate": return .rotate
+            case "scale", "resize", "lasso_scale": return .scale
+            case "duplicate", "clone", "lasso_duplicate": return .duplicate
+            case "copy", "copy_snapshot", "snapshot", "screenshot", "lasso_copy": return .copySnapshot
+            case "convert_math", "to_math", "typeset", "formula", "lasso_convert_math": return .convertMath
+            case "ask_ai", "send_ai", "ai", "explain", "solve", "lasso_ask_ai": return .askAI
+            case "teach", "start_lesson", "lesson", "lasso_teach": return .teach
+            case "clear", "deselect", "cancel", "lasso_clear": return .clear
+            default: return inferred ?? (normalizedToolName == "lasso" ? .select : nil)
+            }
+        }()
+        guard let op else { return nil }
+        let mode = arguments["mode"] as? String ?? arguments["lasso_mode"] as? String ?? arguments["selection_mode"] as? String
+        let bounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"] ?? arguments["region"])
+        let pts = (arguments["points"] as? [Any] ?? []).compactMap(RealtimeNormPoint.parse)
+        let endPoint = RealtimeNormPoint.parse(arguments["end_point"] ?? arguments["endPoint"] ?? arguments["to"])
+            ?? pointFromXY(arguments["end_x"], arguments["end_y"])
+        let pivot = RealtimeNormPoint.parse(arguments["point"] ?? arguments["pivot"] ?? arguments["center"])
+        let itemIDs = (arguments["item_ids"] as? [Any] ?? []).compactMap { $0 as? String }
+        return .lassoAction(LassoActionCommand(
+            id: commandID,
+            op: op,
+            mode: mode,
+            bounds: bounds,
+            points: pts,
+            endPoint: endPoint,
+            pivot: pivot,
+            colorHex: arguments["color"] as? String,
+            angleDeg: asDouble(arguments["angle_deg"] ?? arguments["angle"]),
+            scaleFactor: asDouble(arguments["scale_factor"] ?? arguments["scale"]),
+            targetLandmarkID: parseLandmarkID(from: arguments),
+            targetText: parseOverlayTargetText(from: arguments),
+            itemIDs: itemIDs,
+            aiMode: arguments["ai_mode"] as? String ?? arguments["task_mode"] as? String,
+            attachMode: arguments["attach_mode"] as? String
+        ))
+    }
+
+    private static func parseProjectionAction(
+        normalizedToolName: String,
+        arguments: [String: Any],
+        commandID: String
+    ) -> RealtimeCanvasAction? {
+        let rawOp = (
+            arguments["op"] as? String
+            ?? arguments["action"] as? String
+            ?? arguments["operation"] as? String
+            ?? ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inferred: ProjectionActionCommand.Operation? = {
+            switch normalizedToolName {
+            case "start_projection": return .start
+            case "stop_projection": return .stop
+            case "standby_wallpaper", "privacy_wallpaper": return .standbyWallpaper
+            case "presentation_mode": return .setPresentationMode
+            default: return nil
+            }
+        }()
+        let op: ProjectionActionCommand.Operation? = ProjectionActionCommand.Operation(rawValue: rawOp) ?? {
+            switch rawOp {
+            case "start", "on", "open", "begin", "enable", "mirror", "cast": return .start
+            case "stop", "off", "close", "end", "disable": return .stop
+            case "standby", "standby_wallpaper", "wallpaper", "privacy", "privacy_mode", "pause", "hide": return .standbyWallpaper
+            case "set_alignment", "alignment", "aspect", "fit", "full_page", "fit_to_projector_aspect": return .setAlignment
+            case "fit_guide", "align_guide": return .fitGuide
+            case "toggle_guide", "toggle_guide_overlay", "guide", "show_guide", "hide_guide": return .toggleGuideOverlay
+            case "presentation", "presentation_mode", "set_presentation_mode", "present": return .setPresentationMode
+            case "status", "info", "query": return .status
+            default: return inferred
+            }
+        }()
+        guard let op else { return nil }
+        var alignMode = arguments["alignment_mode"] as? String ?? arguments["mode"] as? String
+        if alignMode == nil && (rawOp == "full_page" || rawOp == "fit_to_projector_aspect") {
+            alignMode = rawOp
+        }
+        var enabled = arguments["enabled"] as? Bool ?? arguments["visible"] as? Bool ?? arguments["preview"] as? Bool
+        if enabled == nil {
+            if rawOp == "show_guide" { enabled = true }
+            else if rawOp == "hide_guide" { enabled = false }
+        }
+        return .projectionAction(ProjectionActionCommand(
+            id: commandID,
+            op: op,
+            alignmentMode: alignMode,
+            enabled: enabled
+        ))
+    }
+
+    private static func parseCanvasEntityAction(
+        normalizedToolName: String,
+        arguments: [String: Any],
+        commandID: String
+    ) -> RealtimeCanvasAction? {
+        let rawOp = (
+            arguments["op"] as? String
+            ?? arguments["action"] as? String
+            ?? arguments["operation"] as? String
+            ?? normalizedToolName
+        ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let op: CanvasEntityActionCommand.Operation? = CanvasEntityActionCommand.Operation(rawValue: rawOp) ?? {
+            switch rawOp {
+            case "delete_page", "remove_page": return .deletePage
+            case "switch_layer", "toggle_blackboard", "blackboard": return .switchLayer
+            case "edit_text_box", "update_text_box": return .editTextBox
+            case "move_text_box": return .moveTextBox
+            case "delete_text_box", "remove_text_box": return .deleteTextBox
+            case "remove_all_tapes", "clear_tapes", "delete_all_tapes": return .removeAllTapes
+            default: return nil
+            }
+        }()
+        guard let op else { return nil }
+        let page = asDouble(arguments["page"] ?? arguments["page_number"]).map { Int($0.rounded()) }
+        let layer = arguments["layer"] as? String ?? arguments["target"] as? String ?? (rawOp == "blackboard" ? "blackboard" : nil)
+        let point = RealtimeNormPoint.parse(arguments["point"] ?? arguments["at"]) ?? pointFromXY(arguments["x"], arguments["y"])
+        let endPoint = RealtimeNormPoint.parse(arguments["end_point"] ?? arguments["to"])
+        let bounds = RealtimeNormRect.parse(arguments["bounds"] ?? arguments["rect"])
+        return .entityAction(CanvasEntityActionCommand(
+            id: commandID,
+            op: op,
+            page: page,
+            layer: layer,
+            itemID: arguments["item_id"] as? String ?? arguments["id"] as? String,
+            point: point,
+            endPoint: endPoint,
+            bounds: bounds,
+            text: arguments["text"] as? String ?? arguments["content"] as? String,
+            colorHex: arguments["color"] as? String,
+            fontSizePt: asDouble(arguments["font_size"] ?? arguments["fontSize"])
+        ))
+    }
+
+    private static func parsePipelineControlAction(
+        normalizedToolName: String,
+        arguments: [String: Any],
+        commandID: String
+    ) -> RealtimeCanvasAction? {
+        let rawOp = (
+            arguments["op"] as? String
+            ?? arguments["action"] as? String
+            ?? arguments["operation"] as? String
+            ?? ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let inferred: PipelineControlCommand.Operation? = {
+            switch normalizedToolName {
+            case "set_plan": return .setPlan
+            case "inspect_canvas": return .inspectCanvas
+            case "pipeline_complete": return .complete
+            case "pipeline_abort": return .abort
+            default: return nil
+            }
+        }()
+        let op: PipelineControlCommand.Operation? = PipelineControlCommand.Operation(rawValue: rawOp) ?? {
+            switch rawOp {
+            case "plan", "set_plan": return .setPlan
+            case "inspect", "inspect_canvas", "check", "verify": return .inspectCanvas
+            case "done", "finish", "complete": return .complete
+            case "abort", "stop", "cancel": return .abort
+            default: return inferred
+            }
+        }()
+        guard let op else { return nil }
+        let steps = (arguments["steps"] as? [Any] ?? arguments["plan"] as? [Any] ?? []).compactMap { $0 as? String }
+        let region = RealtimeNormRect.parse(arguments["region"] ?? arguments["bounds"] ?? arguments["rect"])
+        let summary = arguments["summary"] as? String ?? arguments["reason"] as? String ?? arguments["message"] as? String
+        return .pipelineControl(PipelineControlCommand(
+            id: commandID,
+            op: op,
+            steps: steps,
+            region: region,
+            summary: summary
+        ))
+    }
+
+    private static func parseTeachingAction(
+        normalizedToolName: String,
+        arguments: [String: Any],
+        commandID: String
+    ) -> RealtimeCanvasAction? {
+        let rawOp = (
+            arguments["op"] as? String
+            ?? arguments["action"] as? String
+            ?? ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let op: TeachingActionCommand.Operation = {
+            if rawOp == "stop_lesson" || rawOp == "stop" || normalizedToolName == "stop_lesson" {
+                return .stopLesson
+            }
+            return .startLesson
+        }()
+        return .teachingAction(TeachingActionCommand(
+            id: commandID,
+            op: op,
+            prompt: arguments["prompt"] as? String ?? arguments["instruction"] as? String ?? arguments["text"] as? String,
+            region: RealtimeNormRect.parse(arguments["region"] ?? arguments["bounds"] ?? arguments["rect"]),
+            attachMode: arguments["attach_mode"] as? String
+        ))
     }
 
     private static func parseOverlayTargetText(from arguments: [String: Any]) -> String? {
@@ -3860,12 +4737,67 @@ public enum RealtimeFallbackActionSynthesizer {
             return .toolboxAction(ToolboxActionCommand(op: .lassoRotate, angleDeg: angle))
         }
 
-        // 可揭开便签口令（揭开 / 盖回 / 贴新便签 / 续写）
+        // 可揭开便签口令（删除 / 清空 / 揭开 / 盖回 / 贴新便签 / 续写）
+        if containsAny(lower, [
+            "删除全部便签", "删除所有便签", "清空便签", "清空全部便签", "清空所有便签", "删掉所有便签", "删掉全部便签",
+            "delete all sticky", "clear sticky notes"
+        ]) {
+            return .stickyNote(StickyNoteActionCommand(op: .deleteAll))
+        }
+        if containsAny(lower, [
+            "删除便签", "删掉便签", "移除便签", "去掉便签", "把便签删", "把便签移除", "关闭便签", "关掉便签",
+            "删除变迁", "删掉变迁", "delete sticky", "remove sticky"
+        ]) {
+            return .stickyNote(StickyNoteActionCommand(op: .delete))
+        }
         if containsAny(lower, ["揭开便签", "掀开便签", "把便签揭开", "把便签掀开", "收起便签", "把便签收起来", "卷起便签", "打开便签看底下", "peel sticky"]) {
             return .stickyNote(StickyNoteActionCommand(op: .peel))
         }
         if containsAny(lower, ["盖上便签", "盖回便签", "把便签盖上", "把便签盖回", "把便签盖回去", "合上便签", "放下便签", "恢复便签", "unpeel sticky"]) {
             return .stickyNote(StickyNoteActionCommand(op: .unpeel))
+        }
+
+        // 外接投屏控制口令（开启/关闭投屏、隐私待机壁纸、全页/比例贴合、演示模式）
+        if containsAny(lower, ["隐私壁纸", "待机壁纸", "隐私保护", "暂停投屏", "切待机", "切壁纸", "保护屏幕", "standby wallpaper"]) {
+            return .projectionAction(ProjectionActionCommand(op: .standbyWallpaper))
+        }
+        if containsAny(lower, ["关闭投屏", "停止投屏", "结束投屏", "退出投屏", "关掉投屏", "stop projection"]) {
+            return .projectionAction(ProjectionActionCommand(op: .stop))
+        }
+        if containsAny(lower, ["全页投屏", "全页模式", "投屏全页"]) {
+            return .projectionAction(ProjectionActionCommand(op: .setAlignment, alignmentMode: "full_page"))
+        }
+        if containsAny(lower, ["贴合投影", "投影比例", "适配投影", "比例对齐"]) {
+            return .projectionAction(ProjectionActionCommand(op: .setAlignment, alignmentMode: "fit_to_projector_aspect"))
+        }
+        if containsAny(lower, ["退出演示", "结束演示", "关闭演示模式"]) {
+            return .projectionAction(ProjectionActionCommand(op: .setPresentationMode, enabled: false))
+        }
+        if containsAny(lower, ["演示模式", "进入演示", "开启演示"]) && utterance.count <= 16 {
+            return .projectionAction(ProjectionActionCommand(op: .setPresentationMode, enabled: true))
+        }
+        if containsAny(lower, ["开启投屏", "开始投屏", "打开投屏", "投屏到外接", "开始外接投屏", "start projection"]) {
+            return .projectionAction(ProjectionActionCommand(op: .start))
+        }
+
+        // 套索真实选中（避免被拆成画圈或仅切图标）
+        if containsAny(lower, ["套索选中", "套锁选中", "用套索选", "用套锁选", "框选题目", "框选这一题", "框选这道题", "框选这一页"]) {
+            let isRect = containsAny(lower, ["框选", "题目", "底图", "这一题", "这道题", "这一页"])
+            return .lassoAction(LassoActionCommand(op: .select, mode: isRect ? "rectangle" : "freehand", targetText: utterance))
+        }
+        if containsAny(lower, ["取消套索", "取消选区", "清除选区"]) {
+            return .lassoAction(LassoActionCommand(op: .clear))
+        }
+
+        // 删除当前页 / 切换黑板
+        if containsAny(lower, ["删除这一页", "删除当前页", "删掉这一页", "删掉当前页", "删除本页", "delete page"]) && utterance.count <= 18 {
+            return .entityAction(CanvasEntityActionCommand(op: .deletePage))
+        }
+        if containsAny(lower, ["打开黑板", "切到黑板", "切换到黑板", "全局黑板"]) && utterance.count <= 16 {
+            return .entityAction(CanvasEntityActionCommand(op: .switchLayer, layer: "blackboard"))
+        }
+        if containsAny(lower, ["关闭黑板", "退出黑板", "回到课件层", "切回本页"]) && utterance.count <= 16 {
+            return .entityAction(CanvasEntityActionCommand(op: .switchLayer, layer: "page"))
         }
         for trigger in ["便签里接着写", "在便签里接着写", "便签续写", "便签上接着写", "在便签上接着写"] {
             if let r = utterance.range(of: trigger) {

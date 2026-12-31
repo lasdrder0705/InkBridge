@@ -235,6 +235,7 @@ struct OwlLunaRoot: View {
             }
         }
         .background(IBColor.bgWorkbench.ignoresSafeArea())
+        .background(ExternalDisplayStandbyAccessoryAnchor())
         .inkBridgeFullScreen()
         .risesIntoTitlebar()
         .progressViewStyle(.thread)
@@ -263,6 +264,7 @@ struct OwlLunaRoot: View {
         .onReceive(NotificationCenter.default.publisher(for: .owlLunaControlAction).receive(on: DispatchQueue.main)) { _ in app.takeControlAction() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                ExternalDisplay.shared.refreshExternalConnectionState()
                 app.sync.schedule(after: .seconds(1))
                 app.takeControlAction()
                 Task { await app.sync.catchUp(open: .shared) }

@@ -12,6 +12,16 @@ final class SecondScreenTests: XCTestCase {
     private let screen = CGSize(width: 1920, height: 1080)
     private let whole = CGRect(x: 0, y: 0, width: 1, height: 1)
 
+    override func setUp() {
+        super.setUp()
+        UserDefaults.standard.removeObject(forKey: SettingsKey.pageFlow)
+    }
+
+    override func tearDown() {
+        UserDefaults.standard.removeObject(forKey: SettingsKey.pageFlow)
+        super.tearDown()
+    }
+
     @MainActor
     private func primaryScene() throws -> UIWindowScene {
         try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -869,5 +879,655 @@ extension SecondScreenTests {
         XCTAssertTrue(base.image === initial, "必须在底图替换前验证翻页")
         XCTAssertGreaterThan(red(0.32), 230, "上页未交接的黑笔不能串到下一页")
         XCTAssertEqual(document.loadedInk(first.id)?.strokes.count, 1)
+    }
+
+    // MARK: - 5. 回归与量化压测（主页壁纸零黑屏/退场防僵尸重入/重开自动投屏 + HTML & 纸张 N=500 性能压测）
+
+    @MainActor
+    func testHomeStandbyWallpaperNeverGoesBlackOnExitAndReopeningHTMLAutoResumesProjection() async throws {
+        let display = try installMockExternalDisplay(size: CGSize(width: 2560, height: 1440))
+        let scene = try primaryScene()
+        let initialWindow = try XCTUnwrap(display.activeWindowForTesting)
+        let stage = try XCTUnwrap(display.activeStageForTesting)
+
+        // 1) 主页待机态：外屏直接呈现墨页壁纸
+        XCTAssertTrue(display.isShowingStandbyWallpaper)
+        XCTAssertFalse(display.isShowing)
+        XCTAssertFalse(initialWindow.isHidden)
+
+        // 2) 打开 HTML 课件 #1：自动投屏接管同一外屏窗口
+        let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+        let html = "<!doctype html><html><body style='margin:0;height:1800px;background:#fff'>Trig Courseware</body></html>"
+        guard case .htmlCourseware(let item) = try await store.importData(Data(html.utf8), filename: "trig.html") else {
+            return XCTFail("导入测试 HTML 课件失败")
+        }
+        let suite = UUID().uuidString
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        prefs.autoEnterScreenSharingOnMirror = true
+
+        let ws1 = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let vc1 = HTMLCoursewareViewController(controller: ws1)
+        let win1 = UIWindow(windowScene: scene)
+        win1.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        win1.rootViewController = vc1
+        win1.makeKeyAndVisible()
+        addTeardownBlock { @MainActor in win1.isHidden = true }
+        vc1.view.layoutIfNeeded()
+        vc1.viewWillAppear(false)
+        vc1.viewDidAppear(false)
+
+        XCTAssertTrue(display.isShowing, "打开 HTML 课件应自动进入投屏")
+        XCTAssertFalse(display.isShowingStandbyWallpaper)
+        XCTAssertTrue(display.activeWindowForTesting === initialWindow, "应复用同一外屏窗口")
+
+        // 模拟用户在课件 #1 内曾手动关闭过一次投屏后又退回主页的场景，校验退回主页后自动投屏门禁恢复可用
+        ws1.stopExternalPresentation()
+        XCTAssertFalse(display.canStartAutomatically, "同一笔记内手动停止后应暂缓自动重启")
+        vc1.viewWillDisappear(false)
+        // 退场过渡期间即使外部连接通知抖动或误调 startExternalPresentation，也绝不得僵尸重入拆掉壁纸变黑屏
+        NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil)
+        vc1.startExternalPresentation()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(display.isShowing, "退场中的旧编辑器严禁僵尸重入抢屏变黑")
+        XCTAssertTrue(display.isShowingStandbyWallpaper, "返回主页瞬间外屏必须持续展示墨页待机壁纸，绝不闪黑")
+        XCTAssertTrue(display.activeWindowForTesting === initialWindow, "返回主页严禁销毁/隐藏外屏窗口")
+        XCTAssertFalse(initialWindow.isHidden)
+        XCTAssertTrue(display.canStartAutomatically, "返回主页后自动投屏门禁应复位，确保再开笔记自动恢复投屏")
+        vc1.handleDocumentClosed()
+        win1.isHidden = true
+
+        // 3) 从主页再次打开同一 HTML 课件 #2：无需手动点「开始投屏演示」，必须自动恢复投屏！
+        let ws2 = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let vc2 = HTMLCoursewareViewController(controller: ws2)
+        let win2 = UIWindow(windowScene: scene)
+        win2.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        win2.rootViewController = vc2
+        win2.makeKeyAndVisible()
+        addTeardownBlock { @MainActor in
+            vc2.handleDocumentClosed()
+            win2.isHidden = true
+        }
+        vc2.view.layoutIfNeeded()
+        vc2.viewWillAppear(false)
+        vc2.viewDidAppear(false)
+
+        XCTAssertTrue(display.isShowing, "从主页重新打开 HTML 课件必须自动恢复投屏")
+        XCTAssertFalse(display.isShowingStandbyWallpaper)
+        XCTAssertTrue(ws2.isPresentingExternal)
+        XCTAssertTrue(display.activeWindowForTesting === initialWindow)
+
+        // 4) 再次退回主页：稳定回到墨页待机壁纸
+        vc2.viewWillDisappear(false)
+        vc2.handleDocumentClosed()
+        XCTAssertFalse(display.isShowing)
+        XCTAssertTrue(display.isShowingStandbyWallpaper)
+        XCTAssertNotNil(findSubview(in: stage.view) { $0.accessibilityIdentifier == "presentation.stage.standbyWallpaper" })
+        XCTAssertFalse(initialWindow.isHidden)
+    }
+
+    @MainActor
+    func testHTMLProjectionPerformanceWith500StrokesUsesIncrementalCompositeAndZeroWebSnapshotsWhileWriting() async throws {
+        let display = try installMockExternalDisplay(size: CGSize(width: 2560, height: 1440))
+        display.alignmentMode = .fitToProjectorAspect
+        let scene = try primaryScene()
+        let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+        let html = """
+        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body{margin:0;background:#fff;height:2000px}</style></head><body>Perf Test</body></html>
+        """
+        guard case .htmlCourseware(let item) = try await store.importData(Data(html.utf8), filename: "perf500.html") else {
+            return XCTFail("导入 HTML 压测课件失败")
+        }
+        let suite = UUID().uuidString
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        let ipadWindow = UIWindow(windowScene: scene)
+        ipadWindow.frame = CGRect(x: 0, y: 0, width: 960, height: 540)
+        ipadWindow.rootViewController = host
+        ipadWindow.makeKeyAndVisible()
+        addTeardownBlock { @MainActor in
+            host.handleDocumentClosed()
+            ipadWindow.isHidden = true
+        }
+        host.view.layoutIfNeeded()
+        host.viewWillAppear(false)
+        host.viewDidAppear(false)
+        let webView = try XCTUnwrap(findSubview(in: host.view) { $0 is WKWebView } as? WKWebView)
+        for _ in 0..<120 where workspace.isWebLoading || webView.scrollView.contentSize.height < 800 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        // 1) 预置 500 条混合钢笔 + 荧光笔笔迹
+        var seedStrokes: [PKStroke] = []
+        seedStrokes.reserveCapacity(500)
+        let baseDate = Date(timeIntervalSinceReferenceDate: 10_000)
+        for i in 0..<500 {
+            let isMarker = (i % 10 == 0)
+            let row = CGFloat(i / 25)
+            let col = CGFloat(i % 25)
+            let x0: CGFloat = 24 + col * 36
+            let y0: CGFloat = 24 + row * 24
+            let ink = isMarker
+                ? PKInk(.marker, color: UIColor.systemYellow.withAlphaComponent(1.0))
+                : PKInk(.monoline, color: UIColor.black)
+            var pts: [PKStrokePoint] = []
+            for p in 0..<8 {
+                let loc = CGPoint(x: x0 + CGFloat(p) * 3.5, y: y0 + sin(CGFloat(p)) * 3.0)
+                let size = isMarker ? CGSize(width: 14, height: 5) : CGSize(width: 2.2 + CGFloat(p % 3) * 0.4, height: 2.2 + CGFloat(p % 3) * 0.4)
+                pts.append(PKStrokePoint(location: loc, timeOffset: Double(p) * 0.008, size: size, opacity: isMarker ? 0.4 : 1.0, force: 0.6, azimuth: 0.2, altitude: .pi / 2))
+            }
+            let path = PKStrokePath(controlPoints: pts, creationDate: baseDate.addingTimeInterval(Double(i) * 0.01))
+            seedStrokes.append(PKStroke(ink: ink, path: path))
+        }
+        XCTAssertTrue(host.commitAIHTMLStrokes(seedStrokes, targetSceneKey: workspace.currentSceneKey, actionName: "预置500笔"))
+
+        // 2) 开启 2560x1440 外屏投屏并等待首帧落地（完成底页与 500 笔透明层首次烘焙）
+        host.startExternalPresentation()
+        let stage = try XCTUnwrap(display.activeStageForTesting)
+        let pageView = try XCTUnwrap(findSubview(in: stage.view) { $0.accessibilityIdentifier == "presentation.stage.page" } as? UIImageView)
+        for _ in 0..<160 where pageView.image == nil || host.externalFullInkCompositeCountForTesting == 0 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(pageView.image)
+
+        let snapshotsBefore = host.externalWebSnapshotCountForTesting
+        let fullInkBefore = host.externalFullInkCompositeCountForTesting
+        let incInkBefore = host.externalIncrementalInkCompositeCountForTesting
+
+        // 3) 在 500 笔基础上连续模拟 25 笔手写（每笔 25 点），实测主线程单帧 .moved 耗时与增量外屏合成
+        let overlay = try XCTUnwrap(findSubview(in: host.view) { $0 is NotabilityOverlayView } as? NotabilityOverlayView)
+        let inkView = stage.projectedInk
+        overlay.inkStabilization = 0
+        overlay.activeTool = .pen
+        overlay.brush = CanvasBrushConfiguration(brushKind: .ballpoint, color: .graphite, lineWidth: 2.4)
+
+        var movedDurationsMs: [Double] = []
+        movedDurationsMs.reserveCapacity(25 * 25)
+        let t0 = CACurrentMediaTime()
+        var seq = 0
+        func send(_ phase: PencilStrokePhase, _ x: CGFloat, _ y: CGFloat) {
+            seq += 1
+            let sample = PencilSamplePoint(
+                location: CGPoint(x: x, y: y),
+                timestamp: t0 + Double(seq) / 120.0,
+                normalizedForce: 0.65,
+                rawForce: 1.3,
+                maximumPossibleForce: 2.0,
+                altitudeAngle: .pi / 2,
+                azimuthAngle: 0,
+                azimuthUnitVector: .zero,
+                rollAngle: 0,
+                isPredicted: false
+            )
+            overlay.handlePencilEvent(.init(phase: phase, coalescedSamples: [sample], predictedSamples: [], primarySample: sample))
+        }
+
+        for s in 0..<25 {
+            let y = CGFloat(60 + (s % 10) * 40)
+            send(.began, 80, y)
+            for step in 1...25 {
+                let start = CACurrentMediaTime()
+                send(.moved, 80 + CGFloat(step) * 14, y + sin(CGFloat(step) * 0.4) * 8)
+                inkView.layer.displayIfNeeded()
+                movedDurationsMs.append((CACurrentMediaTime() - start) * 1000.0)
+            }
+            send(.ended, 450, y)
+            XCTAssertTrue(inkView.hasPendingBitmapCacheForTesting || inkView.pendingCountForTesting == 0)
+        }
+
+        // 等待增量外屏合成完成交接
+        for _ in 0..<120 where inkView.pendingCountForTesting > 0 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let sortedMs = movedDurationsMs.sorted()
+        let p95Ms = sortedMs[Int(Double(sortedMs.count - 1) * 0.95)]
+        let avgMs = sortedMs.reduce(0, +) / Double(max(sortedMs.count, 1))
+        let deltaSnapshots = host.externalWebSnapshotCountForTesting - snapshotsBefore
+        let deltaFullInk = host.externalFullInkCompositeCountForTesting - fullInkBefore
+        let deltaIncInk = host.externalIncrementalInkCompositeCountForTesting - incInkBefore
+
+        print(String(format: "[Perf][HTML N=500 @2560x1440] moved avg=%.2fms p95=%.2fms webSnapshots=%d fullInk=%d incrementalInk=%d pendingAfter=%d",
+                     avgMs, p95Ms, deltaSnapshots, deltaFullInk, deltaIncInk, inkView.pendingCountForTesting))
+
+        XCTAssertEqual(deltaSnapshots, 0, "连续手写期间底页未变，严禁触发任何 WKWebView.takeSnapshot 抢占主线程")
+        XCTAssertEqual(deltaFullInk, 0, "在 500 笔已有缓存上新增手写应走 O(1) 增量合成，不应触发全量 500 笔重绘")
+        XCTAssertGreaterThan(deltaIncInk, 0, "必须通过 O(1) 增量笔迹合成将新笔交接到底图")
+        XCTAssertEqual(inkView.pendingCountForTesting, 0, "增量底图上屏后 ProjectedInkView.pending 必须全部清空")
+        XCTAssertLessThan(p95Ms, 12.0, "500 笔投屏书写主线程单帧 P95 耗时必须远低于卡顿阈值")
+    }
+
+    @MainActor
+    func testPaperPDFProjectionPerformanceWith500StrokesUsesSingleFlightDebounceAndIncrementalLayerCache() async throws {
+        let display = try installMockExternalDisplay(size: CGSize(width: 2560, height: 1440))
+        display.alignmentMode = .fitToProjectorAspect
+        let scene = try primaryScene()
+        let root = temporaryRoot(self)
+        let page0 = NotebookPage.template(.grid, color: .white, size: .letter)
+        let manifest = NotebookManifest(
+            title: "纸张500笔投屏压测",
+            defaults: PageDefaults(template: .grid, paperColor: .white, pageSize: .letter),
+            pages: [page0]
+        )
+        try await NotebookPackage(root: root, id: manifest.id).create(manifest)
+        let document = try await NotebookDocument.open(manifest.id, root: root)
+
+        // 预置 500 条笔迹（450 条钢笔 + 50 条荧光笔）
+        var seedStrokes: [PKStroke] = []
+        seedStrokes.reserveCapacity(500)
+        let t0 = Date(timeIntervalSinceReferenceDate: 20_000)
+        for i in 0..<500 {
+            let isMarker = (i < 50)
+            let row = CGFloat(i / 25)
+            let col = CGFloat(i % 25)
+            let x0: CGFloat = 30 + col * 22
+            let y0: CGFloat = 40 + row * 34
+            let ink = isMarker
+                ? PKInk(.marker, color: UIColor.systemYellow.withAlphaComponent(0.45))
+                : PKInk(.pen, color: UIColor.black)
+            let pts = (0..<6).map { p in
+                PKStrokePoint(location: CGPoint(x: x0 + CGFloat(p) * 3, y: y0 + CGFloat(p % 2) * 2),
+                              timeOffset: Double(p) * 0.01,
+                              size: isMarker ? CGSize(width: 14, height: 6) : CGSize(width: 3, height: 3),
+                              opacity: 1, force: 0.6, azimuth: 0, altitude: .pi / 2)
+            }
+            seedStrokes.append(PKStroke(ink: ink, path: PKStrokePath(controlPoints: pts, creationDate: t0.addingTimeInterval(Double(i) * 0.01))))
+        }
+        _ = await document.ink(page0.id)
+        XCTAssertTrue(document.updateInk([page0.id: PKDrawing(strokes: seedStrokes)], actionName: "预置500笔"))
+        XCTAssertEqual(document.loadedInk(page0.id)?.strokes.count, 500)
+
+        // 校验跨线程 EvenHighlights 缓存命中性能（后台两次调用第 2 次直接命中锁保护缓存）
+        let markers = seedStrokes.filter { $0.ink.inkType == .marker }
+        let (coldMarksMs, warmMarksMs) = await Task.detached(priority: .utility) { () -> (Double, Double) in
+            let s1 = CACurrentMediaTime()
+            _ = EvenHighlights.marks(of: markers, toPage: .identity, onDark: false, appearance: .light)
+            let d1 = (CACurrentMediaTime() - s1) * 1000.0
+            let s2 = CACurrentMediaTime()
+            _ = EvenHighlights.marks(of: markers, toPage: .identity, onDark: false, appearance: .light)
+            let d2 = (CACurrentMediaTime() - s2) * 1000.0
+            return (d1, d2)
+        }.value
+
+        let session = EditorSession(document: document)
+        let controller = PageStackController(session: session)
+        session.canvas = controller
+        let ipadWindow = UIWindow(windowScene: scene)
+        ipadWindow.frame = CGRect(x: 0, y: 0, width: 1024, height: 576)
+        ipadWindow.rootViewController = controller
+        ipadWindow.makeKeyAndVisible()
+        addTeardownBlock { @MainActor in
+            controller.setExternalProjectionActive(false)
+            ipadWindow.isHidden = true
+        }
+        controller.view.layoutIfNeeded()
+        for _ in 0..<80 where controller.canvas(forPage: 0)?.isLoaded != true {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        controller.setExternalProjectionActive(true)
+        for _ in 0..<120 where controller.projectedPageFullRenderCountForTesting == 0 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let fullBefore = controller.projectedPageFullRenderCountForTesting
+        let incBefore = controller.projectedPageIncrementalRenderCountForTesting
+
+        // 快速连续落笔 20 笔（每笔间隔 15ms），验证防抖合批 + 单飞串行 + O(1) 增量合成
+        var running = seedStrokes
+        let burstStart = CACurrentMediaTime()
+        for k in 0..<20 {
+            let stroke = dot(at: CGPoint(x: 100 + CGFloat(k) * 18, y: 680))
+            running.append(stroke)
+            _ = document.updateInk([page0.id: PKDrawing(strokes: running)], actionName: "连写 \(k)")
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let burstMainThreadElapsedMs = (CACurrentMediaTime() - burstStart) * 1000.0
+
+        for _ in 0..<120 where controller.projectedPageIncrementalRenderCountForTesting == incBefore {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let fullAfter = controller.projectedPageFullRenderCountForTesting
+        let incAfter = controller.projectedPageIncrementalRenderCountForTesting
+
+        print(String(format: "[Perf][Paper N=500 @2560x1440] maxConcurrent=%d fullDelta=%d incDelta=%d burst20=%.1fms evenMarksCold=%.2fms warm=%.2fms",
+                     controller.projectedPageMaxConcurrentRendersForTesting,
+                     fullAfter - fullBefore,
+                     incAfter - incBefore,
+                     burstMainThreadElapsedMs,
+                     coldMarksMs,
+                     warmMarksMs))
+
+        XCTAssertLessThanOrEqual(controller.projectedPageMaxConcurrentRendersForTesting, 1, "单页外屏渲染必须保持单飞串行，严禁并发堆积多个 12MP 任务")
+        XCTAssertEqual(fullAfter - fullBefore, 0, "新增非荧光笔必须命中分层增量合成，不应重绘 500 条旧笔与底页")
+        XCTAssertGreaterThanOrEqual(incAfter - incBefore, 1, "20 笔防抖合批后必须触发 O(1) 增量合成更新外屏")
+        XCTAssertLessThan(warmMarksMs, max(coldMarksMs, 5.0), "跨线程 EvenHighlights 缓存应在后台线程生效")
+    }
+
+    @MainActor
+    func testPaperIncrementalCacheInvalidatesOnInPlaceMutationFollowedByAppendPartialEraserSplitAndWholeWhiteboard() async throws {
+        let display = try installMockExternalDisplay(size: CGSize(width: 2560, height: 1440))
+        display.alignmentMode = .fitToProjectorAspect
+        let scene = try primaryScene()
+        let root = temporaryRoot(self)
+        let page0 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let manifest = NotebookManifest(
+            title: "增量缓存防脏图回归",
+            defaults: PageDefaults(template: .blank, paperColor: .white, pageSize: .letter),
+            pages: [page0]
+        )
+        try await NotebookPackage(root: root, id: manifest.id).create(manifest)
+        let document = try await NotebookDocument.open(manifest.id, root: root)
+        _ = await document.ink(page0.id)
+
+        func makeStroke(x0: CGFloat, x1: CGFloat, y: CGFloat, color: UIColor, stamp: Date, width: CGFloat = 12) -> PKStroke {
+            let pts = (0..<8).map { i in
+                let t = CGFloat(i) / 7
+                return PKStrokePoint(
+                    location: CGPoint(x: x0 + (x1 - x0) * t, y: y),
+                    timeOffset: Double(i) * 0.01,
+                    size: CGSize(width: width, height: width),
+                    opacity: 1,
+                    force: 1,
+                    azimuth: 0,
+                    altitude: .pi / 2
+                )
+            }
+            return PKStroke(ink: PKInk(.pen, color: color), path: PKStrokePath(controlPoints: pts, creationDate: stamp))
+        }
+
+        let t0 = Date(timeIntervalSinceReferenceDate: 30_000)
+        let s0 = makeStroke(x0: 80, x1: 220, y: 120, color: .black, stamp: t0)
+        let s1 = makeStroke(x0: 80, x1: 220, y: 240, color: .black, stamp: t0.addingTimeInterval(1))
+        let s2 = makeStroke(x0: 80, x1: 320, y: 360, color: .black, stamp: t0.addingTimeInterval(2))
+        XCTAssertTrue(document.updateInk([page0.id: PKDrawing(strokes: [s0, s1, s2])], actionName: "初始三笔"))
+
+        let session = EditorSession(document: document)
+        let controller = PageStackController(session: session)
+        session.canvas = controller
+        let ipadWindow = UIWindow(windowScene: scene)
+        ipadWindow.frame = CGRect(x: 0, y: 0, width: 1024, height: 576)
+        ipadWindow.rootViewController = controller
+        ipadWindow.makeKeyAndVisible()
+        addTeardownBlock { @MainActor in
+            controller.setExternalProjectionActive(false)
+            ipadWindow.isHidden = true
+        }
+        controller.view.layoutIfNeeded()
+        for _ in 0..<80 where controller.canvas(forPage: 0)?.isLoaded != true {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        controller.setExternalProjectionActive(true)
+        for _ in 0..<120 where controller.projectedPageFullRenderCountForTesting == 0 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        // 复现 A：原地改色/移位 S0（笔数仍为 3）后 30ms 内紧接追加 S3（总笔数 4 且 S2 creationDate 未变）
+        // 必须作废旧 bakedCanvas 并走全量笔迹重绘，严禁把 S3 叠画到含旧版 S0 的脏缓存上！
+        let fullBeforeA = controller.projectedPageFullRenderCountForTesting
+        let incBeforeA = controller.projectedPageIncrementalRenderCountForTesting
+        let s0Moved = makeStroke(x0: 360, x1: 500, y: 120, color: .systemRed, stamp: t0)
+        XCTAssertTrue(document.updateInk([page0.id: PKDrawing(strokes: [s0Moved, s1, s2])], actionName: "移笔改色S0"))
+        try await Task.sleep(for: .milliseconds(30))
+        let s3 = makeStroke(x0: 80, x1: 220, y: 480, color: .black, stamp: t0.addingTimeInterval(3))
+        XCTAssertTrue(document.updateInk([page0.id: PKDrawing(strokes: [s0Moved, s1, s2, s3])], actionName: "紧接写S3"))
+        for _ in 0..<120 where controller.projectedPageFullRenderCountForTesting == fullBeforeA {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertGreaterThanOrEqual(controller.projectedPageFullRenderCountForTesting - fullBeforeA, 1,
+                                    "原地改色/移位 S0 后紧接追加 S3 必须执行全量笔迹重绘，禁止复用脏 bakedCanvas")
+        XCTAssertEqual(controller.projectedPageIncrementalRenderCountForTesting - incBeforeA, 0,
+                       "S0 已失效的缓存窗口内不得误命中增量追加")
+
+        // 先等一次稳定完成确保缓存已更新至 [s0Moved, s1, s2, s3]
+        try await Task.sleep(for: .milliseconds(260))
+
+        // 复现 B：模拟 PencilKit 部分/像素橡皮将末笔 s3 从中间擦断为两段 [s3a, s3b]（保留相同 creationDate，总笔数 +1）
+        // 必须识别为非追加并拒绝增量合成，立即走全量笔迹重绘抹除被擦除中段！
+        let fullBeforeB = controller.projectedPageFullRenderCountForTesting
+        let incBeforeB = controller.projectedPageIncrementalRenderCountForTesting
+        let s3Stamp = t0.addingTimeInterval(3)
+        let s3a = makeStroke(x0: 80, x1: 120, y: 480, color: .black, stamp: s3Stamp)
+        let s3b = makeStroke(x0: 180, x1: 220, y: 480, color: .black, stamp: s3Stamp)
+        XCTAssertTrue(document.updateInk([page0.id: PKDrawing(strokes: [s0Moved, s1, s2, s3a, s3b])], actionName: "像素橡皮拆断末笔"))
+        for _ in 0..<120 where controller.projectedPageFullRenderCountForTesting == fullBeforeB {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertGreaterThanOrEqual(controller.projectedPageFullRenderCountForTesting - fullBeforeB, 1,
+                                    "像素橡皮将末笔拆成两段同 creationDate 时必须走全量重绘")
+        XCTAssertEqual(controller.projectedPageIncrementalRenderCountForTesting - incBeforeB, 0,
+                       "像素橡皮拆笔严禁误判为纯末尾追加")
+
+        // 复现 C：无限白板未裁切全幅（page.isBoard && page.cut == nil）动态重算 cut 原点时必须禁用增量复用，防坐标错位
+        let board = NotebookPage.board(template: .grid, color: .white)
+        let boardInk1 = PKDrawing(strokes: [s0])
+        let initialBoard = PageRenderer.compositeProjectedPage(
+            page: board,
+            ink: boardInk1,
+            cachedBackground: nil,
+            previousBakedCanvas: nil,
+            appendedNonMarkerStrokes: nil,
+            assets: document.package.assetsDirectory,
+            width: 800
+        )
+        let boardInk2 = PKDrawing(strokes: [s0, s3])
+        let nextBoard = PageRenderer.compositeProjectedPage(
+            page: board,
+            ink: boardInk2,
+            cachedBackground: initialBoard.background,
+            previousBakedCanvas: initialBoard.bakedCanvas,
+            appendedNonMarkerStrokes: [s3],
+            assets: document.package.assetsDirectory,
+            width: 800
+        )
+        XCTAssertFalse(nextBoard.usedIncrementalInk, "无限白板未裁切全幅动态重算原点时必须禁用增量复用，避免坐标系偏移错位")
+    }
+
+    @MainActor
+    func testHTMLLassoDragNeverFreezesExternalInkCacheAndInPlaceRecolorForcesRedraw() async throws {
+        let display = try installMockExternalDisplay(size: CGSize(width: 2560, height: 1440))
+        display.alignmentMode = .fitToProjectorAspect
+        let scene = try primaryScene()
+        let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+        let html = """
+        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body{margin:0;background:#fff;height:1200px}</style></head><body>Interactive Preview Test</body></html>
+        """
+        guard case .htmlCourseware(let item) = try await store.importData(Data(html.utf8), filename: "preview_cache.html") else {
+            return XCTFail("导入 HTML 测试课件失败")
+        }
+        let suite = UUID().uuidString
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        let ipadWindow = UIWindow(windowScene: scene)
+        ipadWindow.frame = CGRect(x: 0, y: 0, width: 960, height: 540)
+        ipadWindow.rootViewController = host
+        ipadWindow.makeKeyAndVisible()
+        addTeardownBlock { @MainActor in
+            host.handleDocumentClosed()
+            ipadWindow.isHidden = true
+        }
+        host.view.layoutIfNeeded()
+        host.viewWillAppear(false)
+        host.viewDidAppear(false)
+        let webView = try XCTUnwrap(findSubview(in: host.view) { $0 is WKWebView } as? WKWebView)
+        for _ in 0..<120 where workspace.isWebLoading || webView.scrollView.contentSize.height < 600 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        let stamp = Date(timeIntervalSinceReferenceDate: 40_000)
+        let pts = (0..<8).map { i in
+            PKStrokePoint(
+                location: CGPoint(x: 120 + CGFloat(i) * 20, y: 180),
+                timeOffset: Double(i) * 0.01,
+                size: CGSize(width: 8, height: 8),
+                opacity: 1, force: 0.8, azimuth: 0, altitude: .pi / 2
+            )
+        }
+        let s0 = PKStroke(ink: PKInk(.monoline, color: .black), path: PKStrokePath(controlPoints: pts, creationDate: stamp))
+        XCTAssertTrue(host.commitAIHTMLStrokes([s0], targetSceneKey: workspace.currentSceneKey, actionName: "初始笔迹"))
+
+        host.startExternalPresentation()
+        for _ in 0..<120 where host.externalFullInkCompositeCountForTesting == 0 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+
+        // 1) 进入互动预览态（overlay.eraserPreview != nil，部分橡皮切分并连续微调期间两帧笔数与 creationDate 均未变化）：
+        //    两帧都必须走实时全量重绘且不覆写持久笔迹缓存，严禁因复用旧缓存导致外屏冻结！
+        let overlay = try XCTUnwrap(findSubview(in: host.view) { $0 is NotabilityOverlayView } as? NotabilityOverlayView)
+        overlay.activeTool = .eraser
+        overlay.eraserMode = .partial
+        overlay.eraserWidth = 14
+        func eraserSample(_ x: CGFloat, _ y: CGFloat, dt: Double) -> PencilSamplePoint {
+            PencilSamplePoint(
+                location: CGPoint(x: x, y: y),
+                timestamp: 500 + dt,
+                normalizedForce: 0.5,
+                rawForce: 1.0,
+                maximumPossibleForce: 2.0,
+                altitudeAngle: .pi / 2,
+                azimuthAngle: 0,
+                azimuthUnitVector: .zero,
+                rollAngle: 0,
+                isPredicted: false
+            )
+        }
+        let e0 = eraserSample(180, 170, dt: 0.0)
+        overlay.handlePencilEvent(.init(phase: .began, coalescedSamples: [e0], predictedSamples: [], primarySample: e0))
+        let e1 = eraserSample(180, 190, dt: 0.02)
+        overlay.handlePencilEvent(.init(phase: .moved, coalescedSamples: [e1], predictedSamples: [], primarySample: e1))
+        let previewAfterE1 = try XCTUnwrap(overlay.eraserPreview, "部分橡皮擦过笔迹期间应处于活跃交互预览态")
+        XCTAssertFalse(previewAfterE1.strokes.isEmpty, "部分橡皮应将笔迹切分为非空两段而非整笔删除")
+
+        let fullBeforePreview = host.externalFullInkCompositeCountForTesting
+        let incBeforePreview = host.externalIncrementalInkCompositeCountForTesting
+
+        let previewFrame1 = await host.projectionProbeImage()
+        XCTAssertNotNil(previewFrame1)
+
+        let e2 = eraserSample(196, 180, dt: 0.04)
+        overlay.handlePencilEvent(.init(phase: .moved, coalescedSamples: [e2], predictedSamples: [], primarySample: e2))
+        let previewFrame2 = await host.projectionProbeImage()
+        XCTAssertNotNil(previewFrame2)
+
+        XCTAssertGreaterThanOrEqual(host.externalFullInkCompositeCountForTesting - fullBeforePreview, 2,
+                                    "互动预览（套索拖拽/橡皮预览/吸附）期间连续帧都必须实时全量重绘，严禁复用旧缓存冻结外屏")
+        XCTAssertEqual(host.externalIncrementalInkCompositeCountForTesting - incBeforePreview, 0,
+                       "互动预览期间不得误命中复用/增量分支")
+        overlay.handlePencilEvent(.init(phase: .cancelled, coalescedSamples: [e2], predictedSamples: [], primarySample: e2))
+
+        // 2) 套索选中原地改色（笔数不变、creationDate 不变但颜色变更）—— 全前缀指纹与 needsFullInkRedraw 必须强制全量重绘
+        let selectedSnapshot = overlay.selectLassoProgrammatically(
+            mode: .rectangle,
+            contentRect: CGRect(x: 90, y: 140, width: 220, height: 90),
+            contentPolygon: []
+        )
+        XCTAssertNotNil(selectedSnapshot, "套索应命中目标区域")
+        XCTAssertFalse(overlay.selectedStrokeIndices.isEmpty, "套索应选中目标笔迹")
+        let fullBeforeRecolor = host.externalFullInkCompositeCountForTesting
+        let incBeforeRecolor = host.externalIncrementalInkCompositeCountForTesting
+        overlay.recolorLassoSelection(to: .systemRed)
+        let recoloredFrame = await host.projectionProbeImage()
+        XCTAssertNotNil(recoloredFrame)
+        XCTAssertGreaterThanOrEqual(host.externalFullInkCompositeCountForTesting - fullBeforeRecolor, 1,
+                                    "套索原地改色后必须全量重绘笔迹层，严禁复用旧色缓存")
+        XCTAssertEqual(host.externalIncrementalInkCompositeCountForTesting - incBeforeRecolor, 0,
+                       "原地改色不得误命中增量复用")
+    }
+
+    @MainActor
+    func testProjectedInkViewPreservesEarlierPendingStrokesOnContextRecreationAndReleasesActiveBufferOnReset() throws {
+        let inkView = ProjectedInkView(frame: .zero)
+        let preview = LiveStrokePreviewView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        let brush = CanvasBrushConfiguration(brushKind: .ballpoint, color: InkColor(red: 0, green: 0, blue: 0), lineWidth: 16)
+        preview.activeBrush = brush
+
+        func makeCompleted(y: CGFloat) -> UnifiedInkStrokeSession.CompletedStroke {
+            let pts = (0..<10).map { i in
+                UnifiedInkRibbonPoint(
+                    location: CGPoint(x: 40 + CGFloat(i) * 28, y: y),
+                    width: 16,
+                    height: 16,
+                    azimuth: 0,
+                    opacity: 1.0
+                )
+            }
+            return UnifiedInkStrokeSession.CompletedStroke(
+                samples: [],
+                ribbonPoints: pts,
+                snappedShape: nil,
+                snappedStart: .zero
+            )
+        }
+
+        let placement = ProjectedInkView.Placement(
+            toContent: .identity,
+            clip: CGRect(x: 0, y: 0, width: 400, height: 300),
+            covered: []
+        )
+
+        // 1) 尺寸为 .zero 时先设视口并提交第 1 笔（此时 pendingContext 尚未创建，pending.count == 1）
+        inkView.setViewport(CGRect(x: 0, y: 0, width: 400, height: 300))
+        inkView.begin(preview, placement: placement)
+        inkView.invalidateWriting(in: CGRect(x: 30, y: 50, width: 300, height: 40))
+        inkView.commitWriting(makeCompleted(y: 70))
+        XCTAssertEqual(inkView.pendingCountForTesting, 1)
+        XCTAssertFalse(inkView.hasPendingBitmapContextForTesting)
+
+        // 2) 赋予真实尺寸但尚未触发布局（pendingContext 仍为 nil）时直接提交第 2 笔：
+        //    必走 appendPendingToBuffer -> ensurePendingContext() 新建空白缓冲分支（recreated == true && pending.count == 2），
+        //    必须重绘全部 pending，确保第 1 笔（y=70）与第 2 笔（y=210）都清晰留在外屏缓冲中，绝不丢弃第 1 笔！
+        inkView.bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
+        XCTAssertFalse(inkView.hasPendingBitmapContextForTesting, "提交第 2 笔前缓冲尚未创建，确保精确命中 recreated 分支")
+        inkView.begin(preview, placement: placement)
+        inkView.invalidateWriting(in: CGRect(x: 30, y: 190, width: 300, height: 40))
+        inkView.commitWriting(makeCompleted(y: 210))
+        XCTAssertEqual(inkView.pendingCountForTesting, 2)
+        XCTAssertTrue(inkView.hasPendingBitmapCacheForTesting)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 300), format: format).image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+            inkView.draw(inkView.bounds)
+        }
+        guard let cg = rendered.cgImage,
+              let data = cg.dataProvider?.data,
+              let ptr = CFDataGetBytePtr(data) else {
+            XCTFail("无法读取 ProjectedInkView 渲染像素")
+            return
+        }
+        let bpr = cg.bytesPerRow
+        func luminance(x: Int, y: Int) -> UInt8 {
+            let offset = y * bpr + x * 4
+            return ptr[offset]
+        }
+        XCTAssertLessThan(luminance(x: 150, y: 70), 80, "上下文重建后第 1 笔待交接笔迹绝不可丢失")
+        XCTAssertLessThan(luminance(x: 150, y: 210), 80, "第 2 笔待交接笔迹必须正常呈现在外屏缓冲中")
+        XCTAssertGreaterThan(luminance(x: 150, y: 140), 230, "两笔之间空白区应保持纯净白底")
+
+        // 3) 正在书写实心圆笔触发 activeContext 分配后，调用 reset()（切待机壁纸/退出投屏）必须彻底释放 activeContext 与 pendingContext
+        let activeStroke = makeCompleted(y: 140)
+        preview.activeBrush = brush
+        preview.coalescedRibbonPoints = activeStroke.ribbonPoints
+        preview.predictedRibbonPoints = []
+        preview.snappedShapePreview = nil
+        inkView.begin(preview, placement: placement)
+        inkView.invalidateWriting(in: CGRect(x: 30, y: 120, width: 300, height: 40))
+        _ = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 300), format: format).image { _ in
+            inkView.draw(inkView.bounds)
+        }
+        XCTAssertTrue(inkView.hasActiveBitmapContextForTesting, "实心圆笔书写期应分配增量 activeContext")
+        inkView.reset()
+        XCTAssertFalse(inkView.hasActiveBitmapContextForTesting, "reset() 切待机态必须彻底释放约 15MB activeContext 缓冲")
+        XCTAssertFalse(inkView.hasPendingBitmapContextForTesting, "reset() 切待机态必须彻底释放 pendingContext 缓冲")
+        XCTAssertEqual(inkView.pendingCountForTesting, 0)
     }
 }

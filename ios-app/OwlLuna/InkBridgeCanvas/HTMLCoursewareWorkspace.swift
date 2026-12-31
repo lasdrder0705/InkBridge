@@ -1134,10 +1134,45 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     private var authoringCover: UIView?
     private var authoringTimeout: Task<Void, Never>?
     private var isPresentingExternal = false
-    private var externalDisplayRegistration: AnyObject?
+    private var isLeavingWorkspace = false
     private var userStoppedExternalPresentation = false
     private var isNativeFullscreenActive = false
     private var isViewCurrentlyVisible = false
+    private var backgroundDrawingPersistTask: Task<Void, Never>?
+
+    /// HTML 投屏分层增量缓存：分离「干净底页（WebView + 固定 AI 卡）」与「透明矢量笔迹层」，
+    /// 彻底避免每 120ms 主线程全量重绘 $N$ 条笔迹与书写期反复 `WKWebView.takeSnapshot`。
+    private struct CachedExternalWebBackdrop {
+        let key: String
+        let image: UIImage
+        let transform: CGAffineTransform
+        let regions: [HTMLBridgeScrollRegion]
+        let cropRect: CGRect
+        let scale: CGFloat
+        let capturedAt: CFTimeInterval
+    }
+
+    private struct CachedExternalInkLayer {
+        let key: String
+        let image: UIImage
+        let strokeCount: Int
+        let prefixFingerprint: UInt64
+        let lastStrokeStamp: Date?
+    }
+
+    private var cachedExternalWebBackdrop: CachedExternalWebBackdrop?
+    private var cachedExternalInkLayer: CachedExternalInkLayer?
+    private var externalMirrorNeedsWebCapture = true
+    private var externalMirrorNeedsComposite = true
+    private var externalMirrorInkNeedsFullRedraw = true
+    private var externalMirrorLastCompositeAt: CFTimeInterval = 0
+    private var externalMirrorLastWebCaptureAt: CFTimeInterval = 0
+    private var externalMirrorLastWritingActivityAt: CFTimeInterval = 0
+
+    // 测试与性能压测只读观测指标
+    private(set) var externalWebSnapshotCountForTesting: Int = 0
+    private(set) var externalIncrementalInkCompositeCountForTesting: Int = 0
+    private(set) var externalFullInkCompositeCountForTesting: Int = 0
     private var hasPlacedRulerOnce = false
     private var latestOccupiedHTMLViewportRects: [CGRect] = []
     private var latestPreferredHTMLBlankViewportZones: [CGRect] = []
@@ -1214,6 +1249,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         vectorSettleWorkItem?.cancel()
         windowResizeCalibrateWorkItem?.cancel()
         drawingDataFlushWorkItem?.cancel()
+        backgroundDrawingPersistTask?.cancel()
         aiStateObserverTask?.cancel()
         if let token = externalDisplayObserver {
             NotificationCenter.default.removeObserver(token)
@@ -1402,6 +1438,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isLeavingWorkspace = false
         isViewCurrentlyVisible = true
         #if !targetEnvironment(macCatalyst)
         inkUpdateLink?.isEnabled = true
@@ -1411,10 +1448,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        isLeavingWorkspace = false
+        isViewCurrentlyVisible = true
         setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
         ExternalDisplay.shared.refreshExternalConnectionState(postNotificationIfChanged: false)
         startProjectionIfRequested()
-        triggerExternalMirrorRefresh()
+        triggerExternalMirrorRefresh(needsWebCapture: true)
     }
 
     private var presentingSourceEditor: Bool {
@@ -1424,6 +1463,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isLeavingWorkspace = true
         isViewCurrentlyVisible = false
         #if !targetEnvironment(macCatalyst)
         inkUpdateLink?.requiresContinuousUpdates = false
@@ -1435,7 +1475,11 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         innerScrollSettleWorkItem = nil
         windowResizeCalibrateWorkItem?.cancel()
         windowResizeCalibrateWorkItem = nil
+        backgroundDrawingPersistTask?.cancel()
+        backgroundDrawingPersistTask = nil
         lastPresentedHTMLSnapshot = nil
+        cachedExternalWebBackdrop = nil
+        cachedExternalInkLayer = nil
         resizeAnchor = nil
         if controller.hostViewController === self {
             pencilCaptureRecognizer.cancelForLayerChange()
@@ -1449,16 +1493,27 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             persistAllOtherDirtyLayersImmediately()
         }
         captureCoursewareThumbnail()
-        if isPresentingExternal && !presentingSourceEditor {
-            stopExternalPresentation(manually: false)
+        if !presentingSourceEditor {
+            if isPresentingExternal {
+                stopExternalPresentation(manually: false, resetAutoStartSuspension: true)
+            } else {
+                ExternalDisplay.shared.end(for: self, resetAutoStartSuspension: true)
+            }
         }
     }
 
     /// 当 SwiftUI 视图销毁/切换文档时调用，确保脏数据落盘并清理属于本会话的旧 AI 重试输入。
     func handleDocumentClosed() {
+        isLeavingWorkspace = true
+        backgroundDrawingPersistTask?.cancel()
+        backgroundDrawingPersistTask = nil
         if controller.hostViewController === self { controller.pencilController.detach() }
         finishAuthoringNavigation()
-        if isPresentingExternal { stopExternalPresentation() }
+        if isPresentingExternal {
+            stopExternalPresentation(manually: false, resetAutoStartSuspension: true)
+        } else {
+            ExternalDisplay.shared.end(for: self, resetAutoStartSuspension: true)
+        }
         _ = flushEdits()
         controller.store.unregisterEditor(sessionID: editorSessionID)
         if controller.hostViewController === self {
@@ -1596,10 +1651,22 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             self?.beginProjectedWriting(preview)
         }
         overlayView.onLiveDrawingPreviewUpdated = { [weak self] previewDrawing in
-            self?.renderContentDrawingToPKCanvas(previewDrawing)
+            guard let self else { return }
+            self.renderContentDrawingToPKCanvas(previewDrawing)
+            if self.isPresentingExternal,
+               (self.overlayView.lassoPreview != nil || self.overlayView.eraserPreview != nil || self.overlayView.shapeControls.preview != nil),
+               CACurrentMediaTime() - self.externalMirrorLastCompositeAt >= 0.05 {
+                self.triggerExternalMirrorRefresh(needsWebCapture: false, needsFullInkRedraw: true)
+            }
         }
         overlayView.onDirtyDrawingPreviewUpdated = { [weak self] previewDrawing, dirtyScreenRect in
-            self?.renderDirtyDrawingPreview(previewDrawing, dirtyScreenRect: dirtyScreenRect)
+            guard let self else { return }
+            self.renderDirtyDrawingPreview(previewDrawing, dirtyScreenRect: dirtyScreenRect)
+            if self.isPresentingExternal,
+               (self.overlayView.lassoPreview != nil || self.overlayView.eraserPreview != nil || self.overlayView.shapeControls.preview != nil),
+               CACurrentMediaTime() - self.externalMirrorLastCompositeAt >= 0.05 {
+                self.triggerExternalMirrorRefresh(needsWebCapture: false, needsFullInkRedraw: true)
+            }
         }
         overlayView.onStrokeBeganForAI = { [weak self] in
             self?.controller.aiCoordinator.notifyStrokeBegan()
@@ -1934,7 +2001,8 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     }
 
     private func startProjectionIfRequested() {
-        guard isViewCurrentlyVisible, let window = viewIfLoaded?.window, !window.isHidden else { return }
+        guard isViewCurrentlyVisible, !isLeavingWorkspace, !isBeingDismissed,
+              let window = viewIfLoaded?.window, !window.isHidden else { return }
         let ext = ExternalDisplay.shared
         guard ext.isConnected, ext.canStartAutomatically, InkBridgePreferencesStore.shared.autoEnterScreenSharingOnMirror,
               !isPresentingExternal, !userStoppedExternalPresentation else { return }
@@ -1959,14 +2027,11 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                     self.userStoppedExternalPresentation = false
                 }
                 self.refreshProjectionLayout()
-                if self.isViewCurrentlyVisible {
+                if self.isViewCurrentlyVisible && !self.isLeavingWorkspace && !self.isBeingDismissed {
                     self.startProjectionIfRequested()
-                    self.triggerExternalMirrorRefresh()
+                    self.triggerExternalMirrorRefresh(needsWebCapture: true)
                 }
             }
-        }
-        externalDisplayRegistration = ExternalDisplaySceneDelegate.register(on: self) { [weak self] in
-            self?.startProjectionIfRequested()
         }
     }
 
@@ -2046,7 +2111,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         if anchorEngine.currentEditingLayer.sceneKey == sceneKey {
             canvasUndoManager.removeAllActions()
             loadActiveLayerIntoCanvas()
-            triggerExternalMirrorRefresh()
+            triggerExternalMirrorRefresh(needsWebCapture: true, needsFullInkRedraw: true)
         } else {
             pushObservedStateToController()
         }
@@ -2101,7 +2166,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         replaceLayerInAnchorEngine(freshLayer)
         canvasUndoManager.removeAllActions()
         loadActiveLayerIntoCanvas()
-        triggerExternalMirrorRefresh()
+        triggerExternalMirrorRefresh(needsWebCapture: true, needsFullInkRedraw: true)
     }
 
     // MARK: - UIGestureRecognizerDelegate
@@ -2380,12 +2445,16 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         forceSyncWebBridge()
         pushObservedStateToController()
 
-        // 延迟 450ms 生成首屏缩略图并刷新外接屏
+        // 延迟 450ms 生成首屏缩略图，仅在尚未缓存底页且非书写态时才补采一次外屏底页
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(450))
             guard let self else { return }
             self.captureCoursewareThumbnail()
-            self.triggerExternalMirrorRefresh()
+            if self.isPresentingExternal,
+               !self.isActivelyWritingForExternalMirror,
+               self.cachedExternalWebBackdrop == nil {
+                self.triggerExternalMirrorRefresh(needsWebCapture: true)
+            }
         }
     }
 
@@ -2495,7 +2564,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
         refreshProjectionLayout()
         if isPresentingExternal {
-            triggerExternalMirrorRefresh()
+            triggerExternalMirrorRefresh(needsWebCapture: true, needsFullInkRedraw: true)
         }
         pushObservedStateToController()
     }
@@ -2551,6 +2620,11 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         controller.setDamageNotice(damaged, for: key)
         scrollLayout = CoursewareScrollLayout(regions: activeRegions, drawing: currentContentDrawing, stored: layer.scrollAnchors)
         lastPresentedHTMLSnapshot = nil
+        cachedExternalWebBackdrop = nil
+        cachedExternalInkLayer = nil
+        externalMirrorNeedsWebCapture = true
+        externalMirrorNeedsComposite = true
+        externalMirrorInkNeedsFullRedraw = true
         syncScrollLayout()
         applyCurrentTransformToAllLayers()
         pushObservedStateToController()
@@ -2834,22 +2908,50 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     private func flushPendingDrawingDataIntoEngineIfNeeded() {
         drawingDataFlushWorkItem?.cancel()
         drawingDataFlushWorkItem = nil
+        backgroundDrawingPersistTask?.cancel()
+        backgroundDrawingPersistTask = nil
         guard isDrawingDataDirty else { return }
         isDrawingDataDirty = false
         anchorEngine.updateDrawingData(currentContentDrawing.dataRepresentation())
         persistScrollAnchors()
     }
 
-    /// 350ms 防抖序列化与落盘调度：连续手写多笔汉字期间 0 次主线程同步 `dataRepresentation()` 卡顿。
+    /// 350ms 防抖后台序列化与落盘调度：将 `PKDrawing.dataRepresentation()` 卸载至 `.utility` 后台线程，
+    /// 彻底消除笔迹增多后停笔 350ms 瞬间的 10–40ms 主线程序列化卡顿，同时以 `localMutationCounters` 防过期覆写。
     private func scheduleDebouncedDrawingPersist() {
         drawingDataFlushWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.drawingDataFlushWorkItem = nil
-            self.persistActiveLayerIfDirty(immediately: false)
+            self.persistActiveLayerDrawingInBackgroundIfDirty()
         }
         drawingDataFlushWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350), execute: work)
+    }
+
+    private func persistActiveLayerDrawingInBackgroundIfDirty() {
+        let activeKey = anchorEngine.currentEditingLayer.sceneKey
+        guard dirtySceneKeys.contains(activeKey) else { return }
+        guard isDrawingDataDirty else {
+            persistActiveLayerIfDirty(immediately: false)
+            return
+        }
+        let drawingSnapshot = currentContentDrawing
+        let mutationToken = localMutationCounters[activeKey, default: 0]
+        backgroundDrawingPersistTask?.cancel()
+        backgroundDrawingPersistTask = Task { [weak self] in
+            let encoded = await Task.detached(priority: .utility) {
+                drawingSnapshot.dataRepresentation()
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            guard self.anchorEngine.currentEditingLayer.sceneKey == activeKey,
+                  self.localMutationCounters[activeKey, default: 0] == mutationToken else { return }
+            self.isDrawingDataDirty = false
+            self.anchorEngine.updateDrawingData(encoded)
+            self.persistScrollAnchors()
+            let activeLayer = self.anchorEngine.currentEditingLayer
+            self.persistLayerIfDirty(activeLayer, immediately: false)
+        }
     }
 
     private func markActiveLayerDirty() {
@@ -3006,7 +3108,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
         markActiveLayerDirty()
         scheduleDebouncedDrawingPersist()
-        triggerExternalMirrorRefresh()
+        externalMirrorLastWritingActivityAt = CACurrentMediaTime()
+        // 纯增量笔迹提交：底页 HTML 未变化，严禁触发 WKWebView.takeSnapshot，仅走 $O(1)$ 笔迹增量合成！
+        triggerExternalMirrorRefresh(needsWebCapture: false, needsFullInkRedraw: false)
         pushObservedStateToController()
     }
 
@@ -3046,7 +3150,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
         markActiveLayerDirty()
         scheduleDebouncedDrawingPersist()
-        triggerExternalMirrorRefresh()
+        triggerExternalMirrorRefresh(needsWebCapture: false, needsFullInkRedraw: true)
         pushObservedStateToController()
     }
 
@@ -3120,7 +3224,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         applyCurrentTransformToAllLayers()
         markActiveLayerDirty()
         persistActiveLayerIfDirty(immediately: true)
-        triggerExternalMirrorRefresh()
+        triggerExternalMirrorRefresh(needsWebCapture: true, needsFullInkRedraw: true)
         pushObservedStateToController()
     }
 
@@ -4244,30 +4348,84 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     }
 
     func startExternalPresentation() {
+        guard !isLeavingWorkspace, !isBeingDismissed,
+              let window = viewIfLoaded?.window, !window.isHidden else { return }
         userStoppedExternalPresentation = false
         guard !isPresentingExternal else { return }
         isPresentingExternal = true
         lastPresentedHTMLSnapshot = nil
+        cachedExternalWebBackdrop = nil
+        cachedExternalInkLayer = nil
+        externalMirrorNeedsWebCapture = true
+        externalMirrorNeedsComposite = true
+        externalMirrorInkNeedsFullRedraw = true
+        externalMirrorLastWebCaptureAt = 0
+        externalMirrorLastWritingActivityAt = 0
         ExternalDisplay.shared.begin(for: self)
         refreshProjectionLayout()
-        ExternalDisplay.shared.startLiveMirror(for: self, interval: 0.12) { [weak self] in
-            await self?.renderCleanExternalFrame()
-        }
-        triggerExternalMirrorRefresh()
+        // 事件驱动 + 低频静止巡检（书写及提笔间隙零打断，巡检也 100% 复用已缓存笔迹层，零 $O(N)$ 主线程重绘）。
+        ExternalDisplay.shared.startLiveMirror(
+            for: self,
+            interval: 0.6,
+            shouldPoll: { [weak self] in
+                guard let self else { return false }
+                return self.shouldPollExternalMirrorFrame()
+            },
+            frameProvider: { [weak self] in
+                await self?.renderCleanExternalFrame()
+            }
+        )
         pushObservedStateToController()
     }
 
-    func stopExternalPresentation(manually: Bool = true) {
+    func stopExternalPresentation(manually: Bool = true, resetAutoStartSuspension: Bool = false) {
         userStoppedExternalPresentation = manually
-        guard isPresentingExternal else { return }
+        guard isPresentingExternal else {
+            if resetAutoStartSuspension {
+                ExternalDisplay.shared.end(for: self, resetAutoStartSuspension: true)
+            }
+            return
+        }
         isPresentingExternal = false
         lastPresentedHTMLSnapshot = nil
+        cachedExternalWebBackdrop = nil
+        cachedExternalInkLayer = nil
         innerScrollSettleWorkItem?.cancel()
         innerScrollSettleWorkItem = nil
         ExternalDisplay.shared.stopLiveMirror(for: self)
-        ExternalDisplay.shared.end(for: self)
+        ExternalDisplay.shared.end(for: self, resetAutoStartSuspension: resetAutoStartSuspension)
         refreshProjectionLayout()
         pushObservedStateToController()
+    }
+
+    private var isActivelyWritingForExternalMirror: Bool {
+        pencilCaptureRecognizer.isPencilTouching || overlayView.isUserActivelyWriting
+    }
+
+    private func shouldPollExternalMirrorFrame() -> Bool {
+        guard isPresentingExternal, !isLeavingWorkspace, !presentingSourceEditor, authoringNavigation == nil else {
+            return false
+        }
+        // 落笔书写中由 ProjectedInkView 120Hz 实时接管外屏显示，禁止后台轮询抢占主线程与 WebKit；
+        // 套索拖拽/图形吸附/部分橡皮预览期间不受此拦截，保证外屏实时跟随预览变化。
+        let hasInteractivePreview = overlayView.shapeControls.preview != nil
+            || overlayView.eraserPreview != nil
+            || overlayView.lassoPreview != nil
+        if isActivelyWritingForExternalMirror && !hasInteractivePreview && lastPresentedHTMLSnapshot != nil {
+            return false
+        }
+        if externalMirrorNeedsWebCapture || externalMirrorNeedsComposite {
+            return true
+        }
+        // 静止态低频（>= 1.2s 无书写且距上次底页截帧 >= 1.2s）按需巡检网页内被动 CSS/JS 交互，连续书写及提笔间隙零打断。
+        let now = CACurrentMediaTime()
+        if now - externalMirrorLastWritingActivityAt >= 1.2,
+           now - externalMirrorLastWebCaptureAt >= 1.2 {
+            externalMirrorNeedsWebCapture = true
+            externalMirrorNeedsComposite = true
+            return true
+        }
+        return false
     }
 
     /// 纯函数计算：根据最近一次已推送 HTML 合成帧的 `contentToScreen` 与当前实时 `contentToScreen`，
@@ -4321,6 +4479,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     }
 
     private func beginProjectedWriting(_ preview: LiveStrokePreviewView) {
+        externalMirrorLastWritingActivityAt = CACurrentMediaTime()
         guard isPresentingExternal, isViewCurrentlyVisible, !presentingSourceEditor, authoringNavigation == nil,
               let ink = ExternalDisplay.shared.inkOverlay(for: self) else { return }
         let bounds = workspaceContainerView.bounds
@@ -4419,7 +4578,13 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         return currentProjectionLayout
     }
 
-    private func triggerExternalMirrorRefresh() {
+    private func triggerExternalMirrorRefresh(
+        needsWebCapture: Bool = true,
+        needsFullInkRedraw: Bool = false
+    ) {
+        if needsWebCapture { externalMirrorNeedsWebCapture = true }
+        if needsFullInkRedraw { externalMirrorInkNeedsFullRedraw = true }
+        externalMirrorNeedsComposite = true
         guard isPresentingExternal else { return }
         ExternalDisplay.shared.triggerMirrorFrameNow(for: self)
     }
@@ -4451,10 +4616,50 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     }
     #endif
 
-    /// 合成纯净无工具栏、严丝合缝贴合投影仪比例的外接屏帧（HTML + 固定 AI 卡 + 笔迹 + 记忆胶带 + 文本框）。
+    private struct ExternalHTMLCompositeJob: @unchecked Sendable {
+        let cropRect: CGRect
+        let scale: CGFloat
+        let webBackdrop: UIImage
+        let drawing: PKDrawing
+        let shiftedTransform: CGAffineTransform
+        let scrollLayout: CoursewareScrollLayout
+        let previousInkLayer: UIImage?
+        let appendedStrokes: [PKStroke]?
+        let tapes: [TapeAnnotation]
+        let stickyNotes: [StickyNoteAnnotation]
+        let textBoxes: [TextAnnotation]
+        let contentToScreen: CGAffineTransform
+        let canvasZoom: CGFloat
+    }
+
+    private func externalBackdropCacheKey(
+        cropRect: CGRect,
+        scale: CGFloat,
+        transform: CGAffineTransform,
+        webScene: String,
+        editingLayer: String,
+        regions: [HTMLBridgeScrollRegion]
+    ) -> String {
+        let cardsCount = pinnedCardLayerView.subviews.count
+        let regHash = regions.map { "\($0.containerId):\(Int($0.scrollX)):\(Int($0.scrollY))" }.joined(separator: "|")
+        return "\(webScene)|\(editingLayer)|\(Int(cropRect.minX))x\(Int(cropRect.minY))x\(Int(cropRect.width))x\(Int(cropRect.height))|s\(Int((scale * 100).rounded()))|t\(Int((transform.a * 1000).rounded())):\(Int(transform.tx.rounded())):\(Int(transform.ty.rounded()))|c\(cardsCount)|r\(regHash)"
+    }
+
+    /// 合成纯净无工具栏、严丝合缝贴合投影仪比例的外接屏帧（HTML + 固定 AI 卡 + 笔迹 + 记忆胶带 + 便签 + 文本框）。
+    /// 采用「底页快照缓存 + 透明笔迹层 $O(1)$ 增量烘焙 + `.utility` 离主线程合成」，书写期间 0 次阻塞主线程。
     private func renderCleanExternalFrame(includeActiveWriting: Bool = false) async -> HTMLMirrorFrame? {
-        // 全屏工坊和原页重载时保留外接屏最后一帧，不采集遮挡画布的窗口或尚未定位的首页。
-        guard isViewCurrentlyVisible, !presentingSourceEditor, authoringNavigation == nil else { return nil }
+        // 全屏工坊、退场过渡和原页重载时保留外接屏最后一帧，不采集遮挡画布的窗口或尚未定位的首页。
+        guard !isLeavingWorkspace, !isBeingDismissed, !presentingSourceEditor, authoringNavigation == nil else { return nil }
+        guard includeActiveWriting || isViewCurrentlyVisible || viewIfLoaded?.window != nil else { return nil }
+        // 已有首帧且用户正在落笔书写时，交给 ProjectedInkView 实时显示，严禁在书写中途抢占主线程或 WebKit；
+        // 套索拖拽/图形吸附/部分橡皮预览期间放行实时外屏合成，避免拖笔冻结。
+        let hasInteractivePreview = overlayView.shapeControls.preview != nil
+            || overlayView.eraserPreview != nil
+            || overlayView.lassoPreview != nil
+        if !includeActiveWriting, !hasInteractivePreview, lastPresentedHTMLSnapshot != nil, isActivelyWritingForExternalMirror, !externalMirrorNeedsWebCapture {
+            return nil
+        }
+
         let bounds = workspaceContainerView.bounds
         guard bounds.width > 10, bounds.height > 10 else { return nil }
         let layout = effectiveProjectionLayout(for: bounds)
@@ -4471,149 +4676,321 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         let isActivelyMoving = scroll.isDragging || scroll.isDecelerating || scroll.isTracking
             || isPinchingWebPage || hasActiveWebScrollLayerAnimation || vectorSettleWorkItem != nil || isInnerScrolling
 
-        let snapConfig = WKSnapshotConfiguration()
-        snapConfig.rect = webView.convert(cropRect, from: workspaceContainerView).intersection(webView.bounds)
-        snapConfig.snapshotWidth = NSNumber(value: Double(cropRect.width * scale / max(1, webView.traitCollection.displayScale)))
-        // 滚动/捏合/分栏滑动进行中直接读取当前合成器缓冲（afterScreenUpdates = false），严禁等待重排阻塞导致滑动停滞；
-        // 静止回落帧保留 afterScreenUpdates = true 确保最终定格清晰锐利。
-        snapConfig.afterScreenUpdates = !isActivelyMoving
-
-        // 异步截图期间只跳过真正发生章节/图层/窗口尺寸切换的过期帧；
-        // 严禁因滚动偏移、缩放或分栏滚动位置变化而丢弃帧（否则滑动全程外屏静止、手停才跳）。
         let webScene = anchorEngine.lastWebSceneKey
         let editingLayer = anchorEngine.activeEditingLayerKey
         let capturedRegions = scrollLayout.regions
         let capturedTransform = effectiveAnchorTransform()
-        guard let webImage = try? await webView.takeSnapshot(configuration: snapConfig),
-              isViewCurrentlyVisible, !presentingSourceEditor, authoringNavigation == nil,
-              workspaceContainerView.bounds == bounds,
-              ExternalDisplay.shared.alignmentMode == layout.mode,
-              webScene == anchorEngine.lastWebSceneKey,
-              editingLayer == anchorEngine.activeEditingLayerKey else { return nil }
-        let postTransform = effectiveAnchorTransform()
-        if Self.shouldDiscardStaticHTMLSnapshot(
-            afterScreenUpdates: snapConfig.afterScreenUpdates,
-            capturedTransform: capturedTransform.contentToScreen,
-            currentTransform: postTransform.contentToScreen,
-            capturedRegions: capturedRegions,
-            currentRegions: scrollLayout.regions
-        ) {
-            return nil
-        }
-        let transform = capturedTransform
+        let backdropKey = externalBackdropCacheKey(
+            cropRect: cropRect,
+            scale: scale,
+            transform: capturedTransform.contentToScreen,
+            webScene: webScene,
+            editingLayer: editingLayer,
+            regions: capturedRegions
+        )
+
+        let webBackdropImage: UIImage
+        let transform: InkAnchorTransform
         var frameScrollLayout = scrollLayout
-        frameScrollLayout.regions = capturedRegions
+        let canReuseCachedWebBackdrop = !externalMirrorNeedsWebCapture
+            && !isActivelyMoving
+            && pinnedCardLayerView.subviews.isEmpty
+            && cachedExternalWebBackdrop?.key == backdropKey
+
+        if canReuseCachedWebBackdrop, let cached = cachedExternalWebBackdrop {
+            webBackdropImage = cached.image
+            transform = capturedTransform
+            frameScrollLayout.regions = cached.regions
+        } else {
+            let snapConfig = WKSnapshotConfiguration()
+            snapConfig.rect = webView.convert(cropRect, from: workspaceContainerView).intersection(webView.bounds)
+            snapConfig.snapshotWidth = NSNumber(value: Double(cropRect.width * scale / max(1, webView.traitCollection.displayScale)))
+            // 滚动/捏合/分栏滑动进行中直接读取当前合成器缓冲（afterScreenUpdates = false），严禁等待重排阻塞导致滑动停滞；
+            // 静止回落帧保留 afterScreenUpdates = true 确保最终定格清晰锐利。
+            snapConfig.afterScreenUpdates = !isActivelyMoving
+
+            externalWebSnapshotCountForTesting += 1
+            guard let rawWebImage = try? await webView.takeSnapshot(configuration: snapConfig),
+                  !isLeavingWorkspace, !isBeingDismissed, !presentingSourceEditor, authoringNavigation == nil,
+                  workspaceContainerView.bounds == bounds,
+                  ExternalDisplay.shared.alignmentMode == layout.mode,
+                  webScene == anchorEngine.lastWebSceneKey,
+                  editingLayer == anchorEngine.activeEditingLayerKey else { return nil }
+            let postTransform = effectiveAnchorTransform()
+            if Self.shouldDiscardStaticHTMLSnapshot(
+                afterScreenUpdates: snapConfig.afterScreenUpdates,
+                capturedTransform: capturedTransform.contentToScreen,
+                currentTransform: postTransform.contentToScreen,
+                capturedRegions: capturedRegions,
+                currentRegions: scrollLayout.regions
+            ) {
+                return nil
+            }
+            transform = capturedTransform
+            frameScrollLayout.regions = capturedRegions
+
+            // 若存在固定 AI 卡片，在主线程将其合入干净底页位图，其余全部笔迹与注释留给后台线程 $O(1)$ 合成
+            if !pinnedCardLayerView.subviews.isEmpty {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = scale
+                format.opaque = true
+                webBackdropImage = UIGraphicsImageRenderer(size: cropRect.size, format: format).image { ctx in
+                    UIColor.white.setFill()
+                    ctx.fill(CGRect(origin: .zero, size: cropRect.size))
+                    rawWebImage.draw(in: CGRect(origin: .zero, size: cropRect.size))
+                    ctx.cgContext.saveGState()
+                    ctx.cgContext.translateBy(x: -cropRect.minX, y: -cropRect.minY)
+                    pinnedCardLayerView.drawHierarchy(in: pinnedCardLayerView.bounds, afterScreenUpdates: false)
+                    ctx.cgContext.restoreGState()
+                }
+            } else {
+                webBackdropImage = rawWebImage
+            }
+
+            let capturedNow = CACurrentMediaTime()
+            cachedExternalWebBackdrop = CachedExternalWebBackdrop(
+                key: backdropKey,
+                image: webBackdropImage,
+                transform: transform.contentToScreen,
+                regions: capturedRegions,
+                cropRect: cropRect,
+                scale: scale,
+                capturedAt: capturedNow
+            )
+            externalMirrorLastWebCaptureAt = capturedNow
+            externalMirrorNeedsWebCapture = false
+        }
+
         // WebKit 等待期间可能已提交下一笔。在读取实际绘制数据的同一主线程轮次记录交接位置。
         let projectedInk = ExternalDisplay.shared.inkOverlay(for: self)
         let inkRevision = projectedInk?.revision ?? 0
+        let postTransform = effectiveAnchorTransform()
+        let drawing = displayedDrawing(in: frameScrollLayout)
+        let shiftedTransform = transform.contentToScreen.concatenating(
+            CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY)
+        )
+        let inkLayerKey = backdropKey
+        // 套索拖拽/旋转/缩放、图形吸附或部分橡皮预览期间必须实时全量重绘当前预览态，禁止命中或覆写持久笔迹缓存以防外屏冻结。
+        let existingInkCache = (!hasInteractivePreview
+                                && cachedExternalInkLayer?.key == inkLayerKey
+                                && !externalMirrorInkNeedsFullRedraw)
+            ? cachedExternalInkLayer
+            : nil
 
-        let tapes = anchorEngine.currentEditingLayer.tapes
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = scale
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: cropRect.size, format: format)
+        // 判断能否对透明笔迹层走 $O(1)$ 增量追加（或 0 重绘直接复用！），并以全前缀指纹严防原地改色/移位/橡皮拆笔脏图
+        let reuseWholeInkLayer: Bool
+        let appendedStrokes: [PKStroke]?
+        if let existing = existingInkCache {
+            let count = drawing.strokes.count
+            let prevCount = existing.strokeCount
+            let prefixUnchanged = prevCount == 0
+                || (count >= prevCount
+                    && drawing.strokes[prevCount - 1].path.creationDate == existing.lastStrokeStamp
+                    && PageRenderer.strokePrefixFingerprint(of: drawing.strokes, count: prevCount) == existing.prefixFingerprint)
+            if count == prevCount && prefixUnchanged {
+                reuseWholeInkLayer = true
+                appendedStrokes = []
+            } else if count > prevCount && prefixUnchanged {
+                let tail = Array(drawing.strokes[prevCount..<count])
+                if let expectedStamp = existing.lastStrokeStamp,
+                   tail.contains(where: { $0.path.creationDate == expectedStamp }) {
+                    reuseWholeInkLayer = false
+                    appendedStrokes = nil
+                } else {
+                    reuseWholeInkLayer = false
+                    appendedStrokes = tail
+                }
+            } else {
+                reuseWholeInkLayer = false
+                appendedStrokes = nil
+            }
+        } else {
+            reuseWholeInkLayer = false
+            appendedStrokes = nil
+        }
 
-        let image = renderer.image { ctx in
-            UIColor.white.setFill()
-            ctx.fill(CGRect(origin: .zero, size: cropRect.size))
+        let currentLayer = anchorEngine.currentEditingLayer
+        let canvasZoom = max(hypot(transform.contentToScreen.a, transform.contentToScreen.b), 0.1)
+        let job = ExternalHTMLCompositeJob(
+            cropRect: cropRect,
+            scale: scale,
+            webBackdrop: webBackdropImage,
+            drawing: drawing,
+            shiftedTransform: shiftedTransform,
+            scrollLayout: frameScrollLayout,
+            previousInkLayer: (reuseWholeInkLayer || appendedStrokes != nil) ? existingInkCache?.image : nil,
+            appendedStrokes: appendedStrokes,
+            tapes: currentLayer.tapes,
+            stickyNotes: currentLayer.stickyNotes,
+            textBoxes: currentLayer.textBoxes,
+            contentToScreen: transform.contentToScreen,
+            canvasZoom: canvasZoom
+        )
 
-            // 1. 底层 HTML 课件
-            webImage.draw(in: CGRect(origin: .zero, size: cropRect.size))
+        // 卸载全部 $O(1)$ / 全量笔迹光栅化与注释合成至 `.utility` 后台线程，释放主线程 120Hz 手写输入！
+        let (nextInkImage, compositeImage, didIncrementalOrReuse, nextInkFingerprint) = await Task.detached(priority: .utility) { () -> (UIImage?, UIImage, Bool, UInt64) in
+            let inkFormat = UIGraphicsImageRendererFormat()
+            inkFormat.scale = job.scale
+            inkFormat.opaque = false
 
-            // 2. 固定 AI 卡片（绘制层快照）
-            if !pinnedCardLayerView.subviews.isEmpty {
-                ctx.cgContext.saveGState()
-                ctx.cgContext.translateBy(x: -cropRect.minX, y: -cropRect.minY)
-                pinnedCardLayerView.drawHierarchy(in: pinnedCardLayerView.bounds, afterScreenUpdates: false)
-                ctx.cgContext.restoreGState()
+            let resolvedInkImage: UIImage?
+            let incrementalUsed: Bool
+            if job.drawing.strokes.isEmpty {
+                resolvedInkImage = nil
+                incrementalUsed = !hasInteractivePreview
+            } else if let prevInk = job.previousInkLayer, let delta = job.appendedStrokes {
+                incrementalUsed = true
+                if delta.isEmpty {
+                    resolvedInkImage = prevInk
+                } else {
+                    resolvedInkImage = UIGraphicsImageRenderer(size: job.cropRect.size, format: inkFormat).image { ctx in
+                        prevInk.draw(in: CGRect(origin: .zero, size: job.cropRect.size))
+                        for stroke in delta {
+                            UnifiedInkRenderer.drawStroke(
+                                stroke,
+                                transform: job.shiftedTransform,
+                                in: ctx.cgContext,
+                                scrollLayout: job.scrollLayout
+                            )
+                        }
+                    }
+                }
+            } else {
+                incrementalUsed = false
+                resolvedInkImage = UIGraphicsImageRenderer(size: job.cropRect.size, format: inkFormat).image { ctx in
+                    UnifiedInkRenderer.draw(
+                        drawing: job.drawing,
+                        transform: job.shiftedTransform,
+                        visibleRect: CGRect(origin: .zero, size: job.cropRect.size),
+                        in: ctx.cgContext,
+                        scrollLayout: job.scrollLayout
+                    )
+                }
             }
 
-            // 3. 上层单引擎同源矢量笔迹（与书写预览 100% 像素一致、绝不发淡）
-            let drawing = displayedDrawing(in: frameScrollLayout)
-            if !drawing.strokes.isEmpty {
-                let shiftedTransform = transform.contentToScreen.concatenating(
-                    CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY)
-                )
-                UnifiedInkRenderer.draw(
-                    drawing: drawing,
-                    transform: shiftedTransform,
-                    visibleRect: CGRect(origin: .zero, size: cropRect.size),
-                    in: ctx.cgContext,
-                    scrollLayout: frameScrollLayout
-                )
-            }
+            let outFormat = UIGraphicsImageRendererFormat()
+            outFormat.scale = job.scale
+            outFormat.opaque = true
+            let finalImage = UIGraphicsImageRenderer(size: job.cropRect.size, format: outFormat).image { ctx in
+                UIColor.white.setFill()
+                ctx.fill(CGRect(origin: .zero, size: job.cropRect.size))
 
-            // 独立取图才合入活动笔迹。实际投屏由透明层逐帧显示，避免荧光笔在两层叠色。
-            if includeActiveWriting {
+                // 1. 底层 HTML 课件（+ 固定 AI 卡片）
+                job.webBackdrop.draw(in: CGRect(origin: .zero, size: job.cropRect.size))
+
+                // 2. 缓存/增量透明矢量笔迹层
+                resolvedInkImage?.draw(in: CGRect(origin: .zero, size: job.cropRect.size))
+
+                // 3. 记忆胶带遮盖条（忠实反映遮盖/揭晓态）
+                for tape in job.tapes {
+                    let screenRect = job.scrollLayout.displayed(tape.rect, id: tape.id).applying(job.contentToScreen)
+                    let shifted = screenRect.offsetBy(dx: -job.cropRect.minX, dy: -job.cropRect.minY)
+                    if shifted.intersects(CGRect(origin: .zero, size: job.cropRect.size)) {
+                        ctx.cgContext.saveGState()
+                        defer { ctx.cgContext.restoreGState() }
+                        if let clip = job.scrollLayout.clip(for: tape.id) {
+                            guard !clip.isEmpty else { continue }
+                            ctx.cgContext.clip(to: clip.applying(job.contentToScreen).offsetBy(dx: -job.cropRect.minX, dy: -job.cropRect.minY))
+                        }
+                        TapeStyleRenderer.draw(style: tape.style, isRevealed: tape.isRevealed, in: ctx.cgContext, rect: shifted)
+                    }
+                }
+
+                // 4. 可揭开纸质便签（含手写笔迹与揭开/盖回态）
+                for note in job.stickyNotes {
+                    let screenRect = job.scrollLayout.displayed(note.rect, id: note.id).applying(job.contentToScreen)
+                    let shifted = screenRect.offsetBy(dx: -job.cropRect.minX, dy: -job.cropRect.minY)
+                    guard shifted.intersects(CGRect(origin: .zero, size: job.cropRect.size)) else { continue }
+                    ctx.cgContext.saveGState()
+                    defer { ctx.cgContext.restoreGState() }
+                    if let clip = job.scrollLayout.clip(for: note.id) {
+                        guard !clip.isEmpty else { continue }
+                        ctx.cgContext.clip(to: clip.applying(job.contentToScreen).offsetBy(dx: -job.cropRect.minX, dy: -job.cropRect.minY))
+                    }
+                    StickyNoteRenderer.draw(note: note, in: ctx.cgContext, rect: shifted)
+                }
+
+                // 5. 锚定文本框注释（无编辑边框干扰，纯净呈现文字与底色）
+                for box in job.textBoxes {
+                    let screenRect = job.scrollLayout.displayed(box.rect, id: box.id).applying(job.contentToScreen)
+                    let shifted = screenRect.offsetBy(dx: -job.cropRect.minX, dy: -job.cropRect.minY)
+                    guard shifted.intersects(CGRect(origin: .zero, size: job.cropRect.size)) else { continue }
+
+                    ctx.cgContext.saveGState()
+                    if let clip = job.scrollLayout.clip(for: box.id) {
+                        guard !clip.isEmpty else { ctx.cgContext.restoreGState(); continue }
+                        ctx.cgContext.clip(to: clip.applying(job.contentToScreen).offsetBy(dx: -job.cropRect.minX, dy: -job.cropRect.minY))
+                    }
+                    let cardPath = UIBezierPath(roundedRect: shifted, cornerRadius: 8)
+                    if let bg = box.backgroundColor {
+                        bg.uiColor.setFill()
+                        cardPath.fill()
+                    }
+                    let scaledFontSize = max(8, CGFloat(box.fontSize) * job.canvasZoom)
+                    let font: UIFont = box.isBold
+                        ? .boldSystemFont(ofSize: scaledFontSize)
+                        : .systemFont(ofSize: scaledFontSize)
+                    let paragraph = NSMutableParagraphStyle()
+                    paragraph.lineBreakMode = .byWordWrapping
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: font,
+                        .foregroundColor: box.textColor.uiColor,
+                        .paragraphStyle: paragraph
+                    ]
+                    let textInset = shifted.insetBy(dx: 8, dy: 6)
+                    (box.text as NSString).draw(in: textInset, withAttributes: attrs)
+                    ctx.cgContext.restoreGState()
+                }
+            }
+            let fp = hasInteractivePreview
+                ? 0
+                : PageRenderer.strokePrefixFingerprint(of: job.drawing.strokes, count: job.drawing.strokes.count)
+            return (resolvedInkImage, finalImage, incrementalUsed, fp)
+        }.value
+
+        guard !isLeavingWorkspace, !isBeingDismissed, !presentingSourceEditor, authoringNavigation == nil,
+              workspaceContainerView.bounds == bounds,
+              webScene == anchorEngine.lastWebSceneKey,
+              editingLayer == anchorEngine.activeEditingLayerKey else { return nil }
+
+        if didIncrementalOrReuse {
+            externalIncrementalInkCompositeCountForTesting += 1
+        } else {
+            externalFullInkCompositeCountForTesting += 1
+        }
+
+        if !hasInteractivePreview {
+            if let nextInkImage {
+                cachedExternalInkLayer = CachedExternalInkLayer(
+                    key: inkLayerKey,
+                    image: nextInkImage,
+                    strokeCount: drawing.strokes.count,
+                    prefixFingerprint: nextInkFingerprint,
+                    lastStrokeStamp: drawing.strokes.last?.path.creationDate
+                )
+            } else {
+                cachedExternalInkLayer = nil
+            }
+            externalMirrorInkNeedsFullRedraw = false
+        }
+        externalMirrorNeedsComposite = false
+        externalMirrorLastCompositeAt = CACurrentMediaTime()
+
+        // 独立探针取图才在主线程叠画当前活动笔迹，实际投屏由 ProjectedInkView 逐帧透明叠画避免荧光笔叠色。
+        let image: UIImage
+        if includeActiveWriting {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = scale
+            format.opaque = true
+            image = UIGraphicsImageRenderer(size: cropRect.size, format: format).image { ctx in
+                compositeImage.draw(in: CGRect(origin: .zero, size: cropRect.size))
                 ctx.cgContext.saveGState()
                 ctx.cgContext.translateBy(x: -cropRect.minX, y: -cropRect.minY)
                 overlayView.drawActiveWritingForPresentation(in: ctx.cgContext)
                 ctx.cgContext.restoreGState()
             }
-
-            // 4. 记忆胶带遮盖条（忠实反映遮盖/揭晓态）
-            for tape in tapes {
-                let screenRect = frameScrollLayout.displayed(tape.rect, id: tape.id).applying(transform.contentToScreen)
-                let shifted = screenRect.offsetBy(dx: -cropRect.minX, dy: -cropRect.minY)
-                if shifted.intersects(CGRect(origin: .zero, size: cropRect.size)) {
-                    ctx.cgContext.saveGState()
-                    defer { ctx.cgContext.restoreGState() }
-                    if let clip = frameScrollLayout.clip(for: tape.id) {
-                        guard !clip.isEmpty else { continue }
-                        ctx.cgContext.clip(to: clip.applying(transform.contentToScreen).offsetBy(dx: -cropRect.minX, dy: -cropRect.minY))
-                    }
-                    TapeStyleRenderer.draw(style: tape.style, isRevealed: tape.isRevealed, in: ctx.cgContext, rect: shifted)
-                }
-            }
-
-            // 4b. 可揭开纸质便签（含手写笔迹与揭开/盖回态）
-            let stickyNotes = anchorEngine.currentEditingLayer.stickyNotes
-            for note in stickyNotes {
-                let screenRect = frameScrollLayout.displayed(note.rect, id: note.id).applying(transform.contentToScreen)
-                let shifted = screenRect.offsetBy(dx: -cropRect.minX, dy: -cropRect.minY)
-                guard shifted.intersects(CGRect(origin: .zero, size: cropRect.size)) else { continue }
-                ctx.cgContext.saveGState()
-                defer { ctx.cgContext.restoreGState() }
-                if let clip = frameScrollLayout.clip(for: note.id) {
-                    guard !clip.isEmpty else { continue }
-                    ctx.cgContext.clip(to: clip.applying(transform.contentToScreen).offsetBy(dx: -cropRect.minX, dy: -cropRect.minY))
-                }
-                StickyNoteRenderer.draw(note: note, in: ctx.cgContext, rect: shifted)
-            }
-
-            // 5. 锚定文本框注释（无编辑边框干扰，纯净呈现文字与底色）
-            let textBoxes = anchorEngine.currentEditingLayer.textBoxes
-            let canvasZoom = max(hypot(transform.contentToScreen.a, transform.contentToScreen.b), 0.1)
-            for box in textBoxes {
-                let screenRect = frameScrollLayout.displayed(box.rect, id: box.id).applying(transform.contentToScreen)
-                let shifted = screenRect.offsetBy(dx: -cropRect.minX, dy: -cropRect.minY)
-                guard shifted.intersects(CGRect(origin: .zero, size: cropRect.size)) else { continue }
-
-                ctx.cgContext.saveGState()
-                if let clip = frameScrollLayout.clip(for: box.id) {
-                    guard !clip.isEmpty else { ctx.cgContext.restoreGState(); continue }
-                    ctx.cgContext.clip(to: clip.applying(transform.contentToScreen).offsetBy(dx: -cropRect.minX, dy: -cropRect.minY))
-                }
-                let cardPath = UIBezierPath(roundedRect: shifted, cornerRadius: 8)
-                if let bg = box.backgroundColor {
-                    bg.uiColor.setFill()
-                    cardPath.fill()
-                }
-                let scaledFontSize = max(8, CGFloat(box.fontSize) * canvasZoom)
-                let font: UIFont = box.isBold
-                    ? .boldSystemFont(ofSize: scaledFontSize)
-                    : .systemFont(ofSize: scaledFontSize)
-                let paragraph = NSMutableParagraphStyle()
-                paragraph.lineBreakMode = .byWordWrapping
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: font,
-                    .foregroundColor: box.textColor.uiColor,
-                    .paragraphStyle: paragraph
-                ]
-                let textInset = shifted.insetBy(dx: 8, dy: 6)
-                (box.text as NSString).draw(in: textInset, withAttributes: attrs)
-                ctx.cgContext.restoreGState()
-            }
+        } else {
+            image = compositeImage
         }
 
         if isPresentingExternal && !includeActiveWriting {
@@ -5553,6 +5930,17 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             controller.clearCurrentLayer()
             return (true, "已清空本页批注")
         case .switchTool:
+            if command.tool == "ruler" {
+                controller.toggleRuler()
+                return (true, controller.isRulerVisible ? "已打开直尺" : "已收起直尺")
+            }
+            if command.tool == "pencil" {
+                var style = controller.writingStyle
+                style.brushKind = .pencil
+                controller.updateWritingStyle(style)
+                controller.selectTool(.pen)
+                return (true, "已切换为铅笔")
+            }
             let tool: CanvasToolKind = switch command.tool {
             case "eraser": .eraser
             case "highlighter": .highlighter
@@ -5582,7 +5970,7 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             } else {
                 targetZ = currentZ * 1.3
             }
-            sv.setZoomScale(min(max(targetZ, minZ), maxZ), animated: true)
+            sv.setZoomScale(min(max(targetZ, minZ), maxZ), animated: false)
             syncInkUpdateLinkMode()
             handleNativeScrollViewGeometryDidChange()
             return (true, "已调整缩放")
@@ -5940,8 +6328,8 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             const code = isNext ? 39 : 37;
             (document.body || document).dispatchEvent(new KeyboardEvent('keydown', { key, code: key, keyCode: code, which: code, bubbles: true, cancelable: true }));
             const sel = isNext
-              ? ['[data-nav="next"]', '[data-action="next"]', '.next-slide', '.slide-next', '#next-btn', '#btn-next', 'button.next']
-              : ['[data-nav="prev"]', '[data-action="prev"]', '.prev-slide', '.slide-prev', '#prev-btn', '#btn-prev', 'button.prev'];
+              ? ['[data-nav="next"]', '[data-action="next"]', '.next-slide', '.slide-next', '#next-btn', '#btn-next', 'button.next', '[aria-label*="下一页"]', '[aria-label*="下一张"]']
+              : ['[data-nav="prev"]', '[data-action="prev"]', '.prev-slide', '.slide-prev', '#prev-btn', '#btn-prev', 'button.prev', '[aria-label*="上一页"]', '[aria-label*="上一张"]'];
             for (const s of sel) {
               const btn = document.querySelector(s);
               if (btn && !btn.disabled) {
@@ -5950,6 +6338,17 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
                   btn.click();
                   return { ok: true, detail: isNext ? '已翻到下一页' : '已翻到上一页' };
                 }
+              }
+            }
+            const labelNeedles = isNext ? ['下一页', '下一张', '下页', '下一节', 'next'] : ['上一页', '上一张', '上页', '上一节', 'prev', 'previous'];
+            for (const btn of Array.from(document.querySelectorAll('button, a, [role="button"]'))) {
+              if (btn.disabled) continue;
+              const r = btn.getBoundingClientRect();
+              if (r.width < 12 || r.height < 12) continue;
+              const t = ((btn.innerText || '') + ' ' + (btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '')).trim().toLowerCase();
+              if (t && labelNeedles.some(n => t === n || t.includes(n))) {
+                btn.click();
+                return { ok: true, detail: isNext ? '已翻到下一页' : '已翻到上一页' };
               }
             }
             window.scrollBy({ top: (isNext ? 1 : -1) * Math.round((window.innerHeight || 720) * 0.85), behavior: 'smooth' });
@@ -6013,10 +6412,23 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             guard !strokes.isEmpty else {
                 return (false, "当前页面没有可擦除的笔迹", 0)
             }
-            let dropCount = (lastAIStrokeCount > 0 && lastAIStrokeCount <= strokes.count) ? lastAIStrokeCount : 1
-            let kept = Array(strokes.dropLast(dropCount))
+            let dropIndices: Set<Int>
+            if lastAIStrokeCount > 0 && !aiStrokeCreationDates.isEmpty {
+                dropIndices = Set(
+                    strokes.indices.lazy
+                        .filter { aiStrokeCreationDates.contains(strokes[$0].path.creationDate) }
+                        .suffix(lastAIStrokeCount)
+                )
+            } else {
+                let dropCount = (lastAIStrokeCount > 0 && lastAIStrokeCount <= strokes.count) ? lastAIStrokeCount : 1
+                dropIndices = Set((strokes.count - dropCount)..<strokes.count)
+            }
+            guard !dropIndices.isEmpty else {
+                return (false, "未找到上一组可擦除的 AI 笔迹", 0)
+            }
+            let kept = strokes.enumerated().compactMap { dropIndices.contains($0.offset) ? nil : $0.element }
             commitDrawingChange(PKDrawing(strokes: kept), actionName: "AI 擦除笔迹")
-            return (true, "已擦除 \(dropCount) 笔", dropCount)
+            return (true, "已擦除 \(dropIndices.count) 笔", dropIndices.count)
 
         case .region:
             let hitContentRect: CGRect? = command.bounds.map { $0.toRect(in: bounds).applying(transform.screenToContent) }
@@ -6076,12 +6488,6 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             }
 
             if removedStrokes == 0 && removedItems == 0 {
-                // 若区域无命中且画布仅有少量手写笔迹，兜底擦除最近一笔，绝不谎称“擦掉了”
-                if !strokes.isEmpty {
-                    let fallbackDrop = (lastAIStrokeCount > 0 && lastAIStrokeCount <= strokes.count) ? lastAIStrokeCount : 1
-                    commitDrawingChange(PKDrawing(strokes: Array(strokes.dropLast(fallbackDrop))), actionName: "AI 擦除笔迹")
-                    return (true, "已擦除最近 \(fallbackDrop) 笔", fallbackDrop)
-                }
                 return (false, "该区域未找到可擦除的笔迹", 0)
             }
             return (true, "已擦除 \(removedStrokes + removedItems) 项", removedStrokes + removedItems)
@@ -6196,48 +6602,38 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             guard let normRect = command.bounds else {
                 return (false, "请指明套索选区位置")
             }
-            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -12, dy: -12)
+            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -4, dy: -4)
             let strokes = projectedDrawing.strokes
-            let kept = strokes.filter { !$0.renderBounds.intersects(cr) }
-            let removed = strokes.count - kept.count
-            guard removed > 0 else { return (false, "选区内未找到可删除笔迹") }
+            let matched = htmlLassoStrokeIndices(inContentRect: cr)
+            guard !matched.isEmpty else { return (false, "选区内未找到可删除笔迹") }
+            let kept = strokes.enumerated().compactMap { matched.contains($0.offset) ? nil : $0.element }
             commitDrawingChange(PKDrawing(strokes: kept), actionName: "AI 套索删除")
-            return (true, "已套索删除 \(removed) 笔")
+            return (true, "已套索删除 \(matched.count) 笔")
 
         case .lassoRecolor:
             guard let normRect = command.bounds,
                   let newColor = command.colorHex.flatMap(InkColor.init(hex:))?.uiColor else {
                 return (false, "缺少套索选区或目标颜色")
             }
-            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -12, dy: -12)
-            var changed = 0
-            let updated = projectedDrawing.strokes.map { stroke -> PKStroke in
-                guard stroke.renderBounds.intersects(cr) else { return stroke }
-                changed += 1
+            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -4, dy: -4)
+            let matched = htmlLassoStrokeIndices(inContentRect: cr)
+            guard !matched.isEmpty else { return (false, "选区内未找到笔迹") }
+            let updated = projectedDrawing.strokes.enumerated().map { idx, stroke -> PKStroke in
+                guard matched.contains(idx) else { return stroke }
                 var copy = stroke
-                copy.ink = PKInk(stroke.ink.inkType, color: newColor)
+                copy.ink = PKInk(stroke.ink.inkType, color: newColor.withAlphaComponent(1.0))
                 return copy
             }
-            guard changed > 0 else { return (false, "选区内未找到笔迹") }
             commitDrawingChange(PKDrawing(strokes: updated), actionName: "AI 套索改色")
-            return (true, "已为 \(changed) 笔更换颜色")
+            return (true, "已为 \(matched.count) 笔更换颜色")
 
         case .lassoMove:
             guard let normRect = command.bounds, let targetEnd = command.endPoint else {
                 return (false, "缺少套索选区或移动终点")
             }
-            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -12, dy: -12)
+            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -4, dy: -4)
             let strokes = projectedDrawing.strokes
-            var movedIndices = Set<Int>()
-            for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(cr) {
-                movedIndices.insert(idx)
-            }
-            if movedIndices.isEmpty && !strokes.isEmpty {
-                let expanded = cr.insetBy(dx: -24, dy: -24)
-                for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(expanded) {
-                    movedIndices.insert(idx)
-                }
-            }
+            let movedIndices = htmlLassoStrokeIndices(inContentRect: cr)
             guard !movedIndices.isEmpty else { return (false, "选区内未找到笔迹") }
             let matchedUnion = movedIndices.reduce(CGRect.null) { $0.union(strokes[$1].renderBounds) }
             let originCenter = RealtimeLassoTransformMath.resolvePivot(
@@ -6249,9 +6645,7 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             let shift = CGAffineTransform(translationX: destCenter.x - originCenter.x, y: destCenter.y - originCenter.y)
             let updated = strokes.enumerated().map { idx, stroke -> PKStroke in
                 guard movedIndices.contains(idx) else { return stroke }
-                var copy = stroke
-                copy.transform = copy.transform.concatenating(shift)
-                return copy
+                return InkLasso.changed(stroke, by: shift)
             }
             commitDrawingChange(PKDrawing(strokes: updated), actionName: "AI 套索移动", reanchorIndices: movedIndices)
             return (true, "已移动 \(movedIndices.count) 笔")
@@ -6263,18 +6657,9 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             guard let angleDeg = command.angleDeg, angleDeg.isFinite else {
                 return (false, "缺少旋转角度 angle_deg")
             }
-            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -12, dy: -12)
+            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -4, dy: -4)
             let strokes = projectedDrawing.strokes
-            var rotatedIndices = Set<Int>()
-            for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(cr) {
-                rotatedIndices.insert(idx)
-            }
-            if rotatedIndices.isEmpty && !strokes.isEmpty {
-                let expanded = cr.insetBy(dx: -24, dy: -24)
-                for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(expanded) {
-                    rotatedIndices.insert(idx)
-                }
-            }
+            let rotatedIndices = htmlLassoStrokeIndices(inContentRect: cr)
             guard !rotatedIndices.isEmpty else { return (false, "选区内未找到可旋转笔迹") }
             let matchedUnion = rotatedIndices.reduce(CGRect.null) { $0.union(strokes[$1].renderBounds) }
             let explicitPivot = command.point?.toPoint(in: bounds).applying(transform.screenToContent)
@@ -6286,9 +6671,7 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             let rotation = RealtimeLassoTransformMath.rotationTransform(angleDeg: angleDeg, around: pivot)
             let updated = strokes.enumerated().map { idx, stroke -> PKStroke in
                 guard rotatedIndices.contains(idx) else { return stroke }
-                var copy = stroke
-                copy.transform = copy.transform.concatenating(rotation)
-                return copy
+                return InkLasso.changed(stroke, by: rotation)
             }
             commitDrawingChange(PKDrawing(strokes: updated), actionName: "AI 套索旋转", reanchorIndices: rotatedIndices)
             return (true, "已将 \(rotatedIndices.count) 笔旋转 \(Int(angleDeg.rounded()))°")
@@ -6300,18 +6683,9 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             guard let rawScale = command.scaleFactor, rawScale.isFinite, rawScale > 0 else {
                 return (false, "缺少缩放倍率 scale_factor")
             }
-            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -12, dy: -12)
+            let cr = normRect.toRect(in: bounds).applying(transform.screenToContent).insetBy(dx: -4, dy: -4)
             let strokes = projectedDrawing.strokes
-            var scaledIndices = Set<Int>()
-            for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(cr) {
-                scaledIndices.insert(idx)
-            }
-            if scaledIndices.isEmpty && !strokes.isEmpty {
-                let expanded = cr.insetBy(dx: -24, dy: -24)
-                for (idx, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(expanded) {
-                    scaledIndices.insert(idx)
-                }
-            }
+            let scaledIndices = htmlLassoStrokeIndices(inContentRect: cr)
             guard !scaledIndices.isEmpty else { return (false, "选区内未找到可缩放笔迹") }
             let matchedUnion = scaledIndices.reduce(CGRect.null) { $0.union(strokes[$1].renderBounds) }
             let explicitPivot = command.point?.toPoint(in: bounds).applying(transform.screenToContent)
@@ -6323,9 +6697,7 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             let scaleTransform = RealtimeLassoTransformMath.scaleTransform(factor: rawScale, around: pivot)
             let updated = strokes.enumerated().map { idx, stroke -> PKStroke in
                 guard scaledIndices.contains(idx) else { return stroke }
-                var copy = stroke
-                copy.transform = copy.transform.concatenating(scaleTransform)
-                return copy
+                return InkLasso.changed(stroke, by: scaleTransform)
             }
             commitDrawingChange(PKDrawing(strokes: updated), actionName: "AI 套索缩放", reanchorIndices: scaledIndices)
             let clamped = RealtimeLassoTransformMath.clampedScaleFactor(rawScale)
@@ -6393,7 +6765,7 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
                 stickyNotes: anchorEngine.currentEditingLayer.stickyNotes,
                 transform: transform
             )
-            triggerExternalMirrorRefresh()
+            triggerExternalMirrorRefresh(needsWebCapture: false, needsFullInkRedraw: !replacing.isEmpty)
             return true
         }
 
@@ -6413,6 +6785,387 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
         persistLayerIfDirty(updatedLayer, immediately: true)
         pushObservedStateToController()
         return true
+    }
+
+    // MARK: Wave B HTMLLiveInkCommitDelegate 完整工具箱与 AI 对象修正桥接
+
+    private func htmlLassoStrokeIndices(inContentRect contentRect: CGRect) -> Set<Int> {
+        let drawing = projectedDrawing
+        guard !drawing.strokes.isEmpty, !contentRect.isNull, !contentRect.isEmpty else { return [] }
+        func match(_ rect: CGRect) -> Set<Int> {
+            let outline = [
+                CGPoint(x: rect.minX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.minY),
+                CGPoint(x: rect.maxX, y: rect.maxY),
+                CGPoint(x: rect.minX, y: rect.maxY)
+            ]
+            return Set(InkLasso.strokes(
+                in: drawing,
+                inside: outline,
+                includingShapeCorners: false,
+                cornerClip: { [scrollLayout] in scrollLayout.clip(for: $0) }
+            ))
+        }
+        let exact = match(contentRect)
+        if !exact.isEmpty { return exact }
+        return match(contentRect.insetBy(dx: -10, dy: -10))
+    }
+
+    private func performAtomicHTMLUndoStep<T>(_ body: () -> T) -> T {
+        let wasGroupingByEvent = canvasUndoManager.groupsByEvent
+        if wasGroupingByEvent && canvasUndoManager.groupingLevel > 0 {
+            canvasUndoManager.endUndoGrouping()
+        }
+        canvasUndoManager.groupsByEvent = false
+        canvasUndoManager.beginUndoGrouping()
+        defer {
+            canvasUndoManager.endUndoGrouping()
+            canvasUndoManager.groupsByEvent = wasGroupingByEvent
+        }
+        return body()
+    }
+
+    @discardableResult
+    func deleteHTMLStickyNote(id stickyNoteID: UUID?) -> UUID? {
+        let notes = anchorEngine.currentEditingLayer.stickyNotes
+        guard !notes.isEmpty else { return nil }
+        let target: StickyNoteAnnotation? = stickyNoteID.flatMap { id in notes.first(where: { $0.id == id }) } ?? notes.last
+        guard let target else { return nil }
+        return performAtomicHTMLUndoStep {
+            deleteStickyNote(id: target.id)
+            return target.id
+        }
+    }
+
+    @discardableResult
+    func deleteAllHTMLStickyNotes() -> Int {
+        let notes = anchorEngine.currentEditingLayer.stickyNotes
+        guard !notes.isEmpty else { return 0 }
+        let removed = notes
+        return performAtomicHTMLUndoStep {
+            for note in removed {
+                deleteStickyNote(id: note.id)
+            }
+            canvasUndoManager.setActionName("清空便签")
+            return removed.count
+        }
+    }
+
+    @discardableResult
+    func moveHTMLStickyNote(id stickyNoteID: UUID?, toViewportRect viewportRect: CGRect) -> Bool {
+        let notes = anchorEngine.currentEditingLayer.stickyNotes
+        guard let target = stickyNoteID.flatMap({ id in notes.first(where: { $0.id == id }) }) ?? notes.last else {
+            return false
+        }
+        let transform = effectiveAnchorTransform()
+        let contentRect = viewportRect.applying(transform.screenToContent)
+        let clampedW = min(max(contentRect.width, StickyNoteAnnotation.minSize.width), StickyNoteAnnotation.maxWidth)
+        let clampedH = min(max(contentRect.height, StickyNoteAnnotation.minSize.height), StickyNoteAnnotation.maxHeight)
+        var updated = target
+        updated.rect = CGRect(x: max(8, contentRect.minX), y: max(8, contentRect.minY), width: clampedW, height: clampedH)
+        updated.updatedAt = Date()
+        return performAtomicHTMLUndoStep {
+            updateStickyNote(updated, actionName: "移动便签")
+            return true
+        }
+    }
+
+    @discardableResult
+    func updateHTMLStickyNoteMetadata(id stickyNoteID: UUID?, title: String?, style: StickyNotePaperStyle?) -> Bool {
+        let notes = anchorEngine.currentEditingLayer.stickyNotes
+        guard let target = stickyNoteID.flatMap({ id in notes.first(where: { $0.id == id }) }) ?? notes.last else {
+            return false
+        }
+        var updated = target
+        if let title, !title.isEmpty { updated.title = title }
+        if let style { updated.style = style }
+        updated.updatedAt = Date()
+        return performAtomicHTMLUndoStep {
+            updateStickyNote(updated, actionName: "更新便签")
+            return true
+        }
+    }
+
+    func performHTMLLassoAction(_ command: LassoActionCommand) async -> (ok: Bool, detail: String, extra: [String: String]) {
+        let bounds = workspaceContainerView.bounds
+        guard bounds.width > 10, bounds.height > 10 else {
+            return (false, "课件视图尚未就绪", [:])
+        }
+        let transform = effectiveAnchorTransform()
+
+        func selectFromCommandIfNeeded(preferRectangle: Bool) -> CanvasLassoSelectionSnapshot? {
+            if let existing = controller.lassoSelection, command.bounds == nil && command.points.isEmpty {
+                return existing
+            }
+            let desiredMode: IBLassoSelectionMode = {
+                switch command.mode?.lowercased() {
+                case "rectangle", "rect", "box": return .rectangle
+                case "freehand", "freeform", "lasso": return .freeform
+                default: return preferRectangle ? .rectangle : .freeform
+                }
+            }()
+            let contentRect = command.bounds.map { $0.toRect(in: bounds).applying(transform.screenToContent) }
+            let contentPoly = command.points.map { $0.toPoint(in: bounds).applying(transform.screenToContent) }
+            guard contentRect != nil || contentPoly.count >= 3 else { return controller.lassoSelection }
+            controller.selectTool(.lasso)
+            controller.lassoMode = desiredMode
+            return overlayView.selectLassoProgrammatically(
+                mode: desiredMode,
+                contentRect: contentRect,
+                contentPolygon: contentPoly
+            )
+        }
+
+        switch command.op {
+        case .select:
+            let preferRect = (command.targetLandmarkID != nil || command.targetText != nil)
+            guard let snap = selectFromCommandIfNeeded(preferRectangle: preferRect) else {
+                return (false, "选区内未找到可选中笔迹或区域", [:])
+            }
+            var extra: [String: String] = [
+                "mode": snap.mode == .rectangle ? "rectangle" : "freehand",
+                "stroke_count": "\(snap.selectedIndices.count)"
+            ]
+            if !snap.screenBounds.isNull, !snap.screenBounds.isEmpty {
+                extra["selection_bbox_1000"] = "\(SpatialLayoutSceneSummary.bbox1000(for: snap.screenBounds, in: bounds))"
+            }
+            let detail = snap.mode == .rectangle
+                ? "已方形框选指定区域（含 \(snap.selectedIndices.count) 笔）"
+                : "已自由套索选中 \(snap.selectedIndices.count) 笔"
+            return (true, detail, extra)
+
+        case .clear:
+            clearLassoSelection()
+            return (true, "已取消套索选区", [:])
+
+        case .duplicate:
+            guard selectFromCommandIfNeeded(preferRectangle: false) != nil else {
+                return (false, "当前无活跃套索选区可复制", [:])
+            }
+            duplicateLassoSelection()
+            return (true, "已复制套索选区", [:])
+
+        case .copySnapshot:
+            guard selectFromCommandIfNeeded(preferRectangle: true) != nil else {
+                return (false, "当前无活跃套索选区可截图", [:])
+            }
+            let img = await copyLassoRegionSnapshotToPasteboard()
+            return (img != nil, img != nil ? "已复制选区截图到剪贴板" : "选区截图失败", [:])
+
+        case .convertMath:
+            guard selectFromCommandIfNeeded(preferRectangle: false) != nil else {
+                return (false, "请先套索选中要转换的公式", [:])
+            }
+            sendLassoSelectionToAI(mode: .typeset)
+            return (true, "已将套索选区发送转标准公式", [:])
+
+        case .askAI:
+            guard selectFromCommandIfNeeded(preferRectangle: true) != nil else {
+                return (false, "请先框选要发给 AI 的区域", [:])
+            }
+            let mode: AITaskMode = {
+                switch command.aiMode?.lowercased() {
+                case "typeset": return .typeset
+                case "detailed", "explain", "solve": return .detailed
+                case "grade", "check": return .grade
+                case "practice": return .practice
+                case "plot", "plotonly", "plot_only": return .plotOnly
+                default: return .concise
+                }
+            }()
+            sendLassoSelectionToAI(mode: mode)
+            return (true, "已将套索选区发给 AI", [:])
+
+        case .teach:
+            guard let snap = selectFromCommandIfNeeded(preferRectangle: true) else {
+                return (false, "请先框选要讲解的区域", [:])
+            }
+            let bbox = SpatialLayoutSceneSummary.bbox1000(for: snap.screenBounds, in: bounds)
+            return (true, "已选中区域准备进入讲题", ["selection_bbox_1000": "\(bbox)"])
+
+        case .move, .delete, .recolor, .rotate, .scale:
+            let effectiveBounds: RealtimeNormRect? = command.bounds ?? controller.lassoSelection.map {
+                RealtimeNormRect.from(rect: $0.screenBounds, in: bounds)
+            }
+            let mappedOp: ToolboxActionCommand.Operation = {
+                switch command.op {
+                case .move: return .lassoMove
+                case .delete: return .lassoDelete
+                case .recolor: return .lassoRecolor
+                case .rotate: return .lassoRotate
+                default: return .lassoScale
+                }
+            }()
+            let legacy = ToolboxActionCommand(
+                id: command.id,
+                op: mappedOp,
+                bounds: effectiveBounds,
+                point: command.pivot,
+                endPoint: command.endPoint,
+                colorHex: command.colorHex,
+                angleDeg: command.angleDeg,
+                scaleFactor: command.scaleFactor
+            )
+            let res = await performHTMLToolboxAction(legacy)
+            if res.ok && command.op == .delete {
+                clearLassoSelection()
+            }
+            return (res.ok, res.detail, [:])
+        }
+    }
+
+    func performHTMLEntityAction(_ command: CanvasEntityActionCommand) async -> (ok: Bool, detail: String) {
+        let bounds = workspaceContainerView.bounds
+        let transform = effectiveAnchorTransform()
+
+        switch command.op {
+        case .deletePage:
+            return (false, "HTML 互动课件不支持删除静态页面")
+
+        case .switchLayer:
+            let wantBlackboard: Bool? = {
+                switch command.layer?.lowercased() {
+                case "blackboard", "board", "global": return true
+                case "page", "scene", "slide", "courseware": return false
+                default: return nil
+                }
+            }()
+            if let want = wantBlackboard {
+                if anchorEngine.document.isGlobalBlackboardActive != want {
+                    toggleGlobalBlackboard()
+                }
+            } else {
+                toggleGlobalBlackboard()
+            }
+            return (true, anchorEngine.document.isGlobalBlackboardActive ? "已切换至全局黑板层" : "已切回当前课件批注层")
+
+        case .editTextBox:
+            let boxes = anchorEngine.currentEditingLayer.textBoxes
+            guard !boxes.isEmpty else { return (false, "当前页没有可编辑的文本框") }
+            let target: TextAnnotation = {
+                if let pt = command.point?.toPoint(in: bounds).applying(transform.screenToContent) {
+                    return boxes.min(by: {
+                        let r1 = scrollLayout.displayed($0.rect, id: $0.id)
+                        let r2 = scrollLayout.displayed($1.rect, id: $1.id)
+                        return hypot(r1.midX - pt.x, r1.midY - pt.y) < hypot(r2.midX - pt.x, r2.midY - pt.y)
+                    }) ?? boxes.last!
+                }
+                return boxes.last!
+            }()
+            var updated = target
+            if let text = command.text { updated.text = text }
+            if let fontSize = command.fontSizePt { updated.fontSize = fontSize }
+            if let hex = command.colorHex, let c = InkColor(hex: hex) { updated.textColor = c }
+            updateTextBox(updated)
+            return (true, "已更新文本框内容")
+
+        case .moveTextBox:
+            guard let endPt = command.endPoint?.toPoint(in: bounds).applying(transform.screenToContent) else {
+                return (false, "缺少文本框移动终点")
+            }
+            let boxes = anchorEngine.currentEditingLayer.textBoxes
+            guard !boxes.isEmpty else { return (false, "当前页没有可移动的文本框") }
+            let target: TextAnnotation = {
+                if let pt = command.point?.toPoint(in: bounds).applying(transform.screenToContent) {
+                    return boxes.min(by: {
+                        let r1 = scrollLayout.displayed($0.rect, id: $0.id)
+                        let r2 = scrollLayout.displayed($1.rect, id: $1.id)
+                        return hypot(r1.midX - pt.x, r1.midY - pt.y) < hypot(r2.midX - pt.x, r2.midY - pt.y)
+                    }) ?? boxes.last!
+                }
+                return boxes.last!
+            }()
+            var updated = target
+            updated.rect = CGRect(
+                x: max(8, endPt.x - updated.rect.width * 0.5),
+                y: max(8, endPt.y - updated.rect.height * 0.5),
+                width: updated.rect.width,
+                height: updated.rect.height
+            )
+            scrollLayout.reanchorItem(updated.id, rect: updated.rect)
+            syncScrollLayout()
+            persistScrollAnchors()
+            updateTextBox(updated)
+            return (true, "已移动文本框")
+
+        case .deleteTextBox:
+            let boxes = anchorEngine.currentEditingLayer.textBoxes
+            guard !boxes.isEmpty else { return (false, "当前页没有可删除的文本框") }
+            let target: TextAnnotation = {
+                if let pt = command.point?.toPoint(in: bounds).applying(transform.screenToContent) {
+                    return boxes.min(by: {
+                        let r1 = scrollLayout.displayed($0.rect, id: $0.id)
+                        let r2 = scrollLayout.displayed($1.rect, id: $1.id)
+                        return hypot(r1.midX - pt.x, r1.midY - pt.y) < hypot(r2.midX - pt.x, r2.midY - pt.y)
+                    }) ?? boxes.last!
+                }
+                return boxes.last!
+            }()
+            deleteTextBox(id: target.id)
+            return (true, "已删除文本框")
+
+        case .removeAllTapes:
+            let tapes = anchorEngine.currentEditingLayer.tapes
+            guard !tapes.isEmpty else { return (false, "当前页没有复习胶带") }
+            canvasUndoManager.beginUndoGrouping()
+            for t in tapes { deleteTape(id: t.id) }
+            canvasUndoManager.endUndoGrouping()
+            canvasUndoManager.setActionName("清空复习胶带")
+            return (true, "已移除本页全部 \(tapes.count) 条胶带")
+        }
+    }
+
+    func moveHTMLAIStrokes(creationDates: Set<Date>, deltaInContent: CGPoint, actionName: String) -> Bool {
+        let strokes = projectedDrawing.strokes
+        guard !strokes.isEmpty, !creationDates.isEmpty else { return false }
+        var movedIndices = Set<Int>()
+        let shift = CGAffineTransform(translationX: deltaInContent.x, y: deltaInContent.y)
+        let updated = strokes.enumerated().map { idx, stroke -> PKStroke in
+            guard creationDates.contains(stroke.path.creationDate) else { return stroke }
+            movedIndices.insert(idx)
+            return InkLasso.changed(stroke, by: shift)
+        }
+        guard !movedIndices.isEmpty else { return false }
+        commitDrawingChange(PKDrawing(strokes: updated), actionName: actionName, reanchorIndices: movedIndices)
+        triggerExternalMirrorRefresh(needsWebCapture: false, needsFullInkRedraw: true)
+        return true
+    }
+
+    func deleteHTMLAIStrokes(creationDates: Set<Date>, actionName: String) -> Int {
+        let strokes = projectedDrawing.strokes
+        guard !strokes.isEmpty, !creationDates.isEmpty else { return 0 }
+        let kept = strokes.filter { !creationDates.contains($0.path.creationDate) }
+        let removed = strokes.count - kept.count
+        guard removed > 0 else { return 0 }
+        commitDrawingChange(PKDrawing(strokes: kept), actionName: actionName)
+        triggerExternalMirrorRefresh(needsWebCapture: false, needsFullInkRedraw: true)
+        return removed
+    }
+
+    func survivingHTMLStrokeDates() -> Set<Date>? {
+        Set(projectedDrawing.strokes.map(\.path.creationDate))
+    }
+
+    func forwardHTMLLaserToExternalDisplay(viewportPoint: CGPoint?) {
+        guard isPresentingExternal else { return }
+        let settings = InkBridgePreferencesStore.shared.laserSettings
+        guard let pt = viewportPoint, workspaceContainerView.bounds.width > 10, workspaceContainerView.bounds.height > 10 else {
+            forwardLaserToExternalDisplay(event: .cleared, ipadPoint: nil, settings: settings)
+            return
+        }
+        let b = workspaceContainerView.bounds
+        let norm = CGPoint(
+            x: min(max((pt.x - b.minX) / b.width, 0), 1),
+            y: min(max((pt.y - b.minY) / b.height, 0), 1)
+        )
+        forwardLaserToExternalDisplay(event: .began(norm), ipadPoint: pt, settings: settings)
+        forwardLaserToExternalDisplay(event: .moved(norm), ipadPoint: pt, settings: settings)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1600))
+            guard let self, self.isPresentingExternal else { return }
+            self.forwardLaserToExternalDisplay(event: .ended, ipadPoint: nil, settings: settings)
+            self.forwardLaserToExternalDisplay(event: .cleared, ipadPoint: nil, settings: settings)
+        }
     }
 }
 

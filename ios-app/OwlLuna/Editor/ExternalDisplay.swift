@@ -172,9 +172,10 @@ final class ExternalDisplay {
     @ObservationIgnored private var testExternalDisplayHook: (size: CGSize, scale: CGFloat, makeWindow: @MainActor () -> UIWindow?)?
     private var hasExternalSceneOrTestDisplay: Bool { !scenes.isEmpty || testExternalDisplayHook != nil }
 
-    // 实时纯净镜像帧推送泵（事件驱动 + 节流定时刷新）
+    // 实时纯净镜像帧推送泵（事件驱动 + 按需低频巡检）
     @ObservationIgnored private var mirrorTask: Task<Void, Never>?
     @ObservationIgnored private var mirrorFrameProvider: (@MainActor () async -> HTMLMirrorFrame?)?
+    @ObservationIgnored private var mirrorShouldPoll: (@MainActor () -> Bool)?
     @ObservationIgnored private var isMirrorFrameInFlight = false
     @ObservationIgnored private var mirrorFramePending = false
 
@@ -201,14 +202,38 @@ final class ExternalDisplay {
     /// 主动扫描当前已连接的外接显示场景与系统屏幕镜像/采集状态（支持冷启动与前后台切换实时同步）。
     func refreshExternalConnectionState(postNotificationIfChanged: Bool = true) {
         let connected = UIApplication.shared.connectedScenes.compactMap { scene -> UIWindowScene? in
-            guard scene.session.role == .windowExternalDisplayNonInteractive,
-                  scene.activationState != .unattached else { return nil }
+            guard scene.session.role == .windowExternalDisplayNonInteractive else { return nil }
             return scene as? UIWindowScene
         }
-        // 保持正在投屏的场景顺序，避免多显示器或重连时切到另一个交互窗口。
+        // 不再因瞬时 `.unattached` 踢出刚刚通过 `willConnectTo` 接入的新外屏场景，
+        // 同时按活跃优先级选择最前场景，避免多场景交接期间旧后台场景滞留 `scenes.first` 导致新外屏黑屏。
         scenes.removeAll { !connected.contains($0) }
         for scene in connected where !scenes.contains(scene) { scenes.append(scene) }
+        prioritizeExternalScenes()
         reconcileDisplays(notify: postNotificationIfChanged)
+    }
+
+    private func scenePriority(_ scene: UIWindowScene) -> Int {
+        switch scene.activationState {
+        case .foregroundActive: return 3
+        case .foregroundInactive: return 2
+        case .unattached: return 1
+        case .background: return 0
+        @unknown default: return 0
+        }
+    }
+
+    private func prioritizeExternalScenes() {
+        guard scenes.count > 1 else { return }
+        let currentScene = window?.windowScene
+        scenes.sort { lhs, rhs in
+            let lp = scenePriority(lhs)
+            let rp = scenePriority(rhs)
+            if lp != rp { return lp > rp }
+            if lhs === currentScene { return true }
+            if rhs === currentScene { return false }
+            return false
+        }
     }
 
     private func installScreenObservers() {
@@ -236,24 +261,37 @@ final class ExternalDisplay {
     func connect(_ scene: UIWindowScene, activate: (() -> Void)? = nil) {
         guard scene.session.role == .windowExternalDisplayNonInteractive else { return }
         if !scenes.contains(scene) { scenes.append(scene) }
+        prioritizeExternalScenes()
         reconcileDisplays(notify: true, activate: activate)
+    }
+
+    func activateConnectedScene(_ scene: UIWindowScene) {
+        guard scene.session.role == .windowExternalDisplayNonInteractive else { return }
+        if !scenes.contains(scene) { scenes.append(scene) }
+        prioritizeExternalScenes()
+        reconcileDisplays(notify: true)
     }
 
     func disconnect(_ scene: UIScene) {
         guard scenes.contains(where: { $0 === scene }) else { return }
         scenes.removeAll { $0 === scene }
+        prioritizeExternalScenes()
         reconcileDisplays(notify: true)
     }
 
     func displayGeometryChanged(_ scene: UIWindowScene) {
+        guard scene.session.role == .windowExternalDisplayNonInteractive else { return }
+        if !scenes.contains(scene) { scenes.append(scene) }
+        prioritizeExternalScenes()
         guard scenes.first === scene else { return }
         reconcileDisplays(notify: true)
     }
 
-    /// 供书架/主界面场景在冷启动或回到前台时确保外接屏已被隐私待机壁纸接管，杜绝 iPadOS 镜像主界面。
+    /// 供书架/主界面场景在冷启动或回到前台时确保外接屏已被隐私待机壁纸接管，杜绝 iPadOS 镜像主界面或黑屏。
     func ensureStandbyDisplayIfConnected() {
         refreshExternalConnectionState(postNotificationIfChanged: false)
         if hasExternalSceneOrTestDisplay && presenter == nil {
+            automaticStartSuspended = false
             enterStandbyWallpaper(notify: true)
         }
     }
@@ -336,11 +374,19 @@ final class ExternalDisplay {
         syncLessonProjectionToStage()
     }
 
-    func end(for presenter: AnyObject) {
-        guard presenter === self.presenter else { return }
+    func end(for presenter: AnyObject, resetAutoStartSuspension: Bool = false) {
+        guard presenter === self.presenter else {
+            if resetAutoStartSuspension && self.presenter == nil {
+                automaticStartSuspended = false
+            }
+            return
+        }
         stopLiveMirror(for: presenter)
         clearLessonProjectionOverlay()
         self.presenter = nil
+        if resetAutoStartSuspension {
+            automaticStartSuspended = false
+        }
         // 关键防泄漏：外接显示器仍连接时，退出笔记回到书架绝不可隐藏/销毁外屏 UIWindow（否则 iPadOS 会立刻回退镜像 iPad 书架）！
         // 原位切换为静谧待机壁纸，保持外屏窗口持续活跃。
         if hasExternalSceneOrTestDisplay {
@@ -517,21 +563,23 @@ final class ExternalDisplay {
         }
     }
 
-    /// 启动事件 + 定时驱动的纯净 HTML 镜像推送通道（退帧防重入，确保丝滑且不阻塞主线程）。
+    /// 启动事件驱动 + 按需低频巡检的纯净 HTML 镜像推送通道（退帧防重入，书写期零打断）。
     func startLiveMirror(
         for presenter: AnyObject,
-        interval: TimeInterval = 0.2,
+        interval: TimeInterval = 0.5,
+        shouldPoll: (@MainActor () -> Bool)? = nil,
         frameProvider: @escaping @MainActor () async -> HTMLMirrorFrame?
     ) {
         guard presenter === self.presenter else { return }
         stopLiveMirror(for: presenter)
         mirrorFrameProvider = frameProvider
+        mirrorShouldPoll = shouldPoll
         let clampedInterval = max(interval, 0.016)
 
         mirrorTask = Task { [weak self, weak presenter] in
             while !Task.isCancelled {
                 guard let self, let presenter, presenter === self.presenter else { break }
-                if self.isShowing {
+                if self.isShowing, (self.mirrorShouldPoll?() ?? true) {
                     await self.pumpSingleMirrorFrame(for: presenter)
                 }
                 try? await Task.sleep(for: .milliseconds(Int(clampedInterval * 1000)))
@@ -555,6 +603,7 @@ final class ExternalDisplay {
         mirrorTask?.cancel()
         mirrorTask = nil
         mirrorFrameProvider = nil
+        mirrorShouldPoll = nil
         isMirrorFrameInFlight = false
         mirrorFramePending = false
     }
@@ -653,12 +702,10 @@ final class ExternalDisplay {
         }
         self.window = window
         self.stage = stage
+        window.backgroundColor = .black
         window.rootViewController = stage
-        if scenes.first != nil {
-            window.makeKeyAndVisible()
-        } else {
-            window.isHidden = false
-        }
+        // 非交互外屏窗口仅置为可见，绝不调用 makeKeyAndVisible() 抢占 iPad 主交互窗口焦点。
+        window.isHidden = false
         window.layoutIfNeeded()
         return true
     }
@@ -668,6 +715,7 @@ final class ExternalDisplay {
         lessonProjectionEpoch &+= 1
         lastProjectedLessonFrame = nil
         stage?.showStandbyWallpaper()
+        window?.layoutIfNeeded()
         let changed = isShowing || !isShowingStandbyWallpaper
         isShowing = false
         isShowingStandbyWallpaper = true
@@ -783,7 +831,7 @@ final class ExternalDisplaySceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         guard let scene = scene as? UIWindowScene else { return }
-        ExternalDisplay.shared.displayGeometryChanged(scene)
+        ExternalDisplay.shared.activateConnectedScene(scene)
     }
 
     @available(iOS 26.0, *)
@@ -1701,25 +1749,65 @@ final class ExternalDisplayStandbyWallpaperView: UIView {
     }
 }
 
-/// 书架/主界面根视图的轻量透明锚点：在 iOS 27+ 上为主界面注册非交互外接屏配件，确保在尚未打开任何笔记前
-/// 接入外接显示器也会立刻以墨页隐私待机壁纸接管外屏，避免回退镜像书架。
+/// 主窗口根视图唯一常驻外屏配件锚点：
+/// 在 iPadOS 27+ 上将 `UISceneAccessory.externalNonInteractive` 唯一注册到主窗口常驻根 `UIViewController`，
+/// 绝不挂在随 `.fullScreenCover` / `.editorCover` 反复创建销毁的编辑页上；
+/// 从而确保「主页待机壁纸 ↔ HTML 课件 ↔ 纸张/PDF 笔记」切换全程复用同一外屏 `UIWindowScene` 与 `UIWindow`，
+/// 彻底消除返回主页后系统 20ms 断开配件导致待机壁纸闪黑的问题。
 struct ExternalDisplayStandbyAccessoryAnchor: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AnchorViewController {
         AnchorViewController()
     }
 
-    func updateUIViewController(_ uiViewController: AnchorViewController, context: Context) {}
+    func updateUIViewController(_ uiViewController: AnchorViewController, context: Context) {
+        uiViewController.ensureWindowRootRegistration()
+    }
+
+    static func dismantleUIViewController(_ uiViewController: AnchorViewController, coordinator: ()) {
+        uiViewController.unregisterCurrentIfNeeded()
+    }
 
     final class AnchorViewController: UIViewController {
         private var registration: AnyObject?
+        private weak var registeredController: UIViewController?
 
         override func viewDidLoad() {
             super.viewDidLoad()
             view.backgroundColor = .clear
             view.isUserInteractionEnabled = false
-            registration = ExternalDisplaySceneDelegate.register(on: self) {
+        }
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            ensureWindowRootRegistration()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            ensureWindowRootRegistration()
+        }
+
+        func ensureWindowRootRegistration() {
+            guard let target = viewIfLoaded?.window?.rootViewController ?? parent else { return }
+            if registeredController === target, registration != nil { return }
+            unregisterCurrentIfNeeded()
+            registeredController = target
+            registration = ExternalDisplaySceneDelegate.register(on: target) {
                 ExternalDisplay.shared.ensureStandbyDisplayIfConnected()
+                NotificationCenter.default.post(name: .owlLunaExternalDisplayChanged, object: nil)
             }
+        }
+
+        func unregisterCurrentIfNeeded() {
+            #if compiler(>=6.4) && !targetEnvironment(macCatalyst)
+            if #available(iOS 27.0, *),
+               let controller = registeredController,
+               let reg = registration as? UISceneAccessoryRegistration {
+                controller.unregisterSceneAccessory(reg)
+            }
+            #endif
+            registration = nil
+            registeredController = nil
         }
     }
 }

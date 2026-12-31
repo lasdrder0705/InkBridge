@@ -81,6 +81,32 @@ protocol EditorCanvasControlling: AnyObject {
     func place() -> EditorPlace?
 }
 
+/// Wave A/B 兼容默认扩展：提前开放便签删除/更新、套索扩展、文本框增删改、清空胶带与外屏激光同步契约，
+/// 确保未触碰的 `PageStack.swift` 在 Wave A 无缝编译，Wave B 直接覆盖实装。
+extension EditorCanvasControlling {
+    @discardableResult
+    func deleteStickyNote(id stickyNoteID: UUID?) -> UUID? { nil }
+    @discardableResult
+    func deleteAllStickyNotesOnCurrentPage() -> Int { 0 }
+    @discardableResult
+    func moveStickyNote(id stickyNoteID: UUID?, toViewportRect viewportRect: CGRect) -> Bool { false }
+    @discardableResult
+    func updateStickyNoteMetadata(id stickyNoteID: UUID?, title: String?, style: StickyNotePaperStyle?) -> Bool { false }
+    @discardableResult
+    func selectLassoRegionForLiveVoice(mode: String, viewportRect: CGRect?, viewportPolygon: [CGPoint]) -> (ok: Bool, strokeCount: Int, bounds: CGRect?) {
+        (false, 0, nil)
+    }
+    @discardableResult
+    func editTextBoxForLiveVoice(atViewportPoint point: CGPoint?, text: String, colorHex: String?, fontSizePt: Double?) -> Bool { false }
+    @discardableResult
+    func moveTextBoxForLiveVoice(fromViewportPoint point: CGPoint?, toViewportPoint endPoint: CGPoint) -> Bool { false }
+    @discardableResult
+    func deleteTextBoxForLiveVoice(atViewportPoint point: CGPoint?) -> Bool { false }
+    @discardableResult
+    func removeAllTapesOnCurrentPageForLiveVoice() -> Int { 0 }
+    func forwardLiveVoiceLaserToExternalDisplay(viewportPoint: CGPoint?) {}
+}
+
 struct ItemSelection: Equatable {
     let pageID: UUID
     let itemID: UUID
@@ -599,6 +625,122 @@ final class EditorSession {
 
     func stickyNote(id stickyNoteID: UUID? = nil) -> StickyNoteAnnotation? {
         (canvas as? PageStackController)?.stickyNote(id: stickyNoteID)
+    }
+
+    /// 删除当前页指定（或最新）可揭开便签并返回被删便签 `UUID`（支持单步撤销；在 Wave A 即直接经 `document.updateStickyNotes` 生效！）。
+    @discardableResult
+    func deleteStickyNote(id stickyNoteID: UUID? = nil) -> UUID? {
+        guard !document.isReadOnly else { return nil }
+        if let delegated = canvas?.deleteStickyNote(id: stickyNoteID) {
+            refreshUndoState()
+            return delegated
+        }
+        // 直接文档级安全删除（即使 PageStack 尚未在 Wave B 覆写也可 100% 生效并自动同步 UI 与撤销栈！）
+        if let targetID = stickyNoteID {
+            for page in document.pages where page.stickyNotes.contains(where: { $0.id == targetID }) {
+                document.updateStickyNotes(onPage: page.id, actionName: "删除便签") { notes in
+                    notes.removeAll { $0.id == targetID }
+                }
+                refreshUndoState()
+                return targetID
+            }
+            return nil
+        }
+        guard let page = shownPage, let last = page.stickyNotes.last else { return nil }
+        document.updateStickyNotes(onPage: page.id, actionName: "删除便签") { notes in
+            notes.removeAll { $0.id == last.id }
+        }
+        refreshUndoState()
+        return last.id
+    }
+
+    /// 清空当前页全部可揭开便签并返回删除数量（一步可撤销）。
+    @discardableResult
+    func deleteAllStickyNotes() -> Int {
+        guard !document.isReadOnly, let page = shownPage else { return 0 }
+        let count = page.stickyNotes.count
+        guard count > 0 else { return 0 }
+        document.updateStickyNotes(onPage: page.id, actionName: "清空便签") { notes in
+            notes.removeAll()
+        }
+        refreshUndoState()
+        return count
+    }
+
+    /// 移动或调整便签在视口中的位置/尺寸（支持单步撤销）。
+    @discardableResult
+    func moveStickyNote(id stickyNoteID: UUID? = nil, toViewportRect viewportRect: CGRect) -> Bool {
+        guard !document.isReadOnly else { return false }
+        if canvas?.moveStickyNote(id: stickyNoteID, toViewportRect: viewportRect) == true {
+            refreshUndoState()
+            return true
+        }
+        guard let page = shownPage,
+              let target = stickyNoteID.flatMap({ id in page.stickyNotes.first(where: { $0.id == id }) }) ?? page.stickyNotes.last,
+              let stack = canvas as? PageStackController,
+              let pageIndex = document.index(of: page.id),
+              let pageRect = stack.convertViewportRectToPage(viewportRect, pageIndex: pageIndex) else {
+            return false
+        }
+        let clampedW = min(max(pageRect.width, StickyNoteAnnotation.minSize.width), StickyNoteAnnotation.maxWidth)
+        let clampedH = min(max(pageRect.height, StickyNoteAnnotation.minSize.height), StickyNoteAnnotation.maxHeight)
+        let x = min(max(8, pageRect.minX), max(8, page.size.width - clampedW - 8))
+        let y = min(max(8, pageRect.minY), max(8, page.size.height - clampedH - 8))
+        var updated = target
+        updated.rect = CGRect(x: x, y: y, width: clampedW, height: clampedH)
+        document.updateStickyNotes(onPage: page.id, actionName: "移动便签") { notes in
+            if let idx = notes.firstIndex(where: { $0.id == updated.id }) {
+                notes[idx] = updated
+            }
+        }
+        refreshUndoState()
+        return true
+    }
+
+    /// 修改便签标题或纸面样式（支持单步撤销）。
+    @discardableResult
+    func updateStickyNoteMetadata(id stickyNoteID: UUID? = nil, title: String?, style: StickyNotePaperStyle?) -> Bool {
+        guard !document.isReadOnly else { return false }
+        if canvas?.updateStickyNoteMetadata(id: stickyNoteID, title: title, style: style) == true {
+            refreshUndoState()
+            return true
+        }
+        guard let page = shownPage,
+              let target = stickyNoteID.flatMap({ id in page.stickyNotes.first(where: { $0.id == id }) }) ?? page.stickyNotes.last else {
+            return false
+        }
+        var updated = target
+        if let title, !title.isEmpty { updated.title = title }
+        if let style { updated.style = style }
+        document.updateStickyNotes(onPage: page.id, actionName: "更新便签") { notes in
+            if let idx = notes.firstIndex(where: { $0.id == updated.id }) {
+                notes[idx] = updated
+            }
+        }
+        refreshUndoState()
+        return true
+    }
+
+    /// 安全删除指定页（默认当前页，严防删空最后一页，支持一步撤销）。
+    @discardableResult
+    func deletePageForLiveVoice(pageNumber: Int? = nil) -> (ok: Bool, detail: String) {
+        guard !document.isReadOnly else { return (false, "当前文档为只读，无法删除页面") }
+        guard document.pages.count > 1 else { return (false, "仅剩 1 页，无法删除最后一页") }
+        let idx: Int
+        if let pageNumber {
+            guard pageNumber >= 1 && pageNumber <= document.pages.count else {
+                return (false, "页码第 \(pageNumber) 页超出范围（共 \(document.pages.count) 页）")
+            }
+            idx = pageNumber - 1
+        } else {
+            idx = min(max(currentPage, 0), document.pages.count - 1)
+        }
+        let pageID = document.pages[idx].id
+        document.removePages([pageID], actionName: "AI 删除页面")
+        let nextIdx = min(idx, max(0, document.pages.count - 1))
+        go(to: nextIdx, animated: false)
+        refreshUndoState()
+        return (true, "已删除第 \(idx + 1) 页（剩余 \(document.pages.count) 页）")
     }
 
     // MARK: Today's events

@@ -2164,10 +2164,12 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         private var _toolResults: [(callID: String, outputJSON: String)] = []
         private var _pushedVisualFrames: [RealtimeVisualFrame] = []
         private var _sentUtterances: [String] = []
+        private var _observationTurns: [(text: String, hasFrame: Bool)] = []
 
         var toolResults: [(callID: String, outputJSON: String)] { lock.withLock { _toolResults } }
         var pushedVisualFrames: [RealtimeVisualFrame] { lock.withLock { _pushedVisualFrames } }
         var sentUtterances: [String] { lock.withLock { _sentUtterances } }
+        var observationTurns: [(text: String, hasFrame: Bool)] { lock.withLock { _observationTurns } }
 
         init(consumesRawAudioStream: Bool = false) {
             self.consumesRawAudioStream = consumesRawAudioStream
@@ -2191,6 +2193,9 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         }
         func sendTextUtterance(_ text: String) async {
             lock.withLock { _sentUtterances.append(text) }
+        }
+        func sendObservationTurn(text: String, visualFrame: RealtimeVisualFrame?) async {
+            lock.withLock { _observationTurns.append((text: text, hasFrame: visualFrame != nil)) }
         }
         func sendToolResult(callID: String, outputJSON: String) async {
             lock.withLock { _toolResults.append((callID: callID, outputJSON: outputJSON)) }
@@ -2790,5 +2795,588 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         await paperCommitter.flushPendingPaperCommits(for: host.session, timeoutSeconds: 0.8)
         XCTAssertFalse(paperCommitter.hasPendingCommits)
         XCTAssertGreaterThanOrEqual((host.document.loadedInk(p1.id)?.strokes ?? []).count, 1)
+    }
+
+    // MARK: - Wave B 端到端集成回归测试（便签删改移+Undo / 真套索 / 投屏控制 / AI 对象台账修正 / PDF 多空提取 / 流水线闭环）
+
+    func testWaveB_PaperStickyNoteDeleteMoveUpdateDeleteAllAndUndo() async throws {
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let p2 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1, p2])
+        host.controller.fit(.width)
+        host.controller.view.layoutIfNeeded()
+
+        let voice = LiveVoiceSessionController()
+        voice.attachPaper(
+            session: host.session,
+            writingStyleProvider: { IBWritingStyleState() },
+            structuredContextProvider: { "Paper" }
+        )
+        let transport = MockChainedRealtimeTransport()
+
+        // 1) 分两轮创建 2 张便签（单轮内 DualAITurnRouter 刻意防重合并为单张）→ 改标题 → 移动 → 删除指定便签 → Undo 恢复 → 清空全部便签 → 删除第 2 页
+        await voice.executeActionSequenceForTesting(
+            [("s1", .stickyNote(StickyNoteActionCommand(op: .create, title: "草稿一", anchor: RealtimeNormPoint(x: 200, y: 200), text: "a=1")))],
+            utterance: "贴第一张便签",
+            transport: transport
+        )
+        await voice.executeActionSequenceForTesting(
+            [("s2", .stickyNote(StickyNoteActionCommand(op: .create, title: "草稿二", anchor: RealtimeNormPoint(x: 520, y: 260), text: "b=2")))],
+            utterance: "再贴第二张便签",
+            transport: transport
+        )
+        XCTAssertEqual(host.document.pages[0].stickyNotes.count, 2)
+        let note2ID = try XCTUnwrap(host.document.pages[0].stickyNotes.last?.id)
+        let beforeOrigin = try XCTUnwrap(host.document.pages[0].stickyNotes.last?.rect.origin)
+
+        await voice.executeActionSequenceForTesting(
+            [
+                ("s3", .stickyNote(StickyNoteActionCommand(op: .updateTitle, stickyNoteID: note2ID.uuidString, title: "已改标题"))),
+                ("s4", .stickyNote(StickyNoteActionCommand(op: .move, stickyNoteID: note2ID.uuidString, anchor: RealtimeNormPoint(x: 340, y: 420))))
+            ],
+            utterance: "把第二张便签改名并移动",
+            transport: transport
+        )
+        let updatedNote2 = try XCTUnwrap(host.document.pages[0].stickyNotes.first(where: { $0.id == note2ID }))
+        XCTAssertEqual(updatedNote2.title, "已改标题")
+        XCTAssertNotEqual(updatedNote2.rect.origin, beforeOrigin)
+        try? await Task.sleep(for: .milliseconds(30))
+
+        await voice.executeActionSequenceForTesting(
+            [("s5", .stickyNote(StickyNoteActionCommand(op: .delete, stickyNoteID: note2ID.uuidString)))],
+            utterance: "删除第二张便签",
+            transport: transport
+        )
+        XCTAssertEqual(host.document.pages[0].stickyNotes.count, 1)
+        XCTAssertNil(host.document.pages[0].stickyNotes.first(where: { $0.id == note2ID }))
+        try? await Task.sleep(for: .milliseconds(30))
+
+        // Undo 必须完整恢复被删便签
+        XCTAssertTrue(host.document.undoManager.canUndo)
+        host.document.undoManager.undo()
+        XCTAssertEqual(host.document.pages[0].stickyNotes.count, 2)
+
+        // 删除全部便签
+        await voice.executeActionSequenceForTesting(
+            [("s6", .stickyNote(StickyNoteActionCommand(op: .deleteAll)))],
+            utterance: "删除全部便签",
+            transport: transport
+        )
+        XCTAssertEqual(host.document.pages[0].stickyNotes.count, 0)
+
+        // 删除第 2 页后再删最后 1 页必须被安全阻止
+        await voice.executeActionSequenceForTesting(
+            [
+                ("dp1", .entityAction(CanvasEntityActionCommand(op: .deletePage, page: 2))),
+                ("dp2", .entityAction(CanvasEntityActionCommand(op: .deletePage)))
+            ],
+            utterance: "删除第2页",
+            transport: transport
+        )
+        XCTAssertEqual(host.document.pages.count, 1)
+        let dp2Res = try XCTUnwrap(transport.toolResults.last?.outputJSON)
+        XCTAssertTrue(dp2Res.contains(#""ok":false"#), "仅剩 1 页时必须拒绝删除最后一页")
+    }
+
+    func testWaveB_HTMLStickyNoteDeleteMoveBlackboardAndSafeErase() async throws {
+        let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+        let imported = try await store.importData(Data("<!doctype html><main><h2>测试课件</h2></main>".utf8), filename: "wb-html.html")
+        guard case .htmlCourseware(let item) = imported else { return XCTFail() }
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        let window = makeWindow()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed(); window.isHidden = true }
+
+        let voice = LiveVoiceSessionController()
+        voice.attachHTML(controller: workspace, structuredContextProvider: { "HTML" })
+        let transport = MockChainedRealtimeTransport()
+        // 等待 WKWebView 首次加载稳定，避免建完第 1 张便签后初始页面导航切换/重读磁盘冲掉第 1 张便签
+        for _ in 0..<40 where workspace.isWebLoading {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+
+        // 1) HTML 分两轮创建 2 张便签 → 改标题 → 删除 → Undo 恢复 → 清空全部
+        await voice.executeActionSequenceForTesting(
+            [("hs1", .stickyNote(StickyNoteActionCommand(op: .create, title: "HTML便签1", anchor: RealtimeNormPoint(x: 180, y: 200), text: "x=1")))],
+            utterance: "贴第一张便签",
+            transport: transport
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        await voice.executeActionSequenceForTesting(
+            [("hs2", .stickyNote(StickyNoteActionCommand(op: .create, title: "HTML便签2", anchor: RealtimeNormPoint(x: 520, y: 260), text: "y=2")))],
+            utterance: "再贴第二张便签",
+            transport: transport
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(workspace.visibleStickyNotesInViewport().count, 2)
+        let targetID = try XCTUnwrap(workspace.visibleStickyNotesInViewport().last?.id)
+
+        await voice.executeActionSequenceForTesting(
+            [("hs3", .stickyNote(StickyNoteActionCommand(op: .updateTitle, stickyNoteID: targetID.uuidString, title: "新标题")))],
+            utterance: "把第二张便签改名为新标题",
+            transport: transport
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        await voice.executeActionSequenceForTesting(
+            [("hs4", .stickyNote(StickyNoteActionCommand(op: .delete, stickyNoteID: targetID.uuidString)))],
+            utterance: "删除第二张便签",
+            transport: transport
+        )
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(workspace.visibleStickyNotesInViewport().count, 1)
+        workspace.undo()
+        XCTAssertEqual(workspace.visibleStickyNotesInViewport().count, 2)
+        XCTAssertEqual(workspace.stickyNote(id: targetID)?.title, "新标题")
+
+        await voice.executeActionSequenceForTesting(
+            [("hs5", .stickyNote(StickyNoteActionCommand(op: .deleteAll)))],
+            utterance: "清空全部便签",
+            transport: transport
+        )
+        XCTAssertEqual(workspace.visibleStickyNotesInViewport().count, 0)
+
+        // 2) 黑板切层开关
+        XCTAssertFalse(workspace.isGlobalBlackboardActive)
+        await voice.executeActionSequenceForTesting(
+            [("bl1", .entityAction(CanvasEntityActionCommand(op: .switchLayer, layer: "blackboard")))],
+            utterance: "打开黑板",
+            transport: transport
+        )
+        XCTAssertTrue(workspace.isGlobalBlackboardActive)
+        await voice.executeActionSequenceForTesting(
+            [("bl2", .entityAction(CanvasEntityActionCommand(op: .switchLayer, layer: "page")))],
+            utterance: "切回课件层",
+            transport: transport
+        )
+        XCTAssertFalse(workspace.isGlobalBlackboardActive)
+
+        // 3) 安全擦除：用户手写 1 笔，eraseHTMLInk(.region) 命中空白区绝不能静默误删用户手写！
+        let userPts = [
+            PKStrokePoint(location: CGPoint(x: 120, y: 120), timeOffset: 0, size: CGSize(width: 3, height: 3), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2),
+            PKStrokePoint(location: CGPoint(x: 200, y: 120), timeOffset: 0.05, size: CGSize(width: 3, height: 3), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        ]
+        let userStroke = PKStroke(ink: PKInk(.monoline, color: .black), path: PKStrokePath(controlPoints: userPts, creationDate: Date(timeIntervalSince1970: 1000)))
+        XCTAssertTrue(host.commitAIHTMLStrokes([userStroke], targetSceneKey: host.activeHTMLSceneKey, actionName: "用户手写"))
+        let missRes = await host.eraseHTMLInk(
+            EraseInkCommand(scope: .region, bounds: RealtimeNormRect(x: 0.80, y: 0.80, width: 0.12, height: 0.12)),
+            lastAIStrokeCount: 0,
+            aiStrokeCreationDates: []
+        )
+        XCTAssertFalse(missRes.ok, "HTML 区域擦除零命中时绝不能静默误删用户最后一笔")
+        XCTAssertEqual(host.survivingHTMLStrokeDates()?.count, 1)
+    }
+
+    func testWaveB_PaperAndHTMLTrueLassoSelectExactHitAndOperations() async throws {
+        // 1) 纸张端真套索选中、改色、删除与取消选区
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.fit(.width)
+        host.controller.view.layoutIfNeeded()
+
+        let s1Pts = [
+            PKStrokePoint(location: CGPoint(x: 140, y: 160), timeOffset: 0, size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2),
+            PKStrokePoint(location: CGPoint(x: 240, y: 160), timeOffset: 0.05, size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        ]
+        let s2Pts = [
+            PKStrokePoint(location: CGPoint(x: 140, y: 520), timeOffset: 0, size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2),
+            PKStrokePoint(location: CGPoint(x: 240, y: 520), timeOffset: 0.05, size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        ]
+        let stroke1 = PKStroke(ink: PKInk(.monoline, color: .black), path: PKStrokePath(controlPoints: s1Pts, creationDate: Date(timeIntervalSince1970: 2001)))
+        let stroke2 = PKStroke(ink: PKInk(.monoline, color: .black), path: PKStrokePath(controlPoints: s2Pts, creationDate: Date(timeIntervalSince1970: 2002)))
+        XCTAssertTrue(host.document.updateInk([p1.id: PKDrawing(strokes: [stroke1, stroke2])], actionName: "预置笔迹"))
+        host.controller.view.layoutIfNeeded()
+
+        let vp = host.controller.canvasViewportBounds
+        let s1VP = try XCTUnwrap(host.controller.convertPageRectToViewport(CGRect(x: 110, y: 130, width: 160, height: 60), pageIndex: 0))
+        let selRes = host.controller.selectLassoRegionForLiveVoice(mode: "freehand", viewportRect: s1VP, viewportPolygon: [])
+        XCTAssertTrue(selRes.ok)
+        XCTAssertEqual(selRes.strokeCount, 1, "自由套索应仅精准选中上方 1 笔，不能误选下方远处的第 2 笔")
+        XCTAssertEqual(host.session.inkSelectionCount, 1)
+        host.controller.clearInkSelection()
+        XCTAssertEqual(host.session.inkSelectionCount, 0)
+
+        // 2) HTML 端真套索选区（自由套索 + 方形框选底图 + 清除选区）
+        let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+        let imported = try await store.importData(Data("<!doctype html><main><p>套索测试</p></main>".utf8), filename: "wb-lasso.html")
+        guard case .htmlCourseware(let item) = imported else { return XCTFail() }
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let htmlHost = HTMLCoursewareViewController(controller: workspace)
+        let window = makeWindow()
+        window.rootViewController = htmlHost
+        window.makeKeyAndVisible()
+        htmlHost.view.layoutIfNeeded()
+        defer { htmlHost.handleDocumentClosed(); window.isHidden = true }
+
+        XCTAssertTrue(htmlHost.commitAIHTMLStrokes([stroke1, stroke2], targetSceneKey: htmlHost.activeHTMLSceneKey, actionName: "预置HTML笔迹"))
+        let htmlVP = htmlHost.htmlViewportBounds
+        let normTop = RealtimeNormRect.from(rect: CGRect(x: 100, y: 120, width: 180, height: 80), in: htmlVP)
+        let htmlSel = await htmlHost.performHTMLLassoAction(LassoActionCommand(op: .select, mode: "freehand", bounds: normTop))
+        XCTAssertTrue(htmlSel.ok, htmlSel.detail)
+        XCTAssertEqual(workspace.lassoSelection?.selectedIndices.count, 1)
+
+        let htmlRectSel = await htmlHost.performHTMLLassoAction(LassoActionCommand(op: .select, mode: "rectangle", bounds: normTop))
+        XCTAssertTrue(htmlRectSel.ok, htmlRectSel.detail)
+        XCTAssertEqual(workspace.lassoSelection?.mode, .rectangle)
+
+        let clearRes = await htmlHost.performHTMLLassoAction(LassoActionCommand(op: .clear))
+        XCTAssertTrue(clearRes.ok)
+        XCTAssertNil(workspace.lassoSelection)
+        _ = vp
+    }
+
+    func testWaveB_ProjectionActionStartAlignmentLaserAndStandbyWallpaper() async throws {
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.fit(.width)
+        host.controller.view.layoutIfNeeded()
+
+        let ext = ExternalDisplay.shared
+        let prevAlign = ext.alignmentMode
+        var fakeWindow: UIWindow?
+        ext.installTestExternalDisplay(size: CGSize(width: 1920, height: 1080), scale: 1.0) {
+            let w = UIWindow(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+            fakeWindow = w
+            return w
+        }
+        defer {
+            host.controller.setExternalProjectionActive(false)
+            ext.alignmentMode = prevAlign
+            ext.uninstallTestExternalDisplay()
+            fakeWindow?.isHidden = true
+            fakeWindow = nil
+        }
+
+        let voice = LiveVoiceSessionController()
+        voice.attachPaper(
+            session: host.session,
+            writingStyleProvider: { IBWritingStyleState() },
+            structuredContextProvider: { "Paper" }
+        )
+        let transport = MockChainedRealtimeTransport()
+
+        // 1) 开启投屏 + 激光转发 + 切全页模式
+        await voice.executeActionSequenceForTesting(
+            [
+                ("p1", .projectionAction(ProjectionActionCommand(op: .start))),
+                ("p2", .toolboxAction(ToolboxActionCommand(op: .laserPoint, point: RealtimeNormPoint(x: 500, y: 420)))),
+                ("p3", .projectionAction(ProjectionActionCommand(op: .setAlignment, alignmentMode: "full_page")))
+            ],
+            utterance: "开启投屏并用激光笔指向中间再切全页模式",
+            transport: transport
+        )
+        XCTAssertTrue(ext.isShowing)
+        XCTAssertEqual(ext.alignmentMode, .fullPage)
+
+        // 2) 切隐私待机壁纸 + 查状态
+        await voice.executeActionSequenceForTesting(
+            [
+                ("p4", .projectionAction(ProjectionActionCommand(op: .standbyWallpaper))),
+                ("p5", .projectionAction(ProjectionActionCommand(op: .status)))
+            ],
+            utterance: "外屏切待机壁纸",
+            transport: transport
+        )
+        XCTAssertFalse(ext.isShowing)
+        XCTAssertTrue(ext.isShowingStandbyWallpaper)
+        XCTAssertFalse(ext.canStartAutomatically, "手动切换待机壁纸后必须保持 automaticStartSuspended == true，防止分栏或热通知反抢")
+        let statusJSON = try XCTUnwrap(transport.toolResults.last?.outputJSON)
+        XCTAssertTrue(statusJSON.contains(#""standby_wallpaper":"true""#))
+    }
+
+    func testWaveB_AIItemRegistryMoveReplaceDeleteZeroStrayStrokesPaperAndHTML() async throws {
+        // 1) 纸张端：预置用户 1 笔 → AI 落墨 AI1 → list → move → replace → delete（全程 100% 保留用户笔迹且零残笔）
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.fit(.width)
+        host.controller.view.layoutIfNeeded()
+
+        let userDate = Date(timeIntervalSince1970: 3000)
+        let userPts = [
+            PKStrokePoint(location: CGPoint(x: 60, y: 60), timeOffset: 0, size: CGSize(width: 3, height: 3), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2),
+            PKStrokePoint(location: CGPoint(x: 110, y: 60), timeOffset: 0.05, size: CGSize(width: 3, height: 3), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        ]
+        let userStroke = PKStroke(ink: PKInk(.monoline, color: .black), path: PKStrokePath(controlPoints: userPts, creationDate: userDate))
+        XCTAssertTrue(host.document.updateInk([p1.id: PKDrawing(strokes: [userStroke])], actionName: "用户手写"))
+
+        let voice = LiveVoiceSessionController()
+        voice.attachPaper(
+            session: host.session,
+            writingStyleProvider: { IBWritingStyleState() },
+            structuredContextProvider: { "Paper" }
+        )
+        let transport = MockChainedRealtimeTransport()
+
+        var writeCmd = WriteInkCommand(
+            text: "1+2",
+            anchor: RealtimeNormPoint(x: 320, y: 360),
+            anchorMode: .viewport,
+            fontSizePt: 24,
+            verticalAlign: .aboveLine
+        )
+        writeCmd.exactPlacement = true
+        await voice.executeActionSequenceForTesting(
+            [("w1", .writeInk(writeCmd))],
+            utterance: "在中间写 1+2",
+            transport: transport
+        )
+        await voice.committer.flushPendingPaperCommits(for: host.session, timeoutSeconds: 1.0)
+        let item1 = try XCTUnwrap(voice.committer.itemRegistry.item(id: "AI1"))
+        let beforeMinX = item1.contentBounds.minX
+        let beforeStrokeDates = item1.strokeDateSet
+        XCTAssertFalse(beforeStrokeDates.isEmpty)
+
+        // move AI1 向右平移
+        await voice.executeActionSequenceForTesting(
+            [("m1", .aiItemAction(AIItemActionCommand(op: .move, itemID: "AI1", dx: 120, dy: 0)))],
+            utterance: "把刚才写的往右挪一点",
+            transport: transport
+        )
+        let movedItem = try XCTUnwrap(voice.committer.itemRegistry.item(id: "AI1"))
+        XCTAssertGreaterThan(movedItem.contentBounds.minX, beforeMinX + 20)
+        let afterMoveStrokes = host.document.loadedInk(p1.id)?.strokes ?? []
+        let keptUserAfterMove = try XCTUnwrap(afterMoveStrokes.first(where: { $0.path.creationDate == userDate }))
+        XCTAssertEqual(keptUserAfterMove.renderBounds.minX, userStroke.renderBounds.minX, accuracy: 0.5, "移动 AI1 绝不能挪动用户手写")
+
+        // replace AI1 原子替换且零旧残笔
+        await voice.executeActionSequenceForTesting(
+            [("r1", .aiItemAction(AIItemActionCommand(op: .replace, itemID: "AI1", newText: "3+4")))],
+            utterance: "把刚才填的改成 3+4",
+            transport: transport
+        )
+        let replacedItem = try XCTUnwrap(voice.committer.itemRegistry.item(id: "AI1"))
+        XCTAssertEqual(replacedItem.text, "3+4")
+        let afterReplaceDates = Set((host.document.loadedInk(p1.id)?.strokes ?? []).map(\.path.creationDate))
+        XCTAssertTrue(afterReplaceDates.isDisjoint(with: beforeStrokeDates), "替换后旧 AI1 笔迹必须零残留")
+        XCTAssertTrue(afterReplaceDates.contains(userDate), "替换 AI1 必须 100% 保留用户手写")
+
+        // delete AI1 后画布仅剩用户 1 笔
+        await voice.executeActionSequenceForTesting(
+            [("d1", .aiItemAction(AIItemActionCommand(op: .delete, itemID: "AI1")))],
+            utterance: "删掉刚才填的",
+            transport: transport
+        )
+        XCTAssertNil(voice.committer.itemRegistry.item(id: "AI1"))
+        let finalDates = Set((host.document.loadedInk(p1.id)?.strokes ?? []).map(\.path.creationDate))
+        XCTAssertEqual(finalDates, [userDate], "删除 AI1 后画布必须只剩用户原本的 1 笔")
+    }
+
+    func testWaveB_PDFMultiBlankSlotExtractionAndAgenticPipelineEndToEnd() async throws {
+        // 1) 验证一行三等号矢量横线公式「5. cos 2α = ___ = ___ = ___」（无下划线字符）切分出 3 个独立填空槽且不压住 `=` 号
+        let pageSize = CGSize(width: 612, height: 792)
+        let lineRect = CGRect(x: 50, y: 400, width: 420, height: 18)
+        let chars: [(char: Character, rect: CGRect)] = [
+            ("5", CGRect(x: 50, y: 400, width: 8, height: 16)),
+            ("c", CGRect(x: 68, y: 400, width: 8, height: 16)),
+            ("=", CGRect(x: 130, y: 400, width: 10, height: 16)),
+            ("=", CGRect(x: 270, y: 400, width: 10, height: 16)),
+            ("=", CGRect(x: 410, y: 400, width: 10, height: 16))
+        ]
+        let multiSlots = PDFTextReader.extractBlankSlotsFromLine(
+            lineText: "5. cos 2α =  =  =",
+            lineRect: lineRect,
+            charEntries: chars,
+            pageSize: pageSize
+        )
+        XCTAssertEqual(multiSlots.count, 3, "一行三等号矢量横线必须切出 3 个独立空格")
+        XCTAssertGreaterThan(multiSlots[0].rect.minX, 140, "第 1 空左缘必须位于首个 = 号右侧")
+        XCTAssertLessThan(multiSlots[0].rect.maxX, 270, "第 1 空右缘不得压到第 2 个 = 号")
+        XCTAssertGreaterThan(multiSlots[1].rect.minX, 280, "第 2 空左缘必须位于第 2 个 = 号右侧")
+        XCTAssertLessThan(multiSlots[1].rect.maxX, 410, "第 2 空右缘不得压到第 3 个 = 号")
+        XCTAssertGreaterThan(multiSlots[2].rect.minX, 420, "第 3 空左缘必须位于第 3 个 = 号右侧")
+
+        // 2) 端到端 Agentic 流水线闭环：填空写完 → 自动进入视觉核验回传 AI1 → 纠偏 move + complete → 平稳结束
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.fit(.width)
+        host.controller.view.layoutIfNeeded()
+
+        let voice = LiveVoiceSessionController()
+        voice.attachPaper(
+            session: host.session,
+            writingStyleProvider: { IBWritingStyleState() },
+            structuredContextProvider: { "Paper" }
+        )
+        let transport = MockChainedRealtimeTransport()
+        voice.attachTransportForTesting(transport, utterance: "把第 5 题的 3 个空全部填上并检查位置", isFallbackStreaming: true)
+        var cmd = WriteInkCommand(
+            text: "1-2\\sin^2\\alpha",
+            anchor: RealtimeNormPoint(x: 360, y: 420),
+            anchorMode: .viewport,
+            fontSizePt: 22,
+            verticalAlign: .aboveLine
+        )
+        cmd.exactPlacement = true
+        transport.emit(.actionCommitted(callID: "step1_plan", action: .pipelineControl(PipelineControlCommand(op: .setPlan, steps: ["填入公式", "核验位置"]))))
+        transport.emit(.actionCommitted(callID: "step1_write", action: .writeInk(cmd)))
+        transport.emit(.stateChanged(.listening))
+
+        // 等待异步事件循环自动推进至视觉核验观察轮
+        for _ in 0..<40 where transport.observationTurns.isEmpty {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(transport.observationTurns.count, 1, "写字类多步任务在回合边界应自动发送带 AI1 台账的观察核验轮")
+        XCTAssertTrue(transport.observationTurns[0].text.contains("AI1"), "观察轮上下文必须包含刚刚登记的 AI1 台账")
+
+        // 第 2 轮：模型收到观察后执行纠偏并显式 complete
+        transport.emit(.actionCommitted(callID: "step2_move", action: .aiItemAction(AIItemActionCommand(op: .move, itemID: "AI1", dx: 40, dy: 0))))
+        transport.emit(.actionCommitted(callID: "step2_done", action: .pipelineControl(PipelineControlCommand(op: .complete, summary: "全部核验完成"))))
+        transport.emit(.stateChanged(.listening))
+
+        for _ in 0..<40 where voice.pipelineState.isRunning {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(voice.pipelineState.isRunning, "收到 complete 后流水线必须干净结束")
+        XCTAssertEqual(transport.observationTurns.count, 1, "流水线结束后不得无限继续观察循环")
+        transport.finish()
+    }
+
+    /// 回归测试 verifier-7 全部 5 项修复：
+    /// 1) 抓帧期间中止/打断严禁僵尸续跑；2) 原生实时音频通道开启流水线；3) 非致命错误立刻中止活跃流水线；4) HTML 滚出视口便签不被误清且 deleteAll 同步清理台账。
+    func testWaveB_Verifier7PipelineAbortNativeChannelErrorAndHTMLRegistryReconcile() async throws {
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.fit(.width)
+        host.controller.view.layoutIfNeeded()
+
+        // A) 抓帧挂起期间点击中止：严禁在 await 返回后发出僵尸 sendObservationTurn！
+        do {
+            let voice = LiveVoiceSessionController()
+            voice.attachPaper(
+                session: host.session,
+                writingStyleProvider: { IBWritingStyleState() },
+                structuredContextProvider: { "Paper" }
+            )
+            // 故意让抓帧耗时 180ms，在抓帧挂起期间触发 abortActivePipeline()
+            voice.fusionCoordinator.captureViewportImage = {
+                try? await Task.sleep(for: .milliseconds(180))
+                return UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).image { ctx in
+                    UIColor.white.setFill()
+                    ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+                }
+            }
+            let transport = MockChainedRealtimeTransport()
+            voice.attachTransportForTesting(transport, utterance: "把第 5 题全部填完并核验", isFallbackStreaming: true)
+            var cmd = WriteInkCommand(text: "x=1", anchor: RealtimeNormPoint(x: 320, y: 360), anchorMode: .viewport, fontSizePt: 22)
+            cmd.exactPlacement = true
+            transport.emit(.actionCommitted(callID: "a1", action: .pipelineControl(PipelineControlCommand(op: .setPlan, steps: ["填题", "核验"]))))
+            transport.emit(.actionCommitted(callID: "a2", action: .writeInk(cmd)))
+            transport.emit(.stateChanged(.listening))
+            // 稍等进入 captureVerificationFrame 挂起点后立即中止
+            try? await Task.sleep(for: .milliseconds(60))
+            voice.abortActivePipeline()
+            try? await Task.sleep(for: .milliseconds(260))
+            XCTAssertFalse(voice.pipelineState.isRunning)
+            XCTAssertEqual(transport.observationTurns.count, 0, "抓帧挂起期间已中止流水线，严禁僵尸续跑发送观察轮")
+            transport.finish()
+        }
+
+        // B) 原生全双工实时音频通道（consumesRawAudioStream = true）：收到最终用户转写即启动流水线并触发自动核验观察轮
+        do {
+            let voice = LiveVoiceSessionController()
+            voice.attachPaper(
+                session: host.session,
+                writingStyleProvider: { IBWritingStyleState() },
+                structuredContextProvider: { "Paper" }
+            )
+            let nativeTransport = MockChainedRealtimeTransport(consumesRawAudioStream: true)
+            voice.attachTransportForTesting(nativeTransport, utterance: "", isFallbackStreaming: false)
+            nativeTransport.emit(.userTranscript(text: "把这 3 道填空题全部写上并检查位置", isFinal: true))
+            var cmd = WriteInkCommand(text: "2\\cos^2\\alpha-1", anchor: RealtimeNormPoint(x: 360, y: 420), anchorMode: .viewport, fontSizePt: 22)
+            cmd.exactPlacement = true
+            nativeTransport.emit(.actionCommitted(callID: "n1", action: .pipelineControl(PipelineControlCommand(op: .setPlan, steps: ["填空", "复核"]))))
+            nativeTransport.emit(.actionCommitted(callID: "n2", action: .writeInk(cmd)))
+            nativeTransport.emit(.stateChanged(.listening))
+            for _ in 0..<40 where nativeTransport.observationTurns.isEmpty {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(nativeTransport.observationTurns.count, 1, "原生全双工通道必须同样启动流水线并在回合边界触发观察核验")
+            XCTAssertTrue(voice.pipelineState.isRunning)
+            nativeTransport.finish()
+        }
+
+        // C) 非致命错误到达时必须中止活跃流水线，后续 .listening 不得继续僵尸发观察轮
+        do {
+            let voice = LiveVoiceSessionController()
+            voice.attachPaper(
+                session: host.session,
+                writingStyleProvider: { IBWritingStyleState() },
+                structuredContextProvider: { "Paper" }
+            )
+            let transport = MockChainedRealtimeTransport()
+            voice.attachTransportForTesting(transport, utterance: "把这 3 题填完并核验", isFallbackStreaming: true)
+            var cmd = WriteInkCommand(text: "y=2", anchor: RealtimeNormPoint(x: 360, y: 420), anchorMode: .viewport, fontSizePt: 22)
+            cmd.exactPlacement = true
+            transport.emit(.actionCommitted(callID: "e1", action: .pipelineControl(PipelineControlCommand(op: .setPlan, steps: ["填题", "复核"]))))
+            transport.emit(.actionCommitted(callID: "e2", action: .writeInk(cmd)))
+            transport.emit(.error("上游临时限流", isFatal: false))
+            transport.emit(.stateChanged(.listening))
+            try? await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(voice.pipelineState.isRunning, "非致命流错误必须中止活跃流水线")
+            XCTAssertEqual(transport.observationTurns.count, 0, "错误后的 .listening 绝不可在异常流上续跑流水线")
+            transport.finish()
+        }
+
+        // D) HTML 台账对账不误删滚出视口的便签，且 deleteAll 同步清空台账中的便签记录
+        do {
+            let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+            let imported = try await store.importData(Data("<!doctype html><main style='height:2400px'>长课件</main>".utf8), filename: "v7-scroll.html")
+            guard case .htmlCourseware(let item) = imported else { return XCTFail() }
+            let suite = UUID().uuidString
+            defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+            let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+            let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+            let htmlHost = HTMLCoursewareViewController(controller: workspace)
+            let window = makeWindow()
+            window.rootViewController = htmlHost
+            window.makeKeyAndVisible()
+            htmlHost.view.layoutIfNeeded()
+            defer { htmlHost.handleDocumentClosed(); window.isHidden = true }
+            for _ in 0..<40 where workspace.isWebLoading {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            let voice = LiveVoiceSessionController()
+            voice.attachHTML(controller: workspace, structuredContextProvider: { "HTML" })
+            let transport = MockChainedRealtimeTransport()
+
+            // 注册一张模拟已滚出视口（不在 visibleStickyNotesInViewport 中）的 HTML 便签记录
+            let offscreenNoteID = UUID()
+            let regItem = voice.committer.itemRegistry.register(
+                kind: .stickyNote,
+                text: "顶部便签",
+                surface: .html(sceneKey: htmlHost.activeHTMLSceneKey),
+                contentBounds: CGRect(x: 40, y: 40, width: 220, height: 160),
+                entityID: offscreenNoteID
+            )
+            // 触发一次空落墨列表/对账，滚出视口的便签记录必须依然存活
+            await voice.executeActionSequenceForTesting(
+                [("lst", .aiItemAction(AIItemActionCommand(op: .list)))],
+                utterance: "列出对象",
+                transport: transport
+            )
+            XCTAssertNotNil(voice.committer.itemRegistry.item(id: regItem.id), "HTML 滚出视口的便签绝不可被 reconcile 误删")
+
+            // 创建 1 张真实便签后执行 deleteAll，台账中的便签记录必须同步清除
+            await voice.executeActionSequenceForTesting(
+                [("c1", .stickyNote(StickyNoteActionCommand(op: .create, title: "临时便签", anchor: RealtimeNormPoint(x: 200, y: 200), text: "z=3")))],
+                utterance: "贴便签",
+                transport: transport
+            )
+            await voice.executeActionSequenceForTesting(
+                [("da1", .stickyNote(StickyNoteActionCommand(op: .deleteAll)))],
+                utterance: "删除全部便签",
+                transport: transport
+            )
+            XCTAssertNil(voice.committer.itemRegistry.item(id: regItem.id), "deleteAll 必须同步清理台账中的便签记录")
+        }
     }
 }

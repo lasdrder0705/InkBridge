@@ -34,15 +34,28 @@ final class LiveVoiceSessionController {
     private(set) var isTextOnlySession: Bool = false
     private(set) var lastError: String?
     private(set) var committedActionCount: Int = 0
+    /// 多步/循环/自检流水线实时状态（驱动左下胶囊克制单行进度展示）。
+    private(set) var pipelineState: SkydivePipelineState = SkydivePipelineState()
     /// 是否正被实时 AI 讲题模式接管（接管期间彻底冻结普通语音助手事件、自动朗读与自动补写并移交音频）。
     private(set) var isSuspendedForTeaching: Bool = false
     private(set) var teachingTakeoverWindowID: String?
 
     var isWritingInk: Bool { activeActionHint != nil }
     var canRetry: Bool { lastError != nil }
+    var pipelineProgressText: String? { pipelineState.progressBadgeText }
 
     /// 当普通语音助手收到明确口令“讲这道题”时，先冻结普通助手再通知当前窗口进入讲题模式。
     @ObservationIgnored var onRequestEnterTeachingMode: ((_ utterance: String, _ laserRect: CGRect?) -> Void)?
+    /// 供 `teaching_action(op: "stop_lesson")` 结束当前讲题模式。
+    @ObservationIgnored var onRequestStopTeachingMode: (@MainActor () -> Void)?
+    /// 供 Wave B 宿主（Paper / HTML 编辑器视图）接管自定义外接投屏预演/UI 状态同步。
+    @ObservationIgnored var onProjectionAction: (@MainActor (ProjectionActionCommand) async -> (ok: Bool, detail: String, extra: [String: String]))?
+    /// 供 Wave B 纸张编辑器接管完整套索选中、转公式、发 AI、连底图讲题。
+    @ObservationIgnored var onPaperLassoAction: (@MainActor (LassoActionCommand, CGRect) async -> (ok: Bool, detail: String, extra: [String: String]))?
+    /// 供 Wave B HTML 编辑器接管完整套索选中、转公式、发 AI、连底图讲题。
+    @ObservationIgnored var onHTMLLassoAction: (@MainActor (LassoActionCommand, CGRect) async -> (ok: Bool, detail: String, extra: [String: String]))?
+    /// 供 Wave B `PageStackController` 提供字符级精确 PDF 填空槽（Wave A 自动回退行内等号/下划线提取）。
+    @ObservationIgnored var visiblePDFBlankSlotsProvider: (@MainActor () async -> [RealtimeBlankSlot])?
     @ObservationIgnored private var suspendedTeachingSnapshot: (showSubtitles: Bool, isSpeakerMuted: Bool)?
 
     // MARK: 内部子引擎
@@ -134,6 +147,10 @@ final class LiveVoiceSessionController {
     @ObservationIgnored private var hasResolvedTurnLayoutDirective: Bool = false
     @ObservationIgnored private var layoutDirectorTurnSerial: Int = 0
     @ObservationIgnored private var dualAITurnRouter = RealtimeDualAITurnRouter()
+    /// Agentic 多步/循环/自检流水线状态机与缓存填空槽。
+    @ObservationIgnored private var pipelineEngine = SkydivePipelineEngine()
+    @ObservationIgnored private var isExecutingPipelineContinuationTurn: Bool = false
+    @ObservationIgnored private var cachedBlankSlots: (signature: String, slots: [RealtimeBlankSlot])?
 
     init() {
         self.showSubtitles = UnifiedAIServiceStore.shared.bindings.realtimeVoice.showSubtitles
@@ -192,6 +209,14 @@ final class LiveVoiceSessionController {
                 let lines = await stack.visiblePDFTextLines()
                 if sig == self.resolvePaperGeometrySignature(for: session) { self.pdfLandmarks = (sig, lines) }
             }
+            if let sig = self.resolvePaperGeometrySignature(for: session),
+               sig != self.cachedBlankSlots?.signature,
+               let slotsProvider = self.visiblePDFBlankSlotsProvider {
+                let providerSlots = await slotsProvider()
+                if sig == self.resolvePaperGeometrySignature(for: session) && !providerSlots.isEmpty {
+                    self.cachedBlankSlots = (sig, providerSlots)
+                }
+            }
             let landmarks = self.resolvePaperPageLandmarks(for: session, viewportBounds: vp)
             guard !landmarks.isEmpty,
                   let data = try? JSONSerialization.data(
@@ -232,6 +257,14 @@ final class LiveVoiceSessionController {
         fusionCoordinator.activeStickyNotesProvider = { [weak session] in
             guard let session else { return [] }
             return session.visibleStickyNotesInViewport().map(Self.mapStickyNoteSummary)
+        }
+        fusionCoordinator.committedAIItemsProvider = { [weak self] viewport in
+            guard let self else { return [] }
+            return self.currentVisibleCommittedAIItems(in: viewport)
+        }
+        fusionCoordinator.blankSlotsProvider = { [weak self] viewport in
+            guard let self else { return [] }
+            return self.currentVisibleBlankSlots(in: viewport)
         }
         fusionCoordinator.ownsLaserSourceView = { [weak session] sourceView in
             guard let stackView = (session?.canvas as? PageStackController)?.view else { return false }
@@ -288,6 +321,14 @@ final class LiveVoiceSessionController {
         fusionCoordinator.activeStickyNotesProvider = { [weak controller] in
             guard let controller else { return [] }
             return controller.visibleStickyNotesInViewport().map(Self.mapStickyNoteSummary)
+        }
+        fusionCoordinator.committedAIItemsProvider = { [weak self] viewport in
+            guard let self else { return [] }
+            return self.currentVisibleCommittedAIItems(in: viewport)
+        }
+        fusionCoordinator.blankSlotsProvider = { [weak self] viewport in
+            guard let self else { return [] }
+            return self.currentVisibleBlankSlots(in: viewport)
         }
         fusionCoordinator.ownsLaserSourceView = { [weak controller] sourceView in
             guard let hostView = controller?.hostViewController?.view else { return false }
@@ -566,6 +607,10 @@ final class LiveVoiceSessionController {
         turnLayoutCoordinator.resetAll()
         cancelLayoutDirectorAndResetTurn()
         dualAITurnRouter.resetAll()
+        pipelineEngine.reset()
+        pipelineState = pipelineEngine.state
+        isExecutingPipelineContinuationTurn = false
+        cachedBlankSlots = nil
 
         let oldTransport = transport
         transport = nil
@@ -617,9 +662,12 @@ final class LiveVoiceSessionController {
         }
     }
 
-    /// 立即打断 AI 当前播报并清空待播音缓冲（同时立即取消在途视觉排版导演任务并递增轮次序号防串轮）。
+    /// 立即打断 AI 当前播报并清空待播音缓冲（同时立即取消在途视觉排版导演任务、中止流水线并递增轮次序号防串轮）。
     func interruptNow() {
         cancelLayoutDirectorAndResetTurn()
+        pipelineEngine.abortExternally(reason: "已打断当前任务")
+        pipelineState = pipelineEngine.state
+        isExecutingPipelineContinuationTurn = false
         pendingContinuationUtterances.removeAll()
         isTurnRequestInFlight = false
         turnInFlightSafetyTask?.cancel()
@@ -632,6 +680,12 @@ final class LiveVoiceSessionController {
         if isActive {
             state = .listening
         }
+    }
+
+    /// 供悬浮胶囊进度条一键中止当前多步/循环/自检指令流水线。
+    func abortActivePipeline() {
+        interruptNow()
+        showTransientActionHint("已中止指令流水线", duration: 1.8)
     }
 
     func dismissError() {
@@ -670,6 +724,9 @@ final class LiveVoiceSessionController {
                 return
             }
             self.pendingContinuationUtterances.removeAll()
+            self.pipelineEngine.beginRun(utterance: trimmed)
+            self.pipelineState = self.pipelineEngine.state
+            self.isExecutingPipelineContinuationTurn = false
             self.beginInFlightTurnTracking()
             self.suppressOutputAudioUntilInterrupted = false
             self.turnUserUtterance = trimmed
@@ -900,10 +957,21 @@ final class LiveVoiceSessionController {
 
     private func beginInFlightTurnTracking() {
         isTurnRequestInFlight = true
+        refreshPipelineIdleWatchdog()
+    }
+
+    /// 动态单步空闲看门狗（取代原 8 秒硬截断，确保长指令/多步/循环流水线每有进展即自动续期）。
+    private func refreshPipelineIdleWatchdog() {
+        let idleSeconds = pipelineEngine.policy.stepIdleTimeoutSeconds
         turnInFlightSafetyTask?.cancel()
         turnInFlightSafetyTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(8.0))
+            try? await Task.sleep(for: .seconds(idleSeconds))
             guard let self, !Task.isCancelled else { return }
+            if self.pipelineEngine.state.isRunning {
+                self.pipelineEngine.abortExternally(reason: "步骤等待超时，已保留当前进度")
+                self.pipelineState = self.pipelineEngine.state
+                self.isExecutingPipelineContinuationTurn = false
+            }
             self.finishInFlightTurnAndDrainContinuations()
         }
     }
@@ -1103,6 +1171,9 @@ final class LiveVoiceSessionController {
         if !preserveQueuedContinuations {
             pendingContinuationUtterances.removeAll()
         }
+        pipelineEngine.beginRun(utterance: trimmed)
+        pipelineState = pipelineEngine.state
+        isExecutingPipelineContinuationTurn = false
         beginInFlightTurnTracking()
         suppressOutputAudioUntilInterrupted = false
         turnUserUtterance = trimmed
@@ -1195,11 +1266,43 @@ final class LiveVoiceSessionController {
                 && (previousState == .thinking || previousState == .speaking || isTurnRequestInFlight
                     || turnCommittedActionCount > 0 || turnHasExecutedNavigation || pinnedTargetPaperPageID != nil)
             if turnCompleted {
-                // 本轮结束后立即清除旧页锁定与导航标记，防止跨轮残留导致新轮次强行画回旧页
-                resetTurnTracking()
-                finishInFlightTurnAndDrainContinuations()
+                // 等待在途落墨动画全部提交进真实图层，并执行台账存活对账与 Agentic 流水线边界裁决（先快照 runID 防挂起期间被打断或新轮串台）
+                let expectedRunID = pipelineEngine.state.runID
+                await flushPendingInkCommitsBeforeBarrier()
+                guard isActive, transport === activeTransport, !isSuspendedForTeaching, !Task.isCancelled else {
+                    return
+                }
+                reconcileCommittedAIItemsWithLiveCanvas()
+                if pipelineEngine.state.isRunning,
+                   pipelineEngine.state.runID == expectedRunID {
+                    let decision = pipelineEngine.evaluateIterationBoundary()
+                    pipelineState = pipelineEngine.state
+                    switch decision {
+                    case .continueWithObservation(_, let regionBBox1000, let directivePrompt):
+                        await continuePipelineWithObservation(
+                            expectedRunID: expectedRunID,
+                            regionBBox1000: regionBBox1000,
+                            directivePrompt: directivePrompt,
+                            transport: activeTransport
+                        )
+                        return
+                    case .abort(let reason):
+                        showTransientActionHint(reason, duration: 2.6)
+                    case .finish:
+                        break
+                    }
+                }
+                if pipelineEngine.state.runID == expectedRunID {
+                    isExecutingPipelineContinuationTurn = false
+                    // 本轮结束后立即清除旧页锁定与导航标记，防止跨轮残留导致新轮次强行画回旧页
+                    resetTurnTracking()
+                    finishInFlightTurnAndDrainContinuations()
+                }
             } else if nextState == .failed || nextState == .disconnected {
                 ignoreInitialConnectListening = false
+                pipelineEngine.abortExternally(reason: "连接已中断")
+                pipelineState = pipelineEngine.state
+                isExecutingPipelineContinuationTurn = false
                 resetTurnTracking()
                 isTurnRequestInFlight = false
                 pendingContinuationUtterances.removeAll()
@@ -1228,6 +1331,16 @@ final class LiveVoiceSessionController {
                     return
                 }
                 suppressOutputAudioUntilInterrupted = false
+                // 原生全双工音频通道（Gemini Live / OpenAI Realtime）不经过 dispatchFinalUtteranceIfUnique，
+                // 必须在此正式启动 Agentic 流水线并同步看门狗，避免原生通道上多步计划/inspect_canvas/落墨自检全部失效。
+                let trimmedFinal = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if activeTransport.consumesRawAudioStream, !trimmedFinal.isEmpty,
+                   (!pipelineEngine.state.isRunning || pipelineEngine.state.utterance != trimmedFinal) {
+                    pipelineEngine.beginRun(utterance: trimmedFinal)
+                    pipelineState = pipelineEngine.state
+                    isExecutingPipelineContinuationTurn = false
+                    beginInFlightTurnTracking()
+                }
                 // 仅在原生全双工音频通道（Gemini Live / OpenAI Realtime，未经过 dispatchFinalUtteranceIfUnique）
                 // 或尚未为本轮拉起视觉排版导演线程时，启动新一轮并并发拉起线程 2
                 if activeTransport.consumesRawAudioStream || (activeLayoutDirectorTask == nil && !hasResolvedTurnLayoutDirective) {
@@ -1271,10 +1384,16 @@ final class LiveVoiceSessionController {
         case .actionCommitted(let callID, let action):
             ignoreInitialConnectListening = false
             turnCommittedActionCount += 1
+            if isTurnRequestInFlight || pipelineEngine.state.isRunning {
+                refreshPipelineIdleWatchdog()
+            }
             await executeCommittedAction(callID: callID, action: action, transport: activeTransport)
 
         case .interrupted:
             cancelLayoutDirectorAndResetTurn()
+            pipelineEngine.abortExternally(reason: "已打断")
+            pipelineState = pipelineEngine.state
+            isExecutingPipelineContinuationTurn = false
             pendingContinuationUtterances.removeAll()
             isTurnRequestInFlight = false
             turnInFlightSafetyTask?.cancel()
@@ -1292,6 +1411,14 @@ final class LiveVoiceSessionController {
                 return
             }
             lastError = message
+            if pipelineEngine.state.isRunning {
+                pipelineEngine.abortExternally(reason: message)
+                pipelineState = pipelineEngine.state
+                isExecutingPipelineContinuationTurn = false
+                isTurnRequestInFlight = false
+                turnInFlightSafetyTask?.cancel()
+                turnInFlightSafetyTask = nil
+            }
             if isFatal {
                 stop(preserveError: true)
                 state = .failed
@@ -1368,6 +1495,11 @@ final class LiveVoiceSessionController {
         state = .thinking
         suppressOutputAudioUntilInterrupted = true
         resetTurnTracking()
+        if !utterance.isEmpty {
+            pipelineEngine.beginRun(utterance: utterance)
+            pipelineState = pipelineEngine.state
+            isExecutingPipelineContinuationTurn = false
+        }
         turnUserUtterance = utterance
         beginTurnLayoutTracking(utterance: utterance, activeLaserBox: nil)
         beginDualAITurn()
@@ -1388,6 +1520,11 @@ final class LiveVoiceSessionController {
         isTextOnlySession = true
         transport = activeTransport
         resetTurnTracking()
+        if !utterance.isEmpty {
+            pipelineEngine.beginRun(utterance: utterance)
+            pipelineState = pipelineEngine.state
+            isExecutingPipelineContinuationTurn = false
+        }
         turnUserUtterance = utterance
         beginTurnLayoutTracking(utterance: utterance, activeLaserBox: nil)
         beginDualAITurn()
@@ -1440,6 +1577,36 @@ final class LiveVoiceSessionController {
 
         if case .uiAction(let command) = action {
             await executeUIInteractionAction(callID: callID, command: command, transport: activeTransport)
+            return
+        }
+
+        if case .aiItemAction(let command) = action {
+            await executeAIItemAction(callID: callID, command: command, transport: activeTransport)
+            return
+        }
+
+        if case .lassoAction(let command) = action {
+            await executeLassoAction(callID: callID, command: command, transport: activeTransport)
+            return
+        }
+
+        if case .projectionAction(let command) = action {
+            await executeProjectionAction(callID: callID, command: command, transport: activeTransport)
+            return
+        }
+
+        if case .entityAction(let command) = action {
+            await executeCanvasEntityAction(callID: callID, command: command, transport: activeTransport)
+            return
+        }
+
+        if case .pipelineControl(let command) = action {
+            await executePipelineControlAction(callID: callID, command: command, transport: activeTransport)
+            return
+        }
+
+        if case .teachingAction(let command) = action {
+            await executeTeachingAction(callID: callID, command: command, transport: activeTransport)
             return
         }
 
@@ -1575,7 +1742,16 @@ final class LiveVoiceSessionController {
             await activeTransport.sendToolResult(callID: callID, outputJSON: payload)
             return
 
-        case .passthrough:
+        case .passthrough(let passthroughAction):
+            if case .stickyNote(let noteCmd) = passthroughAction {
+                await executeStickyNoteAction(
+                    callID: callID,
+                    command: noteCmd,
+                    preferredViewportRect: nil,
+                    autoFallbackReason: false,
+                    transport: activeTransport
+                )
+            }
             return
 
         case .drawOnMainCanvas(let canvasAction, let effectiveDirective):
@@ -1644,6 +1820,55 @@ final class LiveVoiceSessionController {
             }
 
             let plot: DrawAxesPlotCommand? = if case .drawAxesPlot(let cmd) = canvasAction { cmd } else { nil }
+            let regSpec: ConflictFreeInkCommitter.CommittedItemRegistrationSpec? = {
+                switch canvasAction {
+                case .writeInk(let cmd):
+                    return .init(
+                        kind: .writeInk,
+                        text: cmd.text,
+                        colorHex: cmd.colorHex ?? context.defaultColorHex,
+                        fontSizePt: cmd.fontSizePt,
+                        tool: cmd.tool,
+                        verticalAlign: cmd.verticalAlign,
+                        turnID: layoutDirectorTurnSerial
+                    )
+                case .drawShape(let cmd):
+                    return .init(
+                        kind: .shape,
+                        text: cmd.label ?? cmd.kind.rawValue,
+                        colorHex: cmd.colorHex ?? context.defaultColorHex,
+                        fontSizePt: nil,
+                        tool: nil,
+                        verticalAlign: nil,
+                        turnID: layoutDirectorTurnSerial
+                    )
+                case .drawPolyline(let cmd):
+                    return .init(
+                        kind: .polyline,
+                        text: cmd.targetText ?? "自由路径",
+                        colorHex: cmd.colorHex ?? context.defaultColorHex,
+                        fontSizePt: nil,
+                        tool: cmd.tool,
+                        verticalAlign: nil,
+                        turnID: layoutDirectorTurnSerial
+                    )
+                case .drawAxesPlot(let cmd):
+                    let label = cmd.curves.first?.label ?? cmd.curves.first?.expr ?? cmd.conics.first?.kind.rawValue ?? "坐标系"
+                    return .init(
+                        kind: .plot,
+                        text: label,
+                        colorHex: cmd.axisColorHex ?? context.defaultColorHex,
+                        fontSizePt: nil,
+                        tool: nil,
+                        verticalAlign: nil,
+                        turnID: layoutDirectorTurnSerial
+                    )
+                default:
+                    return nil
+                }
+            }()
+            var registeredItem: CommittedAIItem?
+
             switch surface {
             case .paper(let sessionBox, _, _, _):
                 guard let session = sessionBox.value else {
@@ -1666,10 +1891,15 @@ final class LiveVoiceSessionController {
                     synthesized: synthesized,
                     session: session,
                     targetPageIndex: explicitTargetPageIndex,
-                    plot: plot
+                    plot: plot,
+                    registration: regSpec,
+                    registeredItemOut: { registeredItem = $0 }
                 ) else {
                     let detail = "落点超出当前纸面或页面不可写，请在可见纸面内重新选位"
                     showTransientActionHint(detail, duration: 2.8)
+                    pipelineEngine.recordStepResult(
+                        SkydivePipelineStepResult(callID: callID, toolName: canvasAction.toolName, ok: false, summary: detail)
+                    )
                     await activeTransport.sendToolResult(callID: callID,
                         outputJSON: Self.encodeCommitResult(strokes: 0, summary: detail, ok: false))
                     return
@@ -1679,8 +1909,15 @@ final class LiveVoiceSessionController {
                     await activeTransport.sendToolResult(callID: callID, outputJSON: #"{"ok":false,"reason":"html_controller_unavailable"}"#)
                     return
                 }
-                committer.stageAndCommitToHTML(synthesized: synthesized, controller: controller,
-                                               fallbackSceneKey: controller.currentSceneKey, actionName: "AI 书写", plot: plot)
+                committer.stageAndCommitToHTML(
+                    synthesized: synthesized,
+                    controller: controller,
+                    fallbackSceneKey: controller.currentSceneKey,
+                    actionName: "AI 书写",
+                    plot: plot,
+                    registration: regSpec,
+                    registeredItemOut: { registeredItem = $0 }
+                )
             case .harness, .none:
                 await activeTransport.sendToolResult(callID: callID, outputJSON: #"{"ok":false,"reason":"no_ink_canvas_attached"}"#)
                 return
@@ -1694,6 +1931,7 @@ final class LiveVoiceSessionController {
             // 记录本次 AI 落笔包围盒与笔画数，避免连续多轮叠字并支持「擦掉上一组 / 换一个」整组精准擦除
             lastCommittedAIStrokeCountByScene[sceneKey] = synthesized.count
             let rawUnionRect = synthesized.reduce(CGRect.null) { $0.union($1.boundingRect) }
+            var placedBBox1000: [Int]?
             if !rawUnionRect.isNull {
                 let unionRect = CGRect(
                     x: rawUnionRect.minX,
@@ -1701,6 +1939,7 @@ final class LiveVoiceSessionController {
                     width: max(rawUnionRect.width, 2.0),
                     height: max(rawUnionRect.height, 2.0)
                 )
+                placedBBox1000 = SpatialLayoutSceneSummary.bbox1000(for: unionRect, in: context.viewportBounds)
                 var list = recentAIWriteRectsByScene[sceneKey] ?? []
                 list.append(unionRect)
                 if list.count > 12 {
@@ -1713,11 +1952,31 @@ final class LiveVoiceSessionController {
                 )
                 fusionCoordinator.invalidateCachedFrame()
             }
+            if context.isCorrectionOrMoveTurn {
+                fusionCoordinator.consumeLatestAnchorAfterCorrection()
+            }
 
+            let isWriteAction: Bool = {
+                if case .writeInk = canvasAction { return true }
+                return false
+            }()
+            let stepResult = SkydivePipelineStepResult(
+                callID: callID,
+                toolName: canvasAction.toolName,
+                ok: true,
+                summary: canvasAction.summary,
+                itemID: registeredItem?.id,
+                placedBBox1000: placedBBox1000
+            )
+            pipelineEngine.recordStepResult(
+                stepResult,
+                isWriteMutation: isWriteAction,
+                isNavigation: false,
+                isCanvasMutation: true
+            )
             showTransientActionHint("正在\(canvasAction.summary)", duration: 2.2)
             committedActionCount += 1
-            await activeTransport.sendToolResult(callID: callID,
-                outputJSON: Self.encodeCommitResult(strokes: synthesized.count, summary: canvasAction.summary))
+            await activeTransport.sendToolResult(callID: callID, outputJSON: stepResult.toJSONString())
         }
     }
 
@@ -1891,6 +2150,16 @@ final class LiveVoiceSessionController {
         } else {
             showTransientActionHint(detail, duration: 2.0)
         }
+        pipelineEngine.recordStepResult(
+            SkydivePipelineStepResult(
+                callID: callID,
+                toolName: "erase_ink",
+                ok: ok,
+                summary: detail,
+                erasedCount: erasedCount
+            ),
+            isCanvasMutation: ok
+        )
         await activeTransport.sendToolResult(
             callID: callID,
             outputJSON: Self.encodeCommitResult(strokes: erasedCount, summary: detail, ok: ok)
@@ -1933,7 +2202,7 @@ final class LiveVoiceSessionController {
             }
         }
 
-        // 1) 激光笔指向：直接在 120Hz 只读覆盖层播放醒目激光光点/红框
+        // 1) 激光笔指向：在 120Hz 只读覆盖层播放醒目激光光点/红框，并同步转发至外接投影大屏！
         if command.op == .laserPoint {
             let rect = command.bounds?.toRect(in: viewportBounds)
             let pt = command.point?.toPoint(in: viewportBounds)
@@ -1941,6 +2210,17 @@ final class LiveVoiceSessionController {
                 ?? CGPoint(x: viewportBounds.midX, y: viewportBounds.midY)
             if committer.stagingOverlayView.window != nil {
                 committer.stagingOverlayView.showLaserFeedback(at: pt, rect: rect)
+            }
+            switch surface {
+            case .paper(let sessionBox, _, _, _):
+                sessionBox.value?.canvas?.forwardLiveVoiceLaserToExternalDisplay(viewportPoint: pt)
+            case .html(let controllerBox):
+                if let controller = controllerBox.value,
+                   let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+                    delegate.forwardHTMLLaserToExternalDisplay(viewportPoint: pt)
+                }
+            default:
+                break
             }
             committedActionCount += 1
             showTransientActionHint("激光笔已标注位置", duration: 2.0)
@@ -2083,6 +2363,10 @@ final class LiveVoiceSessionController {
         } else {
             showTransientActionHint(detail, duration: 2.0)
         }
+        pipelineEngine.recordStepResult(
+            SkydivePipelineStepResult(callID: callID, toolName: "toolbox_action", ok: ok, summary: detail),
+            isCanvasMutation: ok
+        )
         await activeTransport.sendToolResult(
             callID: callID,
             outputJSON: Self.encodeCommitResult(strokes: 0, summary: detail, ok: ok)
@@ -2302,6 +2586,132 @@ final class LiveVoiceSessionController {
             case .harness, .none:
                 detail = "当前界面无便签"
             }
+
+        case .delete:
+            let resolvedTarget = resolveTargetSummary(requestedID: command.stickyNoteID)
+            let explicitUUID = resolvedTarget?.id ?? command.stickyNoteID.flatMap(UUID.init(uuidString:))
+            switch surface {
+            case .paper(let sessionBox, _, _, _):
+                if let session = sessionBox.value,
+                   let deletedID = session.deleteStickyNote(id: explicitUUID) {
+                    ok = true
+                    targetNoteID = deletedID
+                    committer.itemRegistry.removeByEntityID(deletedID)
+                    detail = resolvedTarget.map { "已删除便签「\($0.title)」" } ?? "已删除便签"
+                } else {
+                    detail = "当前页没有可删除的便签"
+                }
+            case .html(let controllerBox):
+                if let controller = controllerBox.value,
+                   let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller),
+                   let deletedID = delegate.deleteHTMLStickyNote(id: explicitUUID) {
+                    ok = true
+                    targetNoteID = deletedID
+                    committer.itemRegistry.removeByEntityID(deletedID)
+                    detail = resolvedTarget.map { "已删除便签「\($0.title)」" } ?? "已删除便签"
+                } else {
+                    detail = visibleNotes.isEmpty ? "当前页没有可删除的便签" : "HTML 删除便签通道尚未连接"
+                }
+            case .harness, .none:
+                detail = "当前界面无便签"
+            }
+
+        case .deleteAll:
+            switch surface {
+            case .paper(let sessionBox, _, _, _):
+                if let session = sessionBox.value {
+                    let pageID = session.shownPage?.id
+                    let count = session.deleteAllStickyNotes()
+                    ok = count > 0
+                    if ok, let pageID {
+                        for item in committer.itemRegistry.items(onPaperPageID: pageID) where item.kind == .stickyNote {
+                            committer.itemRegistry.remove(id: item.id)
+                        }
+                    }
+                    detail = count > 0 ? "已清空本页 \(count) 张便签" : "当前页没有便签"
+                } else {
+                    detail = "纸张画布不可用"
+                }
+            case .html(let controllerBox):
+                if let controller = controllerBox.value,
+                   let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+                    let sceneKey = delegate.activeHTMLSceneKey
+                    let count = delegate.deleteAllHTMLStickyNotes()
+                    ok = count > 0
+                    if ok {
+                        for item in committer.itemRegistry.items(onHTMLSceneKey: sceneKey) where item.kind == .stickyNote {
+                            committer.itemRegistry.remove(id: item.id)
+                        }
+                    }
+                    detail = count > 0 ? "已清空本页 \(count) 张便签" : "当前页没有便签"
+                } else {
+                    detail = "HTML 画布不可用"
+                }
+            case .harness, .none:
+                detail = "当前界面无便签"
+            }
+
+        case .move, .resize:
+            guard let target = resolveTargetSummary(requestedID: command.stickyNoteID) else {
+                detail = "当前页没有可移动或调整的便签"
+                break
+            }
+            targetNoteID = target.id
+            var nextRect = target.viewportRect
+            if let anchor = command.anchor {
+                let pt = anchor.toPoint(in: viewportBounds)
+                nextRect.origin = pt
+            }
+            if let w = command.width {
+                nextRect.size.width = max(160, CGFloat(w) * viewportBounds.width)
+            }
+            if let h = command.height {
+                nextRect.size.height = max(120, CGFloat(h) * viewportBounds.height)
+            }
+            switch surface {
+            case .paper(let sessionBox, _, _, _):
+                ok = sessionBox.value?.moveStickyNote(id: target.id, toViewportRect: nextRect) ?? false
+                detail = ok ? (effectiveOp == .resize ? "已调整便签尺寸" : "已移动便签「\(target.title)」") : "便签位置更新失败"
+            case .html(let controllerBox):
+                if let controller = controllerBox.value,
+                   let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+                    ok = delegate.moveHTMLStickyNote(id: target.id, toViewportRect: nextRect)
+                    detail = ok ? (effectiveOp == .resize ? "已调整便签尺寸" : "已移动便签「\(target.title)」") : "HTML 便签位置更新失败"
+                } else {
+                    detail = "HTML 画布不可用"
+                }
+            case .harness, .none:
+                detail = "当前界面不支持操作便签"
+            }
+
+        case .updateTitle, .restyle:
+            guard let target = resolveTargetSummary(requestedID: command.stickyNoteID) else {
+                detail = "当前页没有可修改的便签"
+                break
+            }
+            targetNoteID = target.id
+            let newTitle = effectiveOp == .updateTitle ? command.title : nil
+            let newStyle: StickyNotePaperStyle? = (effectiveOp == .restyle) ? paperStyle : nil
+            switch surface {
+            case .paper(let sessionBox, _, _, _):
+                ok = sessionBox.value?.updateStickyNoteMetadata(id: target.id, title: newTitle, style: newStyle) ?? false
+                detail = ok ? "已更新便签属性" : "便签更新失败"
+            case .html(let controllerBox):
+                if let controller = controllerBox.value,
+                   let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+                    ok = delegate.updateHTMLStickyNoteMetadata(id: target.id, title: newTitle, style: newStyle)
+                    detail = ok ? "已更新便签属性" : "HTML 便签更新失败"
+                } else {
+                    detail = "HTML 画布不可用"
+                }
+            case .harness, .none:
+                detail = "当前界面不支持操作便签"
+            }
+
+        case .list:
+            ok = true
+            let names = visibleNotes.enumerated().map { "S\($0.offset + 1):\($0.element.title)" }.joined(separator: "、")
+            detail = visibleNotes.isEmpty ? "当前页暂无便签" : "当前页共有 \(visibleNotes.count) 张便签（\(names)）"
         }
 
         if ok {
@@ -2335,6 +2745,18 @@ final class LiveVoiceSessionController {
             }
             return str
         }()
+        pipelineEngine.recordStepResult(
+            SkydivePipelineStepResult(
+                callID: callID,
+                toolName: "sticky_note",
+                ok: ok,
+                summary: detail,
+                extra: targetNoteID.map { ["sticky_note_id": $0.uuidString] } ?? [:]
+            ),
+            isWriteMutation: false,
+            isNavigation: false,
+            isCanvasMutation: ok && effectiveOp != .list
+        )
         await activeTransport.sendToolResult(callID: callID, outputJSON: outputJSON)
     }
 
@@ -2402,8 +2824,11 @@ final class LiveVoiceSessionController {
             hasResolvedTurnLayoutDirective = true
             return
         }
-        // 跨页复合指令（如「跳转到下一页然后在新页面画抛物线」）当前截图仍为旧页，跳过旧页导演请求，待切页稳定后由新页上下文接管
-        if RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: trimmed) != nil {
+        // 跨页复合指令、批量填空、位置纠偏或流水线续跑轮次：跳过旧帧单区导演请求，防止把多空填空或挪移目标锁死进单个 write_region / 红激光框！
+        if isExecutingPipelineContinuationTurn
+            || RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: trimmed) != nil
+            || SkydivePipelineIntentClassifier.isCorrectionOrMoveIntent(trimmed)
+            || SkydivePipelineIntentClassifier.isFillBlankIntent(trimmed) {
             activeTurnLayoutDirective = nil
             hasResolvedTurnLayoutDirective = true
             return
@@ -2428,6 +2853,8 @@ final class LiveVoiceSessionController {
             for: currentSceneKeyForInkHistory(),
             viewportBounds: context.viewportBounds
         )
+        let activeAIItems = currentVisibleCommittedAIItems(in: context.viewportBounds)
+        let activeBlankSlots = currentVisibleBlankSlots(in: context.viewportBounds)
         var summary = SpatialLayoutSceneSummary.from(
             utterance: trimmed,
             surfaceKind: surfaceKind,
@@ -2435,7 +2862,9 @@ final class LiveVoiceSessionController {
             activeStickyNotes: activeNotes,
             laserGesture: freshAnchor?.gestureKind,
             laserIsBlank: freshAnchor?.isBlankTarget,
-            recentFigure: recentFigure
+            recentFigure: recentFigure,
+            committedAIItems: activeAIItems,
+            blankSlots: activeBlankSlots
         )
         summary.canvasGeometryJSON = canvasGeometryJSON(in: context.viewportBounds)
         let gridInput = fusionCoordinator.prepareDirectorGridRenderInput(
@@ -2443,7 +2872,9 @@ final class LiveVoiceSessionController {
             activeStickyNotes: activeNotes,
             recentAIFigureBox: recentFigure?.normalizedBounds,
             viewportBounds: context.viewportBounds,
-            fallbackJPEGData: visualFrame?.jpegData
+            fallbackJPEGData: visualFrame?.jpegData,
+            committedAIItems: activeAIItems,
+            blankSlots: activeBlankSlots
         )
         let client = layoutDirectorClient
 
@@ -2976,6 +3407,18 @@ final class LiveVoiceSessionController {
         transport activeTransport: any RealtimeSessionTransport
     ) async {
         let outcome = await performUIInteractionWithSettlement(command, transport: activeTransport)
+        let isNav = [.turnPage, .scroll, .swipe, .zoom].contains(command.op)
+        pipelineEngine.recordStepResult(
+            SkydivePipelineStepResult(
+                callID: callID,
+                toolName: "ui_action",
+                ok: outcome.ok,
+                summary: outcome.detail
+            ),
+            isWriteMutation: false,
+            isNavigation: isNav,
+            isCanvasMutation: [.undo, .redo, .clearAnnotations].contains(command.op)
+        )
         await activeTransport.sendToolResult(
             callID: callID,
             outputJSON: Self.encodeUIActionResult(
@@ -2984,6 +3427,932 @@ final class LiveVoiceSessionController {
                 extra: outcome.meta
             )
         )
+    }
+
+    // MARK: - 完整工具箱扩展与 Agentic 流水线处理器（AI 对象修正 / 完整套索 / 投屏控制 / 页面与实体 / 流水线控制 / 讲题）
+
+    private func continuePipelineWithObservation(
+        expectedRunID: UUID,
+        regionBBox1000: [Int]?,
+        directivePrompt: String,
+        transport activeTransport: any RealtimeSessionTransport
+    ) async {
+        guard pipelineEngine.state.isRunning,
+              pipelineEngine.state.runID == expectedRunID,
+              isActive,
+              transport === activeTransport,
+              !isSuspendedForTeaching,
+              !Task.isCancelled else {
+            return
+        }
+        isExecutingPipelineContinuationTurn = true
+        state = .thinking
+        turnCommittedActionCount = 0
+        turnAssistantText = ""
+        refreshPipelineIdleWatchdog()
+
+        let context = buildSynthesisAnchorContext()
+        let activeNotes = currentVisibleStickyNotes().map(Self.mapStickyNoteSummary)
+        let freshFrame = await fusionCoordinator.captureVerificationFrame(
+            region1000: regionBBox1000,
+            pageLandmarks: context.pageLandmarks,
+            activeStickyNotes: activeNotes
+        )
+        // 抓帧挂起期间若用户点击「中止」、语音 Barge-In、断线或切入讲题，立刻终止严禁僵尸续跑！
+        guard pipelineEngine.state.isRunning,
+              pipelineEngine.state.runID == expectedRunID,
+              isActive,
+              transport === activeTransport,
+              !isSuspendedForTeaching,
+              !Task.isCancelled else {
+            if pipelineEngine.state.runID == expectedRunID {
+                isExecutingPipelineContinuationTurn = false
+            }
+            return
+        }
+        let vp = freshFrame.map { CGRect(origin: .zero, size: $0.viewportSize) } ?? context.viewportBounds
+        let items = currentVisibleCommittedAIItems(in: vp)
+        let slots = currentVisibleBlankSlots(in: vp)
+        let recentResults = Array(pipelineEngine.stepHistory.suffix(8))
+        let obsText = SkydivePipelineEngine.buildObservationPrompt(
+            stepIndex: pipelineEngine.state.totalIterations,
+            originalUtterance: pipelineEngine.state.utterance,
+            results: recentResults,
+            committedItems: items,
+            blankSlots: slots,
+            directivePrompt: directivePrompt
+        )
+        await activeTransport.sendObservationTurn(text: obsText, visualFrame: freshFrame)
+    }
+
+    private func reconcileCommittedAIItemsWithLiveCanvas() {
+        switch surface {
+        case .paper(let sessionBox, _, _, _):
+            guard let session = sessionBox.value,
+                  let stack = session.canvas as? PageStackController else { return }
+            for (index, _) in stack.liveVoiceVisiblePages where session.document.pages.indices.contains(index) {
+                let page = session.document.pages[index]
+                let ink = stack.canvas(forPage: index)?.ink ?? session.document.loadedInk(page.id)
+                let pending = committer.stagedStrokes(page: page.id)
+                let dates = Set(((ink?.strokes ?? []) + pending).map(\.path.creationDate))
+                let entityIDs = Set(page.stickyNotes.map(\.id) + page.items.map(\.id))
+                committer.itemRegistry.reconcile(
+                    survivingStrokeDates: dates,
+                    survivingEntityIDs: entityIDs,
+                    onPaperPageID: page.id
+                )
+            }
+        case .html(let controllerBox):
+            guard let controller = controllerBox.value,
+                  let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) else { return }
+            if let surviving = delegate.survivingHTMLStrokeDates() {
+                let pending = committer.stagedStrokes(scene: delegate.activeHTMLSceneKey).map(\.path.creationDate)
+                let dates = surviving.union(pending)
+                // HTML 长网页滚动后部分便签会滑出视口，绝不可用仅含当前可见便签的集合裁剪台账；
+                // 仅对完整图层笔迹集合对账，便签删除/清空由 delete/deleteAll 显式同步移除。
+                committer.itemRegistry.reconcile(
+                    survivingStrokeDates: dates,
+                    survivingEntityIDs: nil,
+                    onHTMLSceneKey: delegate.activeHTMLSceneKey
+                )
+            }
+        case .harness, .none:
+            break
+        }
+    }
+
+    private func projectCommittedAIItemToViewport(_ item: CommittedAIItem) -> CGRect? {
+        switch (item.surface, surface) {
+        case (.paper(let pageID, let storedIdx), .paper(let sessionBox, _, _, _)):
+            guard let session = sessionBox.value,
+                  let stack = session.canvas as? PageStackController, stack.isViewLoaded else { return nil }
+            let idx = session.document.index(of: pageID) ?? storedIdx
+            guard session.document.pages.indices.contains(idx) else { return nil }
+            return stack.convertPageRectToViewport(item.contentBounds, pageIndex: idx)
+        case (.html(let sceneKey), .html(let controllerBox)):
+            guard let controller = controllerBox.value,
+                  let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller),
+                  delegate.activeHTMLSceneKey == sceneKey else { return nil }
+            // 通过两点反推内容系到视口系仿射比例
+            let c0 = delegate.convertHTMLViewportPointToContent(.zero)
+            let c1 = delegate.convertHTMLViewportPointToContent(CGPoint(x: 100, y: 0))
+            let c2 = delegate.convertHTMLViewportPointToContent(CGPoint(x: 0, y: 100))
+            let sx = max(0.01, (c1.x - c0.x) / 100.0)
+            let sy = max(0.01, (c2.y - c0.y) / 100.0)
+            return CGRect(
+                x: (item.contentBounds.minX - c0.x) / sx,
+                y: (item.contentBounds.minY - c0.y) / sy,
+                width: item.contentBounds.width / sx,
+                height: item.contentBounds.height / sy
+            )
+        default:
+            return nil
+        }
+    }
+
+    private func currentVisibleCommittedAIItems(in viewportBounds: CGRect) -> [RealtimeCommittedAIItemPromptSummary] {
+        reconcileCommittedAIItemsWithLiveCanvas()
+        let candidates: [CommittedAIItem]
+        switch surface {
+        case .paper(let sessionBox, _, _, _):
+            guard let session = sessionBox.value,
+                  let stack = session.canvas as? PageStackController else { return [] }
+            let visibleIDs = Set(stack.liveVoiceVisiblePages.compactMap {
+                session.document.pages.indices.contains($0.index) ? session.document.pages[$0.index].id : nil
+            })
+            candidates = committer.itemRegistry.items(onPaperPageIDs: visibleIDs)
+        case .html(let controllerBox):
+            guard let controller = controllerBox.value,
+                  let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) else { return [] }
+            candidates = committer.itemRegistry.items(onHTMLSceneKey: delegate.activeHTMLSceneKey)
+        case .harness, .none:
+            return []
+        }
+        return committer.itemRegistry.promptSummaries(
+            for: candidates,
+            projectBounds: { [weak self] item in self?.projectCommittedAIItemToViewport(item) },
+            viewportBounds: viewportBounds
+        )
+    }
+
+    private func currentVisibleBlankSlots(in viewportBounds: CGRect) -> [RealtimeBlankSlot] {
+        guard viewportBounds.width > 10, viewportBounds.height > 10 else { return [] }
+        if case .paper(let sessionBox, _, _, _) = surface, let session = sessionBox.value {
+            let sig = resolvePaperGeometrySignature(for: session) ?? ""
+            if let cached = cachedBlankSlots, cached.signature == sig {
+                return cached.slots
+            }
+            // 从当前 PDF 文本行回退提取行内填空槽（Wave B 接入字符级 visiblePDFBlankSlotsProvider 后自动优先）
+            if let pdf = pdfLandmarks, pdf.signature == sig {
+                var slots: [RealtimeBlankSlot] = []
+                for (text, lineRect) in pdf.lines {
+                    let extracted = PDFTextReader.extractBlankSlotsFromLine(
+                        lineText: text,
+                        lineRect: lineRect,
+                        charEntries: [],
+                        pageSize: viewportBounds.size
+                    )
+                    for item in extracted {
+                        let normRect = RealtimeNormRect.from(rect: item.rect, in: viewportBounds)
+                        let baseY = Double((item.baselineY - viewportBounds.minY) / max(viewportBounds.height, 1))
+                        slots.append(RealtimeBlankSlot(
+                            id: "B\(slots.count + 1)",
+                            lineText: item.lineText,
+                            slotIndexInLine: item.slotIndexInLine,
+                            bounds: normRect,
+                            baselineY: baseY
+                        ))
+                    }
+                }
+                cachedBlankSlots = (sig, slots)
+                return slots
+            }
+        }
+        return []
+    }
+
+    private func resolveTargetAIItem(requestedID: String?, viewportBounds: CGRect) -> CommittedAIItem? {
+        reconcileCommittedAIItemsWithLiveCanvas()
+        let pool: [CommittedAIItem]
+        switch surface {
+        case .paper(let sessionBox, _, _, _):
+            guard let session = sessionBox.value,
+                  let stack = session.canvas as? PageStackController else { return nil }
+            let visibleIDs = Set(stack.liveVoiceVisiblePages.compactMap {
+                session.document.pages.indices.contains($0.index) ? session.document.pages[$0.index].id : nil
+            })
+            pool = committer.itemRegistry.items(onPaperPageIDs: visibleIDs)
+        case .html(let controllerBox):
+            guard let controller = controllerBox.value,
+                  let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) else { return nil }
+            pool = committer.itemRegistry.items(onHTMLSceneKey: delegate.activeHTMLSceneKey)
+        case .harness, .none:
+            return nil
+        }
+        if let requestedID, !requestedID.isEmpty,
+           let direct = committer.itemRegistry.resolve(idOrQuery: requestedID) {
+            return direct
+        }
+        // 若用户刚用激光笔圈出了写偏的 AI 项，自动优先命中红圈覆盖的 AI 项！
+        if let laser = fusionCoordinator.latestLaserAnchor, laser.isFresh,
+           let hit = committer.itemRegistry.resolveIntersecting(
+               viewportRect: laser.laserBoxInViewport,
+               in: pool,
+               projectBounds: { [weak self] in self?.projectCommittedAIItemToViewport($0) }
+           ) {
+            return hit
+        }
+        return pool.last
+    }
+
+    private func executeAIItemAction(
+        callID: String,
+        command: AIItemActionCommand,
+        transport activeTransport: any RealtimeSessionTransport
+    ) async {
+        await flushPendingInkCommitsBeforeBarrier()
+        let context = buildSynthesisAnchorContext()
+        let viewportBounds = context.viewportBounds
+        var ok = false
+        var detail = ""
+        var affectedItemID: String?
+        var placedBBox1000: [Int]?
+        var erasedCount: Int?
+
+        switch command.op {
+        case .list:
+            let visible = currentVisibleCommittedAIItems(in: viewportBounds)
+            ok = true
+            if visible.isEmpty {
+                detail = "当前画面暂无由 Skydive 落盘的 AI 对象"
+            } else {
+                let brief = visible.map { "\($0.id): \($0.text) @ \($0.bbox1000)" }.joined(separator: "；")
+                detail = "当前共有 \(visible.count) 项 AI 落墨：\(brief)"
+            }
+            let payloadObj: [String: Any] = [
+                "ok": true,
+                "summary": detail,
+                "committed_ai_items": visible.map(\.promptJSONObject)
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: payloadObj, options: [.sortedKeys, .withoutEscapingSlashes]))
+                .flatMap { String(data: $0, encoding: .utf8) } ?? Self.encodeCommitResult(strokes: 0, summary: detail)
+            pipelineEngine.recordStepResult(SkydivePipelineStepResult(callID: callID, toolName: "ai_item_action", ok: true, summary: detail))
+            await activeTransport.sendToolResult(callID: callID, outputJSON: json)
+            return
+
+        case .delete:
+            let targetIDs: [String] = {
+                if !command.itemIDs.isEmpty { return command.itemIDs }
+                if let resolved = resolveTargetAIItem(requestedID: command.itemID, viewportBounds: viewportBounds) {
+                    return [resolved.id]
+                }
+                return []
+            }()
+            guard !targetIDs.isEmpty else {
+                detail = "未找到可删除的 AI 落墨项"
+                break
+            }
+            var totalRemoved = 0
+            for tid in targetIDs {
+                switch surface {
+                case .paper(let sessionBox, _, _, _):
+                    if let session = sessionBox.value {
+                        let res = await committer.deleteAIItemOnPaper(itemID: tid, session: session)
+                        if res.ok { totalRemoved += res.removedCount }
+                    }
+                case .html(let controllerBox):
+                    if let controller = controllerBox.value {
+                        let res = await committer.deleteAIItemOnHTML(itemID: tid, controller: controller)
+                        if res.ok { totalRemoved += res.removedCount }
+                    }
+                default: break
+                }
+            }
+            ok = totalRemoved > 0
+            erasedCount = totalRemoved
+            affectedItemID = targetIDs.first
+            detail = ok ? "已精准删除 \(targetIDs.joined(separator: ", "))（共 \(totalRemoved) 笔）" : "未找到对应 AI 笔迹"
+
+        case .move:
+            guard let item = resolveTargetAIItem(requestedID: command.itemID, viewportBounds: viewportBounds),
+                  let currentVPRect = projectCommittedAIItemToViewport(item) else {
+                detail = "未找到要移动的 AI 落墨项"
+                break
+            }
+            affectedItemID = item.id
+            let deltaVP: CGPoint
+            if let blankID = command.targetBlankID,
+               let slot = context.blankSlots.first(where: { $0.id.caseInsensitiveCompare(blankID) == .orderedSame }) {
+                let slotRect = slot.rect(in: viewportBounds)
+                let baseY = slot.baselinePointY(in: viewportBounds)
+                let targetMinX = slotRect.minX + min(8.0, slotRect.width * 0.05)
+                let targetMaxY = baseY - 3.0
+                deltaVP = CGPoint(x: targetMinX - currentVPRect.minX, y: targetMaxY - currentVPRect.maxY)
+            } else if let tb = command.targetBounds {
+                let dst = tb.toRect(in: viewportBounds)
+                let align = command.verticalAlign ?? item.verticalAlign ?? .aboveLine
+                let dy: CGFloat = (align == .aboveLine) ? ((dst.maxY - 3.0) - currentVPRect.maxY) : (dst.midY - currentVPRect.midY)
+                deltaVP = CGPoint(x: dst.minX + 6.0 - currentVPRect.minX, y: dy)
+            } else if let anchor = command.targetAnchor {
+                let dst = anchor.toPoint(in: viewportBounds)
+                let align = command.verticalAlign ?? item.verticalAlign
+                let dy: CGFloat = (align == .aboveLine) ? ((dst.y - 3.0) - currentVPRect.maxY) : (dst.y - currentVPRect.minY)
+                deltaVP = CGPoint(x: dst.x - currentVPRect.minX, y: dy)
+            } else if command.dx != nil || command.dy != nil {
+                deltaVP = CGPoint(
+                    x: CGFloat(command.dx ?? 0) * viewportBounds.width,
+                    y: CGFloat(command.dy ?? 0) * viewportBounds.height
+                )
+            } else {
+                detail = "缺少移动目标位置（target_blank_id / target_anchor / dx / dy）"
+                break
+            }
+            switch surface {
+            case .paper(let sessionBox, _, _, _):
+                if let session = sessionBox.value {
+                    let res = await committer.moveAIItemOnPaper(itemID: item.id, deltaInViewport: deltaVP, session: session)
+                    ok = res.ok
+                    detail = res.detail
+                    if let u = res.updatedItem, let rect = projectCommittedAIItemToViewport(u) {
+                        placedBBox1000 = SpatialLayoutSceneSummary.bbox1000(for: rect, in: viewportBounds)
+                    }
+                }
+            case .html(let controllerBox):
+                if let controller = controllerBox.value {
+                    let res = await committer.moveAIItemOnHTML(itemID: item.id, deltaInViewport: deltaVP, controller: controller)
+                    ok = res.ok
+                    detail = res.detail
+                    if let u = res.updatedItem, let rect = projectCommittedAIItemToViewport(u) {
+                        placedBBox1000 = SpatialLayoutSceneSummary.bbox1000(for: rect, in: viewportBounds)
+                    }
+                }
+            default:
+                detail = "当前画布不支持移动 AI 项"
+            }
+
+        case .replace:
+            guard let item = resolveTargetAIItem(requestedID: command.itemID, viewportBounds: viewportBounds) else {
+                detail = "未找到要修正的 AI 落墨项"
+                break
+            }
+            affectedItemID = item.id
+            let textToWrite = command.newText ?? item.text
+            let currentVPRect = projectCommittedAIItemToViewport(item)
+            let resolvedAnchor: RealtimeNormPoint? = {
+                if let a = command.targetAnchor { return a }
+                if let b = command.targetBounds { return RealtimeNormPoint(x: b.x, y: b.y + b.height) }
+                if let r = currentVPRect, viewportBounds.width > 1, viewportBounds.height > 1 {
+                    let yVal = (command.verticalAlign == .aboveLine || item.verticalAlign == .aboveLine) ? r.maxY : r.minY
+                    return RealtimeNormPoint(
+                        x: Double((r.minX - viewportBounds.minX) / viewportBounds.width),
+                        y: Double((yVal - viewportBounds.minY) / viewportBounds.height)
+                    )
+                }
+                return nil
+            }()
+            var writeCmd = WriteInkCommand(
+                text: textToWrite,
+                anchor: resolvedAnchor,
+                anchorMode: .viewport,
+                colorHex: command.colorHex ?? item.colorHex ?? context.defaultColorHex,
+                fontSizePt: command.fontSizePt ?? item.fontSizePt ?? 24,
+                tool: item.tool ?? .pen,
+                verticalAlign: command.verticalAlign ?? item.verticalAlign ?? (command.targetBlankID != nil ? .aboveLine : nil),
+                targetBlankID: command.targetBlankID
+            )
+            writeCmd.exactPlacement = true
+            var replaceCtx = context
+            replaceCtx.layoutDirective = nil
+            replaceCtx.allowOverlayOnExistingContent = true
+            replaceCtx.isCorrectionOrMoveTurn = true
+            let outcome = StrokeSynthesizer.synthesizeWriteInkWithOutcome(writeCmd, context: replaceCtx)
+            guard !outcome.strokes.isEmpty else {
+                detail = "未能合成修正笔迹"
+                break
+            }
+            switch surface {
+            case .paper(let sessionBox, _, _, _):
+                if let session = sessionBox.value {
+                    let res = await committer.replaceAIItemOnPaper(
+                        itemID: item.id,
+                        synthesized: outcome.strokes,
+                        newText: textToWrite,
+                        newColorHex: writeCmd.colorHex,
+                        newFontSizePt: Double(outcome.effectiveFontSize),
+                        newVerticalAlign: writeCmd.verticalAlign,
+                        session: session
+                    )
+                    ok = res.ok
+                    detail = res.detail
+                    if let u = res.updatedItem, let rect = projectCommittedAIItemToViewport(u) {
+                        placedBBox1000 = SpatialLayoutSceneSummary.bbox1000(for: rect, in: viewportBounds)
+                    }
+                }
+            case .html(let controllerBox):
+                if let controller = controllerBox.value {
+                    let res = await committer.replaceAIItemOnHTML(
+                        itemID: item.id,
+                        synthesized: outcome.strokes,
+                        newText: textToWrite,
+                        newColorHex: writeCmd.colorHex,
+                        newFontSizePt: Double(outcome.effectiveFontSize),
+                        newVerticalAlign: writeCmd.verticalAlign,
+                        controller: controller
+                    )
+                    ok = res.ok
+                    detail = res.detail
+                    if let u = res.updatedItem, let rect = projectCommittedAIItemToViewport(u) {
+                        placedBBox1000 = SpatialLayoutSceneSummary.bbox1000(for: rect, in: viewportBounds)
+                    }
+                }
+            default:
+                detail = "当前画布不支持替换 AI 项"
+            }
+        }
+
+        if ok {
+            committedActionCount += 1
+            fusionCoordinator.consumeLatestAnchorAfterCorrection()
+            fusionCoordinator.invalidateCachedFrame()
+            showTransientActionHint(detail, duration: 2.2)
+        } else {
+            showTransientActionHint(detail, duration: 2.2)
+        }
+        let step = SkydivePipelineStepResult(
+            callID: callID,
+            toolName: "ai_item_action",
+            ok: ok,
+            summary: detail,
+            itemID: affectedItemID,
+            placedBBox1000: placedBBox1000,
+            erasedCount: erasedCount
+        )
+        pipelineEngine.recordStepResult(
+            step,
+            isWriteMutation: (command.op == .move || command.op == .replace),
+            isNavigation: false,
+            isCanvasMutation: ok
+        )
+        await activeTransport.sendToolResult(callID: callID, outputJSON: step.toJSONString())
+    }
+
+    private func executeLassoAction(
+        callID: String,
+        command rawCommand: LassoActionCommand,
+        transport activeTransport: any RealtimeSessionTransport
+    ) async {
+        await flushPendingInkCommitsBeforeBarrier()
+        let context = buildSynthesisAnchorContext()
+        let viewportBounds = context.viewportBounds
+        var command = rawCommand
+
+        // 1) 若指定了 item_ids，直接聚合对应 AI 项的实时视口包围盒作为套索选区
+        if command.bounds == nil, !command.itemIDs.isEmpty {
+            var unionVP = CGRect.null
+            for iid in command.itemIDs {
+                if let item = committer.itemRegistry.resolve(idOrQuery: iid),
+                   let rect = projectCommittedAIItemToViewport(item) {
+                    unionVP = unionVP.union(rect)
+                }
+            }
+            if !unionVP.isNull && !unionVP.isEmpty {
+                command.bounds = RealtimeNormRect.from(rect: unionVP.insetBy(dx: -8, dy: -8), in: viewportBounds)
+            }
+        }
+        // 2) 若指定了 targetLandmarkID / targetText，匹配页面真实元素外框作为套索选区
+        if command.bounds == nil,
+           (command.targetLandmarkID != nil || command.targetText != nil),
+           let matched = PageLandmarkResolver.matchTargetLandmark(
+               targetLandmarkID: command.targetLandmarkID,
+               targetText: command.targetText,
+               utterance: turnUserUtterance,
+               proposedRectInViewport: nil,
+               viewportBounds: viewportBounds,
+               landmarks: context.pageLandmarks
+           ) {
+            command.bounds = matched.landmark.bounds
+        }
+
+        var ok = false
+        var detail = ""
+        var extra: [String: String] = [:]
+
+        switch surface {
+        case .paper(let sessionBox, _, _, _):
+            if let hook = onPaperLassoAction {
+                let res = await hook(command, viewportBounds)
+                ok = res.ok; detail = res.detail; extra = res.extra
+            } else if let session = sessionBox.value, let canvas = session.canvas {
+                switch command.op {
+                case .select:
+                    let vpRect = command.bounds?.toRect(in: viewportBounds)
+                    let vpPoly = command.points.map { $0.toPoint(in: viewportBounds) }
+                    let res = canvas.selectLassoRegionForLiveVoice(mode: command.mode ?? "freehand", viewportRect: vpRect, viewportPolygon: vpPoly)
+                    ok = res.ok
+                    detail = ok ? "已套索选中 \(res.strokeCount) 笔" : "套索选区桥接需完成宿主接线"
+                    if let r = res.bounds {
+                        extra["selection_bbox_1000"] = "\(SpatialLayoutSceneSummary.bbox1000(for: r, in: viewportBounds))"
+                    }
+                case .duplicate:
+                    canvas.duplicateInkSelection()
+                    ok = true; detail = "已复制套索选区"
+                case .clear:
+                    canvas.clearInkSelection()
+                    ok = true; detail = "已取消套索选区"
+                case .teach:
+                    let rect = command.bounds?.toRect(in: viewportBounds)
+                    if let handoff = onRequestEnterTeachingMode {
+                        suspendForTeachingSession(windowID: teachingTakeoverWindowID ?? "live-voice-handoff")
+                        handoff(turnUserUtterance, rect)
+                        ok = true; detail = "已携套索选区进入 AI 讲题"
+                    } else {
+                        detail = "当前界面未启用讲题回调"
+                    }
+                case .move, .delete, .recolor, .rotate, .scale:
+                    let mappedOp: ToolboxActionCommand.Operation = {
+                        switch command.op {
+                        case .move: return .lassoMove
+                        case .delete: return .lassoDelete
+                        case .recolor: return .lassoRecolor
+                        case .rotate: return .lassoRotate
+                        default: return .lassoScale
+                        }
+                    }()
+                    let legacy = ToolboxActionCommand(
+                        id: command.id, op: mappedOp, bounds: command.bounds,
+                        point: command.pivot, endPoint: command.endPoint,
+                        colorHex: command.colorHex, angleDeg: command.angleDeg, scaleFactor: command.scaleFactor
+                    )
+                    if let stack = canvas as? PageStackController {
+                        let res = await stack.performLiveVoiceToolboxAction(legacy, session: session, brushStyleHandler: nil)
+                        ok = res.ok; detail = res.detail
+                    } else {
+                        detail = "纸张画布不可用"
+                    }
+                case .copySnapshot, .convertMath, .askAI:
+                    detail = "该套索动作需在 Wave B 宿主接线后生效"
+                }
+            } else {
+                detail = "纸张画布不可用"
+            }
+
+        case .html(let controllerBox):
+            if let hook = onHTMLLassoAction {
+                let res = await hook(command, viewportBounds)
+                ok = res.ok; detail = res.detail; extra = res.extra
+            } else if let controller = controllerBox.value,
+                      let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+                switch command.op {
+                case .duplicate:
+                    controller.duplicateLassoSelection()
+                    ok = true; detail = "已复制套索选区"
+                case .clear:
+                    controller.clearLassoSelection()
+                    ok = true; detail = "已取消套索选区"
+                case .copySnapshot:
+                    let img = await controller.copyLassoRegionSnapshotToPasteboard()
+                    ok = img != nil
+                    detail = ok ? "已复制选区截图到剪贴板" : "当前无活跃套索选区可截图"
+                case .askAI:
+                    let mode: AITaskMode = {
+                        switch command.aiMode?.lowercased() {
+                        case "typeset": return .typeset
+                        case "detailed", "explain", "solve": return .detailed
+                        case "grade", "check": return .grade
+                        case "practice": return .practice
+                        case "plot", "plotonly", "plot_only": return .plotOnly
+                        default: return .concise
+                        }
+                    }()
+                    controller.sendLassoSelectionToAI(mode: mode)
+                    ok = true; detail = "已将套索选区发给 AI"
+                case .convertMath:
+                    controller.sendLassoSelectionToAI(mode: .typeset)
+                    ok = true; detail = "已发送套索选区转标准公式"
+                case .move, .delete, .recolor, .rotate, .scale:
+                    let mappedOp: ToolboxActionCommand.Operation = {
+                        switch command.op {
+                        case .move: return .lassoMove
+                        case .delete: return .lassoDelete
+                        case .recolor: return .lassoRecolor
+                        case .rotate: return .lassoRotate
+                        default: return .lassoScale
+                        }
+                    }()
+                    let legacy = ToolboxActionCommand(
+                        id: command.id, op: mappedOp, bounds: command.bounds,
+                        point: command.pivot, endPoint: command.endPoint,
+                        colorHex: command.colorHex, angleDeg: command.angleDeg, scaleFactor: command.scaleFactor
+                    )
+                    let res = await delegate.performHTMLToolboxAction(legacy)
+                    ok = res.ok; detail = res.detail
+                case .select, .teach:
+                    let res = await delegate.performHTMLLassoAction(command)
+                    ok = res.ok; detail = res.detail; extra = res.extra
+                }
+            } else {
+                detail = "HTML 画布不可用"
+            }
+
+        case .harness, .none:
+            detail = "当前界面不支持套索"
+        }
+
+        if ok {
+            committedActionCount += 1
+            fusionCoordinator.invalidateCachedFrame()
+        }
+        showTransientActionHint(detail, duration: 2.0)
+        let step = SkydivePipelineStepResult(callID: callID, toolName: "lasso_action", ok: ok, summary: detail, extra: extra)
+        pipelineEngine.recordStepResult(step, isCanvasMutation: ok && command.op != .select && command.op != .clear)
+        await activeTransport.sendToolResult(callID: callID, outputJSON: step.toJSONString())
+    }
+
+    private func executeProjectionAction(
+        callID: String,
+        command: ProjectionActionCommand,
+        transport activeTransport: any RealtimeSessionTransport
+    ) async {
+        var ok = false
+        var detail = ""
+        var extra: [String: String] = [:]
+        let ext = ExternalDisplay.shared
+
+        if let hook = onProjectionAction {
+            let res = await hook(command)
+            ok = res.ok; detail = res.detail; extra = res.extra
+        } else {
+            switch command.op {
+            case .status:
+                ok = true
+                let modeLabel = (ext.alignmentMode == .fullPage) ? "full_page" : "fit_to_projector_aspect"
+                extra["connected"] = ext.isConnected ? "true" : "false"
+                extra["showing"] = ext.isShowing ? "true" : "false"
+                extra["standby_wallpaper"] = ext.isShowingStandbyWallpaper ? "true" : "false"
+                extra["alignment_mode"] = modeLabel
+                if let badge = ext.externalAspectBadge { extra["aspect"] = badge }
+                detail = ext.isConnected
+                    ? (ext.isShowing ? "正在外接投屏（\(ext.externalAspectBadge ?? modeLabel)）" : "外接显示器已连接，当前为隐私待机壁纸")
+                    : "未连接外接显示器"
+
+            case .start:
+                switch surface {
+                case .paper(let sessionBox, _, _, _):
+                    if let canvas = sessionBox.value?.canvas {
+                        if !ext.isConnected && command.enabled == true {
+                            ext.simulatedExternalSize = CGSize(width: 1920, height: 1080)
+                            ok = true; detail = "未接外接屏，已开启 16:9 投屏预演框"
+                        } else if ext.isConnected {
+                            canvas.setExternalProjectionActive(true)
+                            ok = true; detail = "已开启外接投屏"
+                        } else {
+                            detail = "未检测到外接显示器，请连接 HDMI / AirPlay 后重试"
+                        }
+                    } else { detail = "纸张画布不可用" }
+                case .html(let controllerBox):
+                    if let controller = controllerBox.value {
+                        if !ext.isConnected && command.enabled == true {
+                            ext.simulatedExternalSize = CGSize(width: 1920, height: 1080)
+                            ok = true; detail = "未接外接屏，已开启 16:9 投屏预演框"
+                        } else if ext.isConnected {
+                            controller.startExternalPresentation()
+                            ok = true; detail = "已开启课件外接投屏"
+                        } else {
+                            detail = "未检测到外接显示器，请连接 HDMI / AirPlay 后重试"
+                        }
+                    } else { detail = "HTML 画布不可用" }
+                case .harness, .none:
+                    detail = "当前界面不支持外接投屏"
+                }
+
+            case .stop, .standbyWallpaper:
+                ext.simulatedExternalSize = nil
+                switch surface {
+                case .paper(let sessionBox, _, _, _):
+                    if let canvas = sessionBox.value?.canvas {
+                        // 先 pauseAutomaticStart 再 end(for:)，切入待机壁纸的同时保持 automaticStartSuspended == true 防止分栏/通知反抢
+                        ext.pauseAutomaticStart(for: canvas)
+                        canvas.setExternalProjectionActive(false)
+                        ok = true
+                        detail = (command.op == .standbyWallpaper || ext.isConnected)
+                            ? "已切换为外接屏隐私待机壁纸"
+                            : "已关闭外接投屏"
+                    } else { detail = "纸张画布不可用" }
+                case .html(let controllerBox):
+                    if let controller = controllerBox.value {
+                        if let host = controller.hostViewController {
+                            ext.pauseAutomaticStart(for: host)
+                        }
+                        controller.stopExternalPresentation()
+                        ok = true
+                        detail = (command.op == .standbyWallpaper || ext.isConnected)
+                            ? "已切换为外接屏隐私待机壁纸"
+                            : "已关闭课件外接投屏"
+                    } else { detail = "HTML 画布不可用" }
+                case .harness, .none:
+                    if ext.isConnected {
+                        ext.ensureStandbyDisplayIfConnected()
+                        ok = true; detail = "已切至隐私待机壁纸"
+                    } else { detail = "当前未处于投屏状态" }
+                }
+
+            case .setAlignment:
+                let mode: ProjectionAlignmentMode = (command.alignmentMode == "full_page") ? .fullPage : .fitToProjectorAspect
+                switch surface {
+                case .html(let controllerBox):
+                    controllerBox.value?.setProjectionAlignmentMode(mode)
+                default:
+                    ext.alignmentMode = mode
+                }
+                ok = true
+                detail = (mode == .fullPage) ? "已切换为全页投屏模式" : "已切换为贴合投影仪比例模式"
+
+            case .fitGuide:
+                if case .html(let controllerBox) = surface, let controller = controllerBox.value {
+                    _ = controller.fitToProjectionGuide()
+                    ok = true; detail = "已 1:1 贴合投屏对齐框"
+                } else {
+                    ext.alignmentMode = .fitToProjectorAspect
+                    ext.showAlignmentGuideOnIPad = true
+                    ok = true; detail = "已对齐投影仪比例"
+                }
+
+            case .toggleGuideOverlay:
+                if let explicit = command.enabled {
+                    ext.showAlignmentGuideOnIPad = explicit
+                } else {
+                    ext.showAlignmentGuideOnIPad.toggle()
+                }
+                ok = true
+                detail = ext.showAlignmentGuideOnIPad ? "已显示投屏参考框" : "已隐藏投屏参考框"
+
+            case .setPresentationMode:
+                let enable = command.enabled ?? true
+                switch surface {
+                case .paper(let sessionBox, _, _, _):
+                    if let session = sessionBox.value {
+                        session.canvas?.setPresenting(enable)
+                        ok = true
+                        detail = enable ? "已进入全屏演示模式" : "已退出全屏演示模式"
+                    } else { detail = "纸张画布不可用" }
+                case .html(let controllerBox):
+                    if let controller = controllerBox.value {
+                        if enable { controller.startExternalPresentation() } else { controller.stopExternalPresentation() }
+                        ok = true
+                        detail = enable ? "已开启课件演示投屏" : "已退出课件演示投屏"
+                    } else { detail = "HTML 画布不可用" }
+                case .harness, .none:
+                    detail = "当前界面不支持演示模式"
+                }
+            }
+        }
+
+        if ok { committedActionCount += 1 }
+        showTransientActionHint(detail, duration: 2.0)
+        let step = SkydivePipelineStepResult(callID: callID, toolName: "projection_action", ok: ok, summary: detail, extra: extra)
+        pipelineEngine.recordStepResult(step)
+        await activeTransport.sendToolResult(callID: callID, outputJSON: step.toJSONString())
+    }
+
+    private func executeCanvasEntityAction(
+        callID: String,
+        command: CanvasEntityActionCommand,
+        transport activeTransport: any RealtimeSessionTransport
+    ) async {
+        await flushPendingInkCommitsBeforeBarrier()
+        let viewportBounds = buildSynthesisAnchorContext().viewportBounds
+        var ok = false
+        var detail = ""
+
+        switch surface {
+        case .paper(let sessionBox, _, _, _):
+            guard let session = sessionBox.value else {
+                detail = "纸张画布不可用"
+                break
+            }
+            switch command.op {
+            case .deletePage:
+                let res = session.deletePageForLiveVoice(pageNumber: command.page)
+                ok = res.ok; detail = res.detail
+                if ok {
+                    turnHasExecutedNavigation = true
+                    navigatedDuringCurrentTurn = true
+                    fusionCoordinator.invalidateCachedFrame()
+                }
+            case .switchLayer:
+                detail = "纸张笔记无需切换 HTML 黑板层"
+            case .editTextBox:
+                let pt = command.point?.toPoint(in: viewportBounds)
+                ok = session.canvas?.editTextBoxForLiveVoice(
+                    atViewportPoint: pt,
+                    text: command.text ?? "",
+                    colorHex: command.colorHex,
+                    fontSizePt: command.fontSizePt
+                ) ?? false
+                detail = ok ? "已更新文本框内容" : "未找到目标文本框"
+            case .moveTextBox:
+                guard let endPt = command.endPoint?.toPoint(in: viewportBounds) else {
+                    detail = "缺少文本框移动终点"
+                    break
+                }
+                let pt = command.point?.toPoint(in: viewportBounds)
+                ok = session.canvas?.moveTextBoxForLiveVoice(fromViewportPoint: pt, toViewportPoint: endPt) ?? false
+                detail = ok ? "已移动文本框" : "未找到目标文本框"
+            case .deleteTextBox:
+                let pt = command.point?.toPoint(in: viewportBounds)
+                ok = session.canvas?.deleteTextBoxForLiveVoice(atViewportPoint: pt) ?? false
+                detail = ok ? "已删除文本框" : "未找到目标文本框"
+            case .removeAllTapes:
+                let count = session.canvas?.removeAllTapesOnCurrentPageForLiveVoice() ?? 0
+                ok = count > 0
+                detail = count > 0 ? "已移除本页全部 \(count) 条胶带" : "当前页没有复习胶带"
+            }
+
+        case .html(let controllerBox):
+            guard let controller = controllerBox.value,
+                  let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) else {
+                detail = "HTML 画布不可用"
+                break
+            }
+            if command.op == .deletePage {
+                detail = "HTML 互动课件不支持删除静态页面"
+            } else {
+                let res = await delegate.performHTMLEntityAction(command)
+                ok = res.ok; detail = res.detail
+                if ok && command.op == .switchLayer {
+                    turnHasExecutedNavigation = true
+                    navigatedDuringCurrentTurn = true
+                    fusionCoordinator.invalidateCachedFrame()
+                }
+            }
+
+        case .harness, .none:
+            detail = "当前界面不支持该实体操作"
+        }
+
+        if ok {
+            committedActionCount += 1
+            fusionCoordinator.invalidateCachedFrame()
+        }
+        showTransientActionHint(detail, duration: 2.0)
+        let step = SkydivePipelineStepResult(callID: callID, toolName: "entity_action", ok: ok, summary: detail)
+        pipelineEngine.recordStepResult(
+            step,
+            isNavigation: ok && (command.op == .deletePage || command.op == .switchLayer),
+            isCanvasMutation: ok
+        )
+        await activeTransport.sendToolResult(callID: callID, outputJSON: step.toJSONString())
+    }
+
+    private func executePipelineControlAction(
+        callID: String,
+        command: PipelineControlCommand,
+        transport activeTransport: any RealtimeSessionTransport
+    ) async {
+        var detail = ""
+        switch command.op {
+        case .setPlan:
+            pipelineEngine.setPlan(command.steps)
+            pipelineState = pipelineEngine.state
+            detail = "已规划 \(command.steps.count) 步流水线"
+        case .inspectCanvas:
+            let region1000: [Int]? = command.region.map { r in
+                [
+                    Int((r.x * 1000).rounded()),
+                    Int((r.y * 1000).rounded()),
+                    Int(((r.x + r.width) * 1000).rounded()),
+                    Int(((r.y + r.height) * 1000).rounded())
+                ]
+            }
+            pipelineEngine.recordInspectRequest(regionBBox1000: region1000)
+            pipelineState = pipelineEngine.state
+            detail = "已安排核验最新画布画面"
+        case .complete:
+            pipelineEngine.recordExplicitComplete(summary: command.summary)
+            pipelineState = pipelineEngine.state
+            detail = command.summary ?? "全部步骤已完成"
+            showTransientActionHint(detail, duration: 2.2)
+        case .abort:
+            pipelineEngine.recordExplicitAbort(reason: command.summary)
+            pipelineState = pipelineEngine.state
+            detail = command.summary ?? "已中止流水线"
+            showTransientActionHint(detail, duration: 2.2)
+        }
+        let step = SkydivePipelineStepResult(callID: callID, toolName: "pipeline_control", ok: true, summary: detail)
+        await activeTransport.sendToolResult(callID: callID, outputJSON: step.toJSONString())
+    }
+
+    private func executeTeachingAction(
+        callID: String,
+        command: TeachingActionCommand,
+        transport activeTransport: any RealtimeSessionTransport
+    ) async {
+        let viewportBounds = buildSynthesisAnchorContext().viewportBounds
+        var ok = false
+        var detail = ""
+        switch command.op {
+        case .startLesson:
+            let rect = command.region?.toRect(in: viewportBounds)
+                ?? ((fusionCoordinator.latestLaserAnchor?.isFresh == true) ? fusionCoordinator.latestLaserAnchor?.laserBoxInViewport : nil)
+            let prompt = command.prompt ?? turnUserUtterance
+            if let handoff = onRequestEnterTeachingMode {
+                suspendForTeachingSession(windowID: teachingTakeoverWindowID ?? "live-voice-handoff")
+                handoff(prompt, rect)
+                ok = true; detail = "已切入实时 AI 讲题模式"
+            } else {
+                detail = "当前界面未开启 AI 讲题入口"
+            }
+        case .stopLesson:
+            if let stopFn = onRequestStopTeachingMode {
+                stopFn()
+                ok = true; detail = "已退出 AI 讲题模式"
+            } else {
+                detail = "当前未处于 AI 讲题模式"
+            }
+        }
+        let step = SkydivePipelineStepResult(callID: callID, toolName: "teaching_action", ok: ok, summary: detail)
+        pipelineEngine.recordStepResult(step)
+        await activeTransport.sendToolResult(callID: callID, outputJSON: step.toJSONString())
     }
 
     @discardableResult
@@ -3209,6 +4578,14 @@ final class LiveVoiceSessionController {
                         let lines = await pageStack.visiblePDFTextLines()
                         if sig == resolvePaperGeometrySignature(for: session) {
                             pdfLandmarks = (sig, lines)
+                        }
+                    }
+                    if case .pdf = page.background,
+                       let sig = resolvePaperGeometrySignature(for: session),
+                       let slotsProvider = visiblePDFBlankSlotsProvider {
+                        let providerSlots = await slotsProvider()
+                        if sig == resolvePaperGeometrySignature(for: session) && !providerSlots.isEmpty {
+                            cachedBlankSlots = (sig, providerSlots)
                         }
                     }
                     meta["page"] = currentIdx + 1
@@ -3658,6 +5035,9 @@ final class LiveVoiceSessionController {
         let combinedAvoidRects = filteredAIRects + occupiedRects
         let allowOverlay = LaserWriteZoneResolver.hasExplicitOverlayVoiceIntent(turnUserUtterance)
 
+        let activeBlankSlots = currentVisibleBlankSlots(in: viewportBounds)
+        let isCorrectionTurn = SkydivePipelineIntentClassifier.isCorrectionOrMoveIntent(turnUserUtterance)
+
         return StrokeSynthesisAnchorContext(
             viewportBounds: viewportBounds,
             laserBoxInViewport: freshAnchor?.laserBoxInViewport,
@@ -3675,7 +5055,9 @@ final class LiveVoiceSessionController {
             isAxesSupplementIntent: isAxesSupplement,
             pageLandmarks: pageLandmarks,
             canvasClipBounds: canvasClipBounds,
-            layoutDirective: layoutDirective
+            layoutDirective: layoutDirective,
+            blankSlots: activeBlankSlots,
+            isCorrectionOrMoveTurn: isCorrectionTurn
         )
     }
 

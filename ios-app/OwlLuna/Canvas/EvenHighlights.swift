@@ -1,5 +1,6 @@
 import UIKit
 import PencilKit
+import os
 
 /// Highlights that keep one strength where they cross. PencilKit's own get darker there, so with the setting on the
 /// highlighter's strokes are drawn as flat shapes instead, each laid solid over the ones before it: multiplied into
@@ -109,19 +110,18 @@ enum EvenHighlights {
     }
 
     /// The highlighter's strokes among `strokes` as marks, in the order written. `toPage` places the ink on what is drawn on.
-    /// On the main thread outlines are kept, so asking again after a stroke only works out the new ones.
+    /// Outlines are cached thread-safely so both main-thread wash and background external-display rendering reuse prior strokes.
     static func marks(of strokes: [PKStroke], toPage: CGAffineTransform = .identity, onDark: Bool, appearance: UIUserInterfaceStyle? = nil) -> [Mark] {
-        let keeps = Thread.isMainThread
         return strokes.compactMap { stroke in
             guard stroke.ink.inkType == .marker else { return nil }
             let ink = stroke.ink.color
             let alpha = effectiveAlpha(of: stroke)
             guard alpha > 0 else { return nil }
-            let made = { () -> Kept.Made in
+            let key = Kept.key(stroke, toPage: toPage)
+            let found = Kept.made(for: key) {
                 let breadth = breadth(of: stroke)
                 return Kept.Made(outline: outline(of: stroke, at: InkVectors.placement(of: stroke, toPage: toPage, appearance: .light), breadth: breadth), breadth: breadth)
             }
-            let found = keeps ? MainActor.assumeIsolated { Kept.made(for: Kept.key(stroke, toPage: toPage), made) } : made()
             let strength = strength(alpha: alpha, breadth: found.breadth)
             guard let outline = found.outline, strength > 0 else { return nil }
             let transform = stroke.transform.concatenating(toPage)
@@ -130,8 +130,8 @@ enum EvenHighlights {
         }
     }
 
-    /// Outlines worked out on the main thread, in two generations: one filling, and the one before it, dropped when the
-    /// first is full. A memory warning drops both.
+    /// Outlines cached across threads (main-thread canvas + background `PageRenderer`), in two generations:
+    /// one filling, and the one before it, dropped when the first is full. A memory warning drops both.
     private enum Kept {
         /// A `CGPath` is never changed once made, so it is safe to hand between threads.
         struct Made: @unchecked Sendable {
@@ -139,25 +139,56 @@ enum EvenHighlights {
             var breadth: CGFloat
         }
 
-        static let limit = 1500
-        @MainActor static var filling: [[Double]: Made] = [:], before: [[Double]: Made] = [:]
-        @MainActor static let relief = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated {
-                filling = [:]
-                before = [:]
-            }
+        private struct Store: Sendable {
+            var filling: [[Double]: Made] = [:]
+            var before: [[Double]: Made] = [:]
         }
 
-        @MainActor static func made(for key: [Double], _ make: () -> Made) -> Made {
-            _ = relief
-            if let hit = filling[key] { return hit }
-            let found = before[key] ?? make()
-            if filling.count >= limit {
-                before = filling
-                filling = [:]
+        private final class ObserverToken: @unchecked Sendable {
+            let raw: NSObjectProtocol
+            init(_ raw: NSObjectProtocol) { self.raw = raw }
+        }
+
+        static let limit = 1500
+        private static let store = OSAllocatedUnfairLock(initialState: Store())
+        private static let relief = ObserverToken(
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                store.withLock { state in
+                    state.filling = [:]
+                    state.before = [:]
+                }
             }
-            filling[key] = found
-            return found
+        )
+
+        static func made(for key: [Double], _ make: () -> Made) -> Made {
+            _ = relief
+            if let hit = store.withLock({ state -> Made? in
+                if let existing = state.filling[key] { return existing }
+                if let promoted = state.before[key] {
+                    if state.filling.count >= limit {
+                        state.before = state.filling
+                        state.filling = [:]
+                    }
+                    state.filling[key] = promoted
+                    return promoted
+                }
+                return nil
+            }) {
+                return hit
+            }
+            let computed = make()
+            store.withLock { state in
+                if state.filling.count >= limit {
+                    state.before = state.filling
+                    state.filling = [:]
+                }
+                state.filling[key] = computed
+            }
+            return computed
         }
 
         /// What an outline depends on: the stroke's date and seed, its first, middle and last points, how it is placed and cut.

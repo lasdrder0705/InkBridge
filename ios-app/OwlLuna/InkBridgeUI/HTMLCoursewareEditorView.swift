@@ -82,6 +82,7 @@ struct HTMLCoursewareEditorView: View {
     @State private var previewPreset: IBProjectorAspectPreset = IBProjectorAspectPreset.allPresets[0]
     @State private var isPreviewProjectionOn = false
     @State private var userDismissedScreenSharing = false
+    @State private var isLeavingEditor = false
 
     // 顶栏浮层动态高度（悬浮栏与全屏箱独立追踪，免疫退场过渡 .onDisappear 时序竞争）与舞台尺寸
     @State private var notabilityTopOccupiedHeight: CGFloat = 0
@@ -634,6 +635,7 @@ struct HTMLCoursewareEditorView: View {
             }
         }
         .onAppear {
+            isLeavingEditor = false
             syncSystemScreenSharingState()
             bindHTMLAIConversationDocument()
             attachLiveVoiceHTMLSurface()
@@ -1080,6 +1082,7 @@ struct HTMLCoursewareEditorView: View {
     }
 
     private func syncSystemScreenSharingState() {
+        guard !isLeavingEditor else { return }
         guard externalDisplay.isConnected else {
             userDismissedScreenSharing = false
             return
@@ -1209,6 +1212,7 @@ struct HTMLCoursewareEditorView: View {
     }
 
     private func leave(_ destination: EditorDestination) {
+        isLeavingEditor = true
         lessonController.endSession()
         liveVoice.stop()
         aiCoordinator.resetForDocumentSwitch()
@@ -1766,6 +1770,82 @@ struct HTMLCoursewareEditorView: View {
         liveVoice.onRequestEnterTeachingMode = { utterance, laserRect in
             guard UnifiedAIServiceStore.shared.bindings.teaching.isEnabled else { return }
             startTeachingFromHTMLVoiceHandoff(utterance: utterance, laserRect: laserRect)
+        }
+        liveVoice.onRequestStopTeachingMode = {
+            lessonController.endSession()
+            externalDisplay.clearLessonProjectionOverlay()
+        }
+        liveVoice.onProjectionAction = { command in
+            let ext = externalDisplay
+            var extra: [String: String] = [:]
+            switch command.op {
+            case .status:
+                let modeStr = (ext.alignmentMode == .fullPage) ? "full_page" : "fit_to_projector_aspect"
+                extra["connected"] = ext.isConnected ? "true" : "false"
+                extra["showing"] = (controller.isPresentingExternal || isPreviewProjectionOn) ? "true" : "false"
+                extra["standby_wallpaper"] = ext.isShowingStandbyWallpaper ? "true" : "false"
+                extra["alignment_mode"] = modeStr
+                if let badge = ext.externalAspectBadge { extra["aspect"] = badge }
+                let detail: String
+                if ext.isConnected {
+                    detail = controller.isPresentingExternal ? "正在课件外接投屏（\(ext.externalAspectBadge ?? modeStr)）" : "外接屏已连接，当前为隐私待机壁纸"
+                } else if isPreviewProjectionOn {
+                    detail = "已开启本地投屏参考框预演"
+                } else {
+                    detail = "未连接外接显示器"
+                }
+                return (true, detail, extra)
+            case .start:
+                setHTMLProjectionActive(true)
+                return (true, ext.isConnected ? "已开启课件外接投屏" : "未检测到外接屏，已开启 16:9 投屏预演框", extra)
+            case .stop, .standbyWallpaper:
+                if let host = controller.hostViewController {
+                    ext.pauseAutomaticStart(for: host)
+                }
+                setHTMLProjectionActive(false)
+                if ext.isConnected {
+                    return (true, "已切换外接屏为隐私待机壁纸", ["standby_wallpaper": "true"])
+                }
+                return (true, "已关闭课件外接投屏", extra)
+            case .setAlignment:
+                let mode: ProjectionAlignmentMode = (command.alignmentMode == "full_page") ? .fullPage : .fitToProjectorAspect
+                controller.setProjectionAlignmentMode(mode)
+                return (true, mode == .fullPage ? "已切换为全页投屏模式" : "已切换为贴合投影仪比例模式", ["alignment_mode": mode == .fullPage ? "full_page" : "fit_to_projector_aspect"])
+            case .fitGuide:
+                _ = controller.fitToProjectionGuide()
+                return (true, "已 1:1 贴合投屏对齐框", extra)
+            case .toggleGuideOverlay:
+                if let explicit = command.enabled {
+                    ext.showAlignmentGuideOnIPad = explicit
+                } else {
+                    ext.showAlignmentGuideOnIPad.toggle()
+                }
+                return (true, ext.showAlignmentGuideOnIPad ? "已显示投屏参考框" : "已隐藏投屏参考框", extra)
+            case .setPresentationMode:
+                let enable = command.enabled ?? true
+                setHTMLProjectionActive(enable)
+                return (true, enable ? "已开启课件演示投屏" : "已退出演示投屏", extra)
+            }
+        }
+        liveVoice.onHTMLLassoAction = { command, viewportBounds in
+            guard let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) else {
+                return (false, "HTML 画布代理尚未就绪", [:])
+            }
+            if command.op == .teach {
+                guard UnifiedAIServiceStore.shared.bindings.teaching.isEnabled else {
+                    return (false, "尚未启用实时 AI 讲题功能", [:])
+                }
+                let prep = await delegate.performHTMLLassoAction(command)
+                let attachMode: LessonMaterialAttachMode = (command.attachMode == "ink_only") ? .inkOnly : .composite
+                liveVoice.suspendForTeachingSession(windowID: lessonController.windowID)
+                if let lasso = controller.lassoSelection {
+                    startTeachingFromHTMLLasso(lasso, preferredMode: attachMode)
+                    return (true, "已携套索选区进入实时 AI 讲题", prep.extra)
+                }
+                startTeachingFromHTMLVoiceHandoff(utterance: "", laserRect: command.bounds?.toRect(in: viewportBounds))
+                return (true, "已进入实时 AI 讲题", prep.extra)
+            }
+            return await delegate.performHTMLLassoAction(command)
         }
     }
 

@@ -163,6 +163,10 @@ public struct StrokeSynthesisAnchorContext: Sendable {
     public var subjectProximityRect: CGRect?
     /// 可选：伴生「视觉排版导演 AI」本轮下发的结构化空间与笔刷决策；有效时样式与位置优先忠实听从 AI，绝不被程序启发式越权踢飞。
     public var layoutDirective: SpatialLayoutDirective?
+    /// 当前页面提取出的精确填空槽位（支持一行多空精准落位与 `above_line` 基线对齐）。
+    public var blankSlots: [RealtimeBlankSlot]
+    /// 当前轮是否属于位置纠偏/移动指令（为 true 时严禁激光红圈或旧导演区域强行锁回错误旧坐标）。
+    public var isCorrectionOrMoveTurn: Bool
 
     public init(
         viewportBounds: CGRect,
@@ -187,7 +191,9 @@ public struct StrokeSynthesisAnchorContext: Sendable {
         pageLandmarks: [RealtimePageLandmark] = [],
         canvasClipBounds: CGRect? = nil,
         subjectProximityRect: CGRect? = nil,
-        layoutDirective: SpatialLayoutDirective? = nil
+        layoutDirective: SpatialLayoutDirective? = nil,
+        blankSlots: [RealtimeBlankSlot] = [],
+        isCorrectionOrMoveTurn: Bool = false
     ) {
         self.viewportBounds = viewportBounds
         self.laserBoxInViewport = laserBoxInViewport
@@ -212,6 +218,8 @@ public struct StrokeSynthesisAnchorContext: Sendable {
         self.canvasClipBounds = canvasClipBounds
         self.subjectProximityRect = subjectProximityRect
         self.layoutDirective = layoutDirective
+        self.blankSlots = blankSlots
+        self.isCorrectionOrMoveTurn = isCorrectionOrMoveTurn
     }
 
     /// 实际生效的安全可视书写区（默认严格收紧在 `x ∈ [0.04, 0.94]`、`y ∈ [0.06, 0.84]`，严防贴边溢出裁切或掉到顶部工具栏/底部导航按钮上）。
@@ -1668,9 +1676,13 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
                 }
             }
 
-            // 2) 若当前活跃激光笔圈住的是空白区，自动将默认的 laser_right 或贴边坐标提升为 laser_inside
+            // 2) 若当前活跃激光笔圈住的是空白区，自动将默认的 laser_right 或贴边坐标提升为 laser_inside；
+            //    但在纠偏/移动语境（用户圈出写偏的旧笔迹要求挪走）且模型已明确给新 anchor 时，严禁反锁回旧红圈！
+            let isCorrectionTurn = ctx.isCorrectionOrMoveTurn || SkydivePipelineIntentClassifier.isCorrectionOrMoveIntent(currentTurnUtterance)
             let hasInsideIntent = LaserWriteZoneResolver.hasInsideLaserVoiceIntent(currentTurnUtterance)
-            if ctx.laserPreferredAnchorMode == .laserInside, let laserBox = ctx.laserBoxInViewport {
+            if !(isCorrectionTurn && cmd.anchor != nil),
+               ctx.laserPreferredAnchorMode == .laserInside,
+               let laserBox = ctx.laserBoxInViewport {
                 if cmd.anchorMode == .laserRight || cmd.anchorMode == .laserBelow || cmd.anchorMode == .laserAbove {
                     cmd.anchorMode = .laserInside
                 } else if cmd.anchorMode == .viewport {
@@ -1689,14 +1701,24 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
             }
 
             // 3) 连续书写流式游标：
+            //    - 纠偏/移位轮或显式指定基线对齐/填空槽的独立落笔不接续段落游标，也不让激光红圈导演指令覆写新坐标；
             //    - 若存在视觉排版导演 AI 指定的 writeRegion（blankCanvas / laserRegion），多段连续写字直接在 writeRegion 内顺序下排，绝不被 avoidRects 踢走；
             //    - 仅当无导演 AI 指令时，启用原有避撞校验与空白区重排兜底。
             var effectiveCtx = ctx
+            if isCorrectionTurn {
+                effectiveCtx.isCorrectionOrMoveTurn = true
+                if cmd.anchor != nil {
+                    effectiveCtx.allowOverlayOnExistingContent = true
+                }
+            }
             effectiveCtx.avoidRects = ctx.avoidRects + groupAvoid
             let safeBounds = effectiveCtx.effectiveSafeBounds
             let hardBounds = StrokeSynthesizer.hardClipGuardBounds(for: effectiveCtx)
             let directorWriteRegion: CGRect? = {
                 guard let dir = activeDirective else { return nil }
+                if isCorrectionTurn && cmd.anchor != nil && dir.placementMode == .laserRegion {
+                    return nil
+                }
                 switch dir.placementMode {
                 case .blankCanvas:
                     return dir.writeRegion(in: effectiveCtx.viewportBounds)
@@ -1709,7 +1731,8 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
                 }
             }()
 
-            if let cursor = writeCursor, cursor.sceneKey == sceneKey {
+            let suppressWriteCursor = (cmd.verticalAlign != nil) || (cmd.targetBlankID != nil) || (isCorrectionTurn && cmd.anchor != nil)
+            if !suppressWriteCursor, let cursor = writeCursor, cursor.sceneKey == sceneKey {
                 if let dirRegion = directorWriteRegion {
                     let probeH = max(effectiveCtx.layoutDirective?.typography?.clampedFontSize ?? CGFloat(cmd.fontSizePt), 18)
                     if cursor.targetZone.insetBy(dx: -8, dy: -8).intersects(dirRegion),
@@ -1819,7 +1842,8 @@ public struct RealtimeTurnLayoutCoordinator: Sendable {
             }
             return (strokes, nil)
 
-        case .eraseInk, .toolboxAction, .stickyNote, .uiAction, .coursewareLiveAction:
+        case .eraseInk, .toolboxAction, .stickyNote, .uiAction, .coursewareLiveAction,
+             .aiItemAction, .lassoAction, .projectionAction, .entityAction, .pipelineControl, .teachingAction:
             return ([], nil)
         }
     }
@@ -1845,7 +1869,8 @@ public enum StrokeSynthesizer {
             return synthesizePolyline(cmd, context: context)
         case .drawAxesPlot(let cmd):
             return synthesizeAxesPlot(cmd, context: context, externalGlyphProvider: externalGlyphProvider)
-        case .eraseInk, .toolboxAction, .stickyNote, .uiAction, .coursewareLiveAction:
+        case .eraseInk, .toolboxAction, .stickyNote, .uiAction, .coursewareLiveAction,
+             .aiItemAction, .lassoAction, .projectionAction, .entityAction, .pipelineControl, .teachingAction:
             return []
         }
     }
@@ -2057,23 +2082,89 @@ public enum StrokeSynthesizer {
             return (builtStrokes, unionRect)
         }
 
+        func alignBlockVertically(
+            _ strokes: [SynthesizedStroke],
+            bounds: CGRect,
+            referenceY: CGFloat,
+            verticalAlign: WriteInkVerticalAlign?
+        ) -> (strokes: [SynthesizedStroke], bounds: CGRect) {
+            guard !strokes.isEmpty, !bounds.isNull, let verticalAlign else {
+                return (strokes, bounds)
+            }
+            let targetBottomY: CGFloat
+            switch verticalAlign {
+            case .top:
+                return (strokes, bounds)
+            case .baseline:
+                targetBottomY = referenceY
+            case .aboveLine:
+                // 留 3pt 呼吸间隙，避免分式分母或下伸笔画撞上印刷横线
+                targetBottomY = referenceY - 3.0
+            }
+            let dy = targetBottomY - bounds.maxY
+            guard abs(dy) > 0.25 else { return (strokes, bounds) }
+            let moved = clampStrokesToBounds(translateStrokes(strokes, dx: 0, dy: dy), bounds: hardBounds)
+            let movedBounds = moved.reduce(CGRect.null) { $0.union($1.boundingRect) }
+            return (moved, movedBounds)
+        }
+
         // 图像 ID 由宿主在实际笔迹中解析，失效时不得退回左上角写一个无关公式。
         if rawCmd.targetPlotID != nil {
             return WriteInkPlacementOutcome(strokes: [], status: .placedAsRequested, placedBounds: .null)
         }
+
+        // 精准填空槽位落位直通车（target_blank_id 命中 blank_slots）：
+        // 自动适配空格宽度（必要时温和缩字至 14pt）、向右留 6pt 避开左侧印刷「=」号，并按 above_line 贴合横线上方！
+        if let blankID = rawCmd.targetBlankID,
+           let slot = context.blankSlots.first(where: { $0.id.caseInsensitiveCompare(blankID) == .orderedSame }) {
+            let slotRect = slot.rect(in: context.viewportBounds)
+            let baselineY = slot.baselinePointY(in: context.viewportBounds)
+            let padLeft: CGFloat = min(8.0, max(3.0, slotRect.width * 0.04))
+            let availW = max(44.0, slotRect.width - padLeft - 4.0)
+            var trySize = baseFontSize
+            var built = buildBlock(at: CGPoint(x: slotRect.minX + padLeft, y: slotRect.minY), fontSize: trySize, lineMaxWidth: max(availW, 2000))
+            // 若单行公式超出空格宽，温和等比缩小至正好容纳在空格内（底线 14pt）
+            if !built.bounds.isNull, built.bounds.width > availW, trySize > 14.0 {
+                let ratio = availW / max(built.bounds.width, 1)
+                trySize = max(14.0, (trySize * ratio * 0.96).rounded(.down))
+                built = buildBlock(at: CGPoint(x: slotRect.minX + padLeft, y: slotRect.minY), fontSize: trySize, lineMaxWidth: max(availW, 2000))
+            }
+            let aligned = alignBlockVertically(
+                built.strokes,
+                bounds: built.bounds,
+                referenceY: baselineY,
+                verticalAlign: rawCmd.verticalAlign ?? .aboveLine
+            )
+            return WriteInkPlacementOutcome(
+                strokes: aligned.strokes,
+                status: .placedAsRequested,
+                placedBounds: aligned.bounds,
+                selectedBlankZone: slotRect,
+                effectiveFontSize: trySize
+            )
+        }
+
         if rawCmd.exactPlacement, let anchor = rawCmd.anchor {
             let point = anchor.toPoint(in: context.viewportBounds)
             let block = buildBlock(at: point, fontSize: baseFontSize,
                                    lineMaxWidth: max(64, hardBounds.maxX - point.x))
-            return WriteInkPlacementOutcome(strokes: block.strokes, status: .placedAsRequested,
-                                            placedBounds: block.bounds, effectiveFontSize: baseFontSize)
+            let aligned = alignBlockVertically(
+                block.strokes,
+                bounds: block.bounds,
+                referenceY: point.y,
+                verticalAlign: rawCmd.verticalAlign
+            )
+            return WriteInkPlacementOutcome(strokes: aligned.strokes, status: .placedAsRequested,
+                                            placedBounds: aligned.bounds, effectiveFontSize: baseFontSize)
         }
 
         // 视觉排版导演 AI 自主决策落位直通车（blankCanvas / overlayTarget / laserRegion）：
         // 忠实按导演 AI 选定区域折行书写，仅做视口边缘防出屏硬裁切保底，绝不让 avoidRects 启发式乱踢飞！
+        // 注意：纠偏/移位轮次若模型已明确指定新 anchor，严禁让滞留的 laserRegion 把新字反锁回错误旧位置！
         if context.groupTranslation == nil,
            let dir = activeDirective,
-           dir.placementMode != .none {
+           dir.placementMode != .none,
+           !(context.isCorrectionOrMoveTurn && cmd.anchor != nil && dir.placementMode == .laserRegion) {
             let directorRegion: CGRect? = {
                 switch dir.placementMode {
                 case .blankCanvas:
@@ -2231,9 +2322,15 @@ public enum StrokeSynthesizer {
             )
         }
 
-        // 显式原图覆盖或 laser_center：仅做视口/纸面保底硬保护，绝不踢飞或触发便签兜底
-        if context.allowOverlayOnExistingContent || effectiveMode == .laserCenter {
-            strokes = clampStrokesToBounds(strokes, bounds: hardClipGuardBounds(for: context))
+        // 显式原图覆盖、laser_center 或带 verticalAlign 的填空精确落位：仅做视口/纸面保底硬保护，绝不踢飞或触发便签兜底
+        if context.allowOverlayOnExistingContent || effectiveMode == .laserCenter || rawCmd.verticalAlign != nil {
+            let aligned = alignBlockVertically(
+                strokes,
+                bounds: strokes.reduce(CGRect.null) { $0.union($1.boundingRect) },
+                referenceY: origin.y,
+                verticalAlign: rawCmd.verticalAlign
+            )
+            strokes = clampStrokesToBounds(aligned.strokes, bounds: hardClipGuardBounds(for: context))
             let finalBounds = strokes.reduce(CGRect.null) { $0.union($1.boundingRect) }
             return WriteInkPlacementOutcome(
                 strokes: strokes,
@@ -10082,7 +10179,8 @@ public enum PageLandmarkResolver {
                 mathExprQueries.append(text)
             }
 
-        case .eraseInk, .toolboxAction, .uiAction, .coursewareLiveAction:
+        case .eraseInk, .toolboxAction, .uiAction, .coursewareLiveAction,
+             .aiItemAction, .lassoAction, .projectionAction, .entityAction, .pipelineControl, .teachingAction:
             return nil
         }
 

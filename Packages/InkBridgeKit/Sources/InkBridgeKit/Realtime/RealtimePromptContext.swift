@@ -72,8 +72,9 @@ enum RealtimePromptContext {
         let lines = text.split(whereSeparator: \.isNewline).map(String.init)
         func priority(_ line: String) -> Int {
             if line.hasPrefix("[last_ai_figure_box_1000:") || line.hasPrefix("[laser_anchor_hint:")
-                || line.hasPrefix("[no_active_laser:") { return 0 }
-            if line.contains(#""visible_polygons""#) || line.contains(#""visible_plots""#)
+                || line.hasPrefix("[no_active_laser:") || line.hasPrefix("[committed_ai_items_rule:") { return 0 }
+            if line.contains(#""committed_ai_items""#) || line.contains(#""blank_slots""#)
+                || line.contains(#""visible_polygons""#) || line.contains(#""visible_plots""#)
                 || line.contains(#""viewport_size""#) || line.contains(#""visible_pages""#) { return 1 }
             if line.contains(#""page_landmarks""#) || line.contains(#""active_sticky_notes""#) { return 2 }
             return 3
@@ -101,7 +102,7 @@ enum RealtimePromptContext {
 
     /// 数组含有多个图种时，按时间交错保留整条记录，不截断坐标或公式。
     private static func limitedObject(_ root: [String: Any], bytes: Int) -> String {
-        let arrayKeys = ["visible_pages", "visible_plots", "visible_polygons", "page_landmarks",
+        let arrayKeys = ["committed_ai_items", "blank_slots", "visible_pages", "visible_plots", "visible_polygons", "page_landmarks",
                          "active_sticky_notes", "controls", "blank_zones"]
         var selected: [String: Any] = [:]
         var encoded = ""
