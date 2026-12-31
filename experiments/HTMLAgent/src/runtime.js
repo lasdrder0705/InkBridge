@@ -17,8 +17,10 @@ const resolvers={
 export const effortNames={auto:'自动思考',none:'关闭',minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最高'};
 // Kimi Code and the Moonshot API are different services. Do not infer a
 // gateway's limits, supported efforts or credentials from a model name alone.
-function isKimiCodeFlash(c){
-  if(!['openai','responses'].includes(c?.provider)||c.model!=='k3.2-flash')return false;
+function isKimiCodeModel(c){
+  if(!['openai','responses'].includes(c?.provider))return false;
+  const id=String(c?.model||'').toLowerCase().replace(/^(?:openai|moonshot|kimi)\//,'');
+  if(!/^k3\.\d+(?:-[a-z0-9._-]+)?$/i.test(id))return false;
   try{
     const url=new URL(c.baseURL);
     return ['https://api.kimi.com','https://api.kimi.ai'].includes(url.origin)&&
@@ -30,27 +32,32 @@ export const VALID_OUTPUT_LIMITS=[1024,2048,4096,8192,16384,32768,65536,131072];
 // so honour every existing numeric cap, including a user's explicit 8192.
 export function outputTarget(c,effort=c?.effort){
   if(c?.output)return c.output;
-  if(isKimiCodeFlash(c))return ['max','xhigh'].includes(effort)?65536:32768;
   const p=c?.provider;
   if(!p||p==='ollama')return 8192;
-  const id=String(c?.model||'').toLowerCase().replace(/^(?:openai|models|anthropic|google|deepseek|alibaba|qwen|moonshot)\//,'');
+  const id=String(c?.model||'').toLowerCase().replace(/^(?:openai|models|anthropic|google|deepseek|alibaba|qwen|moonshot|kimi)\//,'');
   if(!id)return 8192;
+  if(isKimiCodeModel(c)){
+    const isFlash=id==='k3.2-flash';
+    return (['max','xhigh'].includes(effort)||(!isFlash&&effort==='high'))?65536:32768;
+  }
   const highEffort=['high','xhigh','max'].includes(effort);
   if(/^gemini-(?:2\.5|[3-9]|1\d)/.test(id))return highEffort?65536:32768;
   if(/claude-(?:sonnet-4|opus-4|haiku-4|3-7|3\.7|4-|5)/.test(id))return highEffort?65536:32768;
   if(/^(?:gpt-5|o[34](?:[-.]|$))/.test(id))return highEffort?65536:32768;
   if(/^deepseek-(?:reasoner|r1|v3\.2|v4)/.test(id))return highEffort?65536:32768;
-  if(/^kimi-(?:k2\.5|k2-thinking|for-coding)/.test(id))return highEffort?65536:32768;
+  if(/^(?:kimi-(?:k2\.5|k2-thinking|k3|for-coding)|k3\.(?!2-flash$)\d)/.test(id))return highEffort?65536:32768;
   if(/^(?:qwen3|qwq)/.test(id))return 32768;
   return 8192;
 }
 // 仅当服务端 /v1/models 未返回 context_length 且用户选择「自动」窗口时，
 // 为已知大窗口主流模型家族提供保守的上下文容量推断，避免一律退回 64K 导致过早压缩或误报错。
 export function inferContextWindow(provider, modelId = '') {
-  const id = String(modelId || '').toLowerCase().replace(/^(?:openai|models|anthropic|google)\//, '');
+  const id = String(modelId || '').toLowerCase().replace(/^(?:openai|models|anthropic|google|deepseek|alibaba|qwen|moonshot|kimi)\//, '');
   if (!id) return null;
   if (provider === 'anthropic' || (provider === 'bedrock' && /claude/.test(id))) {
     if (/claude/.test(id)) return 200000;
+    if (provider === 'anthropic' && /^(?:kimi-k3|k3\.(?!2-flash$)\d|kimi-for-coding)/.test(id)) return 262144;
+    if (provider === 'anthropic' && /kimi-k2|moonshot-v1-128k/.test(id)) return 131072;
   }
   if (provider === 'google') {
     if (/^gemini-(?:1\.5|[2-9]|1\d)/.test(id)) return 1048576;
@@ -70,6 +77,7 @@ export function inferContextWindow(provider, modelId = '') {
     if (/gemini-(?:1\.5|[2-9]|1\d)/.test(id)) return 1048576;
     if (/deepseek/.test(id)) return 131072;
     if (/qwen/.test(id)) return 131072;
+    if (/^(?:kimi-k3|k3\.(?!2-flash$)\d)/.test(id)) return 262144;
     if (/kimi-k2|moonshot-v1-128k/.test(id)) return 131072;
     if (/glm-(?:4\.[5-9]|5)/.test(id)) return 131072;
   }
@@ -98,9 +106,10 @@ export function modelFeatures(config={}) {
   if(p==='alibaba' && !levels.length)levels=think.portableEfforts||[];
   if(!levels.length && adjustable)levels=['none','low','medium','high'];
   if(p==='anthropic'&&think.canDisable!==false&&!levels.includes('none'))levels.unshift('none');
+  if(p==='anthropic'&&/^(?:kimi-k3|k3\.\d|kimi-for-coding)/i.test(id.replace(/^(?:anthropic|moonshot|kimi)\//,''))&&!levels.includes('max'))levels.push('max');
   if(think.canDisable===false)levels=levels.filter(x=>x!=='none');
   if(!p||!adjustable)levels=[];
-  if(isKimiCodeFlash(config))return {levels:['auto','low','high','max'],vision,adaptive,known:true,context:info.context||1048576};
+  if(isKimiCodeModel(config))return {levels:['auto','low','high','max'],vision,adaptive,known:true,context:info.context||1048576};
   const inferred=inferContextWindow(p,id);
   return {levels:['auto',...new Set(levels)],vision,adaptive,known:!!caps||!!info.reasoning,context:info.context||inferred||null};
 }

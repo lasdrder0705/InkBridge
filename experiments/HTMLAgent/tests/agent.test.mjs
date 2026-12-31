@@ -160,11 +160,12 @@ test('不同工具错误不累积为停止条件，完全相同的错误循环�
   const retry=script('openai',[...errors,['replace_text',{changes:[{before:'寻找相等的角',after:'恢复'}]}]]);
   assert.equal((await retry.invoke()).stopped,false);
   assert.ok(retry.checks[0].html.includes('恢复'));
-  const stuck=script('openai',[errors[0],errors[0]]);
+  const stuck=script('openai',[errors[0],errors[0],errors[0]]);
   const halted=await stuck.invoke();
   assert.match(halted.stopReason,/重复/);
   assert.ok(halted.stopped);
-  assert.equal(stuck.requests.length,2);
+  assert.equal(stuck.requests.length,3);
+  assert.match(JSON.stringify(stuck.requests[2]),/系统防重复纠偏提醒/);
 });
 test('小窗口中的超长工具结果按原调用编号节选，同轮多个结果保持配对',async()=>{
   const requests=[];

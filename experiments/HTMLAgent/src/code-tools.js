@@ -145,12 +145,28 @@ export function codeTools({
     return res;
   }
 
-  function writeSingle(file, body) {
+  function writeSingle(file, body, { allowNoop = false } = {}) {
     const source = draft().source;
     if (file.tag && new RegExp('</' + file.tag + '(?=[\\s/>])', 'i').test(body)) {
       throw new Error('内联代码不能包含结束标签，请在字符串中转义斜杠。');
     }
-    if (body === source.slice(file.start, file.end)) throw new Error('未产生修改。');
+    if (body === source.slice(file.start, file.end)) {
+      if (allowNoop) {
+        return {
+          ok: true,
+          unchanged: true,
+          savedToWorkspace: true,
+          sourceLength: source.length,
+          multiFile: false,
+          revision: revision(),
+          path: file.path,
+          length: body.length,
+          lines: body.split('\n').length,
+          note: `文件 ${file.path} 内容已与目标完全一致（revision=${revision()}），无需重复写入；请直接继续下一步或调用 run_browser 验证。`
+        };
+      }
+      throw new Error(`文件 ${file.path} 未产生修改（当前内容已与目标完全一致，revision=${revision()}）。请勿重复提交，直接继续下一步或调用 run_browser 验证。`);
+    }
     const res = change(source.slice(0, file.start) + body + source.slice(file.end));
     editedPathsInStep.add(file.path);
     return res;
@@ -305,7 +321,7 @@ export function codeTools({
 
   tools.write_file = define(
     'write_file',
-    '写文件（覆盖需 overwrite:true，分段传 mode）。',
+    '写文件（多文件覆盖需 overwrite:true，分段传 mode；单文件 index.html 改用 edit_file/replace_lines）。',
     {
       path: pathSchema,
       revision: offset,
@@ -328,14 +344,29 @@ export function codeTools({
         const exists = Object.hasOwn(currentFiles, clean);
         if (mode === 'append' || mode === 'prepend') {
           const nextContent = appendOrReplaceChunk(exists ? currentFiles[clean] : '', { mode, content: args.content });
-          if (exists && currentFiles[clean] === nextContent) throw new Error('未产生修改。');
+          if (exists && currentFiles[clean] === nextContent) {
+            throw new Error(`文件 ${clean} 分段 ${mode} 未产生修改（当前内容已一致，revision=${revision()}）。请先用 read_file 核对最新内容，切勿重复提交。`);
+          }
           currentFiles[clean] = nextContent;
           return { ...commitVirtualFiles(currentFiles, clean), path: clean, mode, length: nextContent.length, multiFile: true };
         }
         if (exists && !args.overwrite) {
           throw new Error(`文件 ${clean} 已存在，整体覆盖请显式传入 overwrite: true，或传 mode: "append" 分段追加。`);
         }
-        if (currentFiles[clean] === args.content) throw new Error('未产生修改。');
+        if (exists && currentFiles[clean] === args.content) {
+          return {
+            ok: true,
+            unchanged: true,
+            savedToWorkspace: true,
+            sourceLength: draft().source.length,
+            multiFile: true,
+            revision: revision(),
+            path: clean,
+            length: args.content.length,
+            lines: args.content.split('\n').length,
+            note: `文件 ${clean} 内容已与目标完全一致（revision=${revision()}），无需重复写入；请直接继续下一步或调用 run_browser 验证。`
+          };
+        }
         currentFiles[clean] = args.content;
         return { ...commitVirtualFiles(currentFiles, clean), path: clean, multiFile: true };
       }
@@ -345,12 +376,20 @@ export function codeTools({
       const file = lookupSingle(rawPath, false);
       if (file) {
         if (mode === 'append' || mode === 'prepend') {
-          if (!file.tag) throw new Error('单文件 index.html 分段修改请用 edit_file 或转为多文件工程。');
-          const nextBody = appendOrReplaceChunk(draft().source.slice(file.start, file.end), { mode, content: args.content });
+          if (!file.tag) throw new Error('单文件 index.html 分段修改请用 edit_file 或 replace_lines，或转为多文件工程。');
+          const currentBody = draft().source.slice(file.start, file.end);
+          const nextBody = appendOrReplaceChunk(currentBody, { mode, content: args.content });
+          if (nextBody === currentBody) {
+            throw new Error(`文件 ${rawPath} 分段 ${mode} 未产生修改（当前内容已一致，revision=${revision()}）。请先用 read_file 核对最新内容，切勿重复提交。`);
+          }
           return writeSingle(file, nextBody);
         }
-        if (!file.tag || !args.overwrite) throw new Error('不能覆盖 HTML 或未指定覆盖的文件。');
-        return writeSingle(file, args.content);
+        if (!file.tag || !args.overwrite) {
+          throw new Error(!file.tag
+            ? '单文件模式的 index.html 不可用 write_file 整页覆盖，请改用 edit_file / replace_lines 局部编辑（或创建多文件工程）。'
+            : `文件 ${rawPath} 已存在，整体覆盖请显式传入 overwrite: true，或传 mode: "append" 分段追加。`);
+        }
+        return writeSingle(file, args.content, { allowNoop: true });
       }
       if (!validFileName(rawPath)) {
         throw new Error('仅支持合法的英文文件名与受支持前端后缀（.html/.css/.js/.ts/.tsx/.jsx/.vue/.json/.svg）。');

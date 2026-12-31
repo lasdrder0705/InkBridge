@@ -92,10 +92,15 @@ final class SecondScreenTests: XCTestCase {
         let page = try XCTUnwrap(stage.view.subviews.first as? UIImageView)
         XCTAssertEqual(page.frame, stage.view.bounds)
         XCTAssertTrue(stage.prefersStatusBarHidden)
-        XCTAssertTrue(stage.view.subviews.allSatisfy { $0 is UIImageView || $0 is LaserTrailView })
+        XCTAssertTrue(stage.view.subviews.allSatisfy { $0 === page || $0 === stage.projectedInk || $0 is LaserTrailView })
+        XCTAssertTrue(stage.projectedInk.isHidden)
+        XCTAssertTrue(stage.projectedInk.subviews.isEmpty)
+        XCTAssertFalse(stage.projectedInk.isUserInteractionEnabled)
+        XCTAssertTrue(stage.projectedInk.accessibilityElementsHidden)
         stage.view.frame = CGRect(x: 0, y: 0, width: 1440, height: 1080)
         stage.view.setNeedsLayout()
         stage.view.layoutIfNeeded()
+        XCTAssertEqual(stage.projectedInk.frame, stage.view.bounds)
         XCTAssertEqual(page.frame.height, 810, accuracy: 0.01)
         stage.showHTMLSnapshot(image, pageSize: CGSize(width: 144, height: 108), viewport: whole, alignmentMode: .fitToProjectorAspect)
         XCTAssertEqual(page.frame, stage.view.bounds)
@@ -481,6 +486,21 @@ final class SecondScreenTests: XCTestCase {
         XCTAssertEqual(zoomedViewport, CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5), "2x 居中放大应即时缩窄外屏视口")
 
         // 2) 真实 WKWebView + ExternalDisplay 集成验证：滚动刚发生（未等待 settle）外屏立即同步移动
+        let (_, webView, stage, _) = try await mountProjectedHTML()
+        let initialPageFrameY = stage.pageFrameForTesting.minY
+
+        // 立刻滚动 180pt：不等待 settle 或异步截图结束，同步 KVO 回调就必须立刻把外屏视口与画面上移！
+        webView.scrollView.setContentOffset(CGPoint(x: 0, y: 180), animated: false)
+        XCTAssertGreaterThan(stage.viewport.minY, 0.1, "HTML 滚动发生瞬间外屏 viewport.minY 必须即刻随动")
+        XCTAssertLessThan(stage.pageFrameForTesting.minY, initialPageFrameY - 100, "HTML 滚动发生瞬间外屏 pageView.frame 必须同步上移")
+
+        // 即使持续连续滚动多个增量，也不得因偏移变化而卡死
+        webView.scrollView.setContentOffset(CGPoint(x: 0, y: 360), animated: false)
+        XCTAssertGreaterThan(stage.viewport.minY, 0.3, "连续滚动时外屏视口必须持续跟滑递增")
+    }
+
+    @MainActor
+    private func mountProjectedHTML() async throws -> (HTMLCoursewareViewController, WKWebView, PresentationStageController, UIImageView) {
         let display = try installMockExternalDisplay(size: screen)
         display.alignmentMode = .fitToProjectorAspect
         let scene = try primaryScene()
@@ -491,7 +511,7 @@ final class SecondScreenTests: XCTestCase {
         </head><body><div class="block">Tall HTML Courseware</div></body></html>
         """
         guard case .htmlCourseware(let item) = try await store.importData(Data(html.utf8), filename: "tall.html") else {
-            return XCTFail("导入长 HTML 课件失败")
+            throw CocoaError(.fileReadCorruptFile)
         }
         let suite = UUID().uuidString
         addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
@@ -520,16 +540,86 @@ final class SecondScreenTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(30))
         }
         XCTAssertNotNil(pageImageView.image, "外屏应先渲染首帧 HTML 课件画面")
-        let initialPageFrameY = stage.pageFrameForTesting.minY
+        return (host, webView, stage, pageImageView)
+    }
 
-        // 立刻滚动 180pt：不等待 settle 或异步截图结束，同步 KVO 回调就必须立刻把外屏视口与画面上移！
-        webView.scrollView.setContentOffset(CGPoint(x: 0, y: 180), animated: false)
-        XCTAssertGreaterThan(stage.viewport.minY, 0.1, "HTML 滚动发生瞬间外屏 viewport.minY 必须即刻随动")
-        XCTAssertLessThan(stage.pageFrameForTesting.minY, initialPageFrameY - 100, "HTML 滚动发生瞬间外屏 pageView.frame 必须同步上移")
+    @MainActor
+    func testHTMLWritingMovesWithoutSnapshotsAndHandsOffByRevision() async throws {
+        let (host, _, stage, background) = try await mountProjectedHTML()
+        let overlay = try XCTUnwrap(findSubview(in: host.view) { $0 is NotabilityOverlayView } as? NotabilityOverlayView)
+        let ink = stage.projectedInk
+        overlay.inkStabilization = 0
+        let original = background.image
+        let started = CACurrentMediaTime()
+        var step = 0
+        func write(_ phase: PencilStrokePhase, _ x: CGFloat, _ y: CGFloat) {
+            step += 1
+            let p = PencilSamplePoint(location: CGPoint(x: x, y: y), timestamp: started + Double(step)/120,
+                                      normalizedForce: 0.7, rawForce: 1.4, maximumPossibleForce: 2, altitudeAngle: .pi/2,
+                                      azimuthAngle: 0, azimuthUnitVector: .zero, rollAngle: 0, isPredicted: false)
+            overlay.handlePencilEvent(.init(phase: phase, coalescedSamples: [p], predictedSamples: [], primarySample: p))
+        }
+        func alpha(_ x: CGFloat, _ y: CGFloat) throws -> UInt8 {
+            if ink.isHidden { return 0 }
+            ink.layer.displayIfNeeded()
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.translateBy(x: -x * ink.bounds.width / overlay.bounds.width, y: -y * ink.bounds.height / overlay.bounds.height)
+            ink.layer.render(in: ctx)
+            return try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)[3]
+        }
 
-        // 即使持续连续滚动多个增量，也不得因偏移变化而卡死
-        webView.scrollView.setContentOffset(CGPoint(x: 0, y: 360), animated: false)
-        XCTAssertGreaterThan(stage.viewport.minY, 0.3, "连续滚动时外屏视口必须持续跟滑递增")
+        // 全程不让出主线程，WebKit 无法在中途返回截图。新采样必须单独推动外屏笔迹。
+        let before = ink.revision
+        for (row, kind) in [ToolBrushKind.fountainPen, .pencil, .highlighter].enumerated() {
+            let y = CGFloat(row+1) * 100
+            overlay.activeTool = kind == .highlighter ? .highlighter : .pen
+            overlay.brush = CanvasBrushConfiguration(brushKind: kind, lineWidth: 12)
+            write(.began, 100, y)
+            for x in stride(from: CGFloat(110), through: 300, by: 10) {
+                write(.moved, x, y)
+                if x == 180 {
+                    XCTAssertGreaterThan(try alpha(130, y), 0)
+                    XCTAssertEqual(try alpha(240, y), 0)
+                }
+            }
+            let moving = try alpha(240, y)
+            XCTAssertGreaterThan(moving, 0)
+            write(.ended, 300, y)
+            XCTAssertEqual(try alpha(240, y), moving, accuracy: 3, "抬笔时不应闪空或叠色")
+        }
+        XCTAssertTrue(background.image === original)
+        XCTAssertEqual(ink.revision, before + 3)
+
+        // 模拟只带第一笔的迟到帧，后两笔和新的一笔均需留在外屏。
+        // 长轴平行于行笔方向，仅两个间距大的样本也应连成完整的荧光笔带。
+        write(.began, 100, 400)
+        write(.moved, 200, 400)
+        XCTAssertGreaterThan(try alpha(130, 400), 0)
+        ink.didPresent(pageID: nil, through: before + 1)
+        XCTAssertEqual(try alpha(130, 100), 0)
+        for y in [200, 300, 400] as [CGFloat] { XCTAssertGreaterThan(try alpha(130, y), 0, "y=\(y)") }
+        write(.cancelled, 200, 400)
+        XCTAssertEqual(try alpha(130, 400), 0)
+        write(.began, 100, 440)
+        write(.moved, 200, 440)
+        overlay.activeTool = .lasso
+        XCTAssertFalse(overlay.isUserActivelyWriting)
+        XCTAssertEqual(ink.revision, before + 4)
+        XCTAssertGreaterThan(try alpha(130, 440), 0)
+        write(.began, 100, 400)
+        write(.moved, 200, 400)
+        XCTAssertEqual(try alpha(130, 400), 0)
+        write(.cancelled, 200, 400)
+        for _ in 0..<100 {
+            if try alpha(130, 300) == 0 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(background.image === original)
+        XCTAssertEqual(try alpha(130, 440), 0)
+        XCTAssertEqual(try alpha(130, 300), 0, "实际底图显示后不再重复绘制荧光笔")
+        host.stopExternalPresentation()
+        XCTAssertTrue(ink.isHidden)
     }
 
     // MARK: - 4. Verifier 边界回归单测（锁屏隐私保护、内存警告/删页缓存回收、HTML 静止→起滑防错位）
@@ -698,5 +788,86 @@ final class SecondScreenTests: XCTestCase {
             capturedRegions: [regionA],
             currentRegions: [regionB]
         ))
+    }
+}
+
+extension SecondScreenTests {
+    @MainActor
+    func testNightPaperProjectsBlackInkUnderTapeAndDropsPendingInkOnImmediatePageTurn() async throws {
+        let display = try installMockExternalDisplay(size: screen)
+        display.alignmentMode = .fullPage
+        let oldFlow = UserDefaults.standard.object(forKey: SettingsKey.pageFlow)
+        let oldNight = UserDefaults.standard.object(forKey: SettingsKey.darkPaper)
+        defer {
+            UserDefaults.standard.set(oldFlow, forKey: SettingsKey.pageFlow)
+            UserDefaults.standard.set(oldNight, forKey: SettingsKey.darkPaper)
+        }
+        UserDefaults.standard.set(PageFlow.single.rawValue, forKey: SettingsKey.pageFlow)
+        UserDefaults.standard.set(true, forKey: SettingsKey.darkPaper)
+        var first = NotebookPage.template(.blank, color: .white, size: .letter)
+        first.items = [PageItem(content: .tape(.mustard), center: CGPoint(x: first.size.width / 2, y: first.size.height / 2),
+                                size: CGSize(width: 96, height: 60), rotation: 0.2)]
+        let root = temporaryRoot(self)
+        let manifest = NotebookManifest(title: "夜间单页投屏", defaults: PageDefaults(template: .blank, paperColor: .white, pageSize: .letter),
+                                        pages: [first, .template(.blank, color: .white, size: .letter)])
+        try await NotebookPackage(root: root, id: manifest.id).create(manifest)
+        let document = try await NotebookDocument.open(manifest.id, root: root)
+        let session = EditorSession(document: document)
+        let controller = PageStackController(session: session)
+        session.canvas = controller
+        let window = UIWindow(windowScene: try primaryScene())
+        window.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        controller.overrideUserInterfaceStyle = .dark
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { controller.setExternalProjectionActive(false); window.isHidden = true }
+        controller.view.layoutIfNeeded()
+        controller.fit(.page)
+        controller.setExternalProjectionActive(true)
+        let stage = try XCTUnwrap(display.activeStageForTesting)
+        let base = try XCTUnwrap(findSubview(in: stage.view) { $0.accessibilityIdentifier == "presentation.stage.page" } as? UIImageView)
+        for _ in 0..<150 where controller.canvas(forPage: 0)?.isLoaded != true || base.image == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let initial = try XCTUnwrap(base.image)
+        let local = try XCTUnwrap(controller.convertPageRectToViewport(CGRect(origin: .zero, size: first.size), pageIndex: 0))
+        controller.setWritingStyle(IBWritingStyleState(color: InkColor(red: 0, green: 0, blue: 0), lineWidth: 14, isPressureSensitive: false))
+
+        // 直接采样外屏合成后的像素。持笔、抬笔和翻页之间都不让出主线程。
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let bytes = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+        func red(_ x: CGFloat) -> UInt8 {
+            let frame = stage.pageFrameForTesting
+            stage.projectedInk.layer.displayIfNeeded()
+            ctx.saveGState()
+            ctx.translateBy(x: 0.5 - frame.minX - x * frame.width, y: 0.5 - frame.midY)
+            stage.view.layer.render(in: ctx)
+            ctx.restoreGState()
+            return bytes[0]
+        }
+        func write(_ phase: PencilStrokePhase, _ i: Int) {
+            let point = CGPoint(x: local.minX + local.width * (0.2 + CGFloat(i) * 0.02), y: local.midY)
+            let sample = PencilSamplePoint(location: point, timestamp: 100 + Double(i) / 120, normalizedForce: 0.8,
+                                           rawForce: 1.6, maximumPossibleForce: 2, altitudeAngle: .pi / 2, azimuthAngle: 0,
+                                           azimuthUnitVector: .zero, rollAngle: 0, isPredicted: false)
+            controller.handleUnifiedPencilEvent(.init(phase: phase, coalescedSamples: [sample], predictedSamples: [], primarySample: sample))
+        }
+        XCTAssertGreaterThan(red(0.32), 230)
+        let tape = red(0.5)
+        write(.began, 0)
+        for i in 1...29 { write(.moved, i) }
+        XCTAssertNotNil((findSubview(in: controller.view) { $0 is LiveStrokePreviewView } as? LiveStrokePreviewView)?.displayColorOverride)
+        XCTAssertLessThan(red(0.32), 80, "教师端夜间反色不能让外屏白纸上的黑笔消失")
+        XCTAssertLessThan(red(0.65), 80)
+        XCTAssertEqual(red(0.5), tape, "书写中的笔迹不能覆盖胶带")
+        write(.ended, 30)
+        XCTAssertLessThan(red(0.32), 80, "底图到达前不能丢失刚写完的笔迹")
+        XCTAssertEqual(red(0.5), tape)
+        controller.scrollToPage(1, animated: false)
+        XCTAssertEqual(controller.currentPage, 1)
+        XCTAssertTrue(base.image === initial, "必须在底图替换前验证翻页")
+        XCTAssertGreaterThan(red(0.32), 230, "上页未交接的黑笔不能串到下一页")
+        XCTAssertEqual(document.loadedInk(first.id)?.strokes.count, 1)
     }
 }

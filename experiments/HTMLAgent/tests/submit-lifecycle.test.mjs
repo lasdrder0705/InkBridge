@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { withTimeoutAndAbort } from '../src/bridge.js';
 import { createRunStopper, settleJobLifecycle, createFollowUpScheduler } from '../src/jobs.js';
 import { applyEdits, applyLineEdits } from '../src/edits.js';
-import { runTask } from '../src/agent.js';
+import { runAgent, runTask } from '../src/agent.js';
+import { isValidSessionState } from '../src/compact.js';
 import { normalizedHarness } from '../src/harness.js';
 import { fromHTML } from '../src/project.js';
 import { createFollowUpQueue } from '../src/dsh-go/follow-up-queue.js';
@@ -245,15 +246,38 @@ test('applyEdits 与 applyLineEdits：提供可行动报错提示，降低模型
   );
 });
 
-test('runTask：重复失败工具调用熔断后，若收到实时纠偏可优雅续跑恢复；无纠偏则干净结束返回 stopReason', async () => {
+test('runTask：两段式 repeatedToolError（2 次注入纠偏自救 / 3 次或 A↔B 死循环熔断 + 闭合 sessionState 留存 + automatic 解锁 autoFix）', async () => {
   const doc = fromHTML('lesson.html', '<!doctype html><html><body><h1>三角函数</h1></body></html>');
   const sameBadEdit = { changes: [{ before: '<h1>三角函数</h1>', after: '<h1>三角函数</h1>' }] };
 
-  // 场景 1：无纠偏 -> 命中 repeatedToolError 后干净结束，返回 stopReason 与 incomplete，不挂死
+  // 场景 1：连续 2 次相同失败 -> 注入纠偏提醒（不熔断），模型第 3 步改参后优雅自救完成
+  {
+    const tx = fakeOpenAI([
+      toolReply('replace_text', sameBadEdit, '', 'r1'),
+      toolReply('replace_text', sameBadEdit, '', 'r2'),
+      toolReply('replace_text', { changes: [{ before: '<h1>三角函数</h1>', after: '<h1>和差化积</h1>' }] }, '', 'r3'),
+      textReply('已按防重复提醒改为有效替换。')
+    ]);
+    const res = await runTask({
+      project: doc,
+      prompt: '完善三角函数课件',
+      config: { provider: 'openai', model: 'test-model', context: 65536, output: 4096 },
+      transmit: tx.transmit,
+      runTests: async () => ({ ok: true, visualOk: true, width: 1194, height: 834, errors: [], warnings: [], checks: [] }),
+      automatic: false
+    });
+    assert.equal(res.stopped, false, '第 2 次失败应先给纠偏机会，不得直接硬杀');
+    assert.equal(res.changed, true);
+    assert.match(res.project.source, /<h1>和差化积<\/h1>/);
+    assert.match(JSON.stringify(tx.sent[2].messages), /系统防重复纠偏提醒/, '第 3 步请求必须携带防重复纠偏提示');
+  }
+
+  // 场景 2：连续 3 次相同失败 -> 触发熔断干净结束，且保留合法闭合 sessionState 与真实 contextTokens（绝不跌回 64 tokens）
   {
     const tx = fakeOpenAI([
       toolReply('replace_text', sameBadEdit, '', 'c1'),
-      toolReply('replace_text', sameBadEdit, '准备补齐公式。', 'c2')
+      toolReply('replace_text', sameBadEdit, '', 'c2'),
+      toolReply('replace_text', sameBadEdit, '准备补齐公式。', 'c3')
     ]);
     const res = await runTask({
       project: doc,
@@ -264,20 +288,48 @@ test('runTask：重复失败工具调用熔断后，若收到实时纠偏可优�
       automatic: false
     });
     assert.equal(res.stopped, true);
+    assert.equal(res.stoppedByRepeatedError, true);
     assert.equal(res.incomplete, true);
+    assert.match(res.stopReason, /模型重复提交了同一个失败的工具调用/);
+    assert.ok(res.sessionState, '熔断后必须保留闭合 sessionState 避免下一轮失忆');
+    assert.equal(isValidSessionState(res.sessionState), true, '闭合后的 sessionState 必须通过 isValidSessionState 校验');
+    assert.ok(res.contextTokens >= 1200, '熔断后必须保留真实服务端上下文用量，不得跌回 64 tokens');
+  }
+
+  // 场景 3：近 4 步 A→B→A→B 交替失败死循环 -> 熔断
+  {
+    const badA = { changes: [{ before: '不存在A', after: 'x' }] };
+    const badB = { changes: [{ before: '不存在B', after: 'y' }] };
+    const tx = fakeOpenAI([
+      toolReply('replace_text', badA, '', 'ab1'),
+      toolReply('replace_text', badB, '', 'ab2'),
+      toolReply('replace_text', badA, '', 'ab3'),
+      toolReply('replace_text', badB, '', 'ab4')
+    ]);
+    const res = await runTask({
+      project: doc,
+      prompt: '测试交替死循环',
+      config: { provider: 'openai', model: 'test-model', context: 65536, output: 4096 },
+      transmit: tx.transmit,
+      runTests: async () => ({ ok: true, visualOk: true, width: 1194, height: 834, errors: [], warnings: [], checks: [] }),
+      automatic: false
+    });
+    assert.equal(res.stopped, true);
+    assert.equal(res.stoppedByRepeatedError, true);
     assert.match(res.stopReason, /模型重复提交了同一个失败的工具调用/);
   }
 
-  // 场景 2：熔断后若有待处理实时纠偏 -> 非 automatic 模式也能消费纠偏并恢复完成
+  // 场景 4：熔断后若有待处理实时纠偏 -> 非 automatic 模式也能消费纠偏并恢复完成
   {
     const steers = [];
     const tx = fakeOpenAI([
-      toolReply('replace_text', sameBadEdit, '', 'c1'),
+      toolReply('replace_text', sameBadEdit, '', 's1'),
+      toolReply('replace_text', sameBadEdit, '', 's2'),
       () => {
         steers.push('改用新标题「和差化积」');
-        return toolReply('replace_text', sameBadEdit, '', 'c2');
+        return toolReply('replace_text', sameBadEdit, '', 's3');
       },
-      toolReply('replace_text', { changes: [{ before: '<h1>三角函数</h1>', after: '<h1>和差化积</h1>' }] }, '', 'c3'),
+      toolReply('replace_text', { changes: [{ before: '<h1>三角函数</h1>', after: '<h1>和差化积</h1>' }] }, '', 's4'),
       textReply('已按纠偏更新标题为和差化积。')
     ]);
     const res = await runTask({
@@ -293,6 +345,80 @@ test('runTask：重复失败工具调用熔断后，若收到实时纠偏可优�
     assert.equal(res.stopped, false);
     assert.equal(res.changed, true);
     assert.match(res.project.source, /<h1>和差化积<\/h1>/);
+  }
+
+  // 场景 5：automatic 模式下首轮写入带语法报错代码后撞上 repeatedToolError 熔断 -> autoFix 自动接管修好并清零错误
+  {
+    const tx = fakeOpenAI([
+      toolReply('replace_text', { changes: [{ before: '<h1>三角函数</h1>', after: '<h1>三角函数</h1><script>BROKEN</script>' }] }, '', 'af1'),
+      toolReply('replace_text', { changes: [{ before: '不存在的锚点', after: 'x' }] }, '', 'af2'),
+      toolReply('replace_text', { changes: [{ before: '不存在的锚点', after: 'x' }] }, '', 'af3'),
+      toolReply('replace_text', { changes: [{ before: '不存在的锚点', after: 'x' }] }, '', 'af4'),
+      // 首轮因 repeatedToolError 中止后，validate 测出 SyntaxError，autoFix 接管并携带错误诊断：
+      toolReply('replace_text', { changes: [{ before: '<script>BROKEN</script>', after: '<script>window.ok=true;</script>' }] }, '', 'af5'),
+      textReply('已根据页面检查报错修复脚本语法错误。')
+    ]);
+    const res = await runTask({
+      project: doc,
+      prompt: '制作三角函数教学页',
+      config: { provider: 'openai', model: 'test-model', context: 65536, output: 4096 },
+      transmit: tx.transmit,
+      runTests: async (html, o) => {
+        const broken = html.includes('BROKEN');
+        return {
+          ok: !broken,
+          visualOk: !broken,
+          width: o.width || 1194,
+          height: o.height || 834,
+          errors: broken ? ["脚本错误（第 38 行）：SyntaxError: Unexpected token '<'"] : [],
+          warnings: [],
+          checks: []
+        };
+      },
+      automatic: true
+    });
+    assert.equal(res.stopped, false, 'autoFix 修复完成后应清除首轮熔断标记');
+    assert.equal(res.incomplete, false, 'autoFix 成功修改并验证通过后 incomplete 应为 false');
+    assert.ok(res.project.source.includes('window.ok=true;'), 'autoFix 必须真正修掉页面语法错误');
+    assert.ok(res.reports.every(r => r.ok && r.visualOk !== false), '最终页面检查必须全部通过');
+    assert.match(JSON.stringify(tx.sent[4].messages), /SyntaxError: Unexpected token/, 'autoFix 必须收到页面检查报错详情');
+  }
+
+  // 场景 6：effectiveMaxToolCalls 触发停止时，stopReason 不得误报「重复提交了同一个失败的工具调用」
+  {
+    const tx = fakeOpenAI([
+      {
+        id: 'chat_multi_tc',
+        object: 'chat.completion',
+        created: 1700000000,
+        model: 'test-model',
+        choices: [{
+          index: 0,
+          finish_reason: 'tool_calls',
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              { id: 'tc1', type: 'function', function: { name: 'inspect_project', arguments: '{}' } },
+              { id: 'tc2', type: 'function', function: { name: 'list_files', arguments: '{}' } },
+              { id: 'tc3', type: 'function', function: { name: 'inspect_project', arguments: '{}' } }
+            ]
+          }
+        }],
+        usage: { prompt_tokens: 1200, completion_tokens: 80 }
+      }
+    ]);
+    const res = await runAgent({
+      project: doc,
+      prompt: '检查项目',
+      config: { provider: 'openai', model: 'test-model', context: 65536, output: 4096 },
+      transmit: tx.transmit,
+      maxToolCalls: 1,
+      runTests: async () => ({ ok: true, visualOk: true, width: 1194, height: 834, errors: [], warnings: [], checks: [] })
+    });
+    assert.equal(res.stopped, true);
+    assert.equal(res.stoppedByRepeatedError, false);
+    assert.equal(res.stopReason, '已达到验收工具调用上限。');
   }
 });
 

@@ -532,17 +532,22 @@ extension InkBridgeToolTests {
             CGPoint(x: 274, y: 310),
             CGPoint(x: 300, y: 310), CGPoint(x: 330, y: 310), CGPoint(x: 360, y: 310), CGPoint(x: 390, y: 310)
         ], seedTime: 1003)
-        // 4. 精确平票（左栏 2 点 + 右栏 2 点）-> 平票回退起点所在栏（左栏）
+        // 4. 两栏各 2 点且只越界 5pt，容差内平票回退起点所在栏（左栏）。
         let tieStroke = stroke(points: [
             CGPoint(x: 740, y: 200), CGPoint(x: 750, y: 200),
-            CGPoint(x: 770, y: 200), CGPoint(x: 780, y: 200)
+            CGPoint(x: 762, y: 200), CGPoint(x: 765, y: 200)
         ], seedTime: 1004)
         // 5. 起笔贴近左栏左边 4pt（在 6pt 边界容差内）的短笔迹 -> 稳稳归属左栏
         let toleranceLeftStroke = stroke(points: [CGPoint(x: 256, y: 160), CGPoint(x: 258, y: 162)], seedTime: 1005)
         // 6. 落在顶部栏远端（y=18，远超容差）的笔迹 -> 保持文档级未锚定（clip 为 nil）
         let topBarStroke = stroke(points: [CGPoint(x: 420, y: 18), CGPoint(x: 480, y: 18)], seedTime: 1006)
 
-        let allStrokes = [edgeStartRightStroke, leftOnlyStroke, nestedStroke, tieStroke, toleranceLeftStroke, topBarStroke]
+        // 7. 同样平票，但末端越界 20pt，必须保留整笔，不能按起点分栏裁切。
+        let overflowTieStroke = stroke(points: [
+            CGPoint(x: 740, y: 200), CGPoint(x: 750, y: 200),
+            CGPoint(x: 770, y: 200), CGPoint(x: 780, y: 200)
+        ], seedTime: 1007)
+        let allStrokes = [edgeStartRightStroke, leftOnlyStroke, nestedStroke, tieStroke, toleranceLeftStroke, topBarStroke, overflowTieStroke]
         let drawing = PKDrawing(strokes: allStrokes)
         layout.registerNew(drawing.strokes)
 
@@ -559,8 +564,11 @@ extension InkBridgeToolTests {
         XCTAssertEqual(anchors["1"]?.containerId, "id:left-pane")
         XCTAssertEqual(anchors["2"]?.containerId, "id:nested-proof")
         XCTAssertEqual(anchors["3"]?.containerId, "id:left-pane")
+        XCTAssertEqual(layout.clip(for: drawing.strokes[3])?.maxX, 760)
         XCTAssertEqual(anchors["4"]?.containerId, "id:left-pane")
         XCTAssertNil(anchors["5"], "远在分栏外的顶部栏笔迹应保持未锚定")
+        XCTAssertNil(anchors["6"], "明显跨栏的笔迹不能跟随单个分栏滚动")
+        XCTAssertNil(layout.clip(for: drawing.strokes[6]))
         XCTAssertEqual(anchors[nestedTextId.uuidString]?.containerId, "id:nested-proof")
 
         // 场景 A：左栏向下滚动 140pt，右栏固定不动 -> 左栏笔迹上移 140pt，右栏笔迹纹丝不动！
@@ -570,6 +578,7 @@ extension InkBridgeToolTests {
             rightFixed
         ]
         let afterScroll = layout.projected(drawing)
+        XCTAssertEqual(afterScroll.strokes[6].transform, drawing.strokes[6].transform)
         let rightPtAfterScroll = try XCTUnwrap(afterScroll.strokes[0].path.last).location.applying(afterScroll.strokes[0].transform)
         XCTAssertEqual(rightPtAfterScroll.x, 838, accuracy: 0.01)
         XCTAssertEqual(rightPtAfterScroll.y, 187, accuracy: 0.01, "左栏滚动时右栏固定图像上的红笔字必须纹丝不动")

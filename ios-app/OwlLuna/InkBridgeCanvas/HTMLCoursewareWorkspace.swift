@@ -1083,7 +1083,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     private var projectedDrawing: PKDrawing { scrollLayout.projected(currentContentDrawing) }
     /// 视口重绘和外屏合成沿用当前交互预览，保存与撤销只使用已提交的笔迹。
     private var displayedDrawing: PKDrawing {
-        overlayView.shapeControls.preview ?? overlayView.eraserPreview ?? overlayView.lassoPreview ?? projectedDrawing
+        displayedDrawing(in: scrollLayout)
+    }
+
+    private func displayedDrawing(in layout: CoursewareScrollLayout) -> PKDrawing {
+        overlayView.shapeControls.preview ?? overlayView.eraserPreview ?? overlayView.lassoPreview
+            ?? layout.projected(currentContentDrawing)
     }
 
     private var activeRegions: [HTMLBridgeScrollRegion] {
@@ -1567,6 +1572,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         }
         overlayView.onIncrementalStrokesCommitted = { [weak self] newStrokes, fullDrawing, actionName in
             self?.commitIncrementalStrokes(newStrokes, fullDrawing: fullDrawing, actionName: actionName)
+        }
+        overlayView.onWritingBeganForProjection = { [weak self] preview in
+            self?.beginProjectedWriting(preview)
         }
         overlayView.onLiveDrawingPreviewUpdated = { [weak self] previewDrawing in
             self?.renderContentDrawingToPKCanvas(previewDrawing)
@@ -2472,6 +2480,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     // MARK: - 图层加载、坐标矩阵同步与持久化
 
     private func loadActiveLayerIntoCanvas() {
+        if isPresentingExternal { ExternalDisplay.shared.inkOverlay(for: self)?.reset() }
         invalidateCachedLiveVoiceDOMContext()
         controller.dismissRadialPalette()
         if !controller.aiCoordinator.isNavigatingToAnchor {
@@ -4213,6 +4222,31 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         }
     }
 
+    private func beginProjectedWriting(_ preview: LiveStrokePreviewView) {
+        guard isPresentingExternal, isViewCurrentlyVisible, !presentingSourceEditor, authoringNavigation == nil,
+              let ink = ExternalDisplay.shared.inkOverlay(for: self) else { return }
+        let bounds = workspaceContainerView.bounds
+        let crop = projectionCropRect(for: effectiveProjectionLayout(for: bounds), in: bounds)
+        let transform = effectiveAnchorTransform()
+        let clip = transform.isGlobalBlackboard || transform.visibleContainerClipRect.isEmpty
+            ? bounds : transform.visibleContainerClipRect.intersection(bounds)
+        // 只传递可公开的笔迹。已遮盖的区域仍由底图中的胶带、便签和文本框占据。
+        var covered: [CGPath] = []
+        func cover(_ rect: CGRect, id: UUID) {
+            var area = scrollLayout.displayed(rect, id: id)
+            if let region = scrollLayout.clip(for: id) { area = area.intersection(region) }
+            guard !area.isEmpty else { return }
+            let mask = area.applying(transform.contentToScreen).intersection(clip)
+            if !mask.isEmpty { covered.append(CGPath(rect: mask, transform: nil)) }
+        }
+        let layer = anchorEngine.currentEditingLayer
+        for tape in layer.tapes where !tape.isRevealed { cover(tape.rect, id: tape.id) }
+        for note in layer.stickyNotes where !note.isPeeled { cover(note.rect, id: note.id) }
+        for box in layer.textBoxes where box.backgroundColor != nil { cover(box.rect, id: box.id) }
+        ink.setViewport(crop.applying(transform.screenToContent))
+        ink.begin(preview, placement: .init(toContent: transform.screenToContent, clip: clip, covered: covered))
+    }
+
     private func syncLiveExternalViewportIfPresenting(transform: InkAnchorTransform) {
         guard isPresentingExternal,
               let anchor = lastPresentedHTMLSnapshot,
@@ -4229,6 +4263,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             currentCropRect: cropRect
         )
         ExternalDisplay.shared.setViewport(liveViewport, by: self)
+        ExternalDisplay.shared.inkOverlay(for: self)?.setViewport(cropRect.applying(transform.screenToContent))
     }
 
     /// 统一计算外接投屏布局：确保激光笔坐标换算与 `renderCleanExternalFrame()` 截取的实际画面区域严格共享同一份尺寸与变换。
@@ -4314,12 +4349,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     }
 
     func projectionProbeImage() async -> UIImage? {
-        await renderCleanExternalFrame()?.image
+        await renderCleanExternalFrame(includeActiveWriting: true)?.image
     }
     #endif
 
     /// 合成纯净无工具栏、严丝合缝贴合投影仪比例的外接屏帧（HTML + 固定 AI 卡 + 笔迹 + 记忆胶带 + 文本框）。
-    private func renderCleanExternalFrame() async -> (image: UIImage, pageSize: CGSize, viewport: CGRect)? {
+    private func renderCleanExternalFrame(includeActiveWriting: Bool = false) async -> HTMLMirrorFrame? {
         // 全屏工坊和原页重载时保留外接屏最后一帧，不采集遮挡画布的窗口或尚未定位的首页。
         guard isViewCurrentlyVisible, !presentingSourceEditor, authoringNavigation == nil else { return nil }
         let bounds = workspaceContainerView.bounds
@@ -4349,7 +4384,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         // 严禁因滚动偏移、缩放或分栏滚动位置变化而丢弃帧（否则滑动全程外屏静止、手停才跳）。
         let webScene = anchorEngine.lastWebSceneKey
         let editingLayer = anchorEngine.activeEditingLayerKey
-        let capturedScrollLayout = scrollLayout
+        let capturedRegions = scrollLayout.regions
         let capturedTransform = effectiveAnchorTransform()
         guard let webImage = try? await webView.takeSnapshot(configuration: snapConfig),
               isViewCurrentlyVisible, !presentingSourceEditor, authoringNavigation == nil,
@@ -4362,13 +4397,17 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             afterScreenUpdates: snapConfig.afterScreenUpdates,
             capturedTransform: capturedTransform.contentToScreen,
             currentTransform: postTransform.contentToScreen,
-            capturedRegions: capturedScrollLayout.regions,
+            capturedRegions: capturedRegions,
             currentRegions: scrollLayout.regions
         ) {
             return nil
         }
         let transform = capturedTransform
-        let frameScrollLayout = capturedScrollLayout
+        var frameScrollLayout = scrollLayout
+        frameScrollLayout.regions = capturedRegions
+        // WebKit 等待期间可能已提交下一笔。在读取实际绘制数据的同一主线程轮次记录交接位置。
+        let projectedInk = ExternalDisplay.shared.inkOverlay(for: self)
+        let inkRevision = projectedInk?.revision ?? 0
 
         let tapes = anchorEngine.currentEditingLayer.tapes
         let format = UIGraphicsImageRendererFormat()
@@ -4392,7 +4431,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             }
 
             // 3. 上层单引擎同源矢量笔迹（与书写预览 100% 像素一致、绝不发淡）
-            let drawing = displayedDrawing
+            let drawing = displayedDrawing(in: frameScrollLayout)
             if !drawing.strokes.isEmpty {
                 let shiftedTransform = transform.contentToScreen.concatenating(
                     CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY)
@@ -4406,11 +4445,13 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                 )
             }
 
-            // 还未抬笔的采样已在屏幕坐标中，与落盘笔迹同帧交接。
-            ctx.cgContext.saveGState()
-            ctx.cgContext.translateBy(x: -cropRect.minX, y: -cropRect.minY)
-            overlayView.drawActiveWritingForPresentation(in: ctx.cgContext)
-            ctx.cgContext.restoreGState()
+            // 独立取图才合入活动笔迹。实际投屏由透明层逐帧显示，避免荧光笔在两层叠色。
+            if includeActiveWriting {
+                ctx.cgContext.saveGState()
+                ctx.cgContext.translateBy(x: -cropRect.minX, y: -cropRect.minY)
+                overlayView.drawActiveWritingForPresentation(in: ctx.cgContext)
+                ctx.cgContext.restoreGState()
+            }
 
             // 4. 记忆胶带遮盖条（忠实反映遮盖/揭晓态）
             for tape in tapes {
@@ -4477,7 +4518,8 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             }
         }
 
-        if isPresentingExternal {
+        if isPresentingExternal && !includeActiveWriting {
+            projectedInk?.setViewport(cropRect.applying(postTransform.screenToContent))
             lastPresentedHTMLSnapshot = PresentedHTMLSnapshotAnchor(
                 cropRect: cropRect,
                 contentToScreen: transform.contentToScreen,
@@ -4492,7 +4534,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             toCurrentTransform: currentTransform,
             currentCropRect: cropRect
         )
-        return (image, cropRect.size, liveViewport)
+        return HTMLMirrorFrame(image: image, pageSize: cropRect.size, viewport: liveViewport, inkRevision: inkRevision)
     }
 
     // MARK: - 书架缩略图更新与状态回传

@@ -56,6 +56,27 @@ function escapeCloseStyle(text) {
   return String(text || '').replace(/<\/style/gi, m => '<\\/' + m.slice(2));
 }
 
+// 安全插入块级内容到指定结束标签前：
+// 1. 先以等长空格掩码 HTML 注释、内联 <script> 与 <style> 内容，避免误命中注释或 JS 字符串中的 "</head>"/"</body>"；
+// 2. 使用索引切片而非 String.prototype.replace 二参字符串，彻底免疫 $& / $$ / $' / $` 等元字符注入；
+// 3. head 匹配首个有效 </head>，body 匹配末个有效 </body>。
+function insertBeforeTag(html, tagName, block, fallbackPosition = 'append') {
+  const masked = html.replace(
+    /<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,
+    m => ' '.repeat(m.length)
+  );
+  const re = new RegExp(`</${tagName}\\s*>`, 'gi');
+  let target = null;
+  for (let m; (m = re.exec(masked));) {
+    target = m;
+    if (tagName === 'head') break;
+  }
+  if (target) {
+    return html.slice(0, target.index) + block + '\n' + html.slice(target.index);
+  }
+  return fallbackPosition === 'prepend' ? block + '\n' + html : html + '\n' + block;
+}
+
 // 给 <style scoped> 的选择器追加 [data-v-xxxx]，保留 @media / @keyframes 嵌套结构。
 function scopeCSS(css, scopeAttr) {
   let out = '';
@@ -67,7 +88,7 @@ function scopeCSS(css, scopeAttr) {
       if (!trimmed || trimmed.startsWith('@') || /^(from|to|\d+%)$/.test(trimmed)) return part;
       // 处理 :deep(...)
       if (/:deep\(([^)]+)\)/.test(trimmed)) {
-        return trimmed.replace(/:deep\(([^)]+)\)/g, `[${scopeAttr}] $1`);
+        return trimmed.replace(/:deep\(([^)]+)\)/g, (_m, inner) => `[${scopeAttr}] ${inner}`);
       }
       const pseudoMatch = trimmed.match(/(:{1,2}[a-zA-Z-]+(?:\([^)]*\))?)$/);
       if (pseudoMatch) {
@@ -261,7 +282,7 @@ export function compileVueSFC(source, filePath = 'App.vue') {
     if (propsMatch) {
       propsVar = propsMatch[1];
       propsDecl = propsMatch[3].trim() || extractGenericPropNames(propsMatch[2]);
-      body = body.replace(propsMatch[0], `const ${propsVar} = __props;`);
+      body = body.replace(propsMatch[0], () => `const ${propsVar} = __props;`);
     } else {
       const bareProps = body.match(/defineProps\s*(?:<([\s\S]*?)>)?\s*\(([\s\S]*?)\)\s*;?/);
       if (bareProps) {
@@ -276,7 +297,7 @@ export function compileVueSFC(source, filePath = 'App.vue') {
     if (emitsMatch) {
       emitsVar = emitsMatch[1];
       emitsDecl = emitsMatch[2].trim();
-      body = body.replace(emitsMatch[0], `const ${emitsVar} = __ctx.emit;`);
+      body = body.replace(emitsMatch[0], () => `const ${emitsVar} = __ctx.emit;`);
     } else {
       const bareEmits = body.match(/defineEmits\s*(?:<[\s\S]*?>)?\s*\(([\s\S]*?)\)\s*;?/);
       if (bareEmits) {
@@ -427,8 +448,7 @@ export function injectOfflineAutoMath(rawHtml, options = {}) {
   }
   if (stylesToAdd.length) {
     const styleBlock = stylesToAdd.join('\n');
-    if (/<\/head>/i.test(html)) html = html.replace(/<\/head>/i, styleBlock + '\n</head>');
-    else html = styleBlock + '\n' + html;
+    html = insertBeforeTag(html, 'head', styleBlock, 'prepend');
   }
 
   const scriptsToAdd = [];
@@ -442,8 +462,7 @@ export function injectOfflineAutoMath(rawHtml, options = {}) {
   }
   if (scriptsToAdd.length) {
     const scriptBlock = scriptsToAdd.join('\n');
-    if (/<\/body>/i.test(html)) html = html.replace(/<\/body>/i, scriptBlock + '\n</body>');
-    else html += '\n' + scriptBlock;
+    html = insertBeforeTag(html, 'body', scriptBlock, 'append');
   }
   return html;
 }
@@ -679,8 +698,7 @@ export function bundleVirtualFiles(files, options = {}) {
     const styleBlock = collectedStyles
       .map(s => `<style data-ink-bundle="${s.key}">${escapeCloseStyle(s.css)}</style>`)
       .join('\n');
-    if (/<\/head>/i.test(html)) html = html.replace(/<\/head>/i, styleBlock + '\n</head>');
-    else html = styleBlock + '\n' + html;
+    html = insertBeforeTag(html, 'head', styleBlock, 'prepend');
   }
 
   // 组装离线运行时 + vendor 脚本 + 模块注册表（插入 </body> 前）
@@ -764,8 +782,7 @@ export function bundleVirtualFiles(files, options = {}) {
       parts.push(`<script data-ink-bundle="modules">\n${bootstrap}\n</script>`);
     }
     const scriptBlock = parts.join('\n');
-    if (/<\/body>/i.test(html)) html = html.replace(/<\/body>/i, scriptBlock + '\n</body>');
-    else html += '\n' + scriptBlock;
+    html = insertBeforeTag(html, 'body', scriptBlock, 'append');
   }
 
   return {

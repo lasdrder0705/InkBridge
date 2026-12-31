@@ -181,7 +181,15 @@ function drawUsage(){
   const previous=book.messages.findLast(m=>m.role==='assistant'&&!m.demo)?.metrics;
   const data=current||previous||{};
   const capacity=current?.capacity||options.config()?.context||options.prefs.context||65536;
-  const context=current?.context??options.usage();
+  const idleUsage=options.usage();
+  const chat=currentChat(book);
+  const lastMsg=book.messages.at(-1);
+  const idleContext=!current&&options.prefs.turns===-1&&previous?.context>0&&
+    lastMsg?.role==='assistant'&&!lastMsg.demo&&lastMsg.status!=='error'&&lastMsg.status!=='busy'&&
+    lastMsg.metrics===previous&&!canUseChatSessionState(chat,options.prefs)
+    ? Math.max(idleUsage,previous.context)
+    : idleUsage;
+  const context=current?.context??idleContext;
   const info=displayUsage({...data,capacity,context});
   $('usage-window').style.setProperty('--fill-pct',info.pct+'%');
   $('usage-window').lastElementChild.textContent=info.window;
@@ -900,7 +908,7 @@ function createDialog() {
     const rawTitle=name.value.trim();
     const title=(rawTitle.replace(/[/\\:*?"<>|\r\n]+/g,' ').replace(/\.html?$/i,'').trim()||'新课件').slice(0,90);
     if(chosenTemplate==='blank'){
-      const html=blankHTML.replaceAll('新课件',title.replaceAll('&','&amp;'));
+      const html=blankHTML.replaceAll('新课件',()=>title.replaceAll('&','&amp;'));
       await loadBook(newBook(fromHTML(title+'.html',html),'空白课件',{blank:true}),Boolean(rawTitle&&title!=='新课件'));
     }else{
       const scaffold=createScaffold(chosenTemplate,title);

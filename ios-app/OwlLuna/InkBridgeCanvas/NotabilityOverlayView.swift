@@ -2387,16 +2387,23 @@ enum UnifiedInkRenderer {
     }
 
     private static func drawChiselSegment(from a: UnifiedInkRibbonPoint, to b: UnifiedInkRibbonPoint, in ctx: CGContext) {
-        let vax = cos(a.azimuth) * a.width * 0.5
-        let vay = sin(a.azimuth) * a.width * 0.5
-        let vbx = cos(b.azimuth) * b.width * 0.5
-        let vby = sin(b.azimuth) * b.width * 0.5
+        // 取椭圆笔尖沿行笔法线的两个切点。只连长轴端点会在顺着长轴快划时退化成零面积。
+        let nx = a.location.y - b.location.y, ny = b.location.x - a.location.x
+        guard nx != 0 || ny != 0 else { return }
+        func edgeOffset(_ point: UnifiedInkRibbonPoint) -> CGVector {
+            let c = cos(point.azimuth), s = sin(point.azimuth)
+            let rx = max(1, point.width) * 0.5, ry = max(0.8, point.height) * 0.5
+            let u = rx * (nx * c + ny * s), v = ry * (ny * c - nx * s)
+            let length = hypot(u, v)
+            return CGVector(dx: (rx * u * c - ry * v * s) / length, dy: (rx * u * s + ry * v * c) / length)
+        }
+        let va = edgeOffset(a), vb = edgeOffset(b)
 
         ctx.beginPath()
-        ctx.move(to: CGPoint(x: a.location.x - vax, y: a.location.y - vay))
-        ctx.addLine(to: CGPoint(x: a.location.x + vax, y: a.location.y + vay))
-        ctx.addLine(to: CGPoint(x: b.location.x + vbx, y: b.location.y + vby))
-        ctx.addLine(to: CGPoint(x: b.location.x - vbx, y: b.location.y - vby))
+        ctx.move(to: CGPoint(x: a.location.x - va.dx, y: a.location.y - va.dy))
+        ctx.addLine(to: CGPoint(x: a.location.x + va.dx, y: a.location.y + va.dy))
+        ctx.addLine(to: CGPoint(x: b.location.x + vb.dx, y: b.location.y + vb.dy))
+        ctx.addLine(to: CGPoint(x: b.location.x - vb.dx, y: b.location.y - vb.dy))
         ctx.closePath()
         ctx.fillPath()
     }
@@ -2853,6 +2860,8 @@ final class UnifiedInkCanvasView: UIView {
 // MARK: - 120Hz 脏矩形实时预测笔迹预览视图（100% 共享 UnifiedInkRenderer，零 22.4MB 全屏分配、单帧 <0.3ms）
 
 final class LiveStrokePreviewView: UIView {
+    /// 仅在当前笔已由投屏所有者接管时连接，工具预览与预测点只留在本机。
+    weak var projection: ProjectedInkView?
     var activeBrush: CanvasBrushConfiguration = CanvasBrushConfiguration()
     /// 深色/黑板纸张（`inkAppearance == .dark`）下的实时预览显示色覆盖（与 `PKInkingTool.convertColor` 保持一致；HTML 端保持 `nil`）。
     var displayColorOverride: UIColor?
@@ -2860,7 +2869,11 @@ final class LiveStrokePreviewView: UIView {
     var coalescedSamples: [PencilSamplePoint] = []
     var coalescedRibbonPoints: [UnifiedInkRibbonPoint] = []
     var predictedRibbonPoints: [UnifiedInkRibbonPoint] = []
-    var snappedShapePreview: SnappedShape?
+    var snappedShapePreview: SnappedShape? {
+        didSet {
+            if snappedShapePreview != nil { projection?.invalidateWriting(in: bounds) }
+        }
+    }
     var snappedStartPoint: CGPoint = .zero
     var activeLassoPoints: [CGPoint] = []
     var activeTapePreviewRect: CGRect?
@@ -2950,10 +2963,12 @@ final class LiveStrokePreviewView: UIView {
         let clipped = dirty.intersection(bounds)
         if !clipped.isNull && !clipped.isEmpty {
             setNeedsDisplay(clipped)
+            projection?.invalidateWriting(in: clipped)
         }
     }
 
     func clearAll() {
+        projection?.cancelWriting()
         let hadFullCanvasOverlay = (snappedShapePreview != nil || !activeLassoPoints.isEmpty || activeTapePreviewRect != nil || activeStickyNotePreviewRect != nil)
         let strokeDirtyToClear = lastFullStrokeDirtyRect.union(lastTailDirtyRect).intersection(bounds)
 
@@ -3012,6 +3027,33 @@ final class LiveStrokePreviewView: UIView {
 
     /// 外屏复用正在书写的笔迹，不带套索、胶带操作框或尚未采到的预测尾段。
     func drawWriting(in ctx: CGContext, includePrediction: Bool) {
+        writing(includePrediction: includePrediction).draw(in: ctx)
+    }
+
+    func writing(includePrediction: Bool = false, completed: UnifiedInkStrokeSession.CompletedStroke? = nil) -> StrokePreview {
+        let shape = completed.map(\.snappedShape) ?? snappedShapePreview
+        let points = completed?.ribbonPoints ?? coalescedRibbonPoints
+        return StrokePreview(
+            activeBrush: activeBrush, displayColorOverride: displayColorOverride, pressureCurve: pressureCurve,
+            coalescedSamples: shape == nil ? [] : (completed?.samples ?? coalescedSamples),
+            snappedShapePreview: shape, snappedStartPoint: completed?.snappedStart ?? snappedStartPoint,
+            allRibbon: includePrediction && !predictedRibbonPoints.isEmpty ? points + predictedRibbonPoints : points
+        )
+    }
+}
+
+/// 抬笔后可独立保留这一笔的绘制数据，下一笔清空本地预览不会影响外屏交接。
+@MainActor
+struct StrokePreview {
+    let activeBrush: CanvasBrushConfiguration
+    var displayColorOverride: UIColor?
+    let pressureCurve: CanvasPressureCurve
+    let coalescedSamples: [PencilSamplePoint]
+    let snappedShapePreview: SnappedShape?
+    let snappedStartPoint: CGPoint
+    let allRibbon: [UnifiedInkRibbonPoint]
+
+    func draw(in ctx: CGContext) {
         if let shape = snappedShapePreview {
             let synthesized = CanvasStrokeEngine.synthesizedSnappedSamples(
                 shape: shape,
@@ -3048,7 +3090,6 @@ final class LiveStrokePreviewView: UIView {
         }
 
         // 4. 120Hz 脏矩形实时预测笔迹（直接消费物理引擎缓存的 UnifiedInkRibbonPoint，与落盘 PKStroke 0.00px 同源）
-        let allRibbon = includePrediction ? coalescedRibbonPoints + predictedRibbonPoints : coalescedRibbonPoints
         guard !allRibbon.isEmpty else { return }
 
         let opaqueColor = displayColorOverride?.withAlphaComponent(1.0) ?? activeBrush.color.uiColor.withAlphaComponent(1.0)
@@ -8693,6 +8734,7 @@ final class NotabilityOverlayView: UIView {
     var onTransformPreviewStrokesChanged: (([PKStroke]) -> Void)?
     /// 单笔抬笔增量提交回调（供 `UnifiedInkCanvasView` 同帧 `CATransaction` 增量落盘，实现 0ms 零闪零变淡交接）。
     var onIncrementalStrokesCommitted: ((_ newStrokes: [PKStroke], _ fullDrawing: PKDrawing, _ actionName: String) -> Void)?
+    var onWritingBeganForProjection: ((LiveStrokePreviewView) -> Void)?
     var onStrokeCompletedForAI: ((_ screenPoints: [CGPoint], _ viewportBounds: CGRect, _ inkColor: UIColor) -> Void)?
     var onStrokeBeganForAI: (() -> Void)?
     var onShapeSnappedHaptic: ((CGPoint) -> Void)?
@@ -8720,6 +8762,13 @@ final class NotabilityOverlayView: UIView {
     // MARK: 当前工具与锚定变换状态
 
     var activeTool: CanvasToolKind = .pen {
+        willSet {
+            // 第二只手在投屏书写中切换工具时，先用原笔刷完成本笔，避免后续事件被派给新工具。
+            if newValue != activeTool, livePreviewView.projection != nil,
+               isPencilCurrentlyTouching, let last = strokeSession.activeStrokeSamples.last {
+                handlePencilEvent(.init(phase: .ended, coalescedSamples: [], predictedSamples: [], primarySample: last))
+            }
+        }
         didSet {
             if oldValue != activeTool { shapeControls.dismiss() }
             hoverPreviewView.activeTool = activeTool
@@ -9252,6 +9301,7 @@ final class NotabilityOverlayView: UIView {
         switch event.phase {
         case .began:
             livePreviewView.clearAll()
+            onWritingBeganForProjection?(livePreviewView)
             onStrokeBeganForAI?()
             activeRulerEdgeSign = nil
 
@@ -9367,6 +9417,7 @@ final class NotabilityOverlayView: UIView {
                 } else {
                     onDrawingCommitted?(updatedDrawing, actionName)
                 }
+                livePreviewView.projection?.commitWriting(completed)
                 livePreviewView.clearAll()
                 CATransaction.commit()
                 let committedInkColor = newStrokes.first?.ink.color ?? brush.color.uiColor

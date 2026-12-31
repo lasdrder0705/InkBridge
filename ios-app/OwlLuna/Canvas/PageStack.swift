@@ -6706,10 +6706,15 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         // 直接换算到 contentView，包含滚动、缩放、居中边距与弹性回弹。
         let guideInStack = contentView.convert(guide, from: view)
             .applying(CGAffineTransform(scaleX: 1 / bakedScale, y: 1 / bakedScale))
+        let projectedInk = ext.inkOverlay(for: self)
+        projectedInk?.setViewport(guideInStack)
 
         // 1. 连续多页滚动：实时同步所有可见页的精确位置 + 预渲染邻页缓存（永不因翻过页边取消重绘或闪烁跳页）
         if layout.alone == nil && !isPresenting {
             let visible = layout.range(from: guideInStack.minY, to: guideInStack.maxY) ?? (index...index)
+            projectedInk?.keepPages { id, frame in
+                visible.contains { pages[$0].id == id && layout.frames[$0] == frame }
+            }
             var tiles: [ExternalStackPageTile] = []
             var signature: [(id: UUID, key: String?, frame: CGRect)] = []
             tiles.reserveCapacity(visible.count)
@@ -6763,6 +6768,9 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
         // 2. 单页流 / 无限白板 / 锁定演示模式：同步实时更新视口并按需光栅化当前页
         lastProjectedStackSignature.removeAll()
+        projectedInk?.keepPages { id, frame in
+            pages[index].id == id && layout.frames[index] == frame
+        }
         let frame = presentedFrame(index)
         let page = layout.solo == index ? Whiteboard.piece(of: pages[index], in: frame) : pages[index]
         let normalizedViewport = PresentationStage.paperViewport(guide: guideInStack, page: frame)
@@ -6777,6 +6785,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let width = PresentationStage.renderWidth(pageSize: page.size, pixels: pixels)
         let even = EvenHighlights.isOn
         let softHighlights = self.softHighlights
+        let inkRevision = projectedInk?.revision ?? 0
         projectionRender?.cancel()
         projectionRender = Task { [weak self] in
             guard let ink = await self?.document.ink(page.id), !Task.isCancelled else { return }
@@ -6786,6 +6795,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             }.value
             guard !Task.isCancelled, let self, self.mirrored == key else { return }
             ExternalDisplay.shared.show(image, pageSize: page.size, by: self)
+            ExternalDisplay.shared.inkOverlay(for: self)?.didPresent(pageID: page.id, through: inkRevision)
         }
     }
 
@@ -6804,6 +6814,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         let softHighlights = self.softHighlights
         let width = PresentationStage.renderWidth(pageSize: page.size, pixels: pixels)
         let pageID = page.id
+        let inkRevision = ExternalDisplay.shared.inkOverlay(for: self)?.revision ?? 0
         let task = Task { [weak self] in
             guard let ink = await self?.document.ink(pageID), !Task.isCancelled else { return }
             let image = await Task.detached(priority: .userInitiated) {
@@ -6816,6 +6827,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             self.pruneProjectedPageCache(around: self.currentPage)
             self.lastProjectedStackSignature.removeAll()
             self.mirrorPresentation()
+            ExternalDisplay.shared.inkOverlay(for: self)?.didPresent(pageID: pageID, through: inkRevision)
         }
         projectedPageTasks[pageID] = (key, task)
     }
@@ -7769,17 +7781,36 @@ extension PageStackController {
 
             updateUnifiedPreviewClip(forPageIndex: target.pageIndex)
             let page = pages[target.pageIndex]
+            func previewColor(night: Bool) -> UIColor? {
+                guard page.inkAppearance(night: night) == .dark else { return nil }
+                return PKInkingTool.convertColor(
+                    brush.color.uiColor.withAlphaComponent(1.0), from: .light, to: .dark
+                ).withAlphaComponent(1.0)
+            }
+            if (isExternalMirroring || isPresenting), !isCovered,
+               let ink = ExternalDisplay.shared.inkOverlay(for: self),
+               let transform = makeUnifiedAnchorTransform(forPageIndex: target.pageIndex) {
+                let frame = layout.frames[target.pageIndex]
+                let toStack = transform.screenToContent.concatenating(
+                    CGAffineTransform(translationX: frame.minX, y: frame.minY)
+                )
+                var covered: [CGPath] = []
+                for item in page.items where item.isOverInk && !session.liftedTapes.contains(item.id) {
+                    var mapping = item.placement.concatenating(transform.contentToScreen)
+                    covered.append(CGPath(rect: CGRect(origin: .zero, size: item.size), transform: &mapping))
+                }
+                for note in page.stickyNotes where !note.isPeeled {
+                    covered.append(CGPath(rect: note.rect.applying(transform.contentToScreen), transform: nil))
+                }
+                // 外屏 PageRenderer 始终按原纸色渲染，独立于教师端夜间模式。
+                ink.begin(unifiedPreviewView, placement: .init(
+                    toContent: toStack, clip: transform.visibleContainerClipRect.intersection(view.bounds),
+                    covered: covered, page: (page.id, frame), inkColor: previewColor(night: false)
+                ))
+            }
             unifiedPreviewView.activeBrush = brush
             unifiedPreviewView.pressureCurve = curve
-            if page.inkAppearance(night: night) == .dark {
-                unifiedPreviewView.displayColorOverride = PKInkingTool.convertColor(
-                    brush.color.uiColor.withAlphaComponent(1.0),
-                    from: .light,
-                    to: .dark
-                ).withAlphaComponent(1.0)
-            } else {
-                unifiedPreviewView.displayColorOverride = nil
-            }
+            unifiedPreviewView.displayColorOverride = previewColor(night: night)
 
             let started = unifiedStrokeSession.begin(
                 samples: event.coalescedSamples,
@@ -7967,12 +7998,19 @@ extension PageStackController {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: fallbackClear)
 
             let updatedDrawing = PKDrawing(strokes: before.strokes + newStrokes)
-            document.undoManager.withInkUndoStep {
-                _ = document.updateInk([target.pageID: updatedDrawing], actionName: actionName)
+            // updateInk 同步通知 didReplaceInkOf 安排底图。先保留本笔，再由该页的新位图接管。
+            let projection = unifiedPreviewView.projection
+            projection?.commitWriting(completed)
+            let committed = document.undoManager.withInkUndoStep {
+                document.updateInk([target.pageID: updatedDrawing], actionName: actionName)
+            }
+            guard committed else {
+                projection?.rejectLastCommit()
+                clearPendingUnifiedHandoffPreview()
+                return
             }
             BenchProbes.strokeEnded(document.loadedInk(target.pageID)?.strokes.last, file: document.package.inkURL(target.pageID))
-
-            if isExternalMirroring || isPresenting {
+            if (isExternalMirroring || isPresenting), document.inkObserver !== self {
                 invalidateExternalProjectionCache(for: target.pageID, keepImageUntilRerendered: true)
                 mirrorPresentation()
             }

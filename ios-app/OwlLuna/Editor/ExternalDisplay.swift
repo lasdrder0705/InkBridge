@@ -71,6 +71,13 @@ struct ExternalStackPageTile: Equatable {
     let image: UIImage?
 }
 
+struct HTMLMirrorFrame {
+    let image: UIImage
+    let pageSize: CGSize
+    let viewport: CGRect
+    let inkRevision: UInt64
+}
+
 @MainActor
 @Observable
 final class ExternalDisplay {
@@ -167,7 +174,7 @@ final class ExternalDisplay {
 
     // 实时纯净镜像帧推送泵（事件驱动 + 节流定时刷新）
     @ObservationIgnored private var mirrorTask: Task<Void, Never>?
-    @ObservationIgnored private var mirrorFrameProvider: (@MainActor () async -> (image: UIImage, pageSize: CGSize, viewport: CGRect)?)?
+    @ObservationIgnored private var mirrorFrameProvider: (@MainActor () async -> HTMLMirrorFrame?)?
     @ObservationIgnored private var isMirrorFrameInFlight = false
     @ObservationIgnored private var mirrorFramePending = false
 
@@ -305,6 +312,11 @@ final class ExternalDisplay {
     var canStartAutomatically: Bool { presenter == nil && !automaticStartSuspended }
 
     func ownsDisplay(_ candidate: AnyObject) -> Bool { presenter === candidate }
+
+    func inkOverlay(for owner: AnyObject) -> ProjectedInkView? {
+        guard owner === presenter, isShowing, let stage, !stage.isShowingStandbyWallpaper else { return nil }
+        return stage.projectedInk
+    }
 
     func pauseAutomaticStart(for owner: AnyObject) {
         if presenter === owner { automaticStartSuspended = true }
@@ -509,7 +521,7 @@ final class ExternalDisplay {
     func startLiveMirror(
         for presenter: AnyObject,
         interval: TimeInterval = 0.2,
-        frameProvider: @escaping @MainActor () async -> (image: UIImage, pageSize: CGSize, viewport: CGRect)?
+        frameProvider: @escaping @MainActor () async -> HTMLMirrorFrame?
     ) {
         guard presenter === self.presenter else { return }
         stopLiveMirror(for: presenter)
@@ -566,6 +578,7 @@ final class ExternalDisplay {
         }
         guard let frame = await provider(), generation == mirrorGeneration else { return }
         presentHTMLSnapshot(frame.image, pageSize: frame.pageSize, viewport: frame.viewport, by: presenter)
+        inkOverlay(for: presenter)?.didPresent(pageID: nil, through: frame.inkRevision)
     }
 
     private func refreshDisplayMetrics() {
@@ -793,6 +806,7 @@ final class ExternalDisplaySceneDelegate: UIResponder, UIWindowSceneDelegate {
 /// or the pure page/multi-page stack/HTML courseware, pure public lesson layer, and the laser.
 final class PresentationStageController: UIViewController {
     private let pageView = UIImageView()
+    let projectedInk = ProjectedInkView(frame: .zero)
     private var stackContainerView: UIView?
     private var stackPageViews: [UUID: UIImageView] = [:]
     private var stackTiles: [ExternalStackPageTile] = []
@@ -839,6 +853,9 @@ final class PresentationStageController: UIViewController {
         pageView.contentMode = .scaleToFill
         pageView.accessibilityIdentifier = "presentation.stage.page"
         view.addSubview(pageView)
+
+        projectedInk.frame = view.bounds
+        view.addSubview(projectedInk)
 
         trail.frame = view.bounds
         trail.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -891,6 +908,7 @@ final class PresentationStageController: UIViewController {
     }
 
     func clearPresentation() {
+        projectedInk.reset()
         pageView.image = nil
         pageSize = .zero
         clearStackTiles()
@@ -983,7 +1001,7 @@ final class PresentationStageController: UIViewController {
             let made = UIView(frame: view.bounds)
             made.clipsToBounds = true
             made.accessibilityIdentifier = "presentation.stage.stack"
-            view.insertSubview(made, belowSubview: trail)
+            view.insertSubview(made, belowSubview: projectedInk)
             stackContainerView = made
             container = made
         }
