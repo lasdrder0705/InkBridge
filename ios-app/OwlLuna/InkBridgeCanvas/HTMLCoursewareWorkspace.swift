@@ -118,6 +118,16 @@ final class HTMLCoursewareWorkspaceController {
         }
     }
 
+    /// 套索选择属性模式（自由套索选笔迹 / 方形框选含底图与笔迹，与 `InkBridgePreferencesStore` 持久化同步）。
+    var lassoMode: IBLassoSelectionMode {
+        get { prefs.lassoMode }
+        set {
+            guard prefs.lassoMode != newValue else { return }
+            prefs.lassoMode = newValue
+            hostViewController?.syncToolStateFromController()
+        }
+    }
+
     var laserSettings: LaserSettings {
         get { prefs.laserSettings }
         set {
@@ -179,7 +189,7 @@ final class HTMLCoursewareWorkspaceController {
     // MARK: 共享硬件与 AI 协调器
 
     let store: CoursewareStore
-    private let prefs: InkBridgePreferencesStore
+    fileprivate let prefs: InkBridgePreferencesStore
     private let toolbox: Toolbox
     let pencilController: PencilProHardwareController
     let aiCoordinator: AIInkCaptureCoordinator
@@ -467,6 +477,10 @@ final class HTMLCoursewareWorkspaceController {
     func clearLassoSelection() { hostViewController?.clearLassoSelection() }
     func sendLassoSelectionToAI() { sendLassoSelectionToAI(mode: aiCoordinator.selectedTaskMode) }
     func sendLassoSelectionToAI(mode: AITaskMode) { hostViewController?.sendLassoSelectionToAI(mode: mode) }
+    @discardableResult
+    func copyLassoRegionSnapshotToPasteboard() async -> UIImage? {
+        await hostViewController?.copyLassoRegionSnapshotToPasteboard()
+    }
 
     /// 将当前套索选中的手写公式原子替换为透明融合的印刷公式卡片（一步撤销可恢复全部原手写笔迹）。
     @discardableResult
@@ -1158,6 +1172,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     nonisolated(unsafe) private var externalDisplayObserver: NSObjectProtocol?
     nonisolated(unsafe) private var sceneLayerSavedObserver: NSObjectProtocol?
     nonisolated(unsafe) private var coursewareHTMLUpdatedObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var lassoModeChangedObserver: NSObjectProtocol?
     nonisolated(unsafe) private var backgroundObservers: [NSObjectProtocol] = []
     nonisolated(unsafe) private var aiStateObserverTask: Task<Void, Never>?
 
@@ -1207,6 +1222,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             NotificationCenter.default.removeObserver(token)
         }
         if let token = coursewareHTMLUpdatedObserver {
+            NotificationCenter.default.removeObserver(token)
+        }
+        if let token = lassoModeChangedObserver {
             NotificationCenter.default.removeObserver(token)
         }
         for token in backgroundObservers {
@@ -1420,6 +1438,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         lastPresentedHTMLSnapshot = nil
         resizeAnchor = nil
         if controller.hostViewController === self {
+            pencilCaptureRecognizer.cancelForLayerChange()
             controller.pencilController.handleBarrelPhase(.cancelled, location: nil)
             controller.pencilController.clearHoverState()
         }
@@ -1766,9 +1785,10 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     private func syncPencilPreferencesToCanvas() {
         let hw = controller.pencilController
         let prefs = hw.preferences
-        pencilCaptureRecognizer.holdToSnapEnabled = (prefs.holdToSnapMode != .off)
+        let isRectLasso = (controller.activeTool == .lasso && controller.lassoMode == .rectangle)
+        pencilCaptureRecognizer.holdToSnapEnabled = (prefs.holdToSnapMode != .off) && !isRectLasso
         pencilCaptureRecognizer.holdToSnapDuration = max(prefs.holdToSnapDelaySeconds, 0.70)
-        pencilCaptureRecognizer.blankLongPressEnabled = !controller.isTemporaryEraserActive
+        pencilCaptureRecognizer.blankLongPressEnabled = !controller.isTemporaryEraserActive && !isRectLasso
         overlayView.pressureCurve = hw.pressureCurveMode
         overlayView.inkStabilization = CGFloat(hw.inkStabilization)
         overlayView.updateHoverState(hw.hoverState, enabled: prefs.enableHoverPreview)
@@ -1995,6 +2015,16 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                 self.controller.reloadAuthoredCourse(latestItem, page: nil)
             }
         }
+
+        lassoModeChangedObserver = NotificationCenter.default.addObserver(
+            forName: .inkBridgeLassoModeChanged,
+            object: controller.prefs,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.syncToolStateFromController()
+            }
+        }
     }
 
     private func handleExternalSceneLayerDidSave(
@@ -2099,6 +2129,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         if gestureRecognizer === shapeHold {
+            if controller.activeTool == .lasso && controller.lassoMode == .rectangle {
+                return false
+            }
             let point = touch.location(in: overlayView)
             guard !pencilCaptureRecognizer.isPencilTouching,
                   overlayView.shapeControls.handle(at: point) == nil,
@@ -2111,13 +2144,14 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             if controller.activeTool == .hand {
                 return false
             }
-            guard touch.type == .pencil else { return false }
+            let acceptsFinger = pencilCaptureRecognizer.allowsFingerInput
+            guard touch.type == .pencil || (acceptsFinger && touch.type == .direct) else { return false }
 
             // 激光笔模式下 Apple Pencil 100% 直达激光画布，不被便签、文本框或固定 AI 卡片截留
             if controller.activeTool == .laser {
                 return true
             }
-            // 命中放行：当 Apple Pencil 落在激活中的套索控制框/手柄、已有文本框（支持 UITextView 随手写 Scribble）
+            // 命中放行：当 Apple Pencil（或方形框选下的手指）落在激活中的套索控制框/手柄、已有文本框（支持 UITextView 随手写 Scribble）
             // 或固定 AI 卡片的顶部交互栏/缩放柄上时，交还给子视图原生手势处理！
             let ptInOverlay = touch.location(in: overlayView)
             if overlayView.shouldYieldPencilTouchToInteractiveSubview(at: ptInOverlay) {
@@ -2786,6 +2820,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.pencilCaptureRecognizer.cancelForLayerChange()
                     self.persistActiveLayerIfDirty(immediately: true)
                     if !self.dirtySceneKeys.isEmpty {
                         self.persistAllOtherDirtyLayersImmediately()
@@ -3727,8 +3762,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         guard bounds.width > 10, bounds.height > 10 else { return nil }
 
         let targetRect: CGRect
-        if scope.lowercased() == "selection", let lassoRect = controller.lassoSelection?.screenBounds, !lassoRect.isEmpty {
-            targetRect = lassoRect.insetBy(dx: -24, dy: -24).intersection(bounds)
+        if scope.lowercased() == "selection", let lasso = controller.lassoSelection, !lasso.screenBounds.isEmpty {
+            let raw = lasso.isRegionSelection ? lasso.screenBounds : lasso.screenBounds.insetBy(dx: -24, dy: -24)
+            targetRect = raw.intersection(bounds)
         } else {
             targetRect = bounds
         }
@@ -3933,18 +3969,77 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     func clearLassoSelection() { overlayView.clearLassoSelection() }
 
     func sendLassoSelectionToAI(mode: AITaskMode? = nil) {
-        guard let box = controller.lassoSelection?.screenBounds else { return }
+        guard let selection = controller.lassoSelection else { return }
+        let targetMode = mode ?? controller.aiCoordinator.selectedTaskMode
+        controller.aiCoordinator.selectedTaskMode = targetMode
+
+        // 方形框选模式下点击「转公式」且框内包含笔迹：
+        // 直接按 overlayView.selectedStrokeIndices 构造纯笔迹 AIInkSource（与自由套索完全一致），
+        // 避免混入周围 HTML 印刷题干并消除 60% 选笔阈值与 90% AIInkSource.capture 面积阈值失配导致的替换失败。
+        if selection.isRegionSelection && targetMode == .typeset && selection.hasSelectedStrokes {
+            if let source = AIInkSource(
+                documentID: controller.item.id,
+                layer: anchorEngine.currentEditingLayer.sceneKey,
+                drawing: currentContentDrawing,
+                indices: overlayView.selectedStrokeIndices,
+                scrollLayout: scrollLayout
+            ) {
+                controller.aiCoordinator.triggerForLasso(
+                    AILassoCapture(sources: [source], viewportRect: selection.screenBounds),
+                    mode: .typeset
+                )
+                return
+            }
+        }
+
+        // 方形框选模式：直接截取「底层 HTML + 框内笔迹」合成图与 HTML DOM 上下文发给 AI（0 笔迹同样生效）
+        if selection.isRegionSelection {
+            let bounds = workspaceContainerView.bounds.isEmpty ? view.bounds : workspaceContainerView.bounds
+            controller.aiCoordinator.triggerForRegionSelection(
+                selection.screenBounds,
+                viewportBounds: bounds,
+                taskModeOverride: targetMode
+            )
+            return
+        }
+
+        // 自由套索模式：100% 保留原有纯笔迹取材与替换印刷公式契约
+        let box = selection.screenBounds
         guard let source = AIInkSource(documentID: controller.item.id, layer: anchorEngine.currentEditingLayer.sceneKey,
                                        drawing: currentContentDrawing, indices: overlayView.selectedStrokeIndices,
                                        scrollLayout: scrollLayout) else {
             controller.aiCoordinator.reportIncompleteLasso()
             return
         }
-        let targetMode = mode ?? controller.aiCoordinator.selectedTaskMode
-        controller.aiCoordinator.selectedTaskMode = targetMode
         controller.aiCoordinator.triggerForLasso(
             AILassoCapture(sources: [source], viewportRect: box), mode: targetMode
         )
+    }
+
+    /// 将当前套索/方形框选区域的「背景 HTML + 框内笔迹」合成为 2× 高清图并写入系统剪贴板。
+    @discardableResult
+    func copyLassoRegionSnapshotToPasteboard() async -> UIImage? {
+        guard let selection = controller.lassoSelection else { return nil }
+        let bounds = workspaceContainerView.bounds.isEmpty ? view.bounds : workspaceContainerView.bounds
+        let cropRect = selection.screenBounds.intersection(bounds)
+        guard !cropRect.isNull, cropRect.width >= 8, cropRect.height >= 8 else { return nil }
+        let layer = anchorEngine.currentEditingLayer
+        guard let pngData = await AIInkCaptureCoordinator.compositeHTMLSnapshot(
+            webView: webView,
+            drawing: projectedDrawing,
+            scrollLayout: scrollLayout,
+            anchorTransform: effectiveAnchorTransform(),
+            captureViewportRect: cropRect,
+            highlightPolygon: nil,
+            tapes: layer.tapes,
+            textBoxes: layer.textBoxes,
+            pinnedCardLayerView: pinnedCardLayerView,
+            scale: 2.0
+        ), let image = UIImage(data: pngData, scale: 2.0) else {
+            return nil
+        }
+        UIPasteboard.general.image = image
+        return image
     }
 
     @discardableResult
@@ -4035,6 +4130,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             for (id, frame) in pencilFrames { syncWebPencil(in: frame, id: id) }
         }
         overlayView.activeTool = controller.activeTool
+        overlayView.lassoMode = controller.lassoMode
         overlayView.brush = controller.brush
         let eraser = controller.eraserStyle
         overlayView.eraserMode = eraser.mode == .partial ? .partial : .wholeStroke
@@ -4047,10 +4143,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
         let prefs = controller.pencilController.preferences
         let isInkTool = (controller.activeTool == .pen || controller.activeTool == .highlighter)
+        let isRectLasso = (controller.activeTool == .lasso && controller.lassoMode == .rectangle)
+        pencilCaptureRecognizer.allowsFingerInput = isRectLasso
         pencilCaptureRecognizer.usesStrictInkForceGating = isInkTool
-        pencilCaptureRecognizer.holdToSnapEnabled = (prefs.holdToSnapMode != .off)
+        pencilCaptureRecognizer.holdToSnapEnabled = (prefs.holdToSnapMode != .off) && !isRectLasso
         pencilCaptureRecognizer.holdToSnapDuration = max(prefs.holdToSnapDelaySeconds, 0.70)
-        pencilCaptureRecognizer.blankLongPressEnabled = !controller.isTemporaryEraserActive
+        pencilCaptureRecognizer.blankLongPressEnabled = !controller.isTemporaryEraserActive && !isRectLasso
         overlayView.pressureCurve = controller.pencilController.pressureCurveMode
         overlayView.inkStabilization = CGFloat(controller.pencilController.inkStabilization)
     }

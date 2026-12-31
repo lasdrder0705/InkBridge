@@ -155,22 +155,30 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
     }
 
     public static func buildToolResponsePayload(callID: String, name: String, outputJSON: String) throws -> String {
-        let responseObject: Any
-        if let data = outputJSON.data(using: .utf8),
-           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            responseObject = parsed
-        } else {
-            responseObject = ["status": "ok", "detail": outputJSON]
+        try buildToolResponsesPayload(responses: [(callID: callID, name: name, outputJSON: outputJSON)])
+    }
+
+    /// 构造单条或多条聚合的 Gemini Live `toolResponse.functionResponses` 载荷（一次 `toolCall` 返回多个 `functionCalls` 时按原序统一打包回传）。
+    public static func buildToolResponsesPayload(
+        responses: [(callID: String, name: String, outputJSON: String)]
+    ) throws -> String {
+        let encodedResponses: [[String: Any]] = responses.map { item in
+            let responseObject: Any
+            if let data = item.outputJSON.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                responseObject = parsed
+            } else {
+                responseObject = ["status": "ok", "detail": item.outputJSON]
+            }
+            return [
+                "id": item.callID,
+                "name": item.name,
+                "response": responseObject
+            ]
         }
         let payload: [String: Any] = [
             "toolResponse": [
-                "functionResponses": [
-                    [
-                        "id": callID,
-                        "name": name,
-                        "response": responseObject
-                    ]
-                ]
+                "functionResponses": encodedResponses
             ]
         ]
         return try encodeJSON(payload)
@@ -267,6 +275,8 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
             self.pendingVisualFrame = nil
             self.pendingTextUtterances.removeAll()
             self.pendingToolNames.removeAll()
+            self.pendingToolBatches.removeAll()
+            self.cancelledToolCallIDs.removeAll()
             self.webSocketClient = client
         }
         client.resume()
@@ -371,15 +381,37 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
 
     public func sendToolResult(callID: String, outputJSON: String) async {
         guard let client = readySocket() else { return }
-        let name = stateLock.withLock { pendingToolNames.removeValue(forKey: callID) } ?? "canvas_action"
-        guard let json = try? Self.buildToolResponsePayload(callID: callID, name: name, outputJSON: outputJSON) else {
+        let readyResponses: [(callID: String, name: String, outputJSON: String)]? = stateLock.withLock {
+            if cancelledToolCallIDs.remove(callID) != nil {
+                pendingToolNames.removeValue(forKey: callID)
+                return nil
+            }
+            let name = pendingToolNames.removeValue(forKey: callID) ?? "canvas_action"
+            if let batchIdx = pendingToolBatches.firstIndex(where: { $0.orderedIDs.contains(callID) }) {
+                pendingToolBatches[batchIdx].collected[callID] = (name: name, outputJSON: outputJSON)
+                let batch = pendingToolBatches[batchIdx]
+                if batch.orderedIDs.allSatisfy({ batch.collected[$0] != nil }) {
+                    pendingToolBatches.remove(at: batchIdx)
+                    return batch.orderedIDs.compactMap { id in
+                        batch.collected[id].map { (callID: id, name: $0.name, outputJSON: $0.outputJSON) }
+                    }
+                }
+                return nil
+            }
+            return [(callID: callID, name: name, outputJSON: outputJSON)]
+        }
+        guard let readyResponses, !readyResponses.isEmpty,
+              let json = try? Self.buildToolResponsesPayload(responses: readyResponses) else {
             return
         }
         try? await client.send(.string(json))
     }
 
     public func interrupt() async {
-        // Gemini Live 会在收到新语音时自动服务端打断；客户端侧同步派发 interrupted 通知音频播放层立即清缓冲。
+        // Gemini Live 会在收到新语音时自动服务端打断；客户端侧同步清空在途工具批次并通知音频播放层立即清缓冲。
+        stateLock.withLock {
+            self.clearPendingToolStateForInterruptLocked()
+        }
         continuation.yield(.interrupted)
     }
 
@@ -397,6 +429,8 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
             self.receiveTask = nil
             self.handshakeContinuation = nil
             self.pendingToolNames.removeAll()
+            self.pendingToolBatches.removeAll()
+            self.cancelledToolCallIDs.removeAll()
             return (c, l, h)
         }
         pendingHandshake?.resume(throwing: CancellationError())
@@ -407,7 +441,36 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
 
     // MARK: - 内部接收循环与握手状态机
 
+    private struct PendingToolBatch {
+        var orderedIDs: [String]
+        var collected: [String: (name: String, outputJSON: String)] = [:]
+    }
+
     private var pendingToolNames: [String: String] = [:]
+    private var pendingToolBatches: [PendingToolBatch] = []
+    private var cancelledToolCallIDs: Set<String> = []
+
+    private func recordCancelledIDsLocked(_ ids: [String]) {
+        guard !ids.isEmpty else { return }
+        if cancelledToolCallIDs.count > 128 {
+            cancelledToolCallIDs.removeAll(keepingCapacity: true)
+        }
+        for id in ids {
+            cancelledToolCallIDs.insert(id)
+        }
+    }
+
+    private func clearPendingToolStateForInterruptLocked() {
+        var droppedIDs = Array(pendingToolNames.keys)
+        for batch in pendingToolBatches {
+            for id in batch.orderedIDs where batch.collected[id] == nil {
+                droppedIDs.append(id)
+            }
+        }
+        recordCancelledIDsLocked(droppedIDs)
+        pendingToolNames.removeAll()
+        pendingToolBatches.removeAll()
+    }
 
     private func readySocket() -> (any RealtimeWebSocketClient)? {
         stateLock.withLock { (isDisconnected || !hasReceivedSetupComplete) ? nil : webSocketClient }
@@ -503,6 +566,73 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
                 let parsed = Self.parseServerMessage(rawText)
                 let handshakeCompleted = stateLock.withLock { self.hasReceivedSetupComplete }
 
+                // 处理 Gemini Live 服务端下发的 toolCallCancellation：
+                // 裁剪已取消的 callID；若同批次剩余未取消的调用已全部完成，则立即冲刷回传，防止整批永久挂起。
+                let cancelledIDs = Self.extractCancelledToolCallIDs(from: rawText)
+                if !cancelledIDs.isEmpty {
+                    let flushedBatches: [[(callID: String, name: String, outputJSON: String)]] = stateLock.withLock {
+                        let cancelSet = Set(cancelledIDs)
+                        self.recordCancelledIDsLocked(cancelledIDs)
+                        for id in cancelSet {
+                            self.pendingToolNames.removeValue(forKey: id)
+                        }
+                        var readyToFlush: [[(callID: String, name: String, outputJSON: String)]] = []
+                        var remainingBatches: [PendingToolBatch] = []
+                        for var batch in self.pendingToolBatches {
+                            batch.orderedIDs.removeAll { cancelSet.contains($0) }
+                            for id in cancelSet {
+                                batch.collected.removeValue(forKey: id)
+                            }
+                            if batch.orderedIDs.isEmpty {
+                                continue
+                            }
+                            if batch.orderedIDs.allSatisfy({ batch.collected[$0] != nil }) {
+                                let responses = batch.orderedIDs.compactMap { id in
+                                    batch.collected[id].map { (callID: id, name: $0.name, outputJSON: $0.outputJSON) }
+                                }
+                                if !responses.isEmpty {
+                                    readyToFlush.append(responses)
+                                }
+                            } else {
+                                remainingBatches.append(batch)
+                            }
+                        }
+                        self.pendingToolBatches = remainingBatches
+                        return readyToFlush
+                    }
+                    for batch in flushedBatches {
+                        if let json = try? Self.buildToolResponsesPayload(responses: batch) {
+                            try? await client.send(.string(json))
+                        }
+                    }
+                }
+
+                // 服务端 VAD 触发 barge-in（serverContent.interrupted == true）时立即清空在途工具批次防泄漏
+                if parsed.contains(where: { if case .interrupted = $0 { return true }; return false }) {
+                    stateLock.withLock {
+                        self.clearPendingToolStateForInterruptLocked()
+                    }
+                }
+
+                // 登记同条消息中到达的多条 functionCalls 批次，保证按原序收集完毕后打包为单个 toolResponse 发回 Gemini
+                let committedBatch: [(callID: String, toolName: String)] = parsed.compactMap { event in
+                    if case .actionCommitted(let callID, let action) = event {
+                        return (callID, action.toolName)
+                    }
+                    return nil
+                }
+                if !committedBatch.isEmpty {
+                    stateLock.withLock {
+                        for item in committedBatch {
+                            cancelledToolCallIDs.remove(item.callID)
+                            pendingToolNames[item.callID] = item.toolName
+                        }
+                        if committedBatch.count > 1 {
+                            pendingToolBatches.append(PendingToolBatch(orderedIDs: committedBatch.map(\.callID)))
+                        }
+                    }
+                }
+
                 for event in parsed {
                     if case .error(let msg, _) = event, !handshakeCompleted {
                         finishHandshake(with: .failure(RealtimeTransportHandshakeError.rejected(
@@ -510,9 +640,6 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
                             detail: msg
                         )))
                         return
-                    }
-                    if case .actionCommitted(let callID, let action) = event {
-                        stateLock.withLock { pendingToolNames[callID] = action.toolName }
                     }
                     if !isSetupComplete {
                         continuation.yield(event)
@@ -550,6 +677,16 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
                 break
             }
         }
+    }
+
+    public static func extractCancelledToolCallIDs(from rawJSON: String) -> [String] {
+        guard let data = rawJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cancellation = root["toolCallCancellation"] as? [String: Any],
+              let ids = cancellation["ids"] as? [String] else {
+            return []
+        }
+        return ids.filter { !$0.isEmpty }
     }
 
     private static func containsSetupComplete(_ rawJSON: String) -> Bool {

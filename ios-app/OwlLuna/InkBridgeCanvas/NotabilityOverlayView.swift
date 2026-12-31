@@ -195,8 +195,11 @@ struct CanvasLassoSelectionSnapshot: Equatable, Sendable {
     var contentBounds: CGRect
     var screenBounds: CGRect
     var rotationHandleSide: LassoRotationHandleSide = .bottom
+    var mode: IBLassoSelectionMode = .freeform
 
     var count: Int { selectedIndices.count }
+    var isRegionSelection: Bool { mode == .rectangle }
+    var hasSelectedStrokes: Bool { !selectedIndices.isEmpty }
 }
 
 /// 空白处笔尖长按 0.6s 上下文菜单位置请求。
@@ -2876,6 +2879,7 @@ final class LiveStrokePreviewView: UIView {
     }
     var snappedStartPoint: CGPoint = .zero
     var activeLassoPoints: [CGPoint] = []
+    var activeLassoRect: CGRect?
     var activeTapePreviewRect: CGRect?
     var activeTapeStyle: TapeStyle = .classicCream
     var activeStickyNotePreviewRect: CGRect?
@@ -2969,7 +2973,7 @@ final class LiveStrokePreviewView: UIView {
 
     func clearAll() {
         projection?.cancelWriting()
-        let hadFullCanvasOverlay = (snappedShapePreview != nil || !activeLassoPoints.isEmpty || activeTapePreviewRect != nil || activeStickyNotePreviewRect != nil)
+        let hadFullCanvasOverlay = (snappedShapePreview != nil || !activeLassoPoints.isEmpty || activeLassoRect != nil || activeTapePreviewRect != nil || activeStickyNotePreviewRect != nil)
         let strokeDirtyToClear = lastFullStrokeDirtyRect.union(lastTailDirtyRect).intersection(bounds)
 
         coalescedSamples.removeAll(keepingCapacity: true)
@@ -2977,6 +2981,7 @@ final class LiveStrokePreviewView: UIView {
         predictedRibbonPoints.removeAll(keepingCapacity: true)
         snappedShapePreview = nil
         activeLassoPoints.removeAll(keepingCapacity: true)
+        activeLassoRect = nil
         activeTapePreviewRect = nil
         activeStickyNotePreviewRect = nil
         displayColorOverride = nil
@@ -3019,6 +3024,53 @@ final class LiveStrokePreviewView: UIView {
             path.lineWidth = 2.0
             path.setLineDash([6, 4], count: 2, phase: 0)
             path.stroke()
+            ctx.restoreGState()
+        }
+
+        // 2b. 正在拖拽的方形框选预览（柔和半透明高亮 + 双层高对比虚线框 + 四角精调标尺角标）
+        if let lassoRect = activeLassoRect, lassoRect.width > 1, lassoRect.height > 1 {
+            ctx.saveGState()
+            let cornerRadius: CGFloat = min(6, min(lassoRect.width, lassoRect.height) * 0.25)
+            let rectPath = UIBezierPath(roundedRect: lassoRect, cornerRadius: cornerRadius)
+            InkColor.notabilityBlue.uiColor.withAlphaComponent(0.08).setFill()
+            rectPath.fill()
+
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+            UIColor.white.withAlphaComponent(0.85).setStroke()
+            rectPath.lineWidth = 3.2
+            rectPath.stroke()
+
+            InkColor.notabilityBlue.uiColor.setStroke()
+            rectPath.lineWidth = 1.8
+            rectPath.setLineDash([6, 4], count: 2, phase: 0)
+            rectPath.stroke()
+
+            let arm = min(12.0, min(lassoRect.width, lassoRect.height) * 0.28)
+            if arm >= 4 {
+                let brackets = UIBezierPath()
+                // 左上
+                brackets.move(to: CGPoint(x: lassoRect.minX, y: lassoRect.minY + arm))
+                brackets.addLine(to: CGPoint(x: lassoRect.minX, y: lassoRect.minY))
+                brackets.addLine(to: CGPoint(x: lassoRect.minX + arm, y: lassoRect.minY))
+                // 右上
+                brackets.move(to: CGPoint(x: lassoRect.maxX - arm, y: lassoRect.minY))
+                brackets.addLine(to: CGPoint(x: lassoRect.maxX, y: lassoRect.minY))
+                brackets.addLine(to: CGPoint(x: lassoRect.maxX, y: lassoRect.minY + arm))
+                // 右下
+                brackets.move(to: CGPoint(x: lassoRect.maxX, y: lassoRect.maxY - arm))
+                brackets.addLine(to: CGPoint(x: lassoRect.maxX, y: lassoRect.maxY))
+                brackets.addLine(to: CGPoint(x: lassoRect.maxX - arm, y: lassoRect.maxY))
+                // 左下
+                brackets.move(to: CGPoint(x: lassoRect.minX + arm, y: lassoRect.maxY))
+                brackets.addLine(to: CGPoint(x: lassoRect.minX, y: lassoRect.maxY))
+                brackets.addLine(to: CGPoint(x: lassoRect.minX, y: lassoRect.maxY - arm))
+                brackets.lineWidth = 2.4
+                brackets.lineCapStyle = .round
+                brackets.lineJoinStyle = .round
+                InkColor.notabilityBlue.uiColor.setStroke()
+                brackets.stroke()
+            }
             ctx.restoreGState()
         }
 
@@ -5030,7 +5082,15 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
 
     /// 按旋转手柄所在方位（默认 `.bottom` / 底部贴边自动翻转 `.top`）动态外扩热区：
     /// 手柄所在侧外扩 68pt 完整覆盖 24pt 连杆 + 44×44pt 旋转柄，其余三边外扩 34pt 覆盖四角 44×44pt 缩放柄。
-    static func expandedHitRect(for bounds: CGRect, handleSide: LassoRotationHandleSide = .bottom) -> CGRect {
+    /// 方形框选模式隐藏旋转柄，四周对称外扩 34pt 覆盖四角微调句柄。
+    static func expandedHitRect(
+        for bounds: CGRect,
+        handleSide: LassoRotationHandleSide = .bottom,
+        mode: IBLassoSelectionMode = .freeform
+    ) -> CGRect {
+        if mode == .rectangle {
+            return bounds.insetBy(dx: -34, dy: -34)
+        }
         switch handleSide {
         case .bottom:
             return CGRect(
@@ -5049,6 +5109,15 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
+    var selectionMode: IBLassoSelectionMode = .freeform {
+        didSet {
+            if selectionMode != oldValue {
+                applySelectionModeAppearance()
+                setNeedsLayout()
+            }
+        }
+    }
+
     var rotationHandleSide: LassoRotationHandleSide = .bottom {
         didSet {
             if rotationHandleSide != oldValue {
@@ -5061,10 +5130,12 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
     var onScaleFactor: ((CGFloat, CGPoint, LassoTransformPhase) -> Void)?
     var onRotateAngle: ((CGFloat, CGPoint, LassoTransformPhase) -> Void)?
     var onPinchRotate: ((CGFloat, CGFloat, CGPoint, LassoTransformPhase) -> Void)?
+    var onRectBoundsChanged: ((CGRect, LassoTransformPhase) -> Void)?
     var onAngleAlignedHaptic: ((CGPoint) -> Void)?
 
     private(set) var isInteracting: Bool = false
 
+    private let borderUnderLayer = CAShapeLayer()
     private let borderLayer = CAShapeLayer()
     private let rotationStemLayer = CAShapeLayer()
     private var grips: [LassoCornerGripView] = []
@@ -5102,6 +5173,12 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
         super.init(frame: frame)
         backgroundColor = InkColor.notabilityBlue.uiColor.withAlphaComponent(0.06)
         clipsToBounds = false
+
+        borderUnderLayer.fillColor = nil
+        borderUnderLayer.strokeColor = UIColor.white.withAlphaComponent(0.82).cgColor
+        borderUnderLayer.lineWidth = 3.2
+        borderUnderLayer.isHidden = true
+        layer.addSublayer(borderUnderLayer)
 
         borderLayer.fillColor = nil
         borderLayer.strokeColor = InkColor.notabilityBlue.uiColor.cgColor
@@ -5195,8 +5272,22 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
         transform = .identity
     }
 
+    private func applySelectionModeAppearance() {
+        let isRect = (selectionMode == .rectangle)
+        backgroundColor = InkColor.notabilityBlue.uiColor.withAlphaComponent(isRect ? 0.08 : 0.06)
+        borderUnderLayer.isHidden = !isRect
+        rotationHandle.isHidden = isRect
+        rotationStemLayer.isHidden = isRect
+        pinchRecognizer.isEnabled = !isRect
+        rotationRecognizer.isEnabled = !isRect
+        rotatePan.isEnabled = !isRect
+        if isRect {
+            hideAngleBadge()
+        }
+    }
+
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        Self.expandedHitRect(for: bounds, handleSide: rotationHandleSide).contains(point)
+        Self.expandedHitRect(for: bounds, handleSide: rotationHandleSide, mode: selectionMode).contains(point)
     }
 
     private func rotationKnobCenterY() -> CGFloat {
@@ -5210,7 +5301,10 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        borderLayer.path = UIBezierPath(roundedRect: bounds, cornerRadius: 8).cgPath
+        let radius: CGFloat = (selectionMode == .rectangle) ? 6 : 8
+        let rectPath = UIBezierPath(roundedRect: bounds, cornerRadius: radius).cgPath
+        borderUnderLayer.path = rectPath
+        borderLayer.path = rectPath
 
         let stemPath = UIBezierPath()
         switch rotationHandleSide {
@@ -5255,7 +5349,7 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         // 落点命中顶部旋转手柄或任意四角 44×44pt 缩放手柄时，movePan 立即礼让，0ms 响应旋转/缩放
         if gestureRecognizer === movePan {
-            if rotationHandle.bounds.contains(touch.location(in: rotationHandle)) {
+            if !rotationHandle.isHidden && rotationHandle.bounds.contains(touch.location(in: rotationHandle)) {
                 return false
             }
             for grip in grips {
@@ -5359,6 +5453,50 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
     @objc private func handleMovePan(_ recognizer: UIPanGestureRecognizer) {
         guard let parent = superview else { return }
         let delta = recognizer.translation(in: parent)
+        if selectionMode == .rectangle {
+            switch recognizer.state {
+            case .began:
+                activeInteractionMode = .move
+                isInteracting = true
+                initialBoxFrame = frame
+            case .changed:
+                let nextFrame = NotabilityOverlayView.movedSelectionRect(
+                    from: initialBoxFrame,
+                    by: CGSize(width: delta.x, height: delta.y),
+                    in: parent.bounds
+                )
+                UIView.performWithoutAnimation {
+                    frame = nextFrame
+                    layoutIfNeeded()
+                }
+                onRectBoundsChanged?(nextFrame, .changed)
+            case .ended:
+                let nextFrame = NotabilityOverlayView.movedSelectionRect(
+                    from: initialBoxFrame,
+                    by: CGSize(width: delta.x, height: delta.y),
+                    in: parent.bounds
+                )
+                activeInteractionMode = .none
+                isInteracting = false
+                UIView.performWithoutAnimation {
+                    frame = nextFrame
+                    layoutIfNeeded()
+                }
+                onRectBoundsChanged?(nextFrame, .ended)
+            case .cancelled, .failed:
+                activeInteractionMode = .none
+                isInteracting = false
+                UIView.performWithoutAnimation {
+                    frame = initialBoxFrame
+                    layoutIfNeeded()
+                }
+                onRectBoundsChanged?(initialBoxFrame, .cancelled)
+            default:
+                break
+            }
+            return
+        }
+
         switch recognizer.state {
         case .began:
             activeInteractionMode = .move
@@ -5383,11 +5521,57 @@ private final class LassoSelectionBoxView: UIView, UIGestureRecognizerDelegate {
         }
     }
 
-    // MARK: 2. 四角等比缩放
+    // MARK: 2. 四角等比缩放（自由套索） / 四角自由框选微调（方形框选）
 
     @objc private func handleScalePan(_ recognizer: UIPanGestureRecognizer) {
         guard let parent = superview, let grip = recognizer.view else { return }
         let currentPoint = recognizer.location(in: parent)
+        if selectionMode == .rectangle {
+            switch recognizer.state {
+            case .began:
+                activeInteractionMode = .cornerScale
+                isInteracting = true
+                initialBoxFrame = frame
+            case .changed:
+                let nextFrame = NotabilityOverlayView.resizedSelectionRect(
+                    from: initialBoxFrame,
+                    cornerIndex: grip.tag,
+                    to: currentPoint,
+                    in: parent.bounds
+                )
+                UIView.performWithoutAnimation {
+                    frame = nextFrame
+                    layoutIfNeeded()
+                }
+                onRectBoundsChanged?(nextFrame, .changed)
+            case .ended:
+                let nextFrame = NotabilityOverlayView.resizedSelectionRect(
+                    from: initialBoxFrame,
+                    cornerIndex: grip.tag,
+                    to: currentPoint,
+                    in: parent.bounds
+                )
+                activeInteractionMode = .none
+                isInteracting = false
+                UIView.performWithoutAnimation {
+                    frame = nextFrame
+                    layoutIfNeeded()
+                }
+                onRectBoundsChanged?(nextFrame, .ended)
+            case .cancelled, .failed:
+                activeInteractionMode = .none
+                isInteracting = false
+                UIView.performWithoutAnimation {
+                    frame = initialBoxFrame
+                    layoutIfNeeded()
+                }
+                onRectBoundsChanged?(initialBoxFrame, .cancelled)
+            default:
+                break
+            }
+            return
+        }
+
         switch recognizer.state {
         case .began:
             activeInteractionMode = .cornerScale
@@ -8823,6 +9007,19 @@ final class NotabilityOverlayView: UIView {
         didSet { livePreviewView.activeStickyNoteStyle = stickyNoteStyle }
     }
 
+    /// 套索选择属性模式（自由套索选笔迹 / 方形框选含底图与笔迹）。切换模式时清理旧选区与临时拖拽预览。
+    var lassoMode: IBLassoSelectionMode = .freeform {
+        didSet {
+            guard oldValue != lassoMode else { return }
+            clearLassoSelection()
+            activeLassoScreenPoints.removeAll(keepingCapacity: true)
+            activeLassoRectOriginScreen = nil
+            livePreviewView.activeLassoPoints.removeAll(keepingCapacity: true)
+            livePreviewView.activeLassoRect = nil
+            livePreviewView.setNeedsDisplay()
+        }
+    }
+
     var laserSettings: LaserSettings = LaserSettings(
         mode: .trail,
         color: .laserRed,
@@ -8859,6 +9056,9 @@ final class NotabilityOverlayView: UIView {
 
     /// 当前套索选中的笔迹索引集合。
     private(set) var selectedStrokeIndices: [Int] = []
+
+    /// 方形框选模式下的内容坐标系区域选框（即使框内 0 条笔迹也非空）。
+    private(set) var selectedRegionContentRect: CGRect?
 
     // MARK: 内部子视图
 
@@ -8910,15 +9110,21 @@ final class NotabilityOverlayView: UIView {
     private var activeTapeStartScreen: CGPoint?
     private var activeStickyNoteStartScreen: CGPoint?
     private var activeLassoScreenPoints: [CGPoint] = []
+    private var activeLassoRectOriginScreen: CGPoint?
     private var activeRulerEdgeSign: CGFloat?
 
     // 套索缩放预览缓存与脏矩形追踪
     private var lassoPreTransformDrawing: PKDrawing?
+    private var lassoPreAdjustRegionContentRect: CGRect?
     private var lastLassoPreviewScreenRect: CGRect = .null
     private var hasActivePreviewUnclip: Bool = false
     private var activeShapeEditIndex: Int?
     var lassoPreview: PKDrawing? { lassoPreTransformDrawing == nil ? nil : contentDrawing }
-    var isTransformingLasso: Bool { lassoSelectionBoxView.isInteracting || lassoPreTransformDrawing != nil }
+    var isTransformingLasso: Bool {
+        lassoSelectionBoxView.isInteracting
+            || lassoPreTransformDrawing != nil
+            || lassoPreAdjustRegionContentRect != nil
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -9005,6 +9211,9 @@ final class NotabilityOverlayView: UIView {
         lassoSelectionBoxView.onAngleAlignedHaptic = { [weak self] location in
             self?.onAngleAlignedHaptic?(location)
         }
+        lassoSelectionBoxView.onRectBoundsChanged = { [weak self] screenRect, phase in
+            self?.handleLassoRectAdjusted(screenRect: screenRect, phase: phase)
+        }
 
         rulerView.isHidden = true
         rulerView.onAngleAligned = { [weak self] center, _ in
@@ -9031,7 +9240,7 @@ final class NotabilityOverlayView: UIView {
         if !currentTapes.isEmpty || !currentTextBoxes.isEmpty || !currentStickyNotes.isEmpty {
             relayoutAnchoredItems()
         }
-        if !selectedStrokeIndices.isEmpty {
+        if !selectedStrokeIndices.isEmpty || selectedRegionContentRect != nil {
             updateLassoSelectionBoxFrame()
         }
     }
@@ -9092,7 +9301,8 @@ final class NotabilityOverlayView: UIView {
             let local = convert(point, to: lassoSelectionBoxView)
             if LassoSelectionBoxView.expandedHitRect(
                 for: lassoSelectionBoxView.bounds,
-                handleSide: lassoSelectionBoxView.rotationHandleSide
+                handleSide: lassoSelectionBoxView.rotationHandleSide,
+                mode: lassoSelectionBoxView.selectionMode
             ).contains(local) {
                 return true
             }
@@ -9158,6 +9368,12 @@ final class NotabilityOverlayView: UIView {
         syncTapeViews()
         syncTextViews()
         syncStickyNoteViews()
+        // 方形框选模式：保留区域选框并按最新笔迹刷新框内包含的笔迹索引（允许 0 笔迹）
+        if lassoMode == .rectangle, let regionRect = selectedRegionContentRect {
+            selectedStrokeIndices = strokeIndices(inContentRect: regionRect)
+            updateLassoSelectionBoxFrame()
+            return
+        }
         // 分栏滚出视口或消失时禁止操作不可见笔迹，也不允许失效的索引指向下一笔。
         if !selectedStrokeIndices.isEmpty {
             let strokes = drawing.strokes
@@ -9179,7 +9395,7 @@ final class NotabilityOverlayView: UIView {
         if !currentTapes.isEmpty || !currentTextBoxes.isEmpty || !currentStickyNotes.isEmpty {
             relayoutAnchoredItems()
         }
-        if !selectedStrokeIndices.isEmpty {
+        if !selectedStrokeIndices.isEmpty || selectedRegionContentRect != nil {
             updateLassoSelectionBoxFrame()
         }
     }
@@ -9597,9 +9813,116 @@ final class NotabilityOverlayView: UIView {
     /// 局部脏矩形无撤销栈实时预览刷新回调（部分擦除与套索实时拖拽/缩放仅重绘命中的 1~2 块 256×256pt 瓦片）。
     var onDirtyDrawingPreviewUpdated: ((PKDrawing, CGRect) -> Void)?
 
-    // MARK: 3. 套索工具（直接复用 OwlLuna InkLasso）
+    // MARK: 3. 套索工具（自由套索复用 OwlLuna InkLasso；方形框选支持 0 笔迹底图+笔迹区域选区）
+
+    /// 将拖拽起止点归一化为矩形并防越界钳制在画布视口内。
+    static func normalizedSelectionRect(from start: CGPoint, to end: CGPoint, clampedTo bounds: CGRect) -> CGRect {
+        let clampedStart: CGPoint
+        let clampedEnd: CGPoint
+        if bounds.width > 1 && bounds.height > 1 {
+            clampedStart = CGPoint(
+                x: min(max(start.x, bounds.minX), bounds.maxX),
+                y: min(max(start.y, bounds.minY), bounds.maxY)
+            )
+            clampedEnd = CGPoint(
+                x: min(max(end.x, bounds.minX), bounds.maxX),
+                y: min(max(end.y, bounds.minY), bounds.maxY)
+            )
+        } else {
+            clampedStart = start
+            clampedEnd = end
+        }
+        return CGRect(
+            x: min(clampedStart.x, clampedEnd.x),
+            y: min(clampedStart.y, clampedEnd.y),
+            width: abs(clampedEnd.x - clampedStart.x),
+            height: abs(clampedEnd.y - clampedStart.y)
+        )
+    }
+
+    /// 方形框选四角手柄自由调整矩形尺寸（严格防越界与最小尺寸保护）。
+    /// `cornerIndex`: 0=左上, 1=右上, 2=右下, 3=左下。
+    static func resizedSelectionRect(
+        from initialRect: CGRect,
+        cornerIndex: Int,
+        to point: CGPoint,
+        in bounds: CGRect,
+        minSize: CGSize = CGSize(width: 28, height: 28)
+    ) -> CGRect {
+        let hasBounds = bounds.width > 1 && bounds.height > 1
+        let minW = hasBounds ? min(minSize.width, bounds.width) : minSize.width
+        let minH = hasBounds ? min(minSize.height, bounds.height) : minSize.height
+        let px = hasBounds ? min(max(point.x, bounds.minX), bounds.maxX) : point.x
+        let py = hasBounds ? min(max(point.y, bounds.minY), bounds.maxY) : point.y
+
+        var minX = initialRect.minX
+        var maxX = initialRect.maxX
+        var minY = initialRect.minY
+        var maxY = initialRect.maxY
+
+        switch cornerIndex {
+        case 0: // 左上角（锚定右下角）
+            minX = min(px, maxX - minW)
+            minY = min(py, maxY - minH)
+        case 1: // 右上角（锚定左下角）
+            maxX = max(px, minX + minW)
+            minY = min(py, maxY - minH)
+        case 2: // 右下角（锚定左上角）
+            maxX = max(px, minX + minW)
+            maxY = max(py, minY + minH)
+        default: // 左下角（锚定右上角）
+            minX = min(px, maxX - minW)
+            maxY = max(py, minY + minH)
+        }
+
+        if hasBounds {
+            minX = max(bounds.minX, min(minX, bounds.maxX - minW))
+            minY = max(bounds.minY, min(minY, bounds.maxY - minH))
+            maxX = min(bounds.maxX, max(maxX, minX + minW))
+            maxY = min(bounds.maxY, max(maxY, minY + minH))
+        }
+        return CGRect(
+            x: minX,
+            y: minY,
+            width: max(maxX - minX, minW),
+            height: max(maxY - minY, minH)
+        )
+    }
+
+    /// 方形框选整体平移并钳制在视口内，防止移出画布被裁切。
+    static func movedSelectionRect(from initialRect: CGRect, by delta: CGSize, in bounds: CGRect) -> CGRect {
+        var originX = initialRect.origin.x + delta.width
+        var originY = initialRect.origin.y + delta.height
+        if bounds.width > 1 && bounds.height > 1 {
+            let maxOriginX = max(bounds.minX, bounds.maxX - initialRect.width)
+            let maxOriginY = max(bounds.minY, bounds.maxY - initialRect.height)
+            originX = min(max(originX, bounds.minX), maxOriginX)
+            originY = min(max(originY, bounds.minY), maxOriginY)
+        }
+        return CGRect(origin: CGPoint(x: originX, y: originY), size: initialRect.size)
+    }
+
+    private func strokeIndices(inContentRect contentRect: CGRect) -> [Int] {
+        guard !contentDrawing.strokes.isEmpty, !contentRect.isNull, !contentRect.isEmpty else { return [] }
+        let polygon: [CGPoint] = [
+            CGPoint(x: contentRect.minX, y: contentRect.minY),
+            CGPoint(x: contentRect.maxX, y: contentRect.minY),
+            CGPoint(x: contentRect.maxX, y: contentRect.maxY),
+            CGPoint(x: contentRect.minX, y: contentRect.maxY)
+        ]
+        return InkLasso.strokes(
+            in: contentDrawing,
+            inside: polygon,
+            includingShapeCorners: false,
+            cornerClip: { [scrollLayout] in scrollLayout.clip(for: $0) }
+        )
+    }
 
     private func handleLassoPencilEvent(_ event: PencilCaptureEvent) {
+        if lassoMode == .rectangle {
+            handleRectangleLassoPencilEvent(event)
+            return
+        }
         switch event.phase {
         case .began:
             clearLassoSelection()
@@ -9632,6 +9955,120 @@ final class NotabilityOverlayView: UIView {
         }
     }
 
+    private func handleRectangleLassoPencilEvent(_ event: PencilCaptureEvent) {
+        switch event.phase {
+        case .began:
+            clearLassoSelection()
+            let start = event.coalescedSamples.first?.location ?? event.primarySample.location
+            activeLassoRectOriginScreen = start
+            livePreviewView.activeLassoRect = nil
+
+        case .moved:
+            guard let origin = activeLassoRectOriginScreen else { return }
+            let current = event.coalescedSamples.last?.location ?? event.primarySample.location
+            let previewRect = Self.normalizedSelectionRect(from: origin, to: current, clampedTo: bounds)
+            if previewRect.width >= 3 || previewRect.height >= 3 {
+                livePreviewView.activeLassoRect = previewRect
+                livePreviewView.setNeedsDisplay()
+            }
+
+        case .ended:
+            defer {
+                activeLassoRectOriginScreen = nil
+                livePreviewView.activeLassoRect = nil
+                livePreviewView.setNeedsDisplay()
+            }
+            guard let origin = activeLassoRectOriginScreen else { return }
+            let end = event.coalescedSamples.last?.location ?? event.primarySample.location
+            let rect = Self.normalizedSelectionRect(from: origin, to: end, clampedTo: bounds)
+            // 轻点外部（位移 < 14pt）仅清除已有选区，不误建微小空白选框
+            guard rect.width >= 14 && rect.height >= 14 else { return }
+            establishRectangleSelection(screenRect: rect)
+
+        case .cancelled:
+            activeLassoRectOriginScreen = nil
+            livePreviewView.activeLassoRect = nil
+            livePreviewView.setNeedsDisplay()
+        }
+    }
+
+    /// 建立方形区域选区（供拖拽完成或测试直驱复用；0 笔迹同样合法建立选区）。
+    func establishRectangleSelection(screenRect: CGRect) {
+        let safeRect: CGRect
+        if bounds.width > 1 && bounds.height > 1 {
+            let clamped = screenRect.intersection(bounds)
+            guard !clamped.isNull, clamped.width >= 8, clamped.height >= 8 else { return }
+            safeRect = clamped
+        } else {
+            guard screenRect.width >= 8, screenRect.height >= 8 else { return }
+            safeRect = screenRect
+        }
+        let contentRect = safeRect.applying(anchorTransform.screenToContent)
+        selectedRegionContentRect = contentRect
+        selectedStrokeIndices = strokeIndices(inContentRect: contentRect)
+        updateLassoSelectionBoxFrame()
+    }
+
+    /// 以四角索引微调当前方形区域选框（供手柄交互与单测复用）。
+    func adjustRectangleSelection(cornerIndex: Int, to screenPoint: CGPoint) {
+        guard lassoMode == .rectangle, let current = currentLassoSelectionSnapshot else { return }
+        let resized = Self.resizedSelectionRect(
+            from: current.screenBounds,
+            cornerIndex: cornerIndex,
+            to: screenPoint,
+            in: bounds
+        )
+        handleLassoRectAdjusted(screenRect: resized, phase: .ended)
+    }
+
+    /// 平移当前方形区域选框（供内部拖拽与单测复用）。
+    func moveRectangleSelection(by screenDelta: CGSize) {
+        guard lassoMode == .rectangle, let current = currentLassoSelectionSnapshot else { return }
+        let moved = Self.movedSelectionRect(from: current.screenBounds, by: screenDelta, in: bounds)
+        handleLassoRectAdjusted(screenRect: moved, phase: .ended)
+    }
+
+    private func handleLassoRectAdjusted(screenRect: CGRect, phase: LassoTransformPhase) {
+        guard lassoMode == .rectangle else { return }
+        if lassoPreAdjustRegionContentRect == nil {
+            lassoPreAdjustRegionContentRect = selectedRegionContentRect
+        }
+        switch phase {
+        case .cancelled:
+            selectedRegionContentRect = lassoPreAdjustRegionContentRect
+            lassoPreAdjustRegionContentRect = nil
+            if let restored = selectedRegionContentRect {
+                selectedStrokeIndices = strokeIndices(inContentRect: restored)
+            } else {
+                selectedStrokeIndices = []
+            }
+            updateLassoSelectionBoxFrame()
+
+        case .changed:
+            let contentRect = screenRect.applying(anchorTransform.screenToContent)
+            selectedRegionContentRect = contentRect
+            selectedStrokeIndices = strokeIndices(inContentRect: contentRect)
+            let snapshot = CanvasLassoSelectionSnapshot(
+                selectedIndices: selectedStrokeIndices,
+                contentBounds: contentRect,
+                screenBounds: screenRect,
+                rotationHandleSide: .bottom,
+                mode: .rectangle
+            )
+            if snapshot != currentLassoSelectionSnapshot {
+                currentLassoSelectionSnapshot = snapshot
+                onLassoSelectionChanged?(snapshot)
+            }
+
+        case .ended:
+            lassoPreAdjustRegionContentRect = nil
+            let contentRect = screenRect.applying(anchorTransform.screenToContent)
+            selectedRegionContentRect = contentRect
+            selectedStrokeIndices = strokeIndices(inContentRect: contentRect)
+            updateLassoSelectionBoxFrame()
+        }
+    }
+
     private func commitDrawing(_ drawing: PKDrawing, actionName: String, reanchorIndices: Set<Int>? = nil) {
         if let reanchorIndices, !reanchorIndices.isEmpty, let handler = onDrawingCommittedWithReanchor {
             handler(drawing, actionName, reanchorIndices)
@@ -9660,14 +10097,16 @@ final class NotabilityOverlayView: UIView {
     }
 
     func clearLassoSelection() {
-        guard !selectedStrokeIndices.isEmpty || !lassoSelectionBoxView.isHidden else { return }
+        guard !selectedStrokeIndices.isEmpty || selectedRegionContentRect != nil || !lassoSelectionBoxView.isHidden else { return }
         clearPreviewUnclippedIfNeeded()
         if let original = lassoPreTransformDrawing {
             contentDrawing = original
             lassoPreTransformDrawing = nil
             onLiveDrawingPreviewUpdated?(original)
         }
+        lassoPreAdjustRegionContentRect = nil
         selectedStrokeIndices = []
+        selectedRegionContentRect = nil
         currentLassoSelectionSnapshot = nil
         lastLassoPreviewScreenRect = .null
         lassoSelectionBoxView.resetTransientInteractionState()
@@ -9744,8 +10183,14 @@ final class NotabilityOverlayView: UIView {
         guard !selectedStrokeIndices.isEmpty else { return }
         let updated = contentDrawing.removingStrokes(at: Set(selectedStrokeIndices))
         contentDrawing = updated
-        clearLassoSelection()
-        onDrawingCommitted?(updated, "删除选中笔迹")
+        if lassoMode == .rectangle, selectedRegionContentRect != nil {
+            selectedStrokeIndices = []
+            onDrawingCommitted?(updated, "删除框内笔迹")
+            updateLassoSelectionBoxFrame()
+        } else {
+            clearLassoSelection()
+            onDrawingCommitted?(updated, "删除选中笔迹")
+        }
     }
 
     private func selectedStrokesScreenBounds(in drawing: PKDrawing) -> CGRect {
@@ -9880,6 +10325,36 @@ final class NotabilityOverlayView: UIView {
 
     private func updateLassoSelectionBoxFrame(notify: Bool = true) {
         guard !lassoSelectionBoxView.isInteracting else { return }
+        if lassoMode == .rectangle {
+            guard let contentBox = selectedRegionContentRect, !contentBox.isNull, !contentBox.isEmpty else {
+                lassoSelectionBoxView.isHidden = true
+                currentLassoSelectionSnapshot = nil
+                if notify { onLassoSelectionChanged?(nil) }
+                return
+            }
+            let screenBox = contentBox.applying(anchorTransform.contentToScreen)
+            UIView.performWithoutAnimation {
+                lassoSelectionBoxView.selectionMode = .rectangle
+                lassoSelectionBoxView.rotationHandleSide = .bottom
+                lassoSelectionBoxView.isHidden = false
+                lassoSelectionBoxView.transform = .identity
+                lassoSelectionBoxView.frame = screenBox
+            }
+            let snapshot = CanvasLassoSelectionSnapshot(
+                selectedIndices: selectedStrokeIndices,
+                contentBounds: contentBox,
+                screenBounds: screenBox,
+                rotationHandleSide: .bottom,
+                mode: .rectangle
+            )
+            let changed = snapshot != currentLassoSelectionSnapshot
+            currentLassoSelectionSnapshot = snapshot
+            if notify && changed {
+                onLassoSelectionChanged?(snapshot)
+            }
+            return
+        }
+
         guard !selectedStrokeIndices.isEmpty else {
             lassoSelectionBoxView.isHidden = true
             currentLassoSelectionSnapshot = nil
@@ -9909,6 +10384,7 @@ final class NotabilityOverlayView: UIView {
             ? .top
             : .bottom
         UIView.performWithoutAnimation {
+            lassoSelectionBoxView.selectionMode = .freeform
             lassoSelectionBoxView.rotationHandleSide = handleSide
             lassoSelectionBoxView.isHidden = false
             lassoSelectionBoxView.transform = .identity
@@ -9919,7 +10395,8 @@ final class NotabilityOverlayView: UIView {
             selectedIndices: selectedStrokeIndices,
             contentBounds: contentBox,
             screenBounds: screenBox,
-            rotationHandleSide: handleSide
+            rotationHandleSide: handleSide,
+            mode: .freeform
         )
         let changed = snapshot != currentLassoSelectionSnapshot
         currentLassoSelectionSnapshot = snapshot

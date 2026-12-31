@@ -39,10 +39,53 @@ public enum IBEditorTool: String, CaseIterable, Hashable, Sendable, Identifiable
 
     public var supportsStylePopover: Bool {
         switch self {
-        case .pen, .pencil, .highlighter, .eraser, .tape, .stickyNote, .laser:
+        case .pen, .pencil, .highlighter, .eraser, .lasso, .tape, .stickyNote, .laser:
             return true
-        case .text, .lasso, .ruler:
+        case .text, .ruler:
             return false
+        }
+    }
+}
+
+/// 套索选择属性模式：自由套索（选笔迹） / 方形框选（含背景 HTML/PDF + 笔迹）。
+public enum IBLassoSelectionMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case freeform
+    case rectangle
+
+    public var id: String { rawValue }
+
+    public var chineseLabel: String {
+        switch self {
+        case .freeform: return "自由套索"
+        case .rectangle: return "方形框选"
+        }
+    }
+
+    public var compactVerticalLabel: String {
+        switch self {
+        case .freeform: return "自由\n套索"
+        case .rectangle: return "方形\n框选"
+        }
+    }
+
+    public var hintText: String {
+        switch self {
+        case .freeform: return "圈选笔迹可移动、变色或算题"
+        case .rectangle: return "框选题目或区域，含背景与笔迹"
+        }
+    }
+
+    public var detailDescription: String {
+        switch self {
+        case .freeform: return "随手划圈选中手写笔迹，支持移动、旋转、变色与转公式"
+        case .rectangle: return "拖拽矩形框选底层 HTML / PDF 题目与笔迹，无笔迹也可发给 AI 或讲题"
+        }
+    }
+
+    public var iconName: InkBridgeIconName {
+        switch self {
+        case .freeform: return .lasso
+        case .rectangle: return .lassoRect
         }
     }
 }
@@ -152,6 +195,7 @@ public struct ClassicNotabilityToolbarView: View {
     public var pencilColor: Color
     public var highlighterColor: Color
     public var eraserMode: IBEraserMode
+    public var lassoMode: IBLassoSelectionMode
     public var laserColor: Color
     public var laserMode: LaserPointerMode
     public var isRulerActive: Bool
@@ -185,6 +229,7 @@ public struct ClassicNotabilityToolbarView: View {
         pencilColor: Color = IBColor.sRGB("#5A5E66"),
         highlighterColor: Color = IBColor.sRGB("#F2C230"),
         eraserMode: IBEraserMode = .partial,
+        lassoMode: IBLassoSelectionMode = .freeform,
         laserMode: LaserPointerMode = .dot,
         laserColor: Color = .red,
         isRulerActive: Bool = false,
@@ -211,6 +256,7 @@ public struct ClassicNotabilityToolbarView: View {
         self.pencilColor = pencilColor
         self.highlighterColor = highlighterColor
         self.eraserMode = eraserMode
+        self.lassoMode = lassoMode
         self.laserMode = laserMode
         self.laserColor = laserColor
         self.isRulerActive = isRulerActive
@@ -437,8 +483,8 @@ public struct ClassicNotabilityToolbarView: View {
             )
             toolbarButton(
                 id: IBEditorTool.lasso.rawValue,
-                icon: .lasso,
-                label: "套索",
+                icon: lassoMode.iconName,
+                label: lassoMode.chineseLabel,
                 isActive: activeTool == .lasso,
                 action: { onSelectTool(.lasso) }
             )

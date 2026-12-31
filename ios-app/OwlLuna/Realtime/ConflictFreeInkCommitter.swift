@@ -472,8 +472,14 @@ final class ConflictFreeInkCommitter {
     private var paperFenceScheduled: Set<UUID> = []
 
     // 动画进行中的笔画也可被同一轮的构造命令引用。清场会同时取消尚未入队的批次。
-    private var animatingPaper: [UUID: (page: UUID, strokes: [PKStroke])] = [:]
-    private var animatingHTML: [UUID: (scene: String, strokes: [PKStroke])] = [:]
+    private var animatingPaper: [UUID: (page: UUID, strokes: [PKStroke], actionName: String)] = [:]
+    private var animatingPaperOrder: [UUID] = []
+    private var animatingHTML: [UUID: (scene: String, strokes: [PKStroke], actionName: String)] = [:]
+    private var animatingHTMLOrder: [UUID] = []
+
+    var hasPendingCommits: Bool {
+        !animatingPaper.isEmpty || !pendingPaperBatches.isEmpty || !animatingHTML.isEmpty || !pendingHTMLBatches.isEmpty
+    }
 
     func stagedStrokes(page: UUID) -> [PKStroke] {
         animatingPaper.values.filter { $0.page == page }.flatMap(\.strokes)
@@ -510,6 +516,7 @@ final class ConflictFreeInkCommitter {
     func cancelPendingPaperAIStrokes(forPageID pageID: UUID) {
         for (id, batch) in animatingPaper where batch.page == pageID {
             animatingPaper[id] = nil
+            animatingPaperOrder.removeAll { $0 == id }
             stagingOverlayView.removeStaging(id: id)
         }
         let dropped = pendingPaperBatches.removeValue(forKey: pageID) ?? []
@@ -523,12 +530,79 @@ final class ConflictFreeInkCommitter {
     func cancelPendingHTMLAIStrokes(forHTMLScene sceneKey: String) {
         for (id, batch) in animatingHTML where batch.scene == sceneKey {
             animatingHTML[id] = nil
+            animatingHTMLOrder.removeAll { $0 == id }
             stagingOverlayView.removeStaging(id: id)
         }
         let dropped = pendingHTMLBatches.filter { $0.sceneKey == sceneKey }
         pendingHTMLBatches.removeAll { $0.sceneKey == sceneKey }
         for item in dropped {
             stagingOverlayView.removeStaging(id: item.stagingID)
+        }
+    }
+
+    /// 多步动作屏障：在执行翻页、擦除、套索或撤销前，立即将所有在途纸张动画批次推进落盘，
+    /// 避免旧页预览残留或后续擦除/套索读不到刚画好的笔迹。
+    func flushPendingPaperCommits(for session: EditorSession, timeoutSeconds: TimeInterval = 0.8) async {
+        guard let pageStack = session.canvas as? PageStackController else { return }
+        let orderedIDs = animatingPaperOrder
+        for stagingID in orderedIDs {
+            guard let batch = animatingPaper.removeValue(forKey: stagingID) else { continue }
+            animatingPaperOrder.removeAll { $0 == stagingID }
+            pendingPaperBatches[batch.page, default: []].append((stagingID, batch.strokes, batch.actionName))
+        }
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSeconds))
+        while !pendingPaperBatches.isEmpty && Date() < deadline && !Task.isCancelled {
+            let pageIDs = Array(pendingPaperBatches.keys)
+            for pageID in pageIDs {
+                if session.document.loadedInk(pageID) == nil {
+                    _ = await session.document.ink(pageID)
+                }
+                drainPaperQueueWhenAtRest(
+                    targetPageID: pageID,
+                    session: session,
+                    pageStack: pageStack,
+                    scheduleRetryIfBusy: false
+                )
+            }
+            if !pendingPaperBatches.isEmpty {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        // 若超时后用户仍在书写导致仍有未落盘批次，每页仅确保挂接唯一一个静止栅栏重试任务，避免轮询循环放大并发 Task。
+        for pageID in Array(pendingPaperBatches.keys) {
+            guard !paperFenceScheduled.contains(pageID) else { continue }
+            paperFenceScheduled.insert(pageID)
+            drainPaperQueueWhenAtRest(
+                targetPageID: pageID,
+                session: session,
+                pageStack: pageStack,
+                scheduleRetryIfBusy: true
+            )
+        }
+    }
+
+    /// 多步动作屏障：在执行 HTML 切页、滚动、擦除或套索前，立即将所有在途 HTML 动画批次落盘到原归属场景并清除预览，
+    /// 彻底避免旧页动画幽灵浮在新页上或跨页竞态。
+    func flushPendingHTMLCommits(for controller: AnyObject, timeoutSeconds: TimeInterval = 0.8) async {
+        let orderedIDs = animatingHTMLOrder
+        for stagingID in orderedIDs {
+            guard let batch = animatingHTML.removeValue(forKey: stagingID) else { continue }
+            animatingHTMLOrder.removeAll { $0 == stagingID }
+            pendingHTMLBatches.append((stagingID, batch.scene, batch.strokes, batch.actionName))
+        }
+        guard HTMLLiveInkCommitRegistry.shared.delegate(for: controller) != nil else {
+            drainHTMLQueueWhenIdle(controller: controller)
+            return
+        }
+        drainHTMLQueueWhenIdle(controller: controller)
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSeconds))
+        while !pendingHTMLBatches.isEmpty && Date() < deadline && !Task.isCancelled {
+            guard HTMLLiveInkCommitRegistry.shared.delegate(for: controller) != nil else {
+                drainHTMLQueueWhenIdle(controller: controller)
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+            drainHTMLQueueWhenIdle(controller: controller)
         }
     }
 
@@ -633,7 +707,8 @@ final class ConflictFreeInkCommitter {
             )
             : 0
 
-        animatingPaper[stagingID] = (targetPageID, pkStrokes)
+        animatingPaper[stagingID] = (targetPageID, pkStrokes, actionName)
+        animatingPaperOrder.append(stagingID)
         Task { @MainActor [weak self, weak session, weak pageStack] in
             if hasVisibleOverlay && animDuration > 0 {
                 // 等待拟真书写动画播完再过静止栅栏落盘，避免刚画一半突然跳变
@@ -641,6 +716,7 @@ final class ConflictFreeInkCommitter {
                 try? await Task.sleep(nanoseconds: waitNs)
             }
             guard let self, self.animatingPaper.removeValue(forKey: stagingID) != nil else { return }
+            self.animatingPaperOrder.removeAll { $0 == stagingID }
             guard let session, let pageStack else {
                 self.stagingOverlayView.removeStaging(id: stagingID)
                 return
@@ -674,9 +750,13 @@ final class ConflictFreeInkCommitter {
     private func drainPaperQueueWhenAtRest(
         targetPageID: UUID,
         session: EditorSession,
-        pageStack: PageStackController
+        pageStack: PageStackController,
+        scheduleRetryIfBusy: Bool = true
     ) {
-        guard let first = pendingPaperBatches[targetPageID]?.first else { return }
+        guard let first = pendingPaperBatches[targetPageID]?.first else {
+            paperFenceScheduled.remove(targetPageID)
+            return
+        }
         guard let pageIndex = session.document.index(of: targetPageID), !session.document.isReadOnly else {
             cancelPendingPaperAIStrokes(forPageID: targetPageID)
             return
@@ -688,6 +768,7 @@ final class ConflictFreeInkCommitter {
         let busy = pageStack.isUserActivelyWritingWithUnifiedPen
             || (canvas.map { $0.isInUse || $0.canvasRest.isTouched || $0.canvasRest.isWaiting } ?? false)
         guard !busy, let latest = session.document.loadedInk(targetPageID) else {
+            guard scheduleRetryIfBusy else { return }
             let token = first.stagingID
             Task { @MainActor [weak self, weak session, weak pageStack] in
                 if busy {
@@ -700,7 +781,7 @@ final class ConflictFreeInkCommitter {
                     self.cancelPendingPaperAIStrokes(forPageID: targetPageID)
                     return
                 }
-                self.drainPaperQueueWhenAtRest(targetPageID: targetPageID, session: session, pageStack: pageStack)
+                self.drainPaperQueueWhenAtRest(targetPageID: targetPageID, session: session, pageStack: pageStack, scheduleRetryIfBusy: true)
             }
             return
         }
@@ -767,13 +848,15 @@ final class ConflictFreeInkCommitter {
         }
 
         plotInk.register(pkStrokes, plot: plot, captions: captions)
-        animatingHTML[stagingID] = (targetSceneKey, pkStrokes)
+        animatingHTML[stagingID] = (targetSceneKey, pkStrokes, actionName)
+        animatingHTMLOrder.append(stagingID)
         Task { @MainActor [weak self, weak controller] in
             if hasVisibleOverlay && animDuration > 0 {
                 let waitNs = UInt64(max(0.16, animDuration) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: waitNs)
             }
             guard let self, self.animatingHTML.removeValue(forKey: stagingID) != nil else { return }
+            self.animatingHTMLOrder.removeAll { $0 == stagingID }
             guard let controller else {
                 self.stagingOverlayView.removeStaging(id: stagingID)
                 return
@@ -1320,7 +1403,9 @@ final class ConflictFreeInkCommitter {
         htmlFenceTask?.cancel()
         htmlFenceTask = nil
         animatingPaper.removeAll()
+        animatingPaperOrder.removeAll()
         animatingHTML.removeAll()
+        animatingHTMLOrder.removeAll()
         pendingPaperBatches.removeAll()
         paperFenceScheduled.removeAll()
         pendingHTMLBatches.removeAll()

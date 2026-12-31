@@ -74,6 +74,10 @@ struct ClassicPaperEditorView: View {
 
     // AI 光栅化贴入状态、实时语音看屏协同（Skydive）与每窗口独立实时讲题控制器
     @State private var isPinningAICard = false
+    @State private var paperAnchoredRectSelection: PaperAnchoredRectSelection?
+    private var paperRectSelection: CGRect? { paperAnchoredRectSelection?.viewportRect }
+    @State private var didCopyPaperRectSnapshot = false
+    @State private var paperLassoBarWidth: CGFloat = 0
     @StateObject private var lessonOwner = LessonSessionOwner(windowID: "paper-\(UUID().uuidString)")
     private var liveVoice: LiveVoiceSessionController { lessonOwner.liveVoice }
     private var lessonController: LessonSessionController { lessonOwner.controller }
@@ -298,7 +302,7 @@ struct ClassicPaperEditorView: View {
         }
     }
 
-    private var editorLifecycleWrapped: some View {
+    private var editorDocumentLifecycle: some View {
         editorCoreLayout
             .onAppear(perform: handleOnAppear)
             .onDisappear {
@@ -310,6 +314,7 @@ struct ClassicPaperEditorView: View {
             }
             .onChange(of: isCovered) { _, covered in
                 if covered {
+                    paperAnchoredRectSelection = nil
                     lessonController.pause()
                     liveVoice.stop()
                     if session.mode == .presenting {
@@ -321,6 +326,7 @@ struct ClassicPaperEditorView: View {
                 }
             }
             .onChange(of: document.id) { _, _ in
+                paperAnchoredRectSelection = nil
                 lessonController.endSession()
                 liveVoice.stop()
                 bindPaperAIConversationDocument()
@@ -328,6 +334,7 @@ struct ClassicPaperEditorView: View {
                 bindPaperLessonCallbacks()
             }
             .onChange(of: session.currentPage) { _, _ in
+                validateOrClearPaperAnchoredRectSelection()
                 aiCoordinator.invalidatePendingViewport()
                 enqueueCurrentPageCanvasUpdate()
                 if lessonController.isSessionActive,
@@ -337,6 +344,9 @@ struct ClassicPaperEditorView: View {
                     LessonExternalProjectionHub.shared.clear(windowID: lessonController.windowID)
                     externalDisplay.clearLessonProjectionOverlay()
                 }
+            }
+            .onChange(of: session.pageFlow) { _, _ in
+                validateOrClearPaperAnchoredRectSelection()
             }
             .onChange(of: window?.beside?.id) { _, newBesideID in
                 if let newBesideID, newBesideID != document.id, splitAuthoringSession != nil {
@@ -352,6 +362,10 @@ struct ClassicPaperEditorView: View {
                     externalDisplay.simulatedExternalSize = preset.size
                 }
             }
+    }
+
+    private var editorNotificationReceivers: some View {
+        editorDocumentLifecycle
             .onReceive(Publishers.Merge3(
                 NotificationCenter.default.publisher(for: .NSUndoManagerDidCloseUndoGroup),
                 NotificationCenter.default.publisher(for: .NSUndoManagerDidUndoChange),
@@ -377,6 +391,10 @@ struct ClassicPaperEditorView: View {
                     session.canvas?.setWritingStyle(writingStyle)
                 }
             }
+    }
+
+    private var editorLifecycleWrapped: some View {
+        editorNotificationReceivers
             .onChange(of: toolbox.choice) { _, choice in
                 // 双击或轻捏触发的切换也要反映到工具栏，防止界面仍在编辑另一件工具。
                 let tool: IBEditorTool = switch choice {
@@ -386,9 +404,39 @@ struct ClassicPaperEditorView: View {
                 }
                 guard tool != activeTool else { return }
                 openStylePopoverTool = nil
+                paperAnchoredRectSelection = nil
                 session.canvas?.setLaserModeActive(false)
                 session.canvas?.setPaperInteractiveToolMode(.none)
                 activeTool = tool
+            }
+            .onChange(of: prefs.lassoMode) { _, newMode in
+                if newMode == .rectangle {
+                    session.canvas?.clearInkSelection()
+                } else {
+                    paperAnchoredRectSelection = nil
+                }
+            }
+            .onChange(of: displayedTool) { _, nextTool in
+                if nextTool != .lasso {
+                    paperAnchoredRectSelection = nil
+                }
+            }
+            .onChange(of: document.isReadOnly) { _, isReadOnly in
+                if isReadOnly {
+                    paperAnchoredRectSelection = nil
+                }
+            }
+            .onChange(of: document.pages.map(\.id)) { _, pageIDs in
+                if let anchored = paperAnchoredRectSelection, let pageID = anchored.pageID {
+                    if let updatedIdx = pageIDs.firstIndex(of: pageID) {
+                        if updatedIdx != anchored.pageIndex {
+                            paperAnchoredRectSelection?.pageIndex = updatedIdx
+                        }
+                        validateOrClearPaperAnchoredRectSelection()
+                    } else {
+                        paperAnchoredRectSelection = nil
+                    }
+                }
             }
             .onChange(of: session.isEditingText) { _, isEditing in
                 if !isEditing && activeTool == .text {
@@ -422,6 +470,7 @@ struct ClassicPaperEditorView: View {
             pencilColor: prefs.toolbarStyle(.pencil, current: writingStyle).color.swiftUIColor,
             highlighterColor: prefs.toolbarStyle(.highlighter, current: writingStyle).color.swiftUIColor,
             eraserMode: eraserStyle.mode,
+            lassoMode: prefs.lassoMode,
             laserMode: prefs.laserSettings.mode,
             laserColor: prefs.laserSettings.color.swiftUIColor,
             isRulerActive: toolbox.isRulerActive,
@@ -492,6 +541,21 @@ struct ClassicPaperEditorView: View {
                 }
             )
                 .ignoresSafeArea(Device.isPad ? .keyboard : .all, edges: projectedCanvasSize != nil ? [] : (isFullscreen ? .all : .bottom))
+
+            if displayedTool == .lasso && prefs.lassoMode == .rectangle && !isCovered && !document.isReadOnly {
+                PaperRectMarqueeOverlayRepresentable(
+                    anchoredSelection: $paperAnchoredRectSelection,
+                    pageStackProvider: { [weak session] in
+                        session?.canvas as? PageStackController
+                    },
+                    fallbackPageIndex: session.currentPage,
+                    pageIDForIndex: { idx in
+                        document.pages.indices.contains(idx) ? document.pages[idx].id : nil
+                    }
+                )
+                .ignoresSafeArea(Device.isPad ? .keyboard : .all, edges: projectedCanvasSize != nil ? [] : (isFullscreen ? .all : .bottom))
+                .zIndex(14)
+            }
 
             AIStagingStrokeOverlayRepresentable(stagingView: liveVoice.committer.stagingOverlayView)
                 .ignoresSafeArea(Device.isPad ? .keyboard : .all, edges: projectedCanvasSize != nil ? [] : (isFullscreen ? .all : .bottom))
@@ -600,6 +664,7 @@ struct ClassicPaperEditorView: View {
                 activeLineWidth: writingStyle.lineWidth,
                 eraserMode: eraserStyle.mode,
                 eraserSize: eraserStyle.size,
+                lassoMode: prefs.lassoMode,
                 tapeStyle: tapeState.style,
                 stickyNoteStyle: prefs.stickyNoteStyle,
                 laserSettings: prefs.laserSettings,
@@ -662,6 +727,9 @@ struct ClassicPaperEditorView: View {
                 onSelectLaserMode: { mode in
                     prefs.laserSettings.mode = mode
                     session.canvas?.setLaserStyle(prefs.laserSettings)
+                },
+                onSelectLassoMode: { mode in
+                    prefs.lassoMode = mode
                 },
                 onLassoSendToAI: {
                     if !aiCoordinator.isAIEnabled {
@@ -746,6 +814,7 @@ struct ClassicPaperEditorView: View {
                 activeLineWidth: writingStyle.lineWidth,
                 eraserMode: eraserStyle.mode,
                 eraserSize: eraserStyle.size,
+                lassoMode: prefs.lassoMode,
                 tapeStyle: tapeState.style,
                 stickyNoteStyle: prefs.stickyNoteStyle,
                 laserMode: prefs.laserSettings.mode,
@@ -808,6 +877,9 @@ struct ClassicPaperEditorView: View {
                 onSelectLaserMode: { mode in
                     prefs.laserSettings.mode = mode
                     session.canvas?.setLaserStyle(prefs.laserSettings)
+                },
+                onSelectLassoMode: { mode in
+                    prefs.lassoMode = mode
                 },
                 onLassoSendToAI: {
                     if !aiCoordinator.isAIEnabled {
@@ -1045,10 +1117,185 @@ struct ClassicPaperEditorView: View {
         }
     }
 
+    private func copyPaperRectSnapshot(_ rect: CGRect) {
+        let canvasBounds = session.canvas?.canvasViewportBounds ?? CGRect(x: 0, y: 0, width: stageWidth, height: stageHeight)
+        let clipped = rect.intersection(canvasBounds)
+        guard !clipped.isNull, clipped.width >= 8, clipped.height >= 8,
+              let pngData = session.canvas?.capturePureCanvasSnapshot(viewportRect: clipped, highlightPolygon: nil),
+              let image = UIImage(data: pngData, scale: 2.0) else { return }
+        UIPasteboard.general.image = image
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        didCopyPaperRectSnapshot = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1400))
+            didCopyPaperRectSnapshot = false
+        }
+    }
+
+    /// 校验纸张/PDF 方形选框是否仍应保留：锚定页必须未被删除，且仍在 `PageStack.liveVoiceVisiblePages` 排布/可见页集合中。
+    static func shouldRetainPaperAnchoredRectSelection(
+        _ anchored: PaperAnchoredRectSelection?,
+        existingPageIDs: [UUID],
+        visiblePageIndices: Set<Int>
+    ) -> Bool {
+        guard let anchored else { return false }
+        if let pageID = anchored.pageID, !existingPageIDs.contains(pageID) {
+            return false
+        }
+        return visiblePageIndices.contains(anchored.pageIndex)
+    }
+
+    /// 校验纸张/PDF 方形框选是否仍然有效且在当前画布视口内可截（锚定页仍在可见页列表且视口交集 >= 8×8pt）。
+    static func resolveActivePaperRectSelection(
+        _ anchored: PaperAnchoredRectSelection?,
+        visiblePageIndices: Set<Int>,
+        canvasBounds: CGRect
+    ) -> PaperAnchoredRectSelection? {
+        guard let anchored,
+              visiblePageIndices.contains(anchored.pageIndex),
+              !canvasBounds.isNull, !canvasBounds.isEmpty else {
+            return nil
+        }
+        let clipped = anchored.viewportRect.intersection(canvasBounds)
+        guard !clipped.isNull, clipped.width >= 8, clipped.height >= 8 else {
+            return nil
+        }
+        return anchored
+    }
+
+    private var activeVisiblePaperRectSelection: PaperAnchoredRectSelection? {
+        guard displayedTool == .lasso,
+              prefs.lassoMode == .rectangle,
+              !isCovered,
+              !document.isReadOnly,
+              let anchored = paperAnchoredRectSelection,
+              let pageStack = session.canvas as? PageStackController else {
+            return nil
+        }
+        let visibleIndices = Set(pageStack.liveVoiceVisiblePages.map(\.index))
+        return Self.resolveActivePaperRectSelection(
+            anchored,
+            visiblePageIndices: visibleIndices,
+            canvasBounds: pageStack.canvasViewportBounds
+        )
+    }
+
+    private func validateOrClearPaperAnchoredRectSelection() {
+        guard let anchored = paperAnchoredRectSelection else { return }
+        let existingIDs = document.pages.map(\.id)
+        if let pageID = anchored.pageID, !existingIDs.contains(pageID) {
+            paperAnchoredRectSelection = nil
+            return
+        }
+        guard let pageStack = session.canvas as? PageStackController else { return }
+        let visibleIndices = Set(pageStack.liveVoiceVisiblePages.map(\.index))
+        if !Self.shouldRetainPaperAnchoredRectSelection(
+            anchored,
+            existingPageIDs: existingIDs,
+            visiblePageIndices: visibleIndices
+        ) {
+            paperAnchoredRectSelection = nil
+        }
+    }
+
     @ViewBuilder
     private var paperLassoActionBarLayer: some View {
-        if session.inkSelectionCount > 0,
+        if let anchored = activeVisiblePaperRectSelection {
+            let selRect = anchored.viewportRect
+            let teachingEnabled = UnifiedAIServiceStore.shared.bindings.teaching.isEnabled
+            let safeW = max(stageWidth, 360)
+            let safeH = max(stageHeight, 360)
+            let isVisibleOnStage = selRect.intersects(CGRect(x: 0, y: 0, width: safeW, height: safeH))
+            let minTopY = max(activeTopChromeHeight + 30, 56)
+            let preferAboveY = selRect.minY - 28
+            let fallbackBelowY = min(safeH - 28, selRect.maxY + 28)
+            let barCenterY = (preferAboveY >= minTopY) ? preferAboveY : max(minTopY, fallbackBelowY)
+            let fallbackHalf: CGFloat = teachingEnabled ? 176 : 138
+            let halfW = min(paperLassoBarWidth > 40 ? paperLassoBarWidth * 0.5 : fallbackHalf, max(80, safeW * 0.5 - 12))
+            let barCenterX = min(max(selRect.midX, halfW + 12), max(halfW + 12, safeW - halfW - 12))
+
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    InkBridgeIcon(.lassoRect, size: 12.5, color: IBColor.accent)
+                    Text("已框选区域")
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textSecondary)
+                        .lineLimit(1)
+                }
+
+                Rectangle().fill(IBColor.line).frame(width: 1, height: 14)
+
+                Button("发给 AI") {
+                    if !aiCoordinator.isAIEnabled {
+                        mathRecognitionGuard.noteManualUserToggle()
+                        aiCoordinator.isAIEnabled = true
+                    }
+                    triggerNativeAIAnalysis()
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(IBColor.accent)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("paper.lasso.rect.sendAI")
+
+                if teachingEnabled {
+                    Rectangle().fill(IBColor.line).frame(width: 1, height: 14)
+
+                    Button {
+                        startTeachingFromPaperRect(anchored)
+                    } label: {
+                        HStack(spacing: 3) {
+                            InkBridgeIcon(.aiTutor, size: 12, color: IBColor.accent)
+                            Text("连底图讲")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(IBColor.accent)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("paper.lasso.teachWithBackdrop")
+                }
+
+                Rectangle().fill(IBColor.line).frame(width: 1, height: 14)
+
+                Button {
+                    copyPaperRectSnapshot(selRect)
+                } label: {
+                    HStack(spacing: 3.5) {
+                        InkBridgeIcon(didCopyPaperRectSnapshot ? .check : .copy, size: 12, color: didCopyPaperRectSnapshot ? IBColor.success : IBColor.textPrimary)
+                        Text(didCopyPaperRectSnapshot ? "已复制" : "截图复制")
+                            .font(IBFont.caption)
+                            .foregroundStyle(didCopyPaperRectSnapshot ? IBColor.success : IBColor.textPrimary)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("paper.lasso.rect.copySnapshot")
+
+                Button {
+                    paperAnchoredRectSelection = nil
+                } label: {
+                    InkBridgeIcon(.close, size: 12, color: IBColor.textTertiary)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(IBColor.surfaceSunken))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消方形框选")
+                .accessibilityIdentifier("paper.lasso.rect.dismiss")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .ibLiquidGlass(in: Capsule())
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
+                if w > 40 { paperLassoBarWidth = w }
+            }
+            .position(x: barCenterX, y: barCenterY)
+            .opacity(isVisibleOnStage ? 1 : 0)
+            .allowsHitTesting(isVisibleOnStage)
+            .transaction { $0.animation = nil }
+            .zIndex(24)
+        } else if session.inkSelectionCount > 0,
            !isCovered,
+           !document.isReadOnly,
            let selRect = session.inkSelectionViewportRect {
             let quickTints: [UInt32] = [0x1416_1AFF, 0x1E4F_B8FF, 0xD93F_3BFF, 0x248A_4EFF]
             let safeW = max(stageWidth, 360)
@@ -1326,7 +1573,7 @@ struct ClassicPaperEditorView: View {
                     : anchors[popoverTool.rawValue]
                 let anchorRect = preferredAnchor.map { proxy[$0] }
                     ?? CGRect(x: proxy.size.width * 0.5, y: defaultAnchorY, width: 40, height: 36)
-                let estHeight: CGFloat = popoverTool.isWritingTool ? 518 : (popoverTool == .eraser ? 210 : 295)
+                let estHeight: CGFloat = popoverTool.isWritingTool ? 518 : (popoverTool == .eraser ? 210 : (popoverTool == .lasso ? 244 : 295))
                 let placement = IBSmartPopoverPlacement.calculate(
                     anchorRect: anchorRect,
                     containerSize: proxy.size,
@@ -1354,6 +1601,7 @@ struct ClassicPaperEditorView: View {
                             get: { eraserStyle },
                             set: { eraserStyle = $0 }
                         ),
+                        lassoMode: $prefs.lassoMode,
                         tapeState: Binding(
                             get: { tapeState },
                             set: { next in
@@ -1373,6 +1621,14 @@ struct ClassicPaperEditorView: View {
                         canAddFavorite: !coursewareStore.favoriteToolBar.isFull,
                         caretOffsetX: placement.caretOffsetX,
                         onAddToFavorites: addCurrentBrushToFavorites,
+                        onLassoSendToAI: {
+                            openStylePopoverTool = nil
+                            if !aiCoordinator.isAIEnabled {
+                                mathRecognitionGuard.noteManualUserToggle()
+                                aiCoordinator.isAIEnabled = true
+                            }
+                            triggerNativeAIAnalysis()
+                        },
                         onRevealAllTapes: { revealAllTapesOnCurrentPage() },
                         onCoverAllTapes: { session.coverAllTapes() },
                         onAddStickyNote: {
@@ -1755,12 +2011,41 @@ struct ClassicPaperEditorView: View {
 
     private func startTeachingFromPaperPill() {
         bindPaperLessonCallbacks()
+        if let anchored = activeVisiblePaperRectSelection {
+            startTeachingFromPaperRect(anchored)
+            return
+        }
         if session.inkSelectionCount > 0 {
             startTeachingFromPaperLasso(preferredMode: .composite)
             return
         }
         Task { @MainActor in
             let draft = await capturePaperTeachingMaterial(preferredMode: .fullViewport, overrideViewportRect: nil, initialQuestion: nil)
+            isLessonBoardExpanded = true
+            lessonController.prepare(material: draft)
+        }
+    }
+
+    private func startTeachingFromPaperRect(_ anchored: PaperAnchoredRectSelection) {
+        bindPaperLessonCallbacks()
+        let activeAnchored = activeVisiblePaperRectSelection
+        Task { @MainActor in
+            let draft: LessonMaterialDraft
+            if let valid = activeAnchored {
+                draft = await capturePaperTeachingMaterial(
+                    preferredMode: .composite,
+                    overrideViewportRect: valid.viewportRect,
+                    initialQuestion: nil,
+                    exactViewportCrop: true,
+                    explicitPageIndex: valid.pageIndex
+                )
+            } else {
+                draft = await capturePaperTeachingMaterial(
+                    preferredMode: .fullViewport,
+                    overrideViewportRect: nil,
+                    initialQuestion: nil
+                )
+            }
             isLessonBoardExpanded = true
             lessonController.prepare(material: draft)
         }
@@ -1777,6 +2062,20 @@ struct ClassicPaperEditorView: View {
 
     private func startTeachingFromPaperVoiceHandoff(utterance: String, laserRect: CGRect?) {
         bindPaperLessonCallbacks()
+        if let anchored = activeVisiblePaperRectSelection {
+            Task { @MainActor in
+                let draft = await capturePaperTeachingMaterial(
+                    preferredMode: .composite,
+                    overrideViewportRect: anchored.viewportRect,
+                    initialQuestion: utterance,
+                    exactViewportCrop: true,
+                    explicitPageIndex: anchored.pageIndex
+                )
+                isLessonBoardExpanded = true
+                lessonController.prepare(material: draft)
+            }
+            return
+        }
         Task { @MainActor in
             let mode: LessonMaterialAttachMode = (session.inkSelectionCount > 0 || laserRect != nil) ? .composite : .fullViewport
             let draft = await capturePaperTeachingMaterial(preferredMode: mode, overrideViewportRect: laserRect, initialQuestion: utterance)
@@ -1876,19 +2175,38 @@ struct ClassicPaperEditorView: View {
         lessonController.prepare(material: draft, skipConfirmation: !steps.isEmpty)
     }
 
+    /// 多页连续滚动视口下优先按选框/激光中心命中页解析目标页码，避免写死 `session.currentPage` 错页。
+    static func resolvePaperTeachingPageIndex(
+        targetViewportRect: CGRect?,
+        explicitPageIndex: Int?,
+        pageCount: Int,
+        fallbackPageIndex: Int,
+        resolvePageAtPoint: (CGPoint) -> Int?
+    ) -> Int {
+        guard pageCount > 0 else { return 0 }
+        if let explicitPageIndex, (0..<pageCount).contains(explicitPageIndex) {
+            return explicitPageIndex
+        }
+        if let rect = targetViewportRect, !rect.isNull, !rect.isEmpty {
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            if let hit = resolvePageAtPoint(center), (0..<pageCount).contains(hit) {
+                return hit
+            }
+        }
+        return min(max(fallbackPageIndex, 0), pageCount - 1)
+    }
+
     /// 纸张 / PDF / 白板多模态取材：同时抓取选中手写 `captureSelectedInkForAI()`、原页纯净区域截图与完整视口图，并冻结可逆 `LessonTransform`。
     private func capturePaperTeachingMaterial(
         preferredMode: LessonMaterialAttachMode,
         overrideViewportRect: CGRect?,
-        initialQuestion: String?
+        initialQuestion: String?,
+        exactViewportCrop: Bool = false,
+        explicitPageIndex: Int? = nil
     ) async -> LessonMaterialDraft {
         let pageStack = session.canvas as? PageStackController
         let canvasBounds = pageStack?.canvasViewportBounds ?? CGRect(x: 0, y: 0, width: max(stageWidth, 360), height: max(stageHeight, 480))
-        let pageIndex = min(max(session.currentPage, 0), max(document.pages.count - 1, 0))
-        let page = document.pages.indices.contains(pageIndex) ? document.pages[pageIndex] : nil
-        let pageID = page?.id
-
-        let lassoCapture = (session.inkSelectionCount > 0) ? pageStack?.captureSelectedInkForAI() : nil
+        let lassoCapture = (!exactViewportCrop && session.inkSelectionCount > 0) ? pageStack?.captureSelectedInkForAI() : nil
         let inkOnlyData = lassoCapture?.imageData()
 
         let regionViewportRect: CGRect
@@ -1896,11 +2214,26 @@ struct ClassicPaperEditorView: View {
             let expanded = lassoBox.insetBy(dx: -36, dy: -28).intersection(canvasBounds)
             regionViewportRect = (expanded.isNull || expanded.width < 40 || expanded.height < 40) ? canvasBounds : expanded
         } else if let overrideViewportRect, !overrideViewportRect.isEmpty {
-            let expanded = overrideViewportRect.insetBy(dx: -32, dy: -24).intersection(canvasBounds)
-            regionViewportRect = (expanded.isNull || expanded.width < 40 || expanded.height < 40) ? canvasBounds : expanded
+            let candidate = exactViewportCrop
+                ? overrideViewportRect.intersection(canvasBounds)
+                : overrideViewportRect.insetBy(dx: -32, dy: -24).intersection(canvasBounds)
+            regionViewportRect = (candidate.isNull || candidate.width < 20 || candidate.height < 20) ? canvasBounds : candidate
         } else {
             regionViewportRect = canvasBounds
         }
+
+        let targetHitRect = overrideViewportRect ?? lassoCapture?.viewportRect
+        let pageIndex = Self.resolvePaperTeachingPageIndex(
+            targetViewportRect: targetHitRect,
+            explicitPageIndex: explicitPageIndex,
+            pageCount: document.pages.count,
+            fallbackPageIndex: session.currentPage,
+            resolvePageAtPoint: { pt in
+                pageStack?.liveVoiceTargetPageIndex(forViewportPoint: pt, fallbackPageIndex: session.currentPage)
+            }
+        )
+        let page = document.pages.indices.contains(pageIndex) ? document.pages[pageIndex] : nil
+        let pageID = page?.id
 
         // 纯净区域截图（不含工具栏、浮条与选框）
         let compositeData = pageStack?.capturePureCanvasSnapshot(viewportRect: regionViewportRect, highlightPolygon: nil)
@@ -2597,6 +2930,11 @@ struct ClassicPaperEditorView: View {
         case .eraser:
             toolbox.take(.eraser)
         case .lasso:
+            if prefs.lassoMode == .rectangle {
+                session.canvas?.clearInkSelection()
+            } else {
+                paperAnchoredRectSelection = nil
+            }
             toolbox.take(.lasso)
         case .text, .tape, .stickyNote, .laser, .ruler:
             break
@@ -2701,6 +3039,11 @@ struct ClassicPaperEditorView: View {
 
     private func triggerNativeAIAnalysis(taskModeOverride: AITaskMode? = nil) {
         attachNativeAISnapshotProvider()
+        if let anchored = activeVisiblePaperRectSelection {
+            let canvasBounds = session.canvas?.canvasViewportBounds ?? CGRect(x: 0, y: 0, width: max(stageWidth, 360), height: max(stageHeight, 480))
+            aiCoordinator.triggerForRegionSelection(anchored.viewportRect, viewportBounds: canvasBounds, taskModeOverride: taskModeOverride)
+            return
+        }
         if session.inkSelectionCount > 0 {
             guard let capture = (session.canvas as? PageStackController)?.captureSelectedInkForAI() else {
                 errorMessage = "无法读取当前选区，请重新圈选。"
@@ -2847,6 +3190,7 @@ struct ClassicPaperEditorView: View {
     }
 
     private func leaveEditor() {
+        paperAnchoredRectSelection = nil
         lessonController.endSession()
         liveVoice.stop()
         teardownSplitAuthoringForExit()
@@ -2858,5 +3202,594 @@ struct ClassicPaperEditorView: View {
         if window?.linkReturn?.destination == document.id { window?.linkReturn = nil }
         if pane != .secondary { window?.closing = .library }
         close()
+    }
+}
+
+// MARK: - 经典纸张 / PDF 方形框选覆层（页坐标锚定 + 双指滚缩 100% 透传，不侵入 PageStack）
+
+/// 纸张 / PDF 端锚定于目标页坐标系的方形框选快照（双指滚动、捏合缩放、窗口尺寸变化时自动重投影跟走）。
+struct PaperAnchoredRectSelection: Equatable, Sendable {
+    var pageIndex: Int
+    var pageID: UUID?
+    var pageRect: CGRect
+    var viewportRect: CGRect
+}
+
+private struct PaperRectMarqueeOverlayRepresentable: UIViewRepresentable {
+    @Binding var anchoredSelection: PaperAnchoredRectSelection?
+    var pageStackProvider: () -> PageStackController?
+    var fallbackPageIndex: Int
+    var pageIDForIndex: (Int) -> UUID?
+
+    func makeUIView(context: Context) -> PaperRectMarqueeCanvasView {
+        let view = PaperRectMarqueeCanvasView()
+        view.pageStackProvider = pageStackProvider
+        view.fallbackPageIndex = fallbackPageIndex
+        view.pageIDForIndex = pageIDForIndex
+        view.onAnchoredSelectionChanged = { next in
+            if anchoredSelection != next {
+                anchoredSelection = next
+            }
+        }
+        view.attachIfNeeded()
+        return view
+    }
+
+    func updateUIView(_ uiView: PaperRectMarqueeCanvasView, context: Context) {
+        uiView.pageStackProvider = pageStackProvider
+        uiView.fallbackPageIndex = fallbackPageIndex
+        uiView.pageIDForIndex = pageIDForIndex
+        uiView.onAnchoredSelectionChanged = { next in
+            if anchoredSelection != next {
+                anchoredSelection = next
+            }
+        }
+        uiView.attachIfNeeded()
+        if !uiView.isInteracting && uiView.anchoredSelection != anchoredSelection {
+            uiView.anchoredSelection = anchoredSelection
+        }
+    }
+
+    static func dismantleUIView(_ uiView: PaperRectMarqueeCanvasView, coordinator: ()) {
+        uiView.detachFromHost()
+    }
+}
+
+/// 纸张 / PDF 端方形框选交互视图：
+/// - `hitTest` 严格穿透：仅命中已建立选框本体或四角 44×44pt 句柄时拦截，空白处 100% 返回 `nil` 透传；
+/// - 底层 `PencilCaptureGestureRecognizer(allowsFingerInput: true)` 直接挂载在 `PageStackController.view`，
+///   实现 Apple Pencil / 单指拖拽拉框 + 同帧/异步双指自动放弃让行 `UIScrollView` 双指滚屏与捏合缩放；
+/// - 借助 KVO 监听 `UIScrollView.contentOffset` / `zoomScale` / `bounds`，将选框锚定于目标页坐标实时跟走。
+final class PaperRectMarqueeCanvasView: UIView, UIGestureRecognizerDelegate {
+    private enum DragMode {
+        case none
+        case creating(origin: CGPoint)
+        case moving(initialRect: CGRect, startPoint: CGPoint)
+        case resizing(initialRect: CGRect, cornerIndex: Int)
+    }
+
+    var onAnchoredSelectionChanged: ((PaperAnchoredRectSelection?) -> Void)?
+    var onSelectionRectChanged: ((CGRect?) -> Void)?
+    var pageStackProvider: (() -> PageStackController?)?
+    var fallbackPageIndex: Int = 0
+    var pageIDForIndex: ((Int) -> UUID?)?
+
+    var anchoredSelection: PaperAnchoredRectSelection? {
+        didSet {
+            if anchoredSelection != oldValue {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    var selectionRect: CGRect? {
+        get { anchoredSelection?.viewportRect }
+        set {
+            if let rect = newValue {
+                commitSelectionRect(rect, notify: false)
+            } else {
+                anchoredSelection = nil
+            }
+        }
+    }
+
+    private(set) var isInteracting: Bool = false
+    private(set) weak var hostPageStack: PageStackController?
+    private weak var hostGestureView: UIView?
+    private weak var observedScrollView: UIScrollView?
+    nonisolated(unsafe) private var scrollObservations: [NSKeyValueObservation] = []
+
+    let rectCaptureRecognizer = PencilCaptureGestureRecognizer()
+    private var activeTouch: UITouch?
+    private var dragMode: DragMode = .none
+    private var liveCreateRect: CGRect?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isMultipleTouchEnabled = true
+        contentMode = .redraw
+
+        rectCaptureRecognizer.allowsFingerInput = true
+        rectCaptureRecognizer.usesStrictInkForceGating = false
+        rectCaptureRecognizer.holdToSnapEnabled = false
+        rectCaptureRecognizer.blankLongPressEnabled = false
+        rectCaptureRecognizer.delegate = self
+        rectCaptureRecognizer.onPencilEvent = { [weak self] event in
+            self?.handleCapturedPencilEvent(event)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        for obs in scrollObservations { obs.invalidate() }
+        scrollObservations.removeAll()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            detachFromHost()
+        } else {
+            attachIfNeeded()
+            if hostPageStack == nil {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.window != nil else { return }
+                    self.attachIfNeeded()
+                }
+            }
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        attachIfNeeded()
+        reprojectAnchoredSelection()
+    }
+
+    func attachIfNeeded() {
+        if let provided = pageStackProvider?() {
+            attach(to: provided)
+        }
+    }
+
+    /// 将方形框选单指/Pencil 捕获手势与 KVO 滚缩追踪绑定至 `PageStackController.view`（零侵入 `PageStack.swift`）。
+    func attach(to pageStack: PageStackController?) {
+        guard let pageStack, pageStack.isViewLoaded else {
+            if pageStack == nil {
+                detachFromHost()
+            }
+            return
+        }
+        let targetView = pageStack.view
+        if hostPageStack === pageStack && hostGestureView === targetView && rectCaptureRecognizer.view === targetView {
+            return
+        }
+        detachFromHost()
+        hostPageStack = pageStack
+        hostGestureView = targetView
+        targetView?.addGestureRecognizer(rectCaptureRecognizer)
+
+        if let scroll = targetView?.subviews.first(where: { $0 is UIScrollView }) as? UIScrollView {
+            observedScrollView = scroll
+            scrollObservations = [
+                scroll.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                    Self.dispatchMainSync { self?.reprojectAnchoredSelection() }
+                },
+                scroll.observe(\.zoomScale, options: [.new]) { [weak self] _, _ in
+                    Self.dispatchMainSync { self?.reprojectAnchoredSelection() }
+                },
+                scroll.observe(\.bounds, options: [.new]) { [weak self] _, _ in
+                    Self.dispatchMainSync { self?.reprojectAnchoredSelection() }
+                },
+                scroll.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+                    Self.dispatchMainSync { self?.reprojectAnchoredSelection() }
+                }
+            ]
+        }
+        reprojectAnchoredSelection()
+    }
+
+    /// 离场/切工具/切回自由套索/进入只读时彻底卸载手势识别器与 KVO 监听，不留任何拦截残留。
+    func detachFromHost() {
+        rectCaptureRecognizer.cancelForLayerChange()
+        rectCaptureRecognizer.view?.removeGestureRecognizer(rectCaptureRecognizer)
+        for obs in scrollObservations { obs.invalidate() }
+        scrollObservations.removeAll()
+        observedScrollView = nil
+        hostGestureView = nil
+        hostPageStack = nil
+        cancelDrag()
+    }
+
+    private nonisolated static func dispatchMainSync(_ block: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { block() }
+        } else {
+            DispatchQueue.main.async { block() }
+        }
+    }
+
+    // MARK: - 精确穿透 hitTest（仅命中已选框本体或四角 44×44pt 句柄时拦截，空白处 100% 透传）
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard containsInteractiveSelectionPoint(point) else { return nil }
+        return self
+    }
+
+    func containsInteractiveSelectionPoint(_ point: CGPoint) -> Bool {
+        guard let rect = selectionRect else { return false }
+        return hitCornerIndex(at: point, for: rect) != nil || rect.contains(point)
+    }
+
+    private func hitCornerIndex(at point: CGPoint, for rect: CGRect) -> Int? {
+        let corners: [CGPoint] = [
+            CGPoint(x: rect.minX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.minY),
+            CGPoint(x: rect.maxX, y: rect.maxY),
+            CGPoint(x: rect.minX, y: rect.maxY)
+        ]
+        var bestIdx: Int?
+        var bestDist: CGFloat = 26.0
+        for (idx, corner) in corners.enumerated() {
+            let d = hypot(point.x - corner.x, point.y - corner.y)
+            if d <= bestDist {
+                bestDist = d
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+
+    // MARK: - UIGestureRecognizerDelegate（单指/Pencil 框选优先，双指滚屏与捏合 100% 放行）
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer === rectCaptureRecognizer else { return true }
+        guard touch.type == .pencil || (touch.type == .direct && touch.majorRadius <= 26.0) else {
+            return false
+        }
+        // 若落点命中已激活选框本体或四角手柄，礼让给本视图直接调整选框
+        let ptInSelf = touch.location(in: self)
+        if containsInteractiveSelectionPoint(ptInSelf) {
+            return false
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        guard gestureRecognizer === rectCaptureRecognizer else { return false }
+        if otherGestureRecognizer is UIHoverGestureRecognizer || otherGestureRecognizer is UIPinchGestureRecognizer {
+            return false
+        }
+        if let otherView = otherGestureRecognizer.view,
+           otherView === self || otherView.isDescendant(of: self) {
+            return false
+        }
+        return true
+    }
+
+    // MARK: - 捕获事件与页坐标锚定重投影
+
+    func handleCapturedPencilEvent(_ event: PencilCaptureEvent) {
+        let mapPoint: (CGPoint) -> CGPoint = { raw in
+            if let sourceView = self.hostGestureView, sourceView !== self {
+                return self.convert(raw, from: sourceView)
+            }
+            return raw
+        }
+        switch event.phase {
+        case .began:
+            let start = mapPoint(event.coalescedSamples.first?.location ?? event.primarySample.location)
+            beginCreateDrag(at: start)
+        case .moved:
+            let current = mapPoint(event.coalescedSamples.last?.location ?? event.primarySample.location)
+            updateDrag(to: current)
+        case .ended:
+            let end = mapPoint(event.coalescedSamples.last?.location ?? event.primarySample.location)
+            endDrag(at: end)
+        case .cancelled:
+            cancelDrag()
+        }
+    }
+
+    private func beginCreateDrag(at point: CGPoint) {
+        isInteracting = true
+        if anchoredSelection != nil {
+            anchoredSelection = nil
+            onAnchoredSelectionChanged?(nil)
+            onSelectionRectChanged?(nil)
+        }
+        dragMode = .creating(origin: point)
+        liveCreateRect = nil
+        setNeedsDisplay()
+    }
+
+    private func commitSelectionRect(_ rectInSelf: CGRect, notify: Bool = true) {
+        let nextAnchored: PaperAnchoredRectSelection
+        if let pageStack = hostPageStack, pageStack.isViewLoaded, let stackView = pageStack.view {
+            let rectInStack = (stackView === self) ? rectInSelf : convert(rectInSelf, to: stackView)
+            let hitCenter = CGPoint(x: rectInStack.midX, y: rectInStack.midY)
+            let targetPageIdx = pageStack.liveVoiceTargetPageIndex(
+                forViewportPoint: hitCenter,
+                fallbackPageIndex: fallbackPageIndex
+            ) ?? fallbackPageIndex
+            let pageRect = pageStack.convertViewportRectToPage(rectInStack, pageIndex: targetPageIdx) ?? rectInStack
+            nextAnchored = PaperAnchoredRectSelection(
+                pageIndex: targetPageIdx,
+                pageID: pageIDForIndex?(targetPageIdx),
+                pageRect: pageRect,
+                viewportRect: rectInSelf
+            )
+        } else {
+            nextAnchored = PaperAnchoredRectSelection(
+                pageIndex: fallbackPageIndex,
+                pageID: pageIDForIndex?(fallbackPageIndex),
+                pageRect: rectInSelf,
+                viewportRect: rectInSelf
+            )
+        }
+        anchoredSelection = nextAnchored
+        if notify {
+            onAnchoredSelectionChanged?(nextAnchored)
+            onSelectionRectChanged?(nextAnchored.viewportRect)
+        }
+    }
+
+    /// 随 `UIScrollView` 滚动、捏合缩放或窗口尺寸变化，按已锚定的页坐标精确重投影选框视口位置。
+    /// 若锚定页已不在 `liveVoiceVisiblePages`（如单页流翻页、切入无限白板、页抽屉跳页或连续流完全滚离），立即清理防止鬼影与错页。
+    func reprojectAnchoredSelection() {
+        guard !isInteracting,
+              var current = anchoredSelection,
+              let pageStack = hostPageStack,
+              pageStack.isViewLoaded,
+              let stackView = pageStack.view,
+              stackView.bounds.width >= 1,
+              stackView.bounds.height >= 1 else { return }
+
+        let visiblePages = pageStack.liveVoiceVisiblePages
+        guard visiblePages.contains(where: { $0.index == current.pageIndex }),
+              let rectInStack = pageStack.convertPageRectToViewport(current.pageRect, pageIndex: current.pageIndex),
+              !rectInStack.isNull, !rectInStack.isEmpty else {
+            anchoredSelection = nil
+            onAnchoredSelectionChanged?(nil)
+            onSelectionRectChanged?(nil)
+            return
+        }
+        let projectedInSelf = (stackView === self) ? rectInStack : convert(rectInStack, from: stackView)
+        guard abs(projectedInSelf.minX - current.viewportRect.minX) > 0.25
+            || abs(projectedInSelf.minY - current.viewportRect.minY) > 0.25
+            || abs(projectedInSelf.width - current.viewportRect.width) > 0.25
+            || abs(projectedInSelf.height - current.viewportRect.height) > 0.25 else {
+            return
+        }
+        current.viewportRect = projectedInSelf
+        anchoredSelection = current
+        onAnchoredSelectionChanged?(current)
+        onSelectionRectChanged?(projectedInSelf)
+    }
+
+    // MARK: - 选框拖拽创建 / 四角微调 / 内部平移（同时供单测直驱）
+
+    func beginDrag(at point: CGPoint) {
+        isInteracting = true
+        if let existing = selectionRect {
+            if let corner = hitCornerIndex(at: point, for: existing) {
+                dragMode = .resizing(initialRect: existing, cornerIndex: corner)
+                return
+            }
+            if existing.contains(point) {
+                dragMode = .moving(initialRect: existing, startPoint: point)
+                return
+            }
+            anchoredSelection = nil
+            onAnchoredSelectionChanged?(nil)
+            onSelectionRectChanged?(nil)
+        }
+        dragMode = .creating(origin: point)
+        liveCreateRect = nil
+        setNeedsDisplay()
+    }
+
+    func updateDrag(to point: CGPoint) {
+        switch dragMode {
+        case .none:
+            break
+        case .creating(let origin):
+            let rect = NotabilityOverlayView.normalizedSelectionRect(from: origin, to: point, clampedTo: bounds)
+            liveCreateRect = (rect.width >= 3 || rect.height >= 3) ? rect : nil
+            setNeedsDisplay()
+        case .moving(let initialRect, let startPoint):
+            let delta = CGSize(width: point.x - startPoint.x, height: point.y - startPoint.y)
+            let moved = NotabilityOverlayView.movedSelectionRect(from: initialRect, by: delta, in: bounds)
+            commitSelectionRect(moved)
+        case .resizing(let initialRect, let cornerIndex):
+            let resized = NotabilityOverlayView.resizedSelectionRect(
+                from: initialRect,
+                cornerIndex: cornerIndex,
+                to: point,
+                in: bounds
+            )
+            commitSelectionRect(resized)
+        }
+    }
+
+    func endDrag(at point: CGPoint) {
+        defer {
+            isInteracting = false
+            dragMode = .none
+            liveCreateRect = nil
+            setNeedsDisplay()
+        }
+        switch dragMode {
+        case .none:
+            break
+        case .creating(let origin):
+            let rect = NotabilityOverlayView.normalizedSelectionRect(from: origin, to: point, clampedTo: bounds)
+            guard rect.width >= 14 && rect.height >= 14 else {
+                anchoredSelection = nil
+                onAnchoredSelectionChanged?(nil)
+                onSelectionRectChanged?(nil)
+                return
+            }
+            commitSelectionRect(rect)
+        case .moving(let initialRect, let startPoint):
+            let delta = CGSize(width: point.x - startPoint.x, height: point.y - startPoint.y)
+            let moved = NotabilityOverlayView.movedSelectionRect(from: initialRect, by: delta, in: bounds)
+            commitSelectionRect(moved)
+        case .resizing(let initialRect, let cornerIndex):
+            let resized = NotabilityOverlayView.resizedSelectionRect(
+                from: initialRect,
+                cornerIndex: cornerIndex,
+                to: point,
+                in: bounds
+            )
+            commitSelectionRect(resized)
+        }
+    }
+
+    func cancelDrag() {
+        switch dragMode {
+        case .moving(let initialRect, _), .resizing(let initialRect, _):
+            commitSelectionRect(initialRect)
+        case .creating, .none:
+            break
+        }
+        isInteracting = false
+        dragMode = .none
+        liveCreateRect = nil
+        activeTouch = nil
+        setNeedsDisplay()
+    }
+
+    /// 供已命中选框内部/四角手柄后的直接微调与平移使用；同帧或异步双指落屏均立即放弃，绝不误开框。
+    static func shouldRejectMultiTouchDirectInput(
+        touchesInEvent: Int,
+        activeDirectTouchCount: Int,
+        hasActiveTouch: Bool
+    ) -> Bool {
+        hasActiveTouch || touchesInEvent >= 2 || activeDirectTouchCount >= 2
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let activeDirectCount = (event?.allTouches ?? touches).filter {
+            $0.type == .direct && $0.phase != .ended && $0.phase != .cancelled
+        }.count
+        if Self.shouldRejectMultiTouchDirectInput(
+            touchesInEvent: touches.count,
+            activeDirectTouchCount: activeDirectCount,
+            hasActiveTouch: activeTouch != nil
+        ) {
+            cancelDrag()
+            return
+        }
+        let candidate = touches.first(where: { $0.type == .pencil })
+            ?? touches.first(where: { $0.type == .direct && $0.majorRadius <= 26.0 })
+        guard let touch = candidate else { return }
+        activeTouch = touch
+        beginDrag(at: touch.preciseLocation(in: self))
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
+        let activeDirectCount = (event?.allTouches ?? touches).filter {
+            $0.type == .direct && $0.phase != .ended && $0.phase != .cancelled
+        }.count
+        if (touch.type == .direct && touch.majorRadius > 26.0) || activeDirectCount >= 2 {
+            cancelDrag()
+            return
+        }
+        updateDrag(to: touch.preciseLocation(in: self))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
+        activeTouch = nil
+        endDrag(at: touch.preciseLocation(in: self))
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let touch = activeTouch, touches.contains(touch) else { return }
+        cancelDrag()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let displayRect = liveCreateRect ?? selectionRect
+        guard let box = displayRect, box.width > 1, box.height > 1 else { return }
+
+        ctx.saveGState()
+        let cornerRadius: CGFloat = min(6, min(box.width, box.height) * 0.25)
+        let path = UIBezierPath(roundedRect: box, cornerRadius: cornerRadius)
+        InkColor.notabilityBlue.uiColor.withAlphaComponent(0.08).setFill()
+        path.fill()
+
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        UIColor.white.withAlphaComponent(0.85).setStroke()
+        path.lineWidth = 3.2
+        path.stroke()
+
+        InkColor.notabilityBlue.uiColor.setStroke()
+        path.lineWidth = 1.8
+        path.setLineDash([6, 4], count: 2, phase: 0)
+        path.stroke()
+
+        if liveCreateRect != nil {
+            let arm = min(12.0, min(box.width, box.height) * 0.28)
+            if arm >= 4 {
+                let brackets = UIBezierPath()
+                brackets.move(to: CGPoint(x: box.minX, y: box.minY + arm))
+                brackets.addLine(to: CGPoint(x: box.minX, y: box.minY))
+                brackets.addLine(to: CGPoint(x: box.minX + arm, y: box.minY))
+                brackets.move(to: CGPoint(x: box.maxX - arm, y: box.minY))
+                brackets.addLine(to: CGPoint(x: box.maxX, y: box.minY))
+                brackets.addLine(to: CGPoint(x: box.maxX, y: box.minY + arm))
+                brackets.move(to: CGPoint(x: box.maxX, y: box.maxY - arm))
+                brackets.addLine(to: CGPoint(x: box.maxX, y: box.maxY))
+                brackets.addLine(to: CGPoint(x: box.maxX - arm, y: box.maxY))
+                brackets.move(to: CGPoint(x: box.minX + arm, y: box.maxY))
+                brackets.addLine(to: CGPoint(x: box.minX, y: box.maxY))
+                brackets.addLine(to: CGPoint(x: box.minX, y: box.maxY - arm))
+                brackets.lineWidth = 2.4
+                brackets.lineCapStyle = .round
+                brackets.lineJoinStyle = .round
+                InkColor.notabilityBlue.uiColor.setStroke()
+                brackets.stroke()
+            }
+        } else {
+            let corners: [CGPoint] = [
+                CGPoint(x: box.minX, y: box.minY),
+                CGPoint(x: box.maxX, y: box.minY),
+                CGPoint(x: box.maxX, y: box.maxY),
+                CGPoint(x: box.minX, y: box.maxY)
+            ]
+            let r: CGFloat = 7.5
+            for pt in corners {
+                ctx.saveGState()
+                ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: UIColor.black.withAlphaComponent(0.18).cgColor)
+                let dotRect = CGRect(x: pt.x - r, y: pt.y - r, width: r * 2, height: r * 2)
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: dotRect).fill()
+                ctx.restoreGState()
+
+                let ring = UIBezierPath(ovalIn: dotRect)
+                ring.lineWidth = 2.2
+                InkColor.notabilityBlue.uiColor.setStroke()
+                ring.stroke()
+            }
+        }
+        ctx.restoreGState()
     }
 }

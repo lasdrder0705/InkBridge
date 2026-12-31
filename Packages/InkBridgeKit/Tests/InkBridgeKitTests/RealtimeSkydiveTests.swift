@@ -4913,6 +4913,519 @@ final class RealtimeSkydiveTests: XCTestCase {
         XCTAssertGreaterThan(secondRound.inkBounds.minY, firstRound.inkBounds.maxY + 4.0)
     }
 
+    // MARK: - Skydive 多步连续复合指令全链路测试（提示词 / 别名 / 多步容器 / 中文拆分 / Gemini & OpenAI 批量工具 / 流式兜底）
+
+    func testMultiStepPromptDirectivesAndNavigationAliasParsing() throws {
+        let sysPrompt = RealtimeToolSchemaRegistry.systemInstruction(includeCoursewareTools: false)
+        XCTAssertTrue(sysPrompt.contains("多步复合连续指令"), "系统提示词必须明确要求支持多步连续指令")
+        XCTAssertTrue(sysPrompt.contains("create_if_needed"), "系统提示词必须指引末页翻页自动新建页参数")
+        let ndjsonPrompt = RealtimeToolSchemaRegistry.ndjsonFallbackDirective(enableVoicePlayback: false)
+        XCTAssertTrue(ndjsonPrompt.contains("多步连续复合指令"))
+        XCTAssertTrue(ndjsonPrompt.contains(#""direction":"new""#))
+
+        let openAITools = RealtimeToolSchemaRegistry.openAIToolDeclarations(includeCoursewareTools: false)
+        let uiTool = try XCTUnwrap(openAITools.first { ($0["name"] as? String) == "ui_action" })
+        let uiParams = try XCTUnwrap(uiTool["parameters"] as? [String: Any])
+        let uiProps = try XCTUnwrap(uiParams["properties"] as? [String: Any])
+        let dirSchema = try XCTUnwrap(uiProps["direction"] as? [String: Any])
+        let dirEnum = try XCTUnwrap(dirSchema["enum"] as? [String])
+        XCTAssertTrue(dirEnum.contains("new"), "ui_action.direction schema 必须声明支持 new（新建空白页）")
+        XCTAssertNotNil(uiProps["create_if_needed"], "ui_action schema 必须声明 create_if_needed 字段")
+
+        // 验证各类高频翻页/新建页/清屏别名均能可靠解析，绝不静默丢弃前置导航动作
+        let navCases: [(tool: String, args: [String: Any], check: (UIInteractionCommand) -> Bool)] = [
+            ("navigate_page", ["direction": "next", "create_if_needed": true], { $0.op == .turnPage && $0.direction == "next" && $0.createIfAtEnd }),
+            ("next_page", [:], { $0.op == .turnPage && $0.direction == "next" }),
+            ("previous_page", [:], { $0.op == .turnPage && $0.direction == "prev" }),
+            ("goto_page", ["target_page": 4], { $0.op == .turnPage && $0.page == 4 }),
+            ("switch_slide", ["slide": 2], { $0.op == .turnPage && $0.page == 2 }),
+            ("add_page", [:], { $0.op == .turnPage && $0.createNewPage && $0.direction == "new" }),
+            ("new_page", [:], { $0.op == .turnPage && $0.createNewPage }),
+            ("create_page", [:], { $0.op == .turnPage && $0.createNewPage }),
+            ("insert_page", [:], { $0.op == .turnPage && $0.createNewPage }),
+            ("ui_action", ["op": "turn_page", "direction": "previous"], { $0.op == .turnPage && $0.direction == "prev" }),
+            ("ui_action", ["op": "turn_page", "direction": "new"], { $0.op == .turnPage && $0.createNewPage })
+        ]
+        for item in navCases {
+            let parsed = RealtimeToolSchemaRegistry.parseAction(toolName: item.tool, arguments: item.args)
+            guard case .uiAction(let cmd)? = parsed else {
+                XCTFail("别名 \(item.tool) 不得返回 nil")
+                continue
+            }
+            XCTAssertTrue(item.check(cmd), "别名 \(item.tool) 解析结果不符合预期: \(cmd)")
+        }
+
+        // clear_layer / clear_canvas 自动映射为完整清屏擦除
+        let cleared = RealtimeToolSchemaRegistry.parseAction(toolName: "clear_layer", arguments: [:])
+        guard case .eraseInk(let eraseCmd)? = cleared else {
+            return XCTFail("clear_layer 应解析为 erase_ink(all)")
+        }
+        XCTAssertEqual(eraseCmd.scope, .all)
+    }
+
+    func testMultiStepNDJSONArrayWrapperAndAdjacentObjectsParsing() {
+        // 1) 多行 NDJSON：先翻页再画抛物线再写顶点坐标
+        var parser1 = RealtimeNDJSONActionParser()
+        let ndjson = """
+        {"tool":"ui_action","op":"turn_page","direction":"next","create_if_needed":true}
+        {"tool":"draw_axes_plot","bounds":{"x":220,"y":200,"w":520,"h":380},"x_range":[-4,4],"y_range":[-2,8],"curves":[{"expr":"x^2","label":"y = x^2"}]}
+        {"tool":"write_ink","text":"顶点 (0, 0)","anchor":{"x":580,"y":610}}
+        """
+        let items1 = parser1.feed(ndjson) + parser1.finish()
+        let actions1 = items1.compactMap(\.action)
+        XCTAssertEqual(actions1.count, 3)
+        XCTAssertEqual(actions1.map(\.toolName), ["ui_action", "draw_axes_plot", "write_ink"])
+        XCTAssertTrue(actions1[0].isPageSwitchNavigation)
+
+        // 2) 顶层 JSON 数组
+        var parser2 = RealtimeNDJSONActionParser()
+        let arrayJSON = """
+        [
+          {"tool":"add_page"},
+          {"tool":"draw_shape","kind":"circle","center":{"x":500,"y":420},"radius":140},
+          {"tool":"write_ink","text":"r = 2","anchor":{"x":520,"y":580}}
+        ]
+        """
+        let actions2 = (parser2.feed(arrayJSON) + parser2.finish()).compactMap(\.action)
+        XCTAssertEqual(actions2.count, 3)
+        if case .uiAction(let nav) = actions2[0] {
+            XCTAssertTrue(nav.createNewPage)
+        } else {
+            XCTFail("数组第 1 项应为新建空白页")
+        }
+        XCTAssertEqual(actions2[1].toolName, "draw_shape")
+        XCTAssertEqual(actions2[2].toolName, "write_ink")
+
+        // 3) 包装对象 sequence / plan / operations（动作在先、口语在后）
+        var parser3 = RealtimeNDJSONActionParser()
+        let wrapped = """
+        {"speak":"已翻页并画好抛物线","sequence":[{"tool":"navigate_page","page":5},{"tool":"draw_axes_plot","bounds":{"x":200,"y":200,"w":500,"h":360},"curves":[{"expr":"x^2"}]}]}
+        """
+        let items3 = parser3.feed(wrapped) + parser3.finish()
+        let actions3 = items3.compactMap(\.action)
+        XCTAssertEqual(actions3.count, 2)
+        if case .uiAction(let nav) = actions3[0] {
+            XCTAssertEqual(nav.page, 5)
+        } else {
+            XCTFail("sequence 第 1 步应为跳至第 5 页")
+        }
+        XCTAssertEqual(actions3[1].toolName, "draw_axes_plot")
+        XCTAssertEqual(items3.last?.spokenText, "已翻页并画好抛物线")
+
+        // 4) 相邻无换行 JSON 对象且中间夹杂未知无效工具，不得中断后续合法动作
+        var parser4 = RealtimeNDJSONActionParser()
+        let adjacent = #"{"tool":"next_page"}{"tool":"unknown_noop_xyz"}{"tool":"write_ink","text":"y = x^2"}"#
+        let actions4 = (parser4.feed(adjacent) + parser4.finish()).compactMap(\.action)
+        XCTAssertEqual(actions4.count, 2)
+        XCTAssertEqual(actions4.map(\.toolName), ["ui_action", "write_ink"])
+    }
+
+    func testCompoundChineseUtteranceFallbackSynthesizerAndLeadingNavGuard() {
+        // 1) 用户原话复现：超过 18 字的复合连续指令必须完整保留「翻页 + 画抛物线」双动作
+        let res1 = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "跳转到下一页然后在新页面画一个抛物线",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        XCTAssertEqual(res1.actions.count, 2, "复合指令必须产出 2 条有序动作而非吞掉翻页")
+        if res1.actions.count == 2 {
+            if case .uiAction(let nav) = res1.actions[0] {
+                XCTAssertEqual(nav.op, .turnPage)
+                XCTAssertEqual(nav.direction, "next")
+                XCTAssertTrue(nav.createIfAtEnd, "翻到下一页并画图在末页时应允许自动新建页")
+            } else {
+                XCTFail("第 1 步必须是翻页动作")
+            }
+            XCTAssertEqual(res1.actions[1].toolName, "draw_axes_plot")
+        }
+
+        // 2) 新建空白页 → 画圆 → 写公式（3 步连续）
+        let res2 = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "新建空白页然后画一个圆再写 r = 2",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        XCTAssertEqual(res2.actions.count, 3)
+        if res2.actions.count == 3 {
+            if case .uiAction(let nav) = res2.actions[0] {
+                XCTAssertTrue(nav.createNewPage)
+            } else {
+                XCTFail("第 1 步必须是新建页")
+            }
+            XCTAssertEqual(res2.actions[1].toolName, "draw_shape")
+            if case .writeInk(let w) = res2.actions[2] {
+                XCTAssertEqual(w.text, "r = 2")
+            } else {
+                XCTFail("第 3 步必须是写公式")
+            }
+        }
+
+        // 3) 翻到第 3 页 → 清空笔迹 → 画三角形（验证擦除不再抢占吞掉前置翻页！）
+        let res3 = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "翻到第3页然后清空笔迹再画一个三角形",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        XCTAssertEqual(res3.actions.count, 3)
+        if res3.actions.count == 3 {
+            if case .uiAction(let nav) = res3.actions[0] {
+                XCTAssertEqual(nav.op, .turnPage)
+                XCTAssertEqual(nav.page, 3)
+            } else {
+                XCTFail("第 1 步必须是翻到第 3 页")
+            }
+            XCTAssertEqual(res3.actions[1].toolName, "erase_ink")
+            XCTAssertEqual(res3.actions[2].toolName, "draw_shape")
+        }
+
+        // 4) 前置导航防漏守护正向 & 负向防误伤验证
+        let guard1 = RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: "跳转到下一页然后在新页面画一个抛物线")
+        XCTAssertEqual(guard1?.op, .turnPage)
+        XCTAssertEqual(guard1?.direction, "next")
+        XCTAssertEqual(guard1?.createIfAtEnd, true)
+
+        let guard2 = RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: "先新建一页再写 y = x^2")
+        XCTAssertEqual(guard2?.createNewPage, true)
+
+        let guard3 = RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: "翻到第五页并在上面画一个双曲线")
+        XCTAssertEqual(guard3?.page, 5)
+
+        // 负向用例绝不误触
+        XCTAssertNil(RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: "在这里画一个抛物线"))
+        XCTAssertNil(RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: "像上一页那样画一个圆"))
+        XCTAssertNil(RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: "把刚才画的图移到下一页"))
+        XCTAssertNil(RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: "先画一个圆再翻到下一页"))
+        XCTAssertNil(RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: "下一页"))
+
+        // 5) 复合口语断句策略：连接词结尾延后切句，续接词开头识别为续说
+        XCTAssertTrue(RealtimeSpeechEndpointPolicy.isLikelyIncompletePrefix("跳转到下一页然后"))
+        XCTAssertTrue(RealtimeSpeechEndpointPolicy.isLikelyIncompletePrefix("翻到下一页在新页面"))
+        XCTAssertTrue(RealtimeSpeechEndpointPolicy.isContinuationUtterance("然后在新页面画一个抛物线"))
+        XCTAssertTrue(RealtimeSpeechEndpointPolicy.isContinuationUtterance("接着在旁边写顶点坐标"))
+        XCTAssertFalse(RealtimeSpeechEndpointPolicy.isContinuationUtterance("帮我画一个抛物线"))
+    }
+
+    func testGeminiLiveAndOpenAIRealtimeMultiFunctionCallsOrderedBatching() async throws {
+        // 1) Gemini Live：同条 toolCall 返回 2 个 functionCalls，必须按序产出事件并打包单个 toolResponse 回传
+        let geminiSocket = MockRealtimeWebSocketClient()
+        let geminiConfig = RealtimeSessionConfig(
+            transportKind: .geminiLive,
+            protocolKind: .google,
+            baseURL: "https://generativelanguage.googleapis.com",
+            model: "gemini-2.5-flash-native-audio-preview",
+            apiKey: "test-key",
+            handshakeTimeoutSeconds: 2.0
+        )
+        let gemini = GeminiLiveTransport(config: geminiConfig, socketFactory: { _ in geminiSocket })
+        geminiSocket.pushIncoming(.string(#"{"setupComplete":{}}"#))
+        try await gemini.connect()
+
+        let geminiMultiToolMsg = """
+        {
+          "toolCall": {
+            "functionCalls": [
+              {"id": "g-1", "name": "ui_action", "args": {"op": "turn_page", "direction": "next", "create_if_needed": true}},
+              {"id": "g-2", "name": "draw_axes_plot", "args": {"bounds": {"x": 200, "y": 200, "w": 500, "h": 360}, "curves": [{"expr": "x^2"}]}}
+            ]
+          }
+        }
+        """
+        geminiSocket.pushIncoming(.string(geminiMultiToolMsg))
+
+        var geminiCommitted: [(String, String)] = []
+        let geminiReader = Task {
+            for await ev in gemini.events {
+                if case .actionCommitted(let cid, let action) = ev {
+                    geminiCommitted.append((cid, action.toolName))
+                    if geminiCommitted.count == 2 { break }
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        geminiReader.cancel()
+        XCTAssertEqual(geminiCommitted.map(\.0), ["g-1", "g-2"])
+        XCTAssertEqual(geminiCommitted.map(\.1), ["ui_action", "draw_axes_plot"])
+
+        let sentBeforeResults = geminiSocket.sentStrings.count
+        await gemini.sendToolResult(callID: "g-1", outputJSON: #"{"ok":true,"page":2}"#)
+        XCTAssertEqual(geminiSocket.sentStrings.count, sentBeforeResults, "同批尚有未回传的 callID，不应提前发送残缺 toolResponse")
+        await gemini.sendToolResult(callID: "g-2", outputJSON: #"{"ok":true,"strokes":12}"#)
+        XCTAssertEqual(geminiSocket.sentStrings.count, sentBeforeResults + 1, "批次收齐后应一次性发出合并的 toolResponse")
+        let lastGeminiSent = try XCTUnwrap(geminiSocket.sentStrings.last)
+        let lastGeminiRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(lastGeminiSent.utf8)) as? [String: Any])
+        let toolResp = try XCTUnwrap(lastGeminiRoot["toolResponse"] as? [String: Any])
+        let fnResps = try XCTUnwrap(toolResp["functionResponses"] as? [[String: Any]])
+        XCTAssertEqual(fnResps.compactMap { $0["id"] as? String }, ["g-1", "g-2"])
+        await gemini.disconnect()
+
+        // 2) OpenAI Realtime：单轮 response 下发 2 个 function_call，仅在全部回传且 response.done 后发送唯一一次 response.create
+        let openAISocket = MockRealtimeWebSocketClient()
+        let openAIConfig = RealtimeSessionConfig(
+            transportKind: .openAIRealtime,
+            protocolKind: .openai,
+            baseURL: "https://api.openai.com/v1",
+            model: "gpt-4o-realtime-preview",
+            apiKey: "test-key",
+            handshakeTimeoutSeconds: 2.0
+        )
+        let openAI = OpenAIRealtimeTransport(config: openAIConfig, socketFactory: { _ in openAISocket })
+        openAISocket.pushIncoming(.string(#"{"type":"session.created"}"#))
+        try await openAI.connect()
+
+        openAISocket.pushIncoming(.string(#"{"type":"response.created"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"oa-1","name":"ui_action"}}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.function_call_arguments.done","call_id":"oa-1","name":"ui_action","arguments":"{\"op\":\"turn_page\",\"page\":3}"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"oa-2","name":"write_ink"}}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.function_call_arguments.done","call_id":"oa-2","name":"write_ink","arguments":"{\"text\":\"y = x^2\"}"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.done"}"#))
+
+        var openAICommitted: [(String, String)] = []
+        let openAIReader = Task {
+            for await ev in openAI.events {
+                if case .actionCommitted(let cid, let action) = ev {
+                    openAICommitted.append((cid, action.toolName))
+                    if openAICommitted.count == 2 { break }
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        openAIReader.cancel()
+        XCTAssertEqual(openAICommitted.map(\.0), ["oa-1", "oa-2"])
+        XCTAssertEqual(openAICommitted.map(\.1), ["ui_action", "write_ink"])
+
+        let oaSentBefore = openAISocket.sentStrings.count
+        await openAI.sendToolResult(callID: "oa-1", outputJSON: #"{"ok":true,"page":3}"#)
+        let afterFirst = Array(openAISocket.sentStrings.dropFirst(oaSentBefore))
+        XCTAssertEqual(afterFirst.count, 1, "第 1 个工具结果回传时只能发送 function_call_output，不得提前发 response.create")
+        XCTAssertTrue(afterFirst[0].contains("function_call_output"))
+        XCTAssertFalse(afterFirst[0].contains("response.create"))
+
+        await openAI.sendToolResult(callID: "oa-2", outputJSON: #"{"ok":true,"strokes":6}"#)
+        let afterSecond = Array(openAISocket.sentStrings.dropFirst(oaSentBefore))
+        XCTAssertEqual(afterSecond.count, 3, "第 2 个工具结果回传后才补发唯一一次 response.create")
+        XCTAssertTrue(afterSecond[1].contains("function_call_output"))
+        XCTAssertTrue(afterSecond[2].contains("response.create"))
+        await openAI.disconnect()
+    }
+
+    func testOpenAIRealtimeCancelledFailedAndInterruptedResponseDoesNotDeadlockNextTurn() async throws {
+        let openAISocket = MockRealtimeWebSocketClient()
+        let openAIConfig = RealtimeSessionConfig(
+            transportKind: .openAIRealtime,
+            protocolKind: .openai,
+            baseURL: "https://api.openai.com/v1",
+            model: "gpt-4o-realtime-preview",
+            apiKey: "test-key",
+            handshakeTimeoutSeconds: 2.0
+        )
+        let openAI = OpenAIRealtimeTransport(config: openAIConfig, socketFactory: { _ in openAISocket })
+        openAISocket.pushIncoming(.string(#"{"type":"session.created"}"#))
+        try await openAI.connect()
+
+        func verifyFreshToolTurnSendsResponseCreate(callID: String, label: String) async {
+            openAISocket.pushIncoming(.string(#"{"type":"response.created"}"#))
+            openAISocket.pushIncoming(.string("{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"\(callID)\",\"name\":\"ui_action\"}}"))
+            openAISocket.pushIncoming(.string("{\"type\":\"response.function_call_arguments.done\",\"call_id\":\"\(callID)\",\"name\":\"ui_action\",\"arguments\":\"{\\\"op\\\":\\\"turn_page\\\",\\\"direction\\\":\\\"next\\\"}\"}"))
+            openAISocket.pushIncoming(.string(#"{"type":"response.done","response":{"status":"completed"}}"#))
+            try? await Task.sleep(for: .milliseconds(50))
+
+            let before = openAISocket.sentStrings.count
+            await openAI.sendToolResult(callID: callID, outputJSON: #"{"ok":true,"page":2}"#)
+            let sent = Array(openAISocket.sentStrings.dropFirst(before))
+            XCTAssertEqual(sent.count, 2, "\(label)：下一轮回传工具结果必须发出 function_call_output + response.create，绝不可被旧轮次锁死")
+            XCTAssertTrue(sent.contains { $0.contains("function_call_output") && $0.contains(callID) })
+            XCTAssertTrue(sent.contains { $0.contains("response.create") })
+        }
+
+        // 1) output_item.added 后 response.done(status:"cancelled")（未到 arguments.done）
+        openAISocket.pushIncoming(.string(#"{"type":"response.created"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"oa-cancel-1","name":"ui_action"}}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.done","response":{"status":"cancelled"}}"#))
+        try? await Task.sleep(for: .milliseconds(40))
+        await verifyFreshToolTurnSendsResponseCreate(callID: "oa-recover-1", label: "response.done(cancelled) 恢复")
+
+        // 2) response.failed 中断
+        openAISocket.pushIncoming(.string(#"{"type":"response.created"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"oa-fail-1","name":"write_ink"}}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.failed","response":{"status":"failed"}}"#))
+        try? await Task.sleep(for: .milliseconds(40))
+        await verifyFreshToolTurnSendsResponseCreate(callID: "oa-recover-2", label: "response.failed 恢复")
+
+        // 3) 服务端 VAD 打断（input_audio_buffer.speech_started）
+        openAISocket.pushIncoming(.string(#"{"type":"response.created"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"oa-vad-1","name":"write_ink"}}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"input_audio_buffer.speech_started"}"#))
+        try? await Task.sleep(for: .milliseconds(40))
+        await verifyFreshToolTurnSendsResponseCreate(callID: "oa-recover-3", label: "speech_started 恢复")
+
+        // 4) 客户端主动 interrupt()
+        openAISocket.pushIncoming(.string(#"{"type":"response.created"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"oa-int-1","name":"write_ink"}}"#))
+        try? await Task.sleep(for: .milliseconds(30))
+        await openAI.interrupt()
+        await verifyFreshToolTurnSendsResponseCreate(callID: "oa-recover-4", label: "interrupt() 恢复")
+
+        // 5) 同一 response 内含未闭合到 arguments.done 的孤儿 item（response.done completed 时必须释放孤儿 ID）
+        openAISocket.pushIncoming(.string(#"{"type":"response.created"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"oa-orphan","name":"write_ink"}}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"oa-good","name":"ui_action"}}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.function_call_arguments.done","call_id":"oa-good","name":"ui_action","arguments":"{\"op\":\"turn_page\",\"page\":3}"}"#))
+        openAISocket.pushIncoming(.string(#"{"type":"response.done","response":{"status":"completed"}}"#))
+        try? await Task.sleep(for: .milliseconds(50))
+        let beforeOrphan = openAISocket.sentStrings.count
+        await openAI.sendToolResult(callID: "oa-good", outputJSON: #"{"ok":true,"page":3}"#)
+        let sentOrphan = Array(openAISocket.sentStrings.dropFirst(beforeOrphan))
+        XCTAssertEqual(sentOrphan.count, 2, "未闭合的孤儿 output_item 不得阻止已闭合工具回传后触发 response.create")
+        XCTAssertTrue(sentOrphan.contains { $0.contains("response.create") })
+
+        await openAI.disconnect()
+    }
+
+    func testGeminiLiveToolCallCancellationAndInterruptPreventBatchHangOrLeak() async throws {
+        let geminiSocket = MockRealtimeWebSocketClient()
+        let geminiConfig = RealtimeSessionConfig(
+            transportKind: .geminiLive,
+            protocolKind: .google,
+            baseURL: "https://generativelanguage.googleapis.com",
+            model: "gemini-2.5-flash-native-audio-preview",
+            apiKey: "test-key",
+            handshakeTimeoutSeconds: 2.0
+        )
+        let gemini = GeminiLiveTransport(config: geminiConfig, socketFactory: { _ in geminiSocket })
+        geminiSocket.pushIncoming(.string(#"{"setupComplete":{}}"#))
+        try await gemini.connect()
+
+        // 1) 部分取消（g-1 已回传暂存，随后服务端取消 g-2）：必须立即冲刷仅含 g-1 的 toolResponse，且晚到的 g-2 不再误发
+        geminiSocket.pushIncoming(.string("""
+        {"toolCall":{"functionCalls":[
+          {"id":"g-c1","name":"ui_action","args":{"op":"turn_page","direction":"next"}},
+          {"id":"g-c2","name":"write_ink","args":{"text":"y = x^2"}}
+        ]}}
+        """))
+        try? await Task.sleep(for: .milliseconds(40))
+        let before1 = geminiSocket.sentStrings.count
+        await gemini.sendToolResult(callID: "g-c1", outputJSON: #"{"ok":true,"page":2}"#)
+        XCTAssertEqual(geminiSocket.sentStrings.count, before1, "g-c2 尚未取消前暂存 g-c1")
+
+        geminiSocket.pushIncoming(.string(#"{"toolCallCancellation":{"ids":["g-c2"]}}"#))
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(geminiSocket.sentStrings.count, before1 + 1, "收到 g-c2 取消后必须立即冲刷已完成的 g-c1")
+        let flushed1 = try XCTUnwrap(geminiSocket.sentStrings.last)
+        XCTAssertTrue(flushed1.contains("g-c1"))
+        XCTAssertFalse(flushed1.contains("g-c2"))
+
+        // 晚到的已取消 callID 回传必须静默丢弃，不得发非法 toolResponse
+        await gemini.sendToolResult(callID: "g-c2", outputJSON: #"{"ok":true}"#)
+        XCTAssertEqual(geminiSocket.sentStrings.count, before1 + 1, "已取消的 g-c2 晚到回传不得发出冗余 toolResponse")
+
+        // 2) 部分取消先于剩余工具完成到达：先取消 g-c4，随后 g-c3 完成应立刻发出单条响应
+        geminiSocket.pushIncoming(.string("""
+        {"toolCall":{"functionCalls":[
+          {"id":"g-c3","name":"ui_action","args":{"op":"turn_page","page":3}},
+          {"id":"g-c4","name":"write_ink","args":{"text":"a = 1"}}
+        ]}}
+        """))
+        geminiSocket.pushIncoming(.string(#"{"toolCallCancellation":{"ids":["g-c4"]}}"#))
+        try? await Task.sleep(for: .milliseconds(50))
+        let before2 = geminiSocket.sentStrings.count
+        await gemini.sendToolResult(callID: "g-c3", outputJSON: #"{"ok":true,"page":3}"#)
+        XCTAssertEqual(geminiSocket.sentStrings.count, before2 + 1)
+        let flushed2 = try XCTUnwrap(geminiSocket.sentStrings.last)
+        XCTAssertTrue(flushed2.contains("g-c3"))
+        XCTAssertFalse(flushed2.contains("g-c4"))
+
+        // 3) serverContent.interrupted == true 与 interrupt() 均须清空残留批次且不影响后续新批次
+        geminiSocket.pushIncoming(.string("""
+        {"toolCall":{"functionCalls":[
+          {"id":"g-b1","name":"ui_action","args":{"op":"turn_page","direction":"next"}},
+          {"id":"g-b2","name":"write_ink","args":{"text":"b"}}
+        ]}}
+        """))
+        geminiSocket.pushIncoming(.string(#"{"serverContent":{"interrupted":true}}"#))
+        try? await Task.sleep(for: .milliseconds(50))
+        let before3 = geminiSocket.sentStrings.count
+        await gemini.sendToolResult(callID: "g-b1", outputJSON: #"{"ok":true}"#)
+        XCTAssertEqual(geminiSocket.sentStrings.count, before3, "服务端打断后旧批次遗留回传必须被丢弃防泄漏")
+
+        geminiSocket.pushIncoming(.string("""
+        {"toolCall":{"functionCalls":[
+          {"id":"g-b3","name":"ui_action","args":{"op":"turn_page","direction":"next"}},
+          {"id":"g-b4","name":"write_ink","args":{"text":"c"}}
+        ]}}
+        """))
+        try? await Task.sleep(for: .milliseconds(40))
+        await gemini.interrupt()
+        let before4 = geminiSocket.sentStrings.count
+        await gemini.sendToolResult(callID: "g-b3", outputJSON: #"{"ok":true}"#)
+        XCTAssertEqual(geminiSocket.sentStrings.count, before4, "客户端 interrupt() 后旧批次必须彻底清空")
+
+        await gemini.disconnect()
+    }
+
+    func testAdversarialNegationAndCrossPageReferenceNeverTriggerFalsePageTurn() {
+        let nonNavUtterances = [
+            "别翻页，直接在这里画一个抛物线",
+            "不要新建空白页，就在这里画一个圆",
+            "别翻页直接在这里画抛物线",
+            "看看下一页提到的那个公式，在这里画出来",
+            "上一页那个思路，在当前页画一下",
+            "看看下一页提到的那个公式在这里画出来",
+            "不用翻页，在这页写 y = x^2",
+            "不要跳到第3页，留在当前页画一个三角形"
+        ]
+
+        for phrase in nonNavUtterances {
+            XCTAssertNil(
+                RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: phrase),
+                "对抗负样本不得误触发前置导航防漏守护：\(phrase)"
+            )
+            let synth = RealtimeFallbackActionSynthesizer.synthesize(
+                utterance: phrase,
+                assistantText: "",
+                includeCoursewareTools: false
+            )
+            let hasTurnPage = synth.actions.contains { action in
+                if case .uiAction(let cmd) = action, cmd.op == .turnPage { return true }
+                return false
+            }
+            XCTAssertFalse(hasTurnPage, "对抗负样本不得误合成 turnPage 动作：\(phrase)")
+        }
+
+        // 同时确认画图/写字本体意图仍被正确保留
+        let parabolaNeg = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "别翻页，直接在这里画一个抛物线",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        if case .drawAxesPlot = parabolaNeg.actions.first {
+            // ok
+        } else {
+            XCTFail("「别翻页，直接在这里画一个抛物线」应保留当前页画抛物线，实际：\(parabolaNeg.actions)")
+        }
+
+        let parabolaNoComma = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "别翻页直接在这里画抛物线",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        if case .drawAxesPlot = parabolaNoComma.actions.first {
+            // ok
+        } else {
+            XCTFail("「别翻页直接在这里画抛物线」应保留当前页画抛物线，实际：\(parabolaNoComma.actions)")
+        }
+
+        let circleNeg = RealtimeFallbackActionSynthesizer.synthesize(
+            utterance: "不要新建空白页，就在这里画一个圆",
+            assistantText: "",
+            includeCoursewareTools: false
+        )
+        if case .drawShape(let shape) = circleNeg.actions.first {
+            XCTAssertEqual(shape.kind, .circle)
+        } else {
+            XCTFail("「不要新建空白页，就在这里画一个圆」应保留当前页画圆，实际：\(circleNeg.actions)")
+        }
+    }
+
     private static func parseHexRGB(_ hex: String) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
         let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
         guard cleaned.count >= 6, let val = UInt32(cleaned.prefix(6), radix: 16) else {

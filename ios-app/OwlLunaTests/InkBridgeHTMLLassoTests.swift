@@ -1432,4 +1432,809 @@ final class InkBridgeHTMLLassoTests: XCTestCase {
         let createdCard = try XCTUnwrap(find(StickyNoteCardView.self, in: overlay))
         XCTAssertGreaterThanOrEqual(createdCard.frame.minX, 11.5, "便签左边缘必须完整落在安全视口内，严禁被左屏边裁切每行首字")
     }
+
+    // MARK: - 套索双属性模式：自由套索零回归 & 方形框选（含背景 HTML/PDF + 笔迹）全链路测试
+
+    private func dragRect(
+        from start: CGPoint,
+        to end: CGPoint,
+        steps: Int = 8,
+        on overlay: NotabilityOverlayView
+    ) {
+        let now = CACurrentMediaTime()
+        for i in 0...steps {
+            let t = CGFloat(i) / CGFloat(max(steps, 1))
+            let loc = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            let sample = PencilSamplePoint(
+                location: loc,
+                timestamp: now + Double(i) * 0.008,
+                normalizedForce: 0.5,
+                rawForce: 1.0,
+                maximumPossibleForce: 2.0,
+                altitudeAngle: .pi / 2,
+                azimuthAngle: 0,
+                azimuthUnitVector: .zero,
+                rollAngle: 0,
+                isPredicted: false
+            )
+            let phase: PencilStrokePhase = (i == 0) ? .began : (i == steps ? .ended : .moved)
+            overlay.handlePencilEvent(
+                PencilCaptureEvent(phase: phase, coalescedSamples: [sample], predictedSamples: [], primarySample: sample)
+            )
+        }
+    }
+
+    func testFreeformLassoZeroRegressionOnBlankAndInk() throws {
+        let frame = CGRect(x: 0, y: 0, width: 960, height: 720)
+        let anchor = InkAnchorTransform(
+            contentToScreen: .identity,
+            screenToContent: .identity,
+            visibleContainerClipRect: frame,
+            isGlobalBlackboard: false
+        )
+        let overlay = NotabilityOverlayView(frame: frame)
+        overlay.activeTool = .lasso
+        overlay.lassoMode = .freeform
+
+        // 1. 空白区 0 笔迹：自由套索绝不误建空白选区
+        overlay.syncLayerState(drawing: PKDrawing(), tapes: [], textBoxes: [], transform: anchor)
+        loop(CGPoint(x: 240, y: 240), radius: 75, on: overlay)
+        XCTAssertTrue(overlay.selectedStrokeIndices.isEmpty)
+        XCTAssertNil(overlay.currentLassoSelectionSnapshot, "自由套索圈选空白区不得误建无意义选区")
+
+        // 2. 有笔迹：自由套索正常命中并支持变色、复制、删除
+        let s1 = makeLineStroke(from: CGPoint(x: 160, y: 200), to: CGPoint(x: 280, y: 200), seed: 801)
+        let s2 = makeLineStroke(from: CGPoint(x: 560, y: 420), to: CGPoint(x: 680, y: 420), seed: 802)
+        overlay.syncLayerState(drawing: PKDrawing(strokes: [s1, s2]), tapes: [], textBoxes: [], transform: anchor)
+
+        // 圈选右下角空白区仍不误选
+        loop(CGPoint(x: 780, y: 180), radius: 55, on: overlay)
+        XCTAssertNil(overlay.currentLassoSelectionSnapshot)
+
+        // 圈选第一笔
+        loop(CGPoint(x: 220, y: 200), radius: 85, on: overlay)
+        let snap = try XCTUnwrap(overlay.currentLassoSelectionSnapshot)
+        XCTAssertEqual(snap.mode, .freeform)
+        XCTAssertFalse(snap.isRegionSelection)
+        XCTAssertTrue(snap.hasSelectedStrokes)
+        XCTAssertEqual(snap.selectedIndices, [0])
+
+        // 变色
+        overlay.recolorLassoSelection(to: .systemBlue)
+        XCTAssertEqual(overlay.selectedStrokeIndices, [0])
+        XCTAssertEqual(overlay.contentDrawing.strokes.count, 2)
+
+        // 复制
+        overlay.duplicateLassoSelection()
+        XCTAssertEqual(overlay.contentDrawing.strokes.count, 3)
+        XCTAssertEqual(overlay.selectedStrokeIndices, [2])
+
+        // 删除刚复制的笔迹 -> 回到 2 笔并自动清空自由套索选区
+        overlay.deleteLassoSelection()
+        XCTAssertEqual(overlay.contentDrawing.strokes.count, 2)
+        XCTAssertNil(overlay.currentLassoSelectionSnapshot)
+    }
+
+    func testRectangleLassoSelectsEmptyBackgroundAndSendsCompositeToAI() async throws {
+        let html = """
+        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>html,body{margin:0;background:#ffffff;font-family:-apple-system,sans-serif}
+        .q{position:absolute;left:90px;top:110px;width:440px;height:180px;padding:18px;border:2px solid #1E4FB8;background:#F4F8FF;color:#111;font-size:20px}</style></head>
+        <body><div class="q">例题 1：求函数 y = sin x 在区间 [0, 2π] 上的最大值与零点。</div></body></html>
+        """
+        let root = temporaryRoot(self)
+        let store = CoursewareStore(rootURL: root.url)
+        let imported = try await store.importData(Data(html.utf8), filename: "rect-lasso-empty.html")
+        guard case .htmlCourseware(let item) = imported else { return XCTFail("Import failed") }
+
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let parent = UIViewController()
+        window.rootViewController = parent
+        window.makeKeyAndVisible()
+        parent.addChild(host)
+        host.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        parent.view.addSubview(host.view)
+        host.didMove(toParent: parent)
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed(); window.isHidden = true }
+
+        let web = try XCTUnwrap(find(WKWebView.self, in: host.view))
+        let overlay = try XCTUnwrap(find(NotabilityOverlayView.self, in: host.view))
+        for _ in 0..<100 {
+            if web.url != nil && !web.isLoading { break }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try await Task.sleep(for: .milliseconds(120))
+
+        // 0 笔迹场景下切到「方形框选」
+        XCTAssertTrue(overlay.contentDrawing.strokes.isEmpty)
+        workspace.selectTool(.lasso)
+        workspace.lassoMode = .rectangle
+        XCTAssertEqual(overlay.lassoMode, .rectangle)
+
+        // 1. 拖拽矩形框选空白 HTML 题目区域（0 笔迹必须成功建立区域选区）
+        dragRect(from: CGPoint(x: 80, y: 100), to: CGPoint(x: 560, y: 320), on: overlay)
+        let selection = try XCTUnwrap(workspace.lassoSelection, "方形框选 0 笔迹区域必须成功建立选区")
+        XCTAssertEqual(selection.mode, .rectangle)
+        XCTAssertTrue(selection.isRegionSelection)
+        XCTAssertFalse(selection.hasSelectedStrokes)
+        XCTAssertEqual(selection.count, 0)
+        XCTAssertEqual(selection.screenBounds.minX, 80, accuracy: 1.0)
+        XCTAssertEqual(selection.screenBounds.minY, 100, accuracy: 1.0)
+        XCTAssertEqual(selection.screenBounds.width, 480, accuracy: 1.0)
+        XCTAssertEqual(selection.screenBounds.height, 220, accuracy: 1.0)
+
+        // 2. 轻点选框外部应干净取消选区，不误建微小框
+        dragRect(from: CGPoint(x: 760, y: 520), to: CGPoint(x: 764, y: 523), steps: 2, on: overlay)
+        XCTAssertNil(workspace.lassoSelection, "轻点外部必须取消已有方形选区")
+
+        // 3. 重新框选后验证「发给 AI」走底图+笔迹合成链路（不报 reportIncompleteLasso）
+        dragRect(from: CGPoint(x: 80, y: 100), to: CGPoint(x: 560, y: 320), on: overlay)
+        let activeSelection = try XCTUnwrap(workspace.lassoSelection)
+
+        let originalProvider = workspace.aiCoordinator.snapshotProvider
+        var capturedRects: [CGRect] = []
+        var capturedPNGByteCount = 0
+        workspace.aiCoordinator.snapshotProvider = { rect, poly in
+            capturedRects.append(rect)
+            let data = await originalProvider?(rect, poly)
+            capturedPNGByteCount = data?.count ?? 0
+            return data
+        }
+
+        workspace.sendLassoSelectionToAI(mode: .detailed)
+        for _ in 0..<80 {
+            if !capturedRects.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let sentRect = try XCTUnwrap(capturedRects.first, "方形框选 0 笔迹点「发给 AI」必须触发底图区域快照抓取")
+        XCTAssertEqual(sentRect.minX, activeSelection.screenBounds.minX, accuracy: 1.0)
+        XCTAssertEqual(sentRect.minY, activeSelection.screenBounds.minY, accuracy: 1.0)
+        XCTAssertEqual(sentRect.width, activeSelection.screenBounds.width, accuracy: 1.0)
+        XCTAssertEqual(sentRect.height, activeSelection.screenBounds.height, accuracy: 1.0)
+        XCTAssertGreaterThan(capturedPNGByteCount, 200, "合成底图 PNG 必须包含有效像素数据")
+        if case .failed(let msg) = workspace.aiCoordinator.state {
+            XCTAssertFalse(msg.contains("选中的笔迹未完整显示"), "0 笔迹方形框选绝不能误走自由套索缺笔迹报错")
+        }
+        workspace.aiCoordinator.clearResult()
+        workspace.aiCoordinator.snapshotProvider = originalProvider
+
+        // 4. 验证「连底图讲」取材（captureMaterialOnly）：0 笔迹也能同时产出底图合成图 + HTML 结构化文本上下文
+        let teachingMaterial = await workspace.aiCoordinator.captureMaterialOnly(
+            viewportRect: activeSelection.screenBounds,
+            highlightPolygon: nil,
+            includeStructuredContext: true
+        )
+        XCTAssertGreaterThan(teachingMaterial.imageData?.count ?? 0, 200, "连底图讲取材必须产出有效合成图")
+        XCTAssertTrue(teachingMaterial.inkSources.isEmpty, "0 笔迹时 inkSources 应为空而非报错")
+        XCTAssertTrue(
+            teachingMaterial.structuredContext?.contains("sin") == true
+                || teachingMaterial.structuredContext?.contains("例题") == true,
+            "连底图讲取材应携带框选区域的 HTML 文本上下文"
+        )
+
+        // 5. 验证「截图复制」产出 2× Retina 高清合成图（逻辑尺寸 1:1，像素尺寸 2×）并写入系统剪贴板
+        let copiedImage = await workspace.copyLassoRegionSnapshotToPasteboard()
+        let img = try XCTUnwrap(copiedImage, "方形框选 0 笔迹截图复制必须成功产出合成图")
+        XCTAssertEqual(img.scale, 2.0, accuracy: 0.01)
+        XCTAssertEqual(img.size.width, activeSelection.screenBounds.width, accuracy: 2.0)
+        XCTAssertEqual(img.size.height, activeSelection.screenBounds.height, accuracy: 2.0)
+        let cg = try XCTUnwrap(img.cgImage)
+        XCTAssertEqual(CGFloat(cg.width), activeSelection.screenBounds.width * 2.0, accuracy: 4.0)
+        XCTAssertEqual(CGFloat(cg.height), activeSelection.screenBounds.height * 2.0, accuracy: 4.0)
+    }
+
+    func testRectangleLassoIncludesEnclosedStrokesResizesScrollsAndKeepsRegionOnDelete() throws {
+        let frame = CGRect(x: 0, y: 0, width: 1000, height: 760)
+        let anchor = InkAnchorTransform(
+            contentToScreen: .identity,
+            screenToContent: .identity,
+            visibleContainerClipRect: frame,
+            isGlobalBlackboard: false
+        )
+        let overlay = NotabilityOverlayView(frame: frame)
+        overlay.activeTool = .lasso
+        overlay.lassoMode = .rectangle
+
+        let insideStroke = makeLineStroke(from: CGPoint(x: 140, y: 180), to: CGPoint(x: 260, y: 180), seed: 901)
+        let secondStroke = makeLineStroke(from: CGPoint(x: 360, y: 220), to: CGPoint(x: 460, y: 220), seed: 902)
+        let farStroke = makeLineStroke(from: CGPoint(x: 760, y: 580), to: CGPoint(x: 860, y: 580), seed: 903)
+        overlay.syncLayerState(
+            drawing: PKDrawing(strokes: [insideStroke, secondStroke, farStroke]),
+            tapes: [],
+            textBoxes: [],
+            transform: anchor
+        )
+
+        // 1. 仅框住第一笔 + 背景
+        dragRect(from: CGPoint(x: 100, y: 120), to: CGPoint(x: 300, y: 260), on: overlay)
+        var snap = try XCTUnwrap(overlay.currentLassoSelectionSnapshot)
+        XCTAssertEqual(snap.mode, .rectangle)
+        XCTAssertEqual(snap.selectedIndices, [0])
+
+        // 2. 拖拽右下角句柄（cornerIndex = 2）扩大框选范围至囊括第二笔，仍排除远处第三笔
+        overlay.adjustRectangleSelection(cornerIndex: 2, to: CGPoint(x: 520, y: 300))
+        snap = try XCTUnwrap(overlay.currentLassoSelectionSnapshot)
+        XCTAssertEqual(snap.selectedIndices, [0, 1])
+        XCTAssertEqual(snap.screenBounds.maxX, 520, accuracy: 0.5)
+        XCTAssertEqual(snap.screenBounds.maxY, 300, accuracy: 0.5)
+
+        // 3. 缩放与滚动锚定跟随：内容缩放 1.5x 并上滚 60pt，方形选框须严丝合缝跟随底图
+        let scrolledTransform = CGAffineTransform(a: 1.5, b: 0, c: 0, d: 1.5, tx: 0, ty: -60)
+        overlay.updateAnchorTransform(InkAnchorTransform(
+            contentToScreen: scrolledTransform,
+            screenToContent: scrolledTransform.inverted(),
+            visibleContainerClipRect: frame,
+            isGlobalBlackboard: false
+        ))
+        let scrolledSnap = try XCTUnwrap(overlay.currentLassoSelectionSnapshot)
+        XCTAssertEqual(scrolledSnap.screenBounds.minX, 100 * 1.5, accuracy: 0.5)
+        XCTAssertEqual(scrolledSnap.screenBounds.minY, 120 * 1.5 - 60, accuracy: 0.5)
+        XCTAssertEqual(scrolledSnap.screenBounds.width, 420 * 1.5, accuracy: 0.5)
+
+        // 恢复恒等变换并验证删除框内笔迹后保留方形区域框（count 变为 0）
+        overlay.updateAnchorTransform(anchor)
+        overlay.deleteLassoSelection()
+        XCTAssertEqual(overlay.contentDrawing.strokes.count, 1)
+        let afterDelete = try XCTUnwrap(overlay.currentLassoSelectionSnapshot, "删除框内笔迹后方形选框应继续保留便于直接发纯净题目给 AI")
+        XCTAssertEqual(afterDelete.mode, .rectangle)
+        XCTAssertEqual(afterDelete.count, 0)
+    }
+
+    func testRectangleLassoFourCornerResizeMoveAndBoundaryClamping() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let initial = CGRect(x: 200, y: 150, width: 240, height: 180)
+
+        // 1. 四角越界拖拽必须严格钳制在视口内
+        let tlClamped = NotabilityOverlayView.resizedSelectionRect(from: initial, cornerIndex: 0, to: CGPoint(x: -120, y: -80), in: bounds)
+        XCTAssertEqual(tlClamped.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(tlClamped.minY, 0, accuracy: 0.01)
+        XCTAssertEqual(tlClamped.maxX, initial.maxX, accuracy: 0.01)
+        XCTAssertEqual(tlClamped.maxY, initial.maxY, accuracy: 0.01)
+
+        let trClamped = NotabilityOverlayView.resizedSelectionRect(from: initial, cornerIndex: 1, to: CGPoint(x: 1200, y: -50), in: bounds)
+        XCTAssertEqual(trClamped.minX, initial.minX, accuracy: 0.01)
+        XCTAssertEqual(trClamped.minY, 0, accuracy: 0.01)
+        XCTAssertEqual(trClamped.maxX, bounds.maxX, accuracy: 0.01)
+
+        let brClamped = NotabilityOverlayView.resizedSelectionRect(from: initial, cornerIndex: 2, to: CGPoint(x: 1400, y: 900), in: bounds)
+        XCTAssertEqual(brClamped.maxX, bounds.maxX, accuracy: 0.01)
+        XCTAssertEqual(brClamped.maxY, bounds.maxY, accuracy: 0.01)
+
+        let blClamped = NotabilityOverlayView.resizedSelectionRect(from: initial, cornerIndex: 3, to: CGPoint(x: -90, y: 950), in: bounds)
+        XCTAssertEqual(blClamped.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(blClamped.maxY, bounds.maxY, accuracy: 0.01)
+
+        // 2. 反向过缩必须守住最小尺寸 28×28
+        let collapsed = NotabilityOverlayView.resizedSelectionRect(from: initial, cornerIndex: 0, to: CGPoint(x: 500, y: 400), in: bounds)
+        XCTAssertGreaterThanOrEqual(collapsed.width, 28)
+        XCTAssertGreaterThanOrEqual(collapsed.height, 28)
+        XCTAssertEqual(collapsed.maxX, initial.maxX, accuracy: 0.01)
+        XCTAssertEqual(collapsed.maxY, initial.maxY, accuracy: 0.01)
+
+        // 3. 整体平移防越界裁切
+        let movedOut = NotabilityOverlayView.movedSelectionRect(from: initial, by: CGSize(width: 900, height: 800), in: bounds)
+        XCTAssertEqual(movedOut.size, initial.size)
+        XCTAssertEqual(movedOut.maxX, bounds.maxX, accuracy: 0.01)
+        XCTAssertEqual(movedOut.maxY, bounds.maxY, accuracy: 0.01)
+
+        let movedNeg = NotabilityOverlayView.movedSelectionRect(from: initial, by: CGSize(width: -500, height: -500), in: bounds)
+        XCTAssertEqual(movedNeg.minX, 0, accuracy: 0.01)
+        XCTAssertEqual(movedNeg.minY, 0, accuracy: 0.01)
+
+        // 4. 经典纸张 / PDF 端 PaperRectMarqueeCanvasView 完整创建、四角调整、内部平移与点外取消验证
+        let paperMarquee = PaperRectMarqueeCanvasView(frame: bounds)
+        var reportedRect: CGRect?
+        paperMarquee.onSelectionRectChanged = { reportedRect = $0 }
+
+        paperMarquee.beginDrag(at: CGPoint(x: 120, y: 100))
+        paperMarquee.updateDrag(to: CGPoint(x: 420, y: 280))
+        paperMarquee.endDrag(at: CGPoint(x: 420, y: 280))
+        XCTAssertEqual(reportedRect, CGRect(x: 120, y: 100, width: 300, height: 180))
+
+        // 拖右下角微调扩大
+        paperMarquee.beginDrag(at: CGPoint(x: 420, y: 280))
+        paperMarquee.updateDrag(to: CGPoint(x: 500, y: 340))
+        paperMarquee.endDrag(at: CGPoint(x: 500, y: 340))
+        XCTAssertEqual(reportedRect, CGRect(x: 120, y: 100, width: 380, height: 240))
+
+        // 内部平移
+        paperMarquee.beginDrag(at: CGPoint(x: 250, y: 200))
+        paperMarquee.updateDrag(to: CGPoint(x: 310, y: 240))
+        paperMarquee.endDrag(at: CGPoint(x: 310, y: 240))
+        XCTAssertEqual(reportedRect, CGRect(x: 180, y: 140, width: 380, height: 240))
+
+        // 点外部取消
+        paperMarquee.beginDrag(at: CGPoint(x: 40, y: 40))
+        paperMarquee.endDrag(at: CGPoint(x: 42, y: 42))
+        XCTAssertNil(reportedRect, "纸张/PDF 方形框选轻点外部必须取消选区")
+    }
+
+    func testLassoModePersistenceAndAutoClearOnToolOrModeSwitch() throws {
+        let suite = "InkBridgeLassoModePersist-\(UUID().uuidString)"
+        let root = temporaryRoot(self)
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = CoursewareStore(rootURL: root.url)
+        let item = HTMLCoursewareItem(title: "双模式持久化", kind: .htmlBundle)
+
+        // 1. 默认应为自由套索
+        let prefs1 = InkBridgePreferencesStore(defaults: defaults)
+        XCTAssertEqual(prefs1.lassoMode, .freeform)
+        let ws1 = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs1, toolbox: Toolbox(defaults: defaults))
+        XCTAssertEqual(ws1.lassoMode, .freeform)
+
+        // 2. 切换至方形框选后应持久化至偏好并在重新初始化后自动恢复
+        ws1.lassoMode = .rectangle
+        XCTAssertEqual(prefs1.lassoMode, .rectangle)
+
+        let prefs2 = InkBridgePreferencesStore(defaults: defaults)
+        XCTAssertEqual(prefs2.lassoMode, .rectangle, "套索属性模式必须持久化至 UserDefaults")
+        let ws2 = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs2, toolbox: Toolbox(defaults: defaults))
+        XCTAssertEqual(ws2.lassoMode, .rectangle)
+
+        // 3. 切换套索模式与切换工具时必须自动清理矩形选区，且退出方形框选后自动关闭手指拦截
+        let host = HTMLCoursewareViewController(controller: ws2)
+        host.loadViewIfNeeded()
+        host.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed() }
+
+        let overlay = try XCTUnwrap(find(NotabilityOverlayView.self, in: host.view))
+        ws2.selectTool(.lasso)
+        XCTAssertEqual(overlay.lassoMode, .rectangle)
+
+        dragRect(from: CGPoint(x: 100, y: 120), to: CGPoint(x: 340, y: 260), on: overlay)
+        XCTAssertNotNil(ws2.lassoSelection)
+
+        // 切换模式 -> 自动清理选区
+        ws2.lassoMode = .freeform
+        XCTAssertNil(ws2.lassoSelection, "从方形框选切回自由套索必须自动清理矩形选区")
+
+        // 切回方形框选重新建框 -> 切换到钢笔工具必须自动清理矩形选区
+        ws2.lassoMode = .rectangle
+        dragRect(from: CGPoint(x: 100, y: 120), to: CGPoint(x: 340, y: 260), on: overlay)
+        XCTAssertNotNil(ws2.lassoSelection)
+        ws2.selectTool(.pen)
+        XCTAssertNil(ws2.lassoSelection, "切换至其他工具时必须自动清理矩形选区")
+        XCTAssertEqual(ws2.lassoMode, .rectangle, "切换工具不得重置已选中的套索模式偏好")
+    }
+
+    func testHTMLRectangleLassoTypesetUsesPureSelectedStrokesAndMatchesReplacement() async throws {
+        let html = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><body style=\"margin:0\"><main style=\"height:1200px\">Printed Question</main></body>"
+        let root = temporaryRoot(self)
+        let store = CoursewareStore(rootURL: root.url)
+        let imported = try await store.importData(Data(html.utf8), filename: "rect-typeset.html")
+        guard case .htmlCourseware(let item) = imported else { return XCTFail("Import failed") }
+
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        host.loadViewIfNeeded()
+        host.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed() }
+
+        let overlay = try XCTUnwrap(find(NotabilityOverlayView.self, in: host.view))
+        // 构造一条水平笔迹 x ∈ [100, 300]（长 200pt），方形选框 x ∈ [100, 245] 仅覆盖约 72.5%：
+        // - 满足 InkLasso 60% 选笔阈值（hasSelectedStrokes == true）
+        // - 不满足 AIInkSource.capture 90% 外接盒面积阈值（若误走 triggerForRegionSelection 会导致 inkSources 为空或替换失败）
+        let stroke = makeLineStroke(from: CGPoint(x: 100, y: 220), to: CGPoint(x: 300, y: 220), seed: 1201)
+        let drawing = PKDrawing(strokes: [stroke])
+        overlay.onDrawingCommitted?(drawing, "手写公式")
+        overlay.syncLayerState(drawing: drawing, tapes: [], textBoxes: [], transform: overlay.anchorTransform)
+
+        workspace.selectTool(.lasso)
+        workspace.lassoMode = .rectangle
+        dragRect(from: CGPoint(x: 96, y: 180), to: CGPoint(x: 245, y: 260), on: overlay)
+
+        let sel = try XCTUnwrap(workspace.lassoSelection)
+        XCTAssertEqual(sel.mode, .rectangle)
+        XCTAssertEqual(sel.selectedIndices, [0], "约 72% 落在框内的笔迹应被 InkLasso 纳入选区")
+        // 确认旧的 AIInkSource.capture(90% 面积阈值) 对此矩形确实会返回 nil
+        XCTAssertNil(
+            AIInkSource.capture(in: sel.contentBounds, documentID: item.id, layer: workspace.currentSceneKey, drawing: drawing),
+            "前置条件：90% 外接盒阈值无法捕获仅 72% 在框内的笔迹"
+        )
+
+        var didCallCompositeSnapshot = false
+        workspace.aiCoordinator.snapshotProvider = { _, _ in
+            didCallCompositeSnapshot = true
+            return nil
+        }
+
+        // 点击「转公式」（.typeset）必须直接按 overlayView.selectedStrokeIndices 走纯净笔迹 AILassoCapture，不混入底层 HTML 截图
+        workspace.sendLassoSelectionToAI(mode: .typeset)
+        XCTAssertFalse(didCallCompositeSnapshot, "方形框选含笔迹点击「转公式」不得混入 HTML 底图截图")
+        XCTAssertTrue(workspace.aiCoordinator.canRetryLastAnalysis, "纯笔迹 AILassoCapture 应直接入队可分析载荷")
+        let directSource = try XCTUnwrap(
+            AIInkSource(documentID: item.id, layer: workspace.currentSceneKey, drawing: drawing, indices: overlay.selectedStrokeIndices)
+        )
+        XCTAssertTrue(
+            directSource.matches(documentID: item.id, layer: workspace.currentSceneKey, drawing: drawing, selection: overlay.selectedStrokeIndices),
+            "纯笔迹 source 必须与当前 selectedStrokeIndices 100% 匹配以保障「替换为印刷公式」成功"
+        )
+        workspace.aiCoordinator.clearResult()
+    }
+
+    func testHTMLSyncPencilPreferencesAndCrossWindowLassoModeSync() async throws {
+        let html = "<!doctype html><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><body style=\"margin:0\"><main style=\"height:1200px\">Sync</main></body>"
+        let root = temporaryRoot(self)
+        let store = CoursewareStore(rootURL: root.url)
+        let imported = try await store.importData(Data(html.utf8), filename: "lasso-sync.html")
+        guard case .htmlCourseware(let item) = imported else { return XCTFail("Import failed") }
+
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let sharedPrefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: sharedPrefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        host.loadViewIfNeeded()
+        host.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed() }
+
+        let overlay = try XCTUnwrap(find(NotabilityOverlayView.self, in: host.view))
+        let captureRecognizer = try XCTUnwrap(
+            host.view.subviews.flatMap { $0.gestureRecognizers ?? [] }
+                .compactMap { $0 as? PencilCaptureGestureRecognizer }
+                .first
+        )
+
+        workspace.selectTool(.lasso)
+        workspace.lassoMode = .rectangle
+        XCTAssertTrue(captureRecognizer.allowsFingerInput)
+        XCTAssertFalse(captureRecognizer.blankLongPressEnabled, "方形框选下必须关闭空白长按菜单防误弹")
+
+        // 1. 触发笔偏好同步（模拟修改压感/稳笔设置）：绝不可把 blankLongPressEnabled 覆写回 true
+        var updatedPencilPrefs = workspace.pencilController.preferences
+        updatedPencilPrefs.enableHoverPreview.toggle()
+        workspace.pencilController.preferences = updatedPencilPrefs
+        XCTAssertFalse(captureRecognizer.blankLongPressEnabled, "syncPencilPreferencesToCanvas 不得在方形框选下重新打开空白长按")
+        XCTAssertTrue(captureRecognizer.allowsFingerInput)
+
+        // 2. 模拟另一窗口/纸张端直接改写共享 prefs.lassoMode：HTML 宿主必须即时同步恢复手指透传与自由套索
+        sharedPrefs.lassoMode = .freeform
+        for _ in 0..<40 {
+            if overlay.lassoMode == .freeform && !captureRecognizer.allowsFingerInput { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(overlay.lassoMode, .freeform, "跨窗口修改共享 prefs.lassoMode 必须同步更新 HTML overlayView.lassoMode")
+        XCTAssertFalse(captureRecognizer.allowsFingerInput, "切回自由套索必须立刻还原单指透传给 WKWebView")
+        XCTAssertTrue(captureRecognizer.blankLongPressEnabled, "切回自由套索应恢复空白长按菜单能力")
+
+        // 3. 反向跨窗口切回方形框选亦即时同步
+        sharedPrefs.lassoMode = .rectangle
+        for _ in 0..<40 {
+            if overlay.lassoMode == .rectangle && captureRecognizer.allowsFingerInput { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        XCTAssertEqual(overlay.lassoMode, .rectangle)
+        XCTAssertTrue(captureRecognizer.allowsFingerInput)
+        XCTAssertFalse(captureRecognizer.blankLongPressEnabled)
+    }
+
+    func testResizedSelectionRectNeverOverflowsWhenPartiallyScrolledOffRightOrBottomEdge() {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        // 模拟选框随页面滚动大部分移出右下边界（minX = 790 > 800 - 28, minY = 590 > 600 - 28）
+        let scrolledOff = CGRect(x: 790, y: 590, width: 120, height: 100)
+        let probes: [(Int, CGPoint)] = [
+            (0, CGPoint(x: 795, y: 595)),
+            (1, CGPoint(x: 860, y: 595)),
+            (2, CGPoint(x: 920, y: 720)),
+            (3, CGPoint(x: 795, y: 710))
+        ]
+        for (corner, target) in probes {
+            let resized = NotabilityOverlayView.resizedSelectionRect(
+                from: scrolledOff,
+                cornerIndex: corner,
+                to: target,
+                in: bounds
+            )
+            XCTAssertGreaterThanOrEqual(resized.minX, bounds.minX, "corner \(corner) minX 越界")
+            XCTAssertGreaterThanOrEqual(resized.minY, bounds.minY, "corner \(corner) minY 越界")
+            XCTAssertLessThanOrEqual(resized.maxX, bounds.maxX + 0.01, "corner \(corner) maxX 不得超出右边界")
+            XCTAssertLessThanOrEqual(resized.maxY, bounds.maxY + 0.01, "corner \(corner) maxY 不得超出下边界")
+            XCTAssertGreaterThanOrEqual(resized.width, 28, "corner \(corner) 最小宽度保护")
+            XCTAssertGreaterThanOrEqual(resized.height, 28, "corner \(corner) 最小高度保护")
+        }
+    }
+
+    func testPaperRectMarqueePassThroughMultiTouchRejectAndMultiPageReprojection() async throws {
+        // 1. 纯 hitTest 穿透校验：无选框时全区域返回 nil，不遮挡收藏笔条与底层画布；有选框时仅命中选框与四角句柄
+        let marquee = PaperRectMarqueeCanvasView(frame: CGRect(x: 0, y: 0, width: 900, height: 700))
+        XCTAssertNil(marquee.hitTest(CGPoint(x: 24, y: 300), with: nil), "无选框时左侧收藏条位置必须完全透传")
+        XCTAssertNil(marquee.hitTest(CGPoint(x: 450, y: 350), with: nil), "无选框时画布空白区必须完全透传")
+
+        // 2. 同帧双指 & 异步双指拒收守卫
+        XCTAssertTrue(
+            PaperRectMarqueeCanvasView.shouldRejectMultiTouchDirectInput(
+                touchesInEvent: 2,
+                activeDirectTouchCount: 2,
+                hasActiveTouch: false
+            ),
+            "同帧双指落地必须立刻拒绝，绝不误开单指选框"
+        )
+        XCTAssertTrue(
+            PaperRectMarqueeCanvasView.shouldRejectMultiTouchDirectInput(
+                touchesInEvent: 1,
+                activeDirectTouchCount: 2,
+                hasActiveTouch: false
+            ),
+            "已有第二指活跃直触时必须立刻拒绝"
+        )
+        XCTAssertFalse(
+            PaperRectMarqueeCanvasView.shouldRejectMultiTouchDirectInput(
+                touchesInEvent: 1,
+                activeDirectTouchCount: 1,
+                hasActiveTouch: false
+            )
+        )
+
+        // 3. 手势协作策略：绝不阻塞双指捏合（UIPinchGestureRecognizer）与悬停（UIHoverGestureRecognizer）
+        let pinch = UIPinchGestureRecognizer()
+        let hover = UIHoverGestureRecognizer()
+        let pan = UIPanGestureRecognizer()
+        XCTAssertFalse(marquee.gestureRecognizer(marquee.rectCaptureRecognizer, shouldBeRequiredToFailBy: pinch))
+        XCTAssertFalse(marquee.gestureRecognizer(marquee.rectCaptureRecognizer, shouldBeRequiredToFailBy: hover))
+        XCTAssertTrue(marquee.gestureRecognizer(marquee.rectCaptureRecognizer, shouldBeRequiredToFailBy: pan))
+
+        // 4. 多页连续滚动下 resolvePaperTeachingPageIndex 优先解析选框命中页而非写死 currentPage
+        let resolvedMultiPage = ClassicPaperEditorView.resolvePaperTeachingPageIndex(
+            targetViewportRect: CGRect(x: 100, y: 540, width: 320, height: 180),
+            explicitPageIndex: nil,
+            pageCount: 3,
+            fallbackPageIndex: 0,
+            resolvePageAtPoint: { pt in pt.y > 400 ? 1 : 0 }
+        )
+        XCTAssertEqual(resolvedMultiPage, 1, "跨页同屏时连底图讲必须绑定到选框中心命中的第 2 页而非写死 currentPage=0")
+
+        // 5. 挂载真实双页 PageStackController 验证页坐标锚定、KVO 滚缩跟走与离场卸载
+        let root = temporaryRoot(self)
+        let paper = PageDefaults(template: .blank, paperColor: .white, pageSize: .letter)
+        let manifest = NotebookManifest(title: "双页框选回归", defaults: paper, pages: [paper.newPage(), paper.newPage()])
+        try await NotebookPackage(root: root, id: manifest.id).create(manifest)
+        let doc = try await NotebookDocument.open(manifest.id, root: root)
+        XCTAssertEqual(doc.pages.count, 2)
+
+        let session = EditorSession(document: doc)
+        let stack = PageStackController(session: session)
+        session.canvas = stack
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 900, height: 760)
+        let container = UIViewController()
+        window.rootViewController = container
+        window.makeKeyAndVisible()
+        container.view.frame = window.bounds
+        container.addChild(stack)
+        stack.view.frame = container.view.bounds
+        container.view.addSubview(stack.view)
+        stack.didMove(toParent: container)
+        marquee.frame = container.view.bounds
+        container.view.addSubview(marquee)
+        container.view.layoutIfNeeded()
+        defer {
+            marquee.detachFromHost()
+            marquee.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        marquee.pageStackProvider = { [weak stack] in stack }
+        marquee.pageIDForIndex = { idx in doc.pages.indices.contains(idx) ? doc.pages[idx].id : nil }
+        marquee.attachIfNeeded()
+        XCTAssertTrue(marquee.rectCaptureRecognizer.view === stack.view, "方形框选手势必须挂载到 PageStackController.view 以实现双指透传")
+
+        let scroll = try XCTUnwrap(stack.view.subviews.first(where: { $0 is UIScrollView }) as? UIScrollView)
+        // 在第 1 页区域拉出选框
+        let page0Rect = try XCTUnwrap(stack.convertPageRectToViewport(CGRect(x: 80, y: 120, width: 240, height: 150), pageIndex: 0))
+        marquee.beginDrag(at: page0Rect.origin)
+        marquee.updateDrag(to: CGPoint(x: page0Rect.maxX, y: page0Rect.maxY))
+        marquee.endDrag(at: CGPoint(x: page0Rect.maxX, y: page0Rect.maxY))
+
+        let anchoredBefore = try XCTUnwrap(marquee.anchoredSelection)
+        XCTAssertEqual(anchoredBefore.pageIndex, 0)
+        XCTAssertEqual(anchoredBefore.pageID, doc.pages[0].id)
+        XCTAssertTrue(marquee.hitTest(CGPoint(x: page0Rect.midX, y: page0Rect.midY), with: nil) === marquee)
+        XCTAssertNil(marquee.hitTest(CGPoint(x: 12, y: 12), with: nil), "选框外部必须保持完全透传")
+
+        // 模拟双指向上滚动 90pt -> KVO 自动重投影选框跟随页面移动 -90pt
+        let oldOffset = scroll.contentOffset
+        scroll.contentOffset = CGPoint(x: oldOffset.x, y: oldOffset.y + 90)
+        let anchoredAfterScroll = try XCTUnwrap(marquee.anchoredSelection)
+        XCTAssertEqual(anchoredAfterScroll.viewportRect.midY, anchoredBefore.viewportRect.midY - 90, accuracy: 1.5,
+                       "纸张/PDF 方形选框必须锚定页坐标并在双指滚屏时实时跟随页面")
+
+        // 离场卸载后不得残留手势识别器
+        marquee.detachFromHost()
+        XCTAssertNil(marquee.rectCaptureRecognizer.view, "退出方形框选后必须彻底卸载挂载在 PageStackController.view 上的手势")
+    }
+
+    func testPaperRectMarqueeSinglePageTurnWhiteboardAndOffscreenSelectionGuards() async throws {
+        // 1. 单页流翻页 & 切入无限白板：非当前排布页自动清空选框，绝不投影鬼影
+        let root = temporaryRoot(self)
+        let paper = PageDefaults(template: .blank, paperColor: .white, pageSize: .letter)
+        let p0 = paper.newPage()
+        let p1 = paper.newPage()
+        let boardPage = NotebookPage.board(template: .dotted, color: .white)
+        let manifest = NotebookManifest(title: "单页白板清框回归", defaults: paper, pages: [p0, p1, boardPage])
+        try await NotebookPackage(root: root, id: manifest.id).create(manifest)
+        let doc = try await NotebookDocument.open(manifest.id, root: root)
+
+        let session = EditorSession(document: doc)
+        let stack = PageStackController(session: session)
+        session.canvas = stack
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 900, height: 760)
+        let container = UIViewController()
+        window.rootViewController = container
+        window.makeKeyAndVisible()
+        container.view.frame = window.bounds
+        container.addChild(stack)
+        stack.view.frame = container.view.bounds
+        container.view.addSubview(stack.view)
+        stack.didMove(toParent: container)
+
+        let marquee = PaperRectMarqueeCanvasView(frame: container.view.bounds)
+        container.view.addSubview(marquee)
+        container.view.layoutIfNeeded()
+        defer {
+            marquee.detachFromHost()
+            marquee.removeFromSuperview()
+            window.isHidden = true
+        }
+
+        var latestCallbackSelection: PaperAnchoredRectSelection?
+        marquee.pageStackProvider = { [weak stack] in stack }
+        marquee.pageIDForIndex = { idx in doc.pages.indices.contains(idx) ? doc.pages[idx].id : nil }
+        marquee.onAnchoredSelectionChanged = { latestCallbackSelection = $0 }
+        marquee.attachIfNeeded()
+
+        // 切到单页流并在第 1 页建框
+        session.pageFlow = .single
+        stack.setPageFlow(.single)
+        container.view.layoutIfNeeded()
+
+        let page0Rect = try XCTUnwrap(stack.convertPageRectToViewport(CGRect(x: 80, y: 120, width: 240, height: 150), pageIndex: 0))
+        marquee.beginDrag(at: page0Rect.origin)
+        marquee.updateDrag(to: CGPoint(x: page0Rect.maxX, y: page0Rect.maxY))
+        marquee.endDrag(at: CGPoint(x: page0Rect.maxX, y: page0Rect.maxY))
+        XCTAssertEqual(marquee.anchoredSelection?.pageIndex, 0)
+        XCTAssertEqual(latestCallbackSelection?.pageIndex, 0)
+
+        // 单页流翻至第 2 页 -> 第 1 页不再处于 liveVoiceVisiblePages，选框必须立即自动清空，杜绝鬼影
+        stack.scrollToPage(1, animated: false)
+        container.view.layoutIfNeeded()
+        XCTAssertFalse(stack.liveVoiceVisiblePages.contains(where: { $0.index == 0 }))
+        XCTAssertNil(marquee.anchoredSelection, "单页流翻页后旧页选框必须立即清空，绝不作为鬼影投影到新页")
+        XCTAssertNil(latestCallbackSelection, "清框回调必须同步清空 SwiftUI 状态以隐藏浮条")
+
+        // 在第 2 页建框后切入第 3 页无限白板（solo）-> 同样必须立即清空
+        let page1Rect = try XCTUnwrap(stack.convertPageRectToViewport(CGRect(x: 90, y: 130, width: 220, height: 140), pageIndex: 1))
+        marquee.beginDrag(at: page1Rect.origin)
+        marquee.updateDrag(to: CGPoint(x: page1Rect.maxX, y: page1Rect.maxY))
+        marquee.endDrag(at: CGPoint(x: page1Rect.maxX, y: page1Rect.maxY))
+        XCTAssertEqual(marquee.anchoredSelection?.pageIndex, 1)
+
+        stack.scrollToPage(2, animated: false)
+        container.view.layoutIfNeeded()
+        XCTAssertFalse(stack.liveVoiceVisiblePages.contains(where: { $0.index == 1 }))
+        XCTAssertNil(marquee.anchoredSelection, "切入无限白板（solo）后原纸张页选框必须立即清空")
+
+        // 2. 连续流多页同屏保留 vs 完全滚离第 1 页后自动清框
+        let contRoot = temporaryRoot(self)
+        let c0 = paper.newPage(), c1 = paper.newPage(), c2 = paper.newPage()
+        let contManifest = NotebookManifest(title: "连续流离屏回归", defaults: paper, pages: [c0, c1, c2])
+        try await NotebookPackage(root: contRoot, id: contManifest.id).create(contManifest)
+        let contDoc = try await NotebookDocument.open(contManifest.id, root: contRoot)
+        let contSession = EditorSession(document: contDoc)
+        contSession.pageFlow = .continuous
+        let contStack = PageStackController(session: contSession)
+        contSession.canvas = contStack
+        contStack.setPageFlow(.continuous)
+
+        let contWindow = UIWindow(windowScene: scene)
+        contWindow.frame = CGRect(x: 0, y: 0, width: 900, height: 760)
+        let contVC = UIViewController()
+        contWindow.rootViewController = contVC
+        contWindow.makeKeyAndVisible()
+        contVC.view.frame = contWindow.bounds
+        contVC.addChild(contStack)
+        contStack.view.frame = contVC.view.bounds
+        contVC.view.addSubview(contStack.view)
+        contStack.didMove(toParent: contVC)
+
+        let contMarquee = PaperRectMarqueeCanvasView(frame: contVC.view.bounds)
+        contVC.view.addSubview(contMarquee)
+        contVC.view.layoutIfNeeded()
+        defer {
+            contMarquee.detachFromHost()
+            contMarquee.removeFromSuperview()
+            contWindow.isHidden = true
+        }
+        contMarquee.pageStackProvider = { [weak contStack] in contStack }
+        contMarquee.pageIDForIndex = { idx in contDoc.pages.indices.contains(idx) ? contDoc.pages[idx].id : nil }
+        contMarquee.attachIfNeeded()
+
+        let contPage0Rect = try XCTUnwrap(contStack.convertPageRectToViewport(CGRect(x: 80, y: 100, width: 240, height: 150), pageIndex: 0))
+        contMarquee.beginDrag(at: contPage0Rect.origin)
+        contMarquee.updateDrag(to: CGPoint(x: contPage0Rect.maxX, y: contPage0Rect.maxY))
+        contMarquee.endDrag(at: CGPoint(x: contPage0Rect.maxX, y: contPage0Rect.maxY))
+        let anchoredPage0 = try XCTUnwrap(contMarquee.anchoredSelection)
+        XCTAssertEqual(anchoredPage0.pageIndex, 0)
+
+        // 连续流双页同屏（第 1 页仍在 visiblePageIndices）应保留选框；完全滚离后应清理
+        XCTAssertTrue(
+            ClassicPaperEditorView.shouldRetainPaperAnchoredRectSelection(
+                anchoredPage0,
+                existingPageIDs: [c0.id, c1.id, c2.id],
+                visiblePageIndices: [0, 1]
+            ),
+            "连续流双页同屏时第 1 页仍在可见页集合内，不得误清选框"
+        )
+        XCTAssertFalse(
+            ClassicPaperEditorView.shouldRetainPaperAnchoredRectSelection(
+                anchoredPage0,
+                existingPageIDs: [c0.id, c1.id, c2.id],
+                visiblePageIndices: [1, 2]
+            ),
+            "锚定页已滚离可见页集合时必须清理选框"
+        )
+
+        contStack.scrollToPage(2, animated: false)
+        contVC.view.layoutIfNeeded()
+        XCTAssertFalse(contStack.liveVoiceVisiblePages.contains(where: { $0.index == 0 }))
+        XCTAssertNil(contMarquee.anchoredSelection, "连续流滚至第 3 页（第 1 页已完全离屏）时必须自动清空选框")
+
+        // 3. 顶栏「发给 AI」/「讲题」/语音交接前的有效视口裁切门控（防静默失效与错绑旧页）
+        let canvasBounds = CGRect(x: 0, y: 0, width: 900, height: 760)
+        let onScreen = PaperAnchoredRectSelection(
+            pageIndex: 0,
+            pageID: c0.id,
+            pageRect: CGRect(x: 80, y: 80, width: 240, height: 150),
+            viewportRect: CGRect(x: 100, y: 120, width: 240, height: 150)
+        )
+        XCTAssertNotNil(
+            ClassicPaperEditorView.resolveActivePaperRectSelection(onScreen, visiblePageIndices: [0, 1], canvasBounds: canvasBounds)
+        )
+
+        // 部分滑出顶部但仍留 30pt 可见高度 -> 仍允许有效裁剪
+        var partiallyVisible = onScreen
+        partiallyVisible.viewportRect = CGRect(x: 100, y: -120, width: 240, height: 150)
+        XCTAssertNotNil(
+            ClassicPaperEditorView.resolveActivePaperRectSelection(partiallyVisible, visiblePageIndices: [0, 1], canvasBounds: canvasBounds)
+        )
+
+        // 第 1 页底部仍在视口内（0 仍在 visiblePageIndices），但顶部选框已完全滑出屏外 -> 必须返回 nil，回退常规视口绝不静默失效或错页
+        var scrolledOffTop = onScreen
+        scrolledOffTop.viewportRect = CGRect(x: 100, y: -220, width: 240, height: 150)
+        XCTAssertNil(
+            ClassicPaperEditorView.resolveActivePaperRectSelection(scrolledOffTop, visiblePageIndices: [0, 1], canvasBounds: canvasBounds),
+            "选框已完全滑出屏外时必须回退当前视口，绝不令顶栏发给 AI 静默失效或令讲题错绑第 1 页"
+        )
+
+        // 仅余 < 8pt 细条 -> 视为无效交集，回退常规路径
+        var sliverOnly = onScreen
+        sliverOnly.viewportRect = CGRect(x: 100, y: -145, width: 240, height: 150)
+        XCTAssertNil(
+            ClassicPaperEditorView.resolveActivePaperRectSelection(sliverOnly, visiblePageIndices: [0, 1], canvasBounds: canvasBounds)
+        )
+
+        // 锚定页已不在可见页列表（例如单页流已翻页或切白板）即使坐标在屏内也必须返回 nil
+        XCTAssertNil(
+            ClassicPaperEditorView.resolveActivePaperRectSelection(onScreen, visiblePageIndices: [1], canvasBounds: canvasBounds),
+            "锚定页已不在 liveVoiceVisiblePages 时必须拒绝复用旧选框"
+        )
+    }
 }

@@ -21,6 +21,7 @@ public enum InkBridgeIconName: String, CaseIterable, Hashable, Sendable {
     case eraserPartial = "eraser-partial"
     case eraserWhole = "eraser-whole"
     case lasso = "lasso"
+    case lassoRect = "lasso-rect"
     case tape = "tape"
     case stickyNote = "sticky-note"
     case laserDot = "laser-dot"
@@ -167,6 +168,17 @@ public enum InkBridgeIconName: String, CaseIterable, Hashable, Sendable {
                 "M12 4.75c4.56 0 8.25 2.35 8.25 5.25s-3.69 5.25-8.25 5.25S3.75 12.9 3.75 10 7.44 4.75 12 4.75z",
                 "M6.5 14.6a1.4 1.4 0 1 0 2.8 0 1.4 1.4 0 1 0-2.8 0",
                 "M7.6 16c-.5 1.3.1 2.3 1 2.9 1 .7.9 1.8-.3 2.35"
+            ]
+        case .lassoRect:
+            return [
+                "M4.25 8.5V5.75a1.5 1.5 0 0 1 1.5-1.5H8.5",
+                "M15.5 4.25h2.75a1.5 1.5 0 0 1 1.5 1.5V8.5",
+                "M19.75 15.5v2.75a1.5 1.5 0 0 1-1.5 1.5H15.5",
+                "M8.5 19.75H5.75a1.5 1.5 0 0 1-1.5-1.5V15.5",
+                "M10.75 4.25h2.5",
+                "M10.75 19.75h2.5",
+                "M4.25 10.75v2.5",
+                "M19.75 10.75v2.5"
             ]
         case .tape:
             return [

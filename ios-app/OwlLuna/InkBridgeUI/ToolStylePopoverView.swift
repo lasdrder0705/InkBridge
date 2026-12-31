@@ -97,6 +97,7 @@ public struct ToolStylePopoverView: View {
     public var activeTool: IBEditorTool
     @Binding public var writingStyle: IBWritingStyleState
     @Binding public var eraserStyle: IBEraserStyleState
+    @Binding public var lassoMode: IBLassoSelectionMode
     @Binding public var tapeState: IBTapeToolState
     @Binding public var stickyNoteStyle: StickyNotePaperStyle
     @Binding public var laserSettings: LaserSettings
@@ -104,6 +105,8 @@ public struct ToolStylePopoverView: View {
     public var caretOffsetX: CGFloat?
 
     public var onAddToFavorites: () -> Void
+    public var onLassoSendToAI: (() -> Void)?
+    public var onClearCurrentLayer: (() -> Void)?
     public var onRevealAllTapes: () -> Void
     public var onCoverAllTapes: () -> Void
     public var onAddStickyNote: () -> Void
@@ -118,12 +121,15 @@ public struct ToolStylePopoverView: View {
         activeTool: IBEditorTool,
         writingStyle: Binding<IBWritingStyleState>,
         eraserStyle: Binding<IBEraserStyleState>,
+        lassoMode: Binding<IBLassoSelectionMode> = .constant(.freeform),
         tapeState: Binding<IBTapeToolState>,
         stickyNoteStyle: Binding<StickyNotePaperStyle> = .constant(.warmButter),
         laserSettings: Binding<LaserSettings>,
         canAddFavorite: Bool = true,
         caretOffsetX: CGFloat? = nil,
         onAddToFavorites: @escaping () -> Void = {},
+        onLassoSendToAI: (() -> Void)? = nil,
+        onClearCurrentLayer: (() -> Void)? = nil,
         onRevealAllTapes: @escaping () -> Void = {},
         onCoverAllTapes: @escaping () -> Void = {},
         onAddStickyNote: @escaping () -> Void = {},
@@ -133,12 +139,15 @@ public struct ToolStylePopoverView: View {
         self.activeTool = activeTool
         self._writingStyle = writingStyle
         self._eraserStyle = eraserStyle
+        self._lassoMode = lassoMode
         self._tapeState = tapeState
         self._stickyNoteStyle = stickyNoteStyle
         self._laserSettings = laserSettings
         self.canAddFavorite = canAddFavorite
         self.caretOffsetX = caretOffsetX
         self.onAddToFavorites = onAddToFavorites
+        self.onLassoSendToAI = onLassoSendToAI
+        self.onClearCurrentLayer = onClearCurrentLayer
         self.onRevealAllTapes = onRevealAllTapes
         self.onCoverAllTapes = onCoverAllTapes
         self.onAddStickyNote = onAddStickyNote
@@ -153,6 +162,8 @@ public struct ToolStylePopoverView: View {
                 writingContent
             case .eraser:
                 eraserContent
+            case .lasso:
+                lassoContent
             case .tape:
                 tapeContent
             case .stickyNote:
@@ -957,6 +968,118 @@ public struct ToolStylePopoverView: View {
                     .font(IBFont.caption.monospacedDigit())
                     .foregroundStyle(IBColor.textSecondary)
                     .frame(width: 38, alignment: .trailing)
+            }
+        }
+    }
+
+    private var lassoContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("套索模式")
+                        .font(IBFont.subheadSemibold)
+                        .foregroundStyle(IBColor.textPrimary)
+                    Text(lassoMode.hintText)
+                        .font(IBFont.caption2)
+                        .foregroundStyle(IBColor.textTertiary)
+                }
+                Spacer()
+            }
+
+            sectionDivider
+
+            VStack(spacing: 6) {
+                ForEach(IBLassoSelectionMode.allCases) { mode in
+                    let isSelected = (lassoMode == mode)
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        lassoMode = mode
+                    } label: {
+                        HStack(spacing: 10) {
+                            InkBridgeIcon(
+                                mode.iconName,
+                                size: 19,
+                                color: isSelected ? IBColor.accent : IBColor.textSecondary
+                            )
+                            .frame(width: 28, height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: IBRadius.sm, style: .continuous)
+                                    .fill(isSelected ? IBColor.accent.opacity(0.14) : IBColor.surfaceSunken)
+                            )
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mode.chineseLabel)
+                                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? IBColor.accent : IBColor.textPrimary)
+                                Text(mode.detailDescription)
+                                    .font(IBFont.caption2)
+                                    .foregroundStyle(IBColor.textTertiary)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 4)
+                            if isSelected {
+                                InkBridgeIcon(.check, size: 14, color: IBColor.accent)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                .fill(isSelected ? IBColor.accentSoft : IBColor.surfaceSunken.opacity(0.55))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                .stroke(isSelected ? IBColor.accent.opacity(0.45) : IBColor.lineHairline, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .ibPencilHover(shape: RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous))
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+
+            if onLassoSendToAI != nil || onClearCurrentLayer != nil {
+                sectionDivider
+                HStack(spacing: 8) {
+                    if let onLassoSendToAI {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onLassoSendToAI()
+                        } label: {
+                            HStack(spacing: 5) {
+                                InkBridgeIcon(.aiSpark, size: 14, color: IBColor.accent)
+                                Text("发给 AI")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(IBColor.accent)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                    .fill(IBColor.accentSoft)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let onClearCurrentLayer {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onClearCurrentLayer()
+                        } label: {
+                            Text("清空当前层")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(IBColor.danger)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 32)
+                                .background(
+                                    RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                        .fill(IBColor.dangerSoft)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
         }
     }

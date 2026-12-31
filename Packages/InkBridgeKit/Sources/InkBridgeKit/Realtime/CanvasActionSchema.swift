@@ -967,7 +967,7 @@ public struct CoursewareLiveActionCommand: Codable, Hashable, Sendable {
     }
 }
 
-/// 屏幕/画布交互操控动作（点击、双击、调节滑块/输入值、拖拽、滚动、滑动、翻页、缩放、切换工具、撤销/重做、清除本页批注）。
+/// 屏幕/画布交互操控动作（点击、双击、调节滑块/输入值、拖拽、滚动、滑动、翻页/新建页、缩放、切换工具、撤销/重做、清除本页批注）。
 public struct UIInteractionCommand: Codable, Hashable, Sendable {
     public enum Operation: String, Codable, Hashable, Sendable {
         case tap = "tap"
@@ -990,7 +990,7 @@ public struct UIInteractionCommand: Codable, Hashable, Sendable {
     public var point: RealtimeNormPoint?
     /// 滑动/拖拽终点坐标（可选，未传时按 `direction` + `amount` 计算）。
     public var endPoint: RealtimeNormPoint?
-    /// 方向：`up` / `down` / `left` / `right` / `next` / `prev` / `in` / `out` / `reset`。
+    /// 方向：`up` / `down` / `left` / `right` / `next` / `prev` / `new` / `in` / `out` / `reset`。
     public var direction: String?
     /// 滚动/滑动幅度（占视口比例，默认 0.45，范围 0.08~1.5）。
     public var amount: Double?
@@ -1006,6 +1006,10 @@ public struct UIInteractionCommand: Codable, Hashable, Sendable {
     public var value: String?
     /// 滑块或数值控件的相对增减量（如 `-10`、`+15`）。
     public var delta: Double?
+    /// 是否显式新建一页空白页并跳转过去（兼容 `add_page` / `new_page` / `direction:"new"`）。
+    public var createNewPage: Bool
+    /// 当向后翻页且当前已在最后一页时，是否自动新建空白页并跳转（用于「翻到下一页再画图」等连续复合指令）。
+    public var createIfAtEnd: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -1019,13 +1023,25 @@ public struct UIInteractionCommand: Codable, Hashable, Sendable {
         scale: Double? = nil,
         tool: String? = nil,
         value: String? = nil,
-        delta: Double? = nil
+        delta: Double? = nil,
+        createNewPage: Bool = false,
+        createIfAtEnd: Bool = false
     ) {
         self.id = id
         self.op = op
         self.point = point
         self.endPoint = endPoint
-        self.direction = direction?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawDir = direction?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedDir: String? = rawDir.flatMap { d in
+            switch d {
+            case "": return nil
+            case "previous", "backward", "back": return "prev"
+            case "forward": return "next"
+            case "add", "create", "blank", "new_page", "add_page": return "new"
+            default: return d
+            }
+        }
+        self.direction = normalizedDir
         self.amount = amount.map { min(max($0, 0.08), 1.5) }
         let trimmedTarget = target?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.target = (trimmedTarget?.isEmpty == false) ? trimmedTarget : nil
@@ -1036,6 +1052,32 @@ public struct UIInteractionCommand: Codable, Hashable, Sendable {
         let trimmedValue = value?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.value = (trimmedValue?.isEmpty == false) ? trimmedValue : nil
         self.delta = delta
+        self.createNewPage = createNewPage || (op == .turnPage && normalizedDir == "new")
+        self.createIfAtEnd = createIfAtEnd
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, op, point, endPoint, direction, amount, target, page, scale, tool, value, delta, createNewPage, createIfAtEnd
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString,
+            op: try c.decode(Operation.self, forKey: .op),
+            point: try c.decodeIfPresent(RealtimeNormPoint.self, forKey: .point),
+            endPoint: try c.decodeIfPresent(RealtimeNormPoint.self, forKey: .endPoint),
+            direction: try c.decodeIfPresent(String.self, forKey: .direction),
+            amount: try c.decodeIfPresent(Double.self, forKey: .amount),
+            target: try c.decodeIfPresent(String.self, forKey: .target),
+            page: try c.decodeIfPresent(Int.self, forKey: .page),
+            scale: try c.decodeIfPresent(Double.self, forKey: .scale),
+            tool: try c.decodeIfPresent(String.self, forKey: .tool),
+            value: try c.decodeIfPresent(String.self, forKey: .value),
+            delta: try c.decodeIfPresent(Double.self, forKey: .delta),
+            createNewPage: try c.decodeIfPresent(Bool.self, forKey: .createNewPage) ?? false,
+            createIfAtEnd: try c.decodeIfPresent(Bool.self, forKey: .createIfAtEnd) ?? false
+        )
     }
 }
 
@@ -1548,6 +1590,7 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
                 }
                 return "\(dirLabel)滑动页面"
             case .turnPage:
+                if cmd.createNewPage { return "新建空白页" }
                 if let p = cmd.page { return "翻到第 \(p) 页" }
                 return cmd.direction == "prev" ? "上一页" : "下一页"
             case .zoom:
@@ -1564,6 +1607,40 @@ public enum RealtimeCanvasAction: Codable, Hashable, Sendable {
             }
         case .coursewareLiveAction(let cmd):
             return "课件联动：\(cmd.op.rawValue)"
+        }
+    }
+
+    /// 是否属于改变当前页面或视口几何位置的导航类动作（后续落笔动作必须等待其稳定并刷新新页上下文）。
+    public var isPageOrViewportNavigation: Bool {
+        switch self {
+        case .uiAction(let cmd):
+            return [.turnPage, .scroll, .swipe, .zoom].contains(cmd.op)
+        case .coursewareLiveAction(let cmd):
+            return [.nextSlide, .prevSlide, .createSlide].contains(cmd.op)
+        default:
+            return false
+        }
+    }
+
+    /// 是否属于切页 / 新建页动作（需要触发页面级切换稳定屏障并锁定新页目标）。
+    public var isPageSwitchNavigation: Bool {
+        switch self {
+        case .uiAction(let cmd):
+            return cmd.op == .turnPage
+        case .coursewareLiveAction(let cmd):
+            return [.nextSlide, .prevSlide, .createSlide].contains(cmd.op)
+        default:
+            return false
+        }
+    }
+
+    /// 是否属于画布/便签绘图、书写或笔迹编辑动作。
+    public var isCanvasInkMutation: Bool {
+        switch self {
+        case .writeInk, .drawShape, .drawPolyline, .drawAxesPlot, .stickyNote, .eraseInk, .toolboxAction:
+            return true
+        case .uiAction, .coursewareLiveAction:
+            return false
         }
     }
 }
@@ -1584,17 +1661,18 @@ public enum RealtimeToolSchemaRegistry {
             "图像下的解析式用 write_ink(text=公式, target_plot_id=visible_plots 里的 id)，每图单独一次，按该图的 equation 写上下分式。各图名称或公式分开写，不将多幅图的标签堆成一列。没有图 ID 可用 placement=viewport 和 anchor 指定每条文字的左上角。修改公式不能擦图或坐标轴，只有用户明确要求文本框才用 add_text_box。",
             "核心执行原则：",
             enableVoicePlayback
-                ? "1. 动作绝对优先：第一行立刻调用工具执行，最后再附一句不超过 12 字的简短口语确认。"
-                : "1. 静默直办模式：禁止输出任何寒暄、解释或 speak 语音字段，直接输出最短动作指令立即执行。",
-            "2. 严格区分「圈出/标注页面已有内容」与「新建示意图/函数图」：① 圈出、框出、划出、下划线、波浪线、高亮、箭头指出页面已有公式或文字时，从 page_landmarks 选出目标并传 target_landmark_id=\"L...\" 与 annotate_existing=true（红圈用 kind=\"ellipse\"、红框用 kind=\"rect\"、下划线用 kind=\"line\"、箭头用 kind=\"arrow\"，color=\"#E0453A\"）；② 绘制全新函数图像或解析几何曲线（双曲线/椭圆/抛物线/圆方程）时，不得传 annotate_existing=true，必须用 draw_axes_plot 连同完整直角坐标系一次画出（圆锥曲线用 conics 数组，函数用 curves 数组），并可附 near_landmark_id=\"L...\" 表明关联算式；追问补画坐标轴/渐近线/焦点时对齐 last_ai_figure_box_1000 原位补全；要求「换一个」时先调 erase_ink(scope=\"last\") 再画新图。",
-            "3. 写字与可揭开便签（sticky_note）：① 数学公式请始终使用标准 LaTeX（如 \\frac{1}{2}、x^{2}、\\sqrt{x}、\\begin{cases} a \\\\ b \\end{cases}、\\kappa、\\alpha、\\parallel、\\Rightarrow，JSON 中反斜杠双写 \\\\，方程组换行写 \\\\\\\\）；写板书、公式或解题步骤直接调用 write_ink（可附 near_landmark_id=\"L...\"）或 sticky_note，伴生视觉排版导演 AI 会自动协调精准落位与是否写入便签；② 当你主动调用 sticky_note(action=\"create\", title=\"...\", text=\"...\", style=...) 时请尽量一次性带入 text/lines（即使先建便签再跟 write_ink，客户端也会同轮绑定同一便签绝不写散）；续写用 sticky_note(action=\"append\")，揭开/盖回用 peel / unpeel。",
-            "4. 擦除笔迹必须调用 erase_ink（scope=\"region\"/\"last\"/\"ai_all\"/\"all\"；连续追问换画新图时优先调用 erase_ink(scope=\"ai_all\", target=\"ai_all\") 仅清空本会话 AI 临时笔迹并 100% 保留用户自己的手写内容），严禁用画白线冒充擦除。",
-            "5. 你可以自由调用全部工具箱原生能力 toolbox_action（复习胶带 add_tape/toggle_tape/reveal_all_tapes/cover_all_tapes/remove_tape、文本框 add_text_box、荧光笔 highlight、套索 lasso_delete/lasso_recolor/lasso_move/lasso_rotate/lasso_scale、直尺 toggle_ruler、激光笔 laser_point、笔刷 set_brush）。新图自行选择空白处，补图应与原图精确重合。没有用户指令不要移动或清除原图。",
-            "6. 操控 HTML 课件与界面控件统一调用 ui_action（点击 tap、调节滑块/数值必须用 set_value 传 target 与 value/delta、拖拽 drag、滚动 scroll、翻页 turn_page、缩放 zoom、切工具 switch_tool、撤销/重做 undo/redo）。",
-            "7. 诚实底线：用户输入明显未说完的碎片时严禁擅自乱写无关内容；凡用户要求操作画布、滑块、工具箱或便签，必须真正发出对应工具指令，绝不口头假装已完成。"
+                ? "1. 动作绝对优先且完整支持多步连续操作：第一行立刻调用工具执行，最后再附一句不超过 12 字的简短口语确认。"
+                : "1. 静默直办且完整支持多步连续操作：禁止输出任何寒暄、解释或 speak 语音字段，直接按先后顺序输出全部所需动作指令立即执行。",
+            "2. 多步复合连续指令必须按时间先后顺序发出全部动作（多条 function call 或多行 NDJSON，严禁只发最后一步而跳过前置翻页/新建页/清屏！）：例如「翻到下一页/第 N 页再画抛物线」必须先发 ui_action(op=\"turn_page\", direction=\"next\", create_if_needed=true) 或 page=N，紧接着再发 draw_axes_plot / draw_shape / write_ink；「新建一页再画图再写公式」必须先发 ui_action(op=\"turn_page\", direction=\"new\")，再发 draw_axes_plot，再发 write_ink；「先清空再画新图再写结论」按顺序连发 erase_ink → draw_axes_plot → write_ink。客户端内置严格的顺序执行与翻页稳定屏障：会先完成翻页/新建页、等待新页布局就绪并刷新新页坐标系，再在新页上顺序落笔，绝不会画回旧页。",
+            "3. 严格区分「圈出/标注页面已有内容」与「新建示意图/函数图」：① 圈出、框出、划出、下划线、波浪线、高亮、箭头指出页面已有公式或文字时，从 page_landmarks 选出目标并传 target_landmark_id=\"L...\" 与 annotate_existing=true（红圈用 kind=\"ellipse\"、红框用 kind=\"rect\"、下划线用 kind=\"line\"、箭头用 kind=\"arrow\"，color=\"#E0453A\"）；② 绘制全新函数图像或解析几何曲线（双曲线/椭圆/抛物线/圆方程）时，不得传 annotate_existing=true，必须用 draw_axes_plot 连同完整直角坐标系一次画出（圆锥曲线用 conics 数组，函数用 curves 数组），并可附 near_landmark_id=\"L...\" 表明关联算式；追问补画坐标轴/渐近线/焦点时对齐 last_ai_figure_box_1000 原位补全；要求「换一个」时先调 erase_ink(scope=\"last\") 再画新图。",
+            "4. 写字与可揭开便签（sticky_note）：① 数学公式请始终使用标准 LaTeX（如 \\frac{1}{2}、x^{2}、\\sqrt{x}、\\begin{cases} a \\\\ b \\end{cases}、\\kappa、\\alpha、\\parallel、\\Rightarrow，JSON 中反斜杠双写 \\\\，方程组换行写 \\\\\\\\）；写板书、公式或解题步骤直接调用 write_ink（可附 near_landmark_id=\"L...\"）或 sticky_note，伴生视觉排版导演 AI 会自动协调精准落位与是否写入便签；② 当你主动调用 sticky_note(action=\"create\", title=\"...\", text=\"...\", style=...) 时请尽量一次性带入 text/lines（即使先建便签再跟 write_ink，客户端也会同轮绑定同一便签绝不写散）；续写用 sticky_note(action=\"append\")，揭开/盖回用 peel / unpeel。",
+            "5. 擦除笔迹必须调用 erase_ink（scope=\"region\"/\"last\"/\"ai_all\"/\"all\"；连续追问换画新图时优先调用 erase_ink(scope=\"ai_all\", target=\"ai_all\") 仅清空本会话 AI 临时笔迹并 100% 保留用户自己的手写内容），严禁用画白线冒充擦除。",
+            "6. 你可以自由调用全部工具箱原生能力 toolbox_action（复习胶带 add_tape/toggle_tape/reveal_all_tapes/cover_all_tapes/remove_tape、文本框 add_text_box、荧光笔 highlight、套索 lasso_delete/lasso_recolor/lasso_move/lasso_rotate/lasso_scale、直尺 toggle_ruler、激光笔 laser_point、笔刷 set_brush）。新图自行选择空白处，补图应与原图精确重合。没有用户指令不要移动或清除原图。",
+            "7. 操控 HTML 课件与界面控件统一调用 ui_action（点击 tap、调节滑块/数值必须用 set_value 传 target 与 value/delta、拖拽 drag、滚动 scroll、翻页/新建空白页 turn_page 支持 direction=\"next\"/\"prev\"/\"new\" 与 page 与 create_if_needed=true、缩放 zoom、切工具 switch_tool、撤销/重做 undo/redo）。",
+            "8. 诚实底线：用户输入明显未说完的碎片时严禁擅自乱写无关内容；凡用户要求操作画布、滑块、工具箱、翻页或便签，必须真正发出对应工具指令，绝不口头假装已完成或漏掉前置步骤。"
         ]
         if includeCoursewareTools {
-            lines.append("8. 在 Harness 课件工坊中新增/修改/纠偏课件页时，立刻调用 courseware_live_action（运行中用 steer_running，单页改用 edit_current_slide，新建用 create_slide）。")
+            lines.append("9. 在 Harness 课件工坊中新增/修改/纠偏课件页时，立刻调用 courseware_live_action（运行中用 steer_running，单页改用 edit_current_slide，新建用 create_slide）。")
         }
         return lines.joined(separator: "\n")
     }
@@ -1637,8 +1715,14 @@ public enum RealtimeToolSchemaRegistry {
           {"tool":"ui_action","op":"set_value","target":"截线 c 倾角 α","value":"70"} 或 {"tool":"ui_action","op":"set_value","target":"倾角 α","direction":"left","delta":-10}
           {"tool":"ui_action","op":"drag","point":{"x":420,"y":500},"end_point":{"x":620,"y":500}}
           {"tool":"ui_action","op":"scroll","direction":"down","amount":0.5,"point":{"x":500,"y":500}}
-          {"tool":"ui_action","op":"turn_page","direction":"next"} 或 {"tool":"ui_action","op":"turn_page","page":3}
+          {"tool":"ui_action","op":"turn_page","direction":"next","create_if_needed":true} 或 {"tool":"ui_action","op":"turn_page","page":3} 或 新建空白页 {"tool":"ui_action","op":"turn_page","direction":"new"}
           {"tool":"ui_action","op":"zoom","direction":"in"} / {"tool":"ui_action","op":"switch_tool","tool_kind":"eraser"} / {"tool":"ui_action","op":"undo"}
+        - 多步连续复合指令（必须按先后顺序逐行输出全部动作，客户端严格串行执行并在翻页/新建页后自动等待页面稳定、刷新新页坐标再执行后续绘图/书写，绝不漏掉翻页或画回旧页）：
+          例「跳转到下一页然后在新页面画抛物线再写顶点坐标」：
+          {"tool":"ui_action","op":"turn_page","direction":"next","create_if_needed":true}
+          {"tool":"draw_axes_plot","bounds":{"x":220,"y":200,"w":540,"h":380},"x_range":[-4,4],"y_range":[-2,8],"curves":[{"expr":"x^2","color":"#1E78FF","label":"y = x^2"}]}
+          {"tool":"write_ink","text":"顶点 (0, 0)","anchor":{"x":580,"y":610}}
+          例「新建空白页画一个圆并标出半径 r」：先输出 {"tool":"ui_action","op":"turn_page","direction":"new"}，再输出 {"tool":"draw_shape",...}，再输出 {"tool":"write_ink",...}
         - 课件工坊改稿：{"tool":"courseware_live_action","op":"edit_current_slide","page":1,"instruction":"..."}
         """
         if enableVoicePlayback {
@@ -1838,17 +1922,18 @@ public enum RealtimeToolSchemaRegistry {
             ),
             openAITool(
                 name: "ui_action",
-                description: "在笔记或互动 HTML 课件上直接执行点击、双击、调节滑块/输入框数值（set_value）、拖拽（drag）、滚动、滑动、翻页、缩放、切换笔刷工具、撤销/重做或清空批注。",
+                description: "在笔记或互动 HTML 课件上直接执行点击、双击、调节滑块/输入框数值（set_value）、拖拽（drag）、滚动、滑动、翻页或新建空白页（turn_page，direction=next/prev/new 或指定 page）、缩放、切换笔刷工具、撤销/重做或清空批注。完全支持在同一轮复合指令中按先后顺序先调用 ui_action(turn_page) 再连续调用 draw_axes_plot / draw_shape / write_ink，客户端会在翻页完成后自动刷新新页坐标再执行后续落笔。",
                 properties: [
                     "op": ["type": "string", "enum": ["tap", "double_tap", "set_value", "drag", "scroll", "swipe", "turn_page", "zoom", "switch_tool", "undo", "redo", "clear_annotations"]],
                     "point": pointSchema("操作起点或点击位置（0~1000 归一化视口坐标）"),
                     "end_point": pointSchema("滑动或拖拽终点（0~1000 归一化视口坐标，可选）"),
-                    "direction": ["type": "string", "enum": ["up", "down", "left", "right", "next", "prev", "in", "out", "reset"]],
+                    "direction": ["type": "string", "enum": ["up", "down", "left", "right", "next", "prev", "new", "in", "out", "reset"], "description": "翻页时支持 next（下一页）、prev（上一页）、new（新建一页空白页并跳转）"],
                     "amount": ["type": "number", "description": "滚动或滑动占视口比例（默认 0.45）"],
                     "target": ["type": "string", "description": "要点击或调值的按钮/滑块/标签文字（可选）"],
                     "value": ["type": "string", "description": "set_value 的绝对目标数值或选项值（如 70、120）"],
                     "delta": ["type": "number", "description": "set_value 的相对增减量（如 -10、+15）"],
                     "page": ["type": "integer", "description": "翻页目标页码（从 1 开始）"],
+                    "create_if_needed": ["type": "boolean", "description": "当 direction=next 且当前已在最后一页时，是否自动新建空白页并跳转（如「翻到下一页在新页面画图」建议传 true）"],
                     "scale": ["type": "number", "description": "目标缩放倍率（可选）"],
                     "tool_kind": ["type": "string", "enum": ["pen", "pencil", "highlighter", "eraser", "lasso", "laser", "hand"]]
                 ],
@@ -2188,7 +2273,7 @@ public enum RealtimeToolSchemaRegistry {
             cmd.exactPlacement = (arguments["placement"] as? String) == "viewport"
             return .drawPolyline(cmd)
 
-        case "erase_ink", "erase", "eraser", "clear_ai_ink", "erase_ai_ink":
+        case "erase_ink", "erase", "eraser", "clear_ai_ink", "erase_ai_ink", "clear_layer", "clear_canvas", "clear_page":
             let rawScope = (arguments["scope"] as? String ?? arguments["mode"] as? String ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let rawTarget = (arguments["target"] as? String ?? "")
@@ -2201,6 +2286,9 @@ public enum RealtimeToolSchemaRegistry {
             if normalized == "clear_ai_ink" || normalized == "erase_ai_ink" || aiAllAliases.contains(rawTarget) || aiAllAliases.contains(rawScope) {
                 scope = .aiAll
                 resolvedTarget = "ai_all"
+            } else if normalized == "clear_layer" || normalized == "clear_canvas" || normalized == "clear_page" {
+                scope = .all
+                resolvedTarget = rawTarget.isEmpty ? nil : rawTarget
             } else if let explicit = EraseInkCommand.Scope(rawValue: rawScope) {
                 scope = explicit
                 resolvedTarget = rawTarget.isEmpty ? nil : rawTarget
@@ -2407,7 +2495,7 @@ public enum RealtimeToolSchemaRegistry {
                 instruction: instruction
             ))
 
-        case "ui_action", "ui", "tap", "click", "double_tap", "set_value", "set_slider", "slider", "adjust", "scroll", "swipe", "drag", "turn_page", "zoom", "switch_tool", "undo", "redo", "clear_annotations":
+        case "ui_action", "ui", "tap", "click", "double_tap", "set_value", "set_slider", "slider", "adjust", "scroll", "swipe", "drag", "turn_page", "navigate_page", "navigate", "goto_page", "go_to_page", "jump_page", "jump_to_page", "switch_page", "change_page", "turn_to_page", "next_page", "prev_page", "previous_page", "add_page", "new_page", "create_page", "insert_page", "add_blank_page", "next_slide", "prev_slide", "previous_slide", "switch_slide", "goto_slide", "go_to_slide", "zoom", "switch_tool", "undo", "redo", "clear_annotations":
             let explicitOp = (
                 arguments["op"] as? String
                 ?? arguments["operation"] as? String
@@ -2420,7 +2508,8 @@ public enum RealtimeToolSchemaRegistry {
                 case "dblclick", "double_click": return .doubleTap
                 case "set_slider", "slider", "adjust", "set", "change_value", "set_range": return .setValue
                 case "pan", "fling": return .swipe
-                case "page", "goto_page", "next_page", "prev_page": return .turnPage
+                case "page", "navigate_page", "navigate", "goto_page", "go_to_page", "jump_page", "jump_to_page", "switch_page", "change_page", "turn_to_page", "next_page", "prev_page", "previous_page", "add_page", "new_page", "create_page", "insert_page", "add_blank_page", "next_slide", "prev_slide", "previous_slide", "switch_slide", "goto_slide", "go_to_slide":
+                    return .turnPage
                 case "zoom_in", "zoom_out", "zoom_reset": return .zoom
                 case "tool", "select_tool": return .switchTool
                 case "clear", "clear_ink": return .clearAnnotations
@@ -2432,16 +2521,33 @@ public enum RealtimeToolSchemaRegistry {
                 ?? pointFromXY(arguments["x"], arguments["y"])
             let endPoint = RealtimeNormPoint.parse(arguments["end_point"] ?? arguments["endPoint"] ?? arguments["to"] ?? arguments["end"])
                 ?? pointFromXY(arguments["end_x"] ?? arguments["to_x"], arguments["end_y"] ?? arguments["to_y"])
-            var direction = (arguments["direction"] as? String ?? arguments["dir"] as? String)?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            var direction = (
+                arguments["direction"] as? String
+                ?? arguments["dir"] as? String
+                ?? (op == .turnPage ? (arguments["action"] as? String ?? arguments["mode"] as? String) : nil)
+            )?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isExplicitAddPageOp = ["add_page", "new_page", "create_page", "insert_page", "add_blank_page"].contains(explicitOp)
+                || ["add_page", "new_page", "create_page", "insert_page", "add_blank_page"].contains(normalized)
             if direction == nil || direction?.isEmpty == true {
                 switch explicitOp {
-                case "next_page": direction = "next"
-                case "prev_page": direction = "prev"
+                case "next_page", "next_slide": direction = "next"
+                case "prev_page", "previous_page", "prev_slide", "previous_slide": direction = "prev"
+                case "add_page", "new_page", "create_page", "insert_page", "add_blank_page": direction = "new"
                 case "zoom_in": direction = "in"
                 case "zoom_out": direction = "out"
                 case "zoom_reset": direction = "reset"
                 default: break
+                }
+            }
+            // 兼容模型用 target="next"/"prev"/"new" 或 target="第3页" 传翻页目标
+            let rawTargetStr = (arguments["target"] as? String ?? arguments["label"] as? String ?? arguments["selector"] as? String)
+            if op == .turnPage, (direction == nil || direction?.isEmpty == true), let t = rawTargetStr?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                if ["next", "next_page", "next_slide", "下一页", "下页"].contains(t) {
+                    direction = "next"
+                } else if ["prev", "previous", "prev_page", "previous_page", "prev_slide", "上一页", "上页"].contains(t) {
+                    direction = "prev"
+                } else if ["new", "new_page", "add_page", "blank", "新页面", "空白页", "新建页"].contains(t) {
+                    direction = "new"
                 }
             }
             let rawValue: String? = {
@@ -2459,13 +2565,38 @@ public enum RealtimeToolSchemaRegistry {
             }()
             let delta = asDouble(arguments["delta"] ?? arguments["step_delta"] ?? arguments["offset"])
             let amount = asDouble(arguments["amount"] ?? arguments["distance"] ?? (op == .setValue ? nil : arguments["delta"]))
-            let target = (arguments["target"] as? String ?? arguments["label"] as? String ?? arguments["selector"] as? String)
-            let page = asDouble(arguments["page"]).map { Int($0.rounded()) }
+            let target = rawTargetStr
+            let page = asDouble(
+                arguments["page"]
+                ?? arguments["target_page"]
+                ?? arguments["page_number"]
+                ?? arguments["page_index"]
+                ?? arguments["slide"]
+                ?? arguments["slide_number"]
+            ).map { Int($0.rounded()) }
+            if op == .turnPage, page == nil, (direction == nil || direction?.isEmpty == true), let delta {
+                if delta < 0 { direction = "prev" }
+                else if delta > 0 { direction = "next" }
+            }
             let scale = asDouble(arguments["scale"])
             let tool = (arguments["tool_kind"] as? String)
                 ?? (arguments["brush"] as? String)
                 ?? (arguments["mode"] as? String)
                 ?? ((arguments["tool"] as? String).flatMap { ($0 == "ui_action" || $0 == "switch_tool") ? nil : $0 })
+            let parseBoolArg: ([String]) -> Bool = { keys in
+                for k in keys {
+                    if let b = arguments[k] as? Bool { return b }
+                    if let s = (arguments[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                        if ["true", "1", "yes"].contains(s) { return true }
+                        if ["false", "0", "no"].contains(s) { return false }
+                    }
+                }
+                return false
+            }
+            let createNewPage = isExplicitAddPageOp
+                || parseBoolArg(["create_new_page", "createNewPage", "new_page", "add_blank_page"])
+                || (op == .turnPage && (direction == "new" || direction == "add" || direction == "create" || direction == "blank"))
+            let createIfAtEnd = parseBoolArg(["create_if_needed", "createIfNeeded", "create_if_at_end", "createIfAtEnd", "auto_create"])
             return .uiAction(UIInteractionCommand(
                 id: commandID,
                 op: op,
@@ -2478,7 +2609,9 @@ public enum RealtimeToolSchemaRegistry {
                 scale: scale,
                 tool: tool,
                 value: rawValue,
-                delta: delta
+                delta: delta,
+                createNewPage: createNewPage,
+                createIfAtEnd: createIfAtEnd
             ))
 
         default:
@@ -2776,19 +2909,29 @@ public struct RealtimeNDJSONActionParser: Sendable {
         let spoken = (obj["speak"] as? String ?? obj["speech"] as? String ?? obj["say"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. 兼容包装数组：{"speak": "...", "actions": [...]} / {"commands": [...]} / {"tool_calls": [...]} / {"functionCalls": [...]}
-        let nestedKeys = ["actions", "commands", "tool_calls", "toolCalls", "functionCalls", "steps", "items"]
+        // 1. 兼容包装数组：{"speak": "...", "actions": [...]} / {"commands": [...]} / {"tool_calls": [...]} / {"functionCalls": [...]} / {"sequence": [...]} 等
+        let nestedKeys = ["actions", "commands", "tool_calls", "toolCalls", "functionCalls", "steps", "items", "sequence", "operations", "calls", "plan", "tasks"]
         var extractedNested = false
         for key in nestedKeys {
-            if let list = obj[key] as? [[String: Any]], !list.isEmpty {
-                extractedNested = true
-                if let spoken, !spoken.isEmpty {
-                    out.append(RealtimeParsedStreamItem(action: nil, spokenText: spoken))
+            if let rawList = obj[key] as? [Any], !rawList.isEmpty {
+                var childItems: [RealtimeParsedStreamItem] = []
+                for entry in rawList {
+                    if let dict = entry as? [String: Any] {
+                        childItems.append(contentsOf: extractItems(from: dict))
+                    } else if let str = entry as? String,
+                              let data = str.data(using: .utf8),
+                              let dict = parseJSONObjectLeniently(data) {
+                        childItems.append(contentsOf: extractItems(from: dict))
+                    }
                 }
-                for entry in list {
-                    out.append(contentsOf: extractItems(from: entry))
+                if !childItems.isEmpty {
+                    extractedNested = true
+                    out.append(contentsOf: childItems)
+                    if let spoken, !spoken.isEmpty {
+                        out.append(RealtimeParsedStreamItem(action: nil, spokenText: spoken))
+                    }
+                    break
                 }
-                break
             }
         }
         if extractedNested {
@@ -3002,19 +3145,32 @@ public struct RealtimeNDJSONActionParser: Sendable {
 
 public enum RealtimeFallbackActionSynthesizer {
     public struct Result: Equatable, Sendable {
-        public var action: RealtimeCanvasAction?
+        /// 按时间先后顺序排列的一组可执行动作（单步指令含 1 条，多步复合指令含 2~N 条）。
+        public var actions: [RealtimeCanvasAction]
         public var spokenText: String?
 
+        /// 向后兼容单动作访问（等价于 `actions.first`）。
+        public var action: RealtimeCanvasAction? {
+            get { actions.first }
+            set { actions = newValue.map { [$0] } ?? [] }
+        }
+
         public init(action: RealtimeCanvasAction? = nil, spokenText: String? = nil) {
-            self.action = action
+            self.actions = action.map { [$0] } ?? []
+            self.spokenText = spokenText
+        }
+
+        public init(actions: [RealtimeCanvasAction], spokenText: String? = nil) {
+            self.actions = actions
             self.spokenText = spokenText
         }
     }
 
-    /// 当模型本轮回复未产出任何显式工具调用时，根据用户口述与模型纯文本回复智能兜底：
+    /// 当模型本轮回复未产出任何显式工具调用时，根据用户口述与模型纯文本回复智能兜底（支持单步与多步连续复合指令）：
     /// - 场景 A（`includeCoursewareTools == true`）：命中翻页/预览/新建/修改等明确课件口令时自动补发 `courseware_live_action`；
     /// - 场景 B（纸张/HTML）：先剥离任意 JSON 协议包装（严禁把 `"speak":"..."` 或 `{...}` 写到画布），
-    ///   命中点击/滑动/翻页/缩放口令立即发 `ui_action`，命中明确书写请求或纯算式结论才补发 `write_ink`。
+    ///   若命中多步连续复合指令（如「跳转到下一页然后在新页面画抛物线」「新建一页再写公式」「翻到第 3 页再清空笔迹」），按先后顺序拆分并产出多条有序动作；
+    ///   否则按单步优先级依次推导擦除/工具箱/地标标注/坐标轴补全/UI操控/书写或图形动作。
     public static func synthesize(
         utterance: String,
         assistantText: String,
@@ -3041,6 +3197,18 @@ public enum RealtimeFallbackActionSynthesizer {
                 return Result(action: nil, spokenText: String(cleanReply.prefix(120)))
             }
             return Result()
+        }
+
+        // 0) 复合连续多步指令优先按先后顺序拆解（避免后半句的画图/擦除短路覆盖掉前半句的翻页/新建页！）
+        let compoundActions = synthesizeCompoundActions(
+            utterance: cleanUtterance,
+            assistantReply: cleanReply,
+            alreadySpoken: alreadySpoken,
+            pageLandmarks: pageLandmarks
+        )
+        if compoundActions.count >= 2 {
+            let spoken = cleanReply.isEmpty ? nil : String(cleanReply.prefix(60))
+            return Result(actions: compoundActions, spokenText: spoken)
         }
 
         // 只有明确要求给每张已有图补解析式时才由宿主读取原参数，不能把口头答复整段写到第一张图下。
@@ -3074,9 +3242,14 @@ public enum RealtimeFallbackActionSynthesizer {
             let spoken = cleanReply.isEmpty ? "坐标轴补上了。" : String(cleanReply.prefix(40))
             return Result(action: axesSupplement, spokenText: spoken)
         }
-        // 2) 其次识别点击/调滑块/滑动/翻页/缩放/撤销/切换工具口令（即使用极速或纯文本模型也能直接办事）
+        // 2) 其次识别点击/调滑块/滑动/翻页/新建页/缩放/撤销/切换工具口令（即使用极速或纯文本模型也能直接办事）
         if let uiAction = inferUIInteractionAction(utterance: cleanUtterance) {
             return Result(action: .uiAction(uiAction), spokenText: nil)
+        }
+        // 2.5) 明确基础几何/函数绘图口令兜底（如「画一个抛物线」「画一个圆」「画一个椭圆」）
+        if let directDraw = inferBasicDrawingFallbackAction(utterance: cleanUtterance) {
+            let spoken = cleanReply.isEmpty ? nil : String(cleanReply.prefix(60))
+            return Result(action: directDraw, spokenText: spoken)
         }
 
         if let writableText = extractWritableInkText(
@@ -3099,6 +3272,426 @@ public enum RealtimeFallbackActionSynthesizer {
             return Result(action: nil, spokenText: String(cleanReply.prefix(120)))
         }
         return Result()
+    }
+
+    /// 将复合连续中文/英文口令按时间顺序拆分为有序子句（保留坐标括号内的逗号不误拆）。
+    public static func splitCompoundClauses(_ utterance: String) -> [String] {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        // 先按括号外的显式顺序连接词与分句标点切分
+        let connectors: [String] = [
+            "然后再去", "然后再在", "然后再到", "然后再把", "然后再",
+            "然后去", "然后在", "然后到", "然后把", "然后",
+            "接着去", "接着在", "接着到", "接着把", "接着",
+            "紧接着",
+            "之后再去", "之后在", "之后去", "之后",
+            "以后再去", "以后在", "以后去", "以后",
+            "后在新页面", "后在新页", "后在那一页", "后在那页", "后到新页面", "后到新页", "后去新页面", "后去新页", "后去画", "后去写", "后再",
+            "并且去", "并且在", "并且",
+            "再去", "再在", "再到", "再把", "再",
+            "并在", "并去", "并",
+            "顺便",
+            " and then ", " then ",
+            "；", ";", "。", "，", ","
+        ]
+
+        var clauses: [String] = []
+        var current = ""
+        var parenDepth = 0
+        var idx = trimmed.startIndex
+
+        while idx < trimmed.endIndex {
+            let ch = trimmed[idx]
+            if ch == "(" || ch == "（" || ch == "[" || ch == "{" {
+                parenDepth += 1
+                current.append(ch)
+                idx = trimmed.index(after: idx)
+                continue
+            }
+            if ch == ")" || ch == "）" || ch == "]" || ch == "}" {
+                parenDepth = max(0, parenDepth - 1)
+                current.append(ch)
+                idx = trimmed.index(after: idx)
+                continue
+            }
+
+            if parenDepth == 0 {
+                let tail = trimmed[idx...]
+                if let matched = connectors.first(where: { conn in
+                    guard tail.lowercased().hasPrefix(conn) else { return false }
+                    // 避免把单字「再」「并」从常见词汇中间误切（如「再见」「再次」「并且」「合并」「并行」）
+                    if conn == "再" {
+                        let afterIdx = trimmed.index(idx, offsetBy: conn.count, limitedBy: trimmed.endIndex) ?? trimmed.endIndex
+                        let nextChar = afterIdx < trimmed.endIndex ? trimmed[afterIdx] : nil
+                        if let nextChar, "见次生试说".contains(nextChar) { return false }
+                        // 只有前文已有实质动作时「再」才作为顺序分隔符
+                        if current.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 { return false }
+                    }
+                    if conn == "并" {
+                        let afterIdx = trimmed.index(idx, offsetBy: conn.count, limitedBy: trimmed.endIndex) ?? trimmed.endIndex
+                        let nextChar = afterIdx < trimmed.endIndex ? trimmed[afterIdx] : nil
+                        if let nextChar, "行且列排非".contains(nextChar) { return false }
+                        if current.trimmingCharacters(in: .whitespacesAndNewlines).count < 2 { return false }
+                    }
+                    return true
+                }) {
+                    let piece = current.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,；;。")))
+                    if !piece.isEmpty {
+                        clauses.append(piece)
+                    }
+                    current.removeAll(keepingCapacity: true)
+                    // 保留「在新页面 / 在新页 / 去画 / 去写 / 把」等后半句语境前缀，避免丢失目标动词
+                    if matched.hasPrefix("后在新页面") {
+                        current = "在新页面"
+                    } else if matched.hasPrefix("后在新页") {
+                        current = "在新页"
+                    } else if matched.hasPrefix("后去画") {
+                        current = "画"
+                    } else if matched.hasPrefix("后去写") {
+                        current = "写"
+                    } else if matched.hasSuffix("把") {
+                        current = "把"
+                    }
+                    idx = trimmed.index(idx, offsetBy: matched.count)
+                    continue
+                }
+            }
+
+            current.append(ch)
+            idx = trimmed.index(after: idx)
+        }
+
+        let finalPiece = current.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,；;。")))
+        if !finalPiece.isEmpty {
+            clauses.append(finalPiece)
+        }
+        return clauses
+    }
+
+    /// 识别复合连续指令中「明确位于前半句的前置翻页 / 跳页 / 新建页动作」（且后半句包含实质性后续动作）：
+    /// - 用于双重防护：① 若模型漏发前置翻页而直接只发了后半句的画图/写字工具，自动补做前置翻页并稳定后再落笔；
+    ///   ② 在 `t=0` 告知视觉排版导演线程跳过基于旧页面的无谓排版请求。
+    /// - 严格排除「像上一页那样画」「参考下一页」「把图移到下一页」等指代/搬移句，以及纯单步翻页或翻页在后半句的场景。
+    public static func inferLeadingNavigationAction(from utterance: String) -> UIInteractionCommand? {
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lowerWhole = trimmed.lowercased()
+
+        // 排除纯粹提及旧页/移到其他页、否定翻页或明示留在当前页的非先跳页语义
+        let nonNavContextPhrases = [
+            "像上一页", "像下一页", "和上一页", "跟上一页", "参考上一页", "参考下一页", "参考第",
+            "对照上一页", "对照下一页", "对比上一页", "对比下一页",
+            "把这", "把图移", "把刚才", "移到下一页", "移动到下一页", "移到第", "搬到下一页", "复制到下一页"
+        ]
+        if containsAny(lowerWhole, nonNavContextPhrases) {
+            return nil
+        }
+
+        let clauses = splitCompoundClauses(trimmed)
+        guard clauses.count >= 2 else { return nil }
+        let firstClause = clauses[0]
+        let lowerFirst = firstClause.lowercased()
+        let trailingText = clauses.dropFirst().joined(separator: "，")
+        let lowerTrail = trailingText.lowercased()
+
+        // 后半句若显式要求在当前页/原地落笔，说明前半句仅是背景提及或否定，绝不可补做前置翻页
+        let explicitStayCurrentPageMarkers = [
+            "就在这里", "直接在这里", "就在这页", "就在这一页",
+            "在当前页", "当前页画", "当前页写", "在本页", "本页画", "本页写",
+            "原地", "就地", "right here", "on this page", "on the current page"
+        ]
+        if containsAny(lowerTrail, explicitStayCurrentPageMarkers) {
+            return nil
+        }
+        if lowerFirst.contains("看看") && containsAny(lowerTrail, ["在这里", "这页", "这一页"]) {
+            return nil
+        }
+
+        // 后半句必须包含实质性画布操作意图（画/写/标/擦/清/贴便签/胶带/文本框/高亮/函数/图形/公式）
+        let followUpMarkers = [
+            "画", "绘", "写", "标", "算", "推导", "解题", "公式", "算式",
+            "抛物线", "双曲线", "椭圆", "坐标系", "坐标轴", "函数", "三角形", "圆", "矩形", "正方形", "多边形",
+            "便签", "胶带", "文本框", "高亮", "荧光笔", "擦", "清空", "清除", "圈", "框", "下划线",
+            "draw", "plot", "write", "sketch", "clear", "erase", "note", "parabola", "ellipse", "circle", "triangle"
+        ]
+        guard containsAny(lowerTrail, followUpMarkers) else { return nil }
+
+        guard var nav = inferPageNavigationCommand(from: firstClause, isCompoundClause: true) else {
+            return nil
+        }
+        // 当用户说「跳转到下一页然后在新页面画图」且没有显式页码时，末页允许自动新建一页，彻底避免原地画回当前页
+        if nav.op == .turnPage && nav.page == nil && !nav.createNewPage && nav.direction == "next" {
+            nav.createIfAtEnd = true
+        }
+        return nav
+    }
+
+    private static func synthesizeCompoundActions(
+        utterance: String,
+        assistantReply: String,
+        alreadySpoken: Bool,
+        pageLandmarks: [RealtimePageLandmark]
+    ) -> [RealtimeCanvasAction] {
+        let clauses = splitCompoundClauses(utterance)
+        guard clauses.count >= 2 else { return [] }
+
+        var actions: [RealtimeCanvasAction] = []
+        var navigatedBefore = false
+        for (idx, clause) in clauses.enumerated() {
+            let trimmed = clause.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let hasSubsequentClauses = idx < clauses.count - 1
+
+            // 1) 优先识别翻页 / 新建页子句（不让画图/擦除吞掉前置翻页）
+            if var nav = inferPageNavigationCommand(from: trimmed, isCompoundClause: true) {
+                if nav.op == .turnPage && nav.page == nil && !nav.createNewPage && nav.direction == "next" && hasSubsequentClauses {
+                    nav.createIfAtEnd = true
+                }
+                actions.append(.uiAction(nav))
+                navigatedBefore = true
+                continue
+            }
+            // 2) 擦除 / 便签 / 工具箱子句
+            if let eraseOrTool = inferEraseOrToolboxAction(utterance: trimmed) {
+                actions.append(eraseOrTool)
+                continue
+            }
+            // 3) 若未翻页且命中当前页已有元素圈画/高亮
+            if !navigatedBefore, !pageLandmarks.isEmpty,
+               let landmark = PageLandmarkResolver.inferFallbackAnnotationAction(utterance: trimmed, landmarks: pageLandmarks) {
+                actions.append(landmark)
+                continue
+            }
+            // 4) 其他 UI 操作（滑动/缩放/撤销/调滑块/点击/切工具）
+            if let ui = inferUIInteractionAction(utterance: trimmed, isCompoundClause: true) {
+                actions.append(.uiAction(ui))
+                continue
+            }
+            // 5) 基础函数/圆锥曲线/几何图形绘制子句（如「在新页面画一个抛物线」「再画一个圆」）
+            if let draw = inferBasicDrawingFallbackAction(utterance: trimmed) {
+                actions.append(draw)
+                continue
+            }
+            // 6) 书写文字/公式子句（如「再写顶点坐标 (0, 0)」「写 y = x^2」）
+            if let writable = extractWritableInkText(
+                utterance: trimmed,
+                assistantReply: idx == clauses.count - 1 ? assistantReply : "",
+                alreadySpoken: alreadySpoken
+            ) {
+                actions.append(.writeInk(WriteInkCommand(text: writable, anchorMode: navigatedBefore ? .viewport : .laserRight, fontSizePt: 28)))
+                continue
+            }
+        }
+        return actions
+    }
+
+    private static func inferPageNavigationCommand(from clause: String, isCompoundClause: Bool) -> UIInteractionCommand? {
+        let trimmed = clause.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let maxLen = isCompoundClause ? 32 : 20
+
+        // 严格否定守卫：明确说「别翻页 / 不要新建空白页 / 不用跳到第3页 / 留在当前页」时绝不误判为翻页
+        let negationMarkers = [
+            "别", "不要", "不用", "不必", "先别", "千万别", "无需", "不需要", "没必要",
+            "不翻", "不跳", "不换", "不切", "不新建", "不新增", "不加页", "不插入",
+            "留在当前", "留在这", "停留在",
+            "don't", "do not", "dont", "without", "no need to", "stay on"
+        ]
+        if containsAny(lower, negationMarkers) {
+            return nil
+        }
+
+        // 跨页内容指代 / 定语修饰守卫：如「看看下一页提到的那个公式」「上一页那个思路」「参考上一页」均不是翻页指令
+        let crossPageReferenceMarkers = [
+            "提到的", "讲的", "讲到", "说的", "写的", "画的", "里的", "里面的", "中的", "上面的", "上的",
+            "那道", "那个", "那张", "那条", "那段", "那种",
+            "的公式", "的思路", "的题", "的图", "的定义", "的定理", "的结论", "的例子", "的方法", "的内容", "的步骤", "的解法",
+            "像上一页", "像下一页", "和上一页", "跟上一页", "参考上一页", "参考下一页", "参考第",
+            "对照上一页", "对照下一页", "对比上一页", "对比下一页",
+            "移到", "移动到", "搬到", "复制到", "粘贴到"
+        ]
+        if containsAny(lower, crossPageReferenceMarkers) {
+            return nil
+        }
+
+        // 原地落笔或混含画布编辑动词的单子句绝不是纯翻页命令（防止「别翻页直接在这里画抛物线」「看看下一页提到的公式在这里画出来」误触）
+        let stayOrCanvasEditMarkers = [
+            "就在这里", "直接在这里", "在这里", "在当前页", "当前页", "在本页", "原地", "就地",
+            "right here", "on this page", "on the current page",
+            "画", "绘", "写", "标出", "标注", "圈出", "框出", "高亮", "擦", "清空", "清除",
+            "便签", "胶带", "文本框", "抛物线", "双曲线", "椭圆", "三角形", "正方形", "矩形", "公式", "算式",
+            "draw", "plot", "write", "sketch", "erase", "clear"
+        ]
+        if containsAny(lower, stayOrCanvasEditMarkers) {
+            return nil
+        }
+
+        // 1) 新建空白页
+        if containsAny(lower, [
+            "新建一页", "新建空白页", "新建一个空白页", "新建一个页面", "新建页面", "新建页",
+            "新增一页", "新增空白页", "加一页", "加个空白页", "加一个空白页", "加一张空白页",
+            "增加一页", "插入一页", "插入空白页", "开一页", "开个新页", "建一个新页", "建个新页",
+            "add page", "add a page", "new page", "create page", "insert page", "blank page"
+        ]) && trimmed.count <= maxLen {
+            return UIInteractionCommand(op: .turnPage, direction: "new", createNewPage: true)
+        }
+
+        // 2) 指定页码（支持阿拉伯数字及常见中文数字「第1~99页 / 第三页」）
+        if containsAny(lower, ["翻到", "跳到", "跳转到", "跳转至", "翻至", "切到", "切换到", "去第", "进入第", "打开第", "转到", "go to", "jump to", "page "]) {
+            if let pageRegex = try? NSRegularExpression(pattern: #"(?:第|page\s*|slide\s*)\s*(\d{1,3})\s*页?"#, options: [.caseInsensitive]) {
+                let range = NSRange(trimmed.startIndex..., in: trimmed)
+                if let m = pageRegex.firstMatch(in: trimmed, range: range),
+                   let r = Range(m.range(at: 1), in: trimmed),
+                   let pageNum = Int(trimmed[r]), pageNum >= 1 {
+                    return UIInteractionCommand(op: .turnPage, page: pageNum)
+                }
+            }
+            if let cnPage = parseChinesePageNumber(in: trimmed) {
+                return UIInteractionCommand(op: .turnPage, page: cnPage)
+            }
+        }
+
+        // 3) 下一页 / 上一页
+        if containsAny(lower, ["下一页", "下页", "下一张", "往后翻", "向后翻", "翻页", "跳转页面", "跳到新页", "跳到新页面", "跳转到新页", "跳转到新页面", "去新页面", "去新页", "next page", "next slide"]) && trimmed.count <= maxLen {
+            let wantsNew = containsAny(lower, ["新页面", "新页"])
+            return UIInteractionCommand(op: .turnPage, direction: "next", createIfAtEnd: wantsNew)
+        }
+        if containsAny(lower, ["上一页", "上页", "上一张", "往前翻", "向前翻", "前一页", "prev page", "previous page", "prev slide", "previous slide"]) && trimmed.count <= maxLen {
+            return UIInteractionCommand(op: .turnPage, direction: "prev")
+        }
+        return nil
+    }
+
+    private static func parseChinesePageNumber(in text: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: #"第([一二两三四五六七八九十]{1,3})页"#) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              let r = Range(match.range(at: 1), in: text) else { return nil }
+        let token = String(text[r])
+        let digits: [Character: Int] = ["一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9]
+        if token == "十" { return 10 }
+        let chars = Array(token)
+        if chars.count == 1, let v = digits[chars[0]] { return v }
+        if chars.count == 2 {
+            if chars[0] == "十", let ones = digits[chars[1]] { return 10 + ones }
+            if chars[1] == "十", let tens = digits[chars[0]] { return tens * 10 }
+        }
+        if chars.count == 3, chars[1] == "十", let tens = digits[chars[0]], let ones = digits[chars[2]] {
+            return tens * 10 + ones
+        }
+        return nil
+    }
+
+    private static func inferBasicDrawingFallbackAction(utterance: String) -> RealtimeCanvasAction? {
+        let lower = utterance.lowercased()
+        guard containsAny(lower, ["画", "绘", "draw", "plot", "sketch"]) else { return nil }
+        // 抛物线 / 二次函数
+        if containsAny(lower, ["抛物线", "parabola", "x^2", "x²"]) {
+            return .drawAxesPlot(DrawAxesPlotCommand(
+                bounds: RealtimeNormRect(x: 0.22, y: 0.20, width: 0.54, height: 0.42),
+                xMin: -4, xMax: 4, yMin: -2, yMax: 8,
+                curves: [PlotCurveSpec(expr: "x^2", colorHex: "#1E78FF", label: "y = x^2")],
+                conics: [],
+                keyPoints: [],
+                hasExplicitBounds: false
+            ))
+        }
+        // 椭圆
+        if containsAny(lower, ["椭圆", "ellipse"]) {
+            return .drawAxesPlot(DrawAxesPlotCommand(
+                bounds: RealtimeNormRect(x: 0.22, y: 0.20, width: 0.54, height: 0.42),
+                xMin: -5, xMax: 5, yMin: -4, yMax: 4,
+                curves: [],
+                conics: [PlotConicSpec(kind: .ellipse, a: 3.0, b: 2.0, colorHex: "#1E78FF")],
+                keyPoints: [],
+                hasExplicitBounds: false
+            ))
+        }
+        // 双曲线
+        if containsAny(lower, ["双曲线", "hyperbola"]) {
+            return .drawAxesPlot(DrawAxesPlotCommand(
+                bounds: RealtimeNormRect(x: 0.22, y: 0.20, width: 0.54, height: 0.42),
+                xMin: -5, xMax: 5, yMin: -4, yMax: 4,
+                curves: [],
+                conics: [PlotConicSpec(kind: .hyperbola, a: 1.6, b: 1.2, showAsymptotes: true, colorHex: "#1E78FF")],
+                keyPoints: [],
+                hasExplicitBounds: false
+            ))
+        }
+        // 正弦 / 余弦函数
+        if containsAny(lower, ["正弦", "sin"]) {
+            return .drawAxesPlot(DrawAxesPlotCommand(
+                bounds: RealtimeNormRect(x: 0.22, y: 0.20, width: 0.54, height: 0.42),
+                xMin: -6.3, xMax: 6.3, yMin: -2, yMax: 2,
+                curves: [PlotCurveSpec(expr: "sin(x)", colorHex: "#1E78FF", label: "y = sin(x)")],
+                conics: [],
+                keyPoints: [],
+                hasExplicitBounds: false
+            ))
+        }
+        if containsAny(lower, ["余弦", "cos"]) {
+            return .drawAxesPlot(DrawAxesPlotCommand(
+                bounds: RealtimeNormRect(x: 0.22, y: 0.20, width: 0.54, height: 0.42),
+                xMin: -6.3, xMax: 6.3, yMin: -2, yMax: 2,
+                curves: [PlotCurveSpec(expr: "cos(x)", colorHex: "#1E78FF", label: "y = cos(x)")],
+                conics: [],
+                keyPoints: [],
+                hasExplicitBounds: false
+            ))
+        }
+        // 坐标系
+        if containsAny(lower, ["坐标系", "坐标轴"]) {
+            return .drawAxesPlot(DrawAxesPlotCommand(
+                bounds: RealtimeNormRect(x: 0.22, y: 0.20, width: 0.54, height: 0.42),
+                xMin: -5, xMax: 5, yMin: -4, yMax: 4,
+                curves: [],
+                conics: [],
+                keyPoints: [],
+                hasExplicitBounds: false
+            ))
+        }
+        // 基础几何图形：三角形 / 圆 / 正方形 / 矩形
+        if containsAny(lower, ["三角形", "triangle"]) {
+            return .drawShape(DrawShapeCommand(
+                kind: .polygon,
+                points: [
+                    RealtimeNormPoint(x: 0.50, y: 0.26),
+                    RealtimeNormPoint(x: 0.34, y: 0.56),
+                    RealtimeNormPoint(x: 0.66, y: 0.56)
+                ],
+                colorHex: "#1E4FB8"
+            ))
+        }
+        if containsAny(lower, ["圆", "circle"]) && !containsAny(lower, ["椭圆", "内切圆", "内接圆", "外接圆"]) {
+            return .drawShape(DrawShapeCommand(
+                kind: .circle,
+                center: RealtimeNormPoint(x: 0.50, y: 0.42),
+                radius: 0.16,
+                colorHex: "#1E4FB8"
+            ))
+        }
+        if containsAny(lower, ["正方形", "square"]) {
+            return .drawShape(DrawShapeCommand(
+                kind: .polygon,
+                center: RealtimeNormPoint(x: 0.50, y: 0.42),
+                radius: 0.16,
+                sides: 4,
+                colorHex: "#1E4FB8"
+            ))
+        }
+        if containsAny(lower, ["矩形", "长方形", "rectangle"]) {
+            return .drawShape(DrawShapeCommand(
+                kind: .rect,
+                points: [
+                    RealtimeNormPoint(x: 0.32, y: 0.28),
+                    RealtimeNormPoint(x: 0.68, y: 0.54)
+                ],
+                colorHex: "#1E4FB8"
+            ))
+        }
+        return nil
     }
 
     /// 清洗即将写到画布上的文本，彻底拦截任何意外残留的 JSON 协议包装（如 `{"speak":"..."}` / `"speak":"..."`）与 Markdown 代码围栏。
@@ -3331,7 +3924,7 @@ public enum RealtimeFallbackActionSynthesizer {
         return nil
     }
 
-    private static func inferUIInteractionAction(utterance: String) -> UIInteractionCommand? {
+    private static func inferUIInteractionAction(utterance: String, isCompoundClause: Bool = false) -> UIInteractionCommand? {
         guard !utterance.isEmpty else { return nil }
         let lower = utterance.lowercased()
 
@@ -3343,21 +3936,9 @@ public enum RealtimeFallbackActionSynthesizer {
             return UIInteractionCommand(op: .redo)
         }
 
-        // 翻页（支持指定页码如「翻到第 3 页」「翻到第3页」或上下页）
-        if let pageRegex = try? NSRegularExpression(pattern: #"(?:第|page)\s*(\d{1,3})\s*页?"#, options: [.caseInsensitive]) {
-            let range = NSRange(utterance.startIndex..., in: utterance)
-            if containsAny(lower, ["翻到", "跳到", "切到", "去第", "go to"]),
-               let m = pageRegex.firstMatch(in: utterance, range: range),
-               let r = Range(m.range(at: 1), in: utterance),
-               let pageNum = Int(utterance[r]), pageNum >= 1 {
-                return UIInteractionCommand(op: .turnPage, page: pageNum)
-            }
-        }
-        if containsAny(lower, ["下一页", "下页", "往后翻", "向后翻", "next page", "next slide"]) && utterance.count <= 18 {
-            return UIInteractionCommand(op: .turnPage, direction: "next")
-        }
-        if containsAny(lower, ["上一页", "上页", "往前翻", "向前翻", "prev page", "previous page", "prev slide"]) && utterance.count <= 18 {
-            return UIInteractionCommand(op: .turnPage, direction: "prev")
+        // 翻页 / 新建空白页（支持指定页码如「翻到第 3 页」「翻到第三页」、新建页或上下页）
+        if let nav = inferPageNavigationCommand(from: utterance, isCompoundClause: isCompoundClause) {
+            return nav
         }
 
         // 滑块 / 角度 / 数值精准设值（如「把倾斜角调成70度」「我说调成70度」「调到 45°」「挑成60度」）
@@ -3501,13 +4082,18 @@ public enum RealtimeFallbackActionSynthesizer {
         assistantReply: String,
         alreadySpoken: Bool
     ) -> String? {
-        let lowerUtterance = utterance.lowercased()
+        let trimmedUtterance = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerUtterance = trimmedUtterance.lowercased()
         let writeIntentKeywords = [
-            "写个", "写一个", "写上", "写出", "写下", "帮我写", "这里写", "旁边写", "标出", "标上",
+            "写个", "写一个", "写上", "写出", "写下", "帮我写", "这里写", "旁边写", "新页面写", "新页写", "上面写", "标出", "标上",
             "算一下", "算出", "解答", "解题", "推导", "化简", "求值", "因式分解", "写公式", "写算式",
             "write ", "solve "
         ]
-        let hasExplicitWriteIntent = containsAny(lowerUtterance, writeIntentKeywords)
+        let nonWriteVerbs = ["写错", "写歪", "写坏", "写完", "写好", "写得", "写的", "写不", "写什么", "写吗", "写呢"]
+        let startsWithBareWrite = trimmedUtterance.hasPrefix("写")
+            && trimmedUtterance.count >= 2
+            && !containsAny(lowerUtterance, nonWriteVerbs)
+        let hasExplicitWriteIntent = containsAny(lowerUtterance, writeIntentKeywords) || startsWithBareWrite
 
         // 若模型已经明确只回了口语回答（如 {"speak":"对，就是这条 y=x² 的抛物线。"}）且用户并未要求写字/解题，
         // 严禁把闲聊/解释句误判为公式强行写到画布上！
@@ -3575,9 +4161,9 @@ public enum RealtimeFallbackActionSynthesizer {
     }
 
     private static func extractQuotedOrDirectFormula(from utterance: String) -> String? {
-        let triggers = ["写个", "写一个", "写上", "写出", "写下", "写公式", "写算式", "标上", "标出"]
+        let triggers = ["写个", "写一个", "写上", "写出", "写下", "写公式", "写算式", "标上", "标出", "新页面写", "新页写", "旁边写", "这里写", "帮我写", "write "]
         for trigger in triggers {
-            if let range = utterance.range(of: trigger) {
+            if let range = utterance.range(of: trigger, options: .caseInsensitive) {
                 var tail = String(utterance[range.upperBound...])
                     .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。！!？?\"'「」“”")))
                 if tail.hasSuffix("吧") || tail.hasSuffix("呀") {
@@ -3586,6 +4172,17 @@ public enum RealtimeFallbackActionSynthesizer {
                 if !tail.isEmpty, tail.count <= 48 {
                     return tail
                 }
+            }
+        }
+        let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("写"), trimmed.count >= 2 {
+            var tail = String(trimmed.dropFirst())
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。！!？?\"'「」“”")))
+            if tail.hasSuffix("吧") || tail.hasSuffix("呀") {
+                tail.removeLast()
+            }
+            if !tail.isEmpty, tail.count <= 48 {
+                return tail
             }
         }
         return nil

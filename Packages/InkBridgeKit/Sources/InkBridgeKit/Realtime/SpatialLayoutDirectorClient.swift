@@ -1016,7 +1016,7 @@ public final class SpatialLayoutDirectorClient: @unchecked Sendable {
         决策准则：
         画图位置由你结合用户指向和可见内容决定，safe_bounds_1000 和 blank_zones 是建议。纸张上以 visible_pages 的实际边界为准。内切圆、内接圆、外接圆等补图要与 visible_polygons 原图同层同位置，严禁另找空白区或另建便签。
         用户要分别标注多个图像时，每张图按 visible_plots 独立定位，返回 placement_mode="none"，不要用统一 write_region 把多个解析式挤到同一列。
-        1. 纯语音问答、翻页/滚动/点击/调滑块/擦除/揭盖便签等无需落笔任务 → placement_mode="none"。
+        1. 纯语音问答、翻页/滚动/点击/调滑块/擦除/揭盖便签等无需落笔任务，或「先翻页/跳页/新建页再在新页面画图写字」类跨页复合指令（因当前截图为旧页而非目标新页）→ placement_mode="none"。
         2. 圈出/框出/下划线/高亮/箭头指向页面已有公式或文字 → placement_mode="overlay_target"，填 overlay_target_landmark_id（优先 L1..Ln）与 overlay_rect_1000，选用醒目红 #E0453A 或荧光黄 #F2C230。
         3. 有活跃红激光圈且圈内为空白或用户要求写在/画在圈里 → placement_mode="laser_region"，write_region_1000/plot_region_1000 对齐红圈内部。
         4. 页面干净空白区充足（参考网格与 blank_zones，且避开工具栏、标题与正文）→ placement_mode="blank_canvas"，亲自选定靠近关联题目的 write_region_1000 和/或 plot_region_1000，并自主决定合适字号（16~32pt）、笔粗（1.2~3.5pt）、笔刷与墨色。

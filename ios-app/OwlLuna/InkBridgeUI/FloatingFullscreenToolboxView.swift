@@ -546,6 +546,7 @@ public struct FloatingFullscreenToolboxView: View {
     public var activeLineWidth: Double
     public var eraserMode: IBEraserMode
     public var eraserSize: Double
+    public var lassoMode: IBLassoSelectionMode
     public var tapeStyle: TapeStyle
     public var stickyNoteStyle: StickyNotePaperStyle
     public var laserMode: LaserPointerMode
@@ -577,6 +578,7 @@ public struct FloatingFullscreenToolboxView: View {
     public var onUnpeelAllStickyNotes: (() -> Void)?
     public var onSelectLaserColor: ((InkColor) -> Void)?
     public var onSelectLaserMode: ((LaserPointerMode) -> Void)?
+    public var onSelectLassoMode: ((IBLassoSelectionMode) -> Void)?
     public var onLassoSendToAI: (() -> Void)?
     public var onClearCurrentLayer: (() -> Void)?
     public var onAddTextBox: (() -> Void)?
@@ -622,6 +624,7 @@ public struct FloatingFullscreenToolboxView: View {
         activeLineWidth: Double = 2.4,
         eraserMode: IBEraserMode,
         eraserSize: Double = 14.0,
+        lassoMode: IBLassoSelectionMode = .freeform,
         tapeStyle: TapeStyle = .classicCream,
         stickyNoteStyle: StickyNotePaperStyle = .warmButter,
         laserMode: LaserPointerMode,
@@ -651,6 +654,7 @@ public struct FloatingFullscreenToolboxView: View {
         onUnpeelAllStickyNotes: (() -> Void)? = nil,
         onSelectLaserColor: ((InkColor) -> Void)? = nil,
         onSelectLaserMode: ((LaserPointerMode) -> Void)? = nil,
+        onSelectLassoMode: ((IBLassoSelectionMode) -> Void)? = nil,
         onLassoSendToAI: (() -> Void)? = nil,
         onClearCurrentLayer: (() -> Void)? = nil,
         onAddTextBox: (() -> Void)? = nil,
@@ -672,6 +676,7 @@ public struct FloatingFullscreenToolboxView: View {
         self.activeLineWidth = activeLineWidth
         self.eraserMode = eraserMode
         self.eraserSize = eraserSize
+        self.lassoMode = lassoMode
         self.tapeStyle = tapeStyle
         self.stickyNoteStyle = stickyNoteStyle
         self.laserMode = laserMode
@@ -701,6 +706,7 @@ public struct FloatingFullscreenToolboxView: View {
         self.onUnpeelAllStickyNotes = onUnpeelAllStickyNotes
         self.onSelectLaserColor = onSelectLaserColor
         self.onSelectLaserMode = onSelectLaserMode
+        self.onSelectLassoMode = onSelectLassoMode
         self.onLassoSendToAI = onLassoSendToAI
         self.onClearCurrentLayer = onClearCurrentLayer
         self.onAddTextBox = onAddTextBox
@@ -849,6 +855,7 @@ public struct FloatingFullscreenToolboxView: View {
             highlighterColor: highlighterColor,
             activeInkColor: activeInkColor,
             eraserMode: eraserMode,
+            lassoMode: lassoMode,
             laserMode: laserMode,
             isRulerActive: isRulerActive,
             canUndo: canUndo,
@@ -908,6 +915,7 @@ public struct FloatingFullscreenToolboxView: View {
             activeLineWidth: activeLineWidth,
             eraserMode: eraserMode,
             eraserSize: eraserSize,
+            lassoMode: lassoMode,
             tapeStyle: tapeStyle,
             stickyNoteStyle: stickyNoteStyle,
             laserSettings: laserSettings,
@@ -935,6 +943,7 @@ public struct FloatingFullscreenToolboxView: View {
             onUnpeelAllStickyNotes: { onUnpeelAllStickyNotes?() },
             onSelectLaserColor: { onSelectLaserColor?($0) },
             onSelectLaserMode: { onSelectLaserMode?($0) },
+            onSelectLassoMode: { onSelectLassoMode?($0) },
             onLassoSendToAI: { onLassoSendToAI?() },
             onClearCurrentLayer: onClearCurrentLayer,
             onAddTextBox: { onAddTextBox?() },
@@ -1148,6 +1157,7 @@ private struct IBFullscreenExpandedCapsule<DragG: Gesture>: View {
     let highlighterColor: Color
     let activeInkColor: Color
     let eraserMode: IBEraserMode
+    let lassoMode: IBLassoSelectionMode
     let laserMode: LaserPointerMode
     let isRulerActive: Bool
     let canUndo: Bool
@@ -1185,6 +1195,7 @@ private struct IBFullscreenExpandedCapsule<DragG: Gesture>: View {
             highlighterColor: highlighterColor,
             activeInkColor: activeInkColor,
             eraserMode: eraserMode,
+            lassoMode: lassoMode,
             laserMode: laserMode,
             isRulerActive: isRulerActive,
             canUndo: canUndo,
@@ -1281,6 +1292,7 @@ private struct IBFullscreenCoreStrip: View {
     let highlighterColor: Color
     let activeInkColor: Color
     let eraserMode: IBEraserMode
+    let lassoMode: IBLassoSelectionMode
     let laserMode: LaserPointerMode
     let isRulerActive: Bool
     let canUndo: Bool
@@ -1370,7 +1382,7 @@ private struct IBFullscreenCoreStrip: View {
         case .pencil: return .pencil
         case .highlighter: return .highlighter
         case .eraser: return eraserMode.iconName
-        case .lasso: return .lasso
+        case .lasso: return lassoMode.iconName
         case .tape: return .tape
         case .stickyNote: return .stickyNote
         case .laser: return laserMode == .trail ? .laserTrail : .laserDot
@@ -1634,6 +1646,7 @@ public struct NotabilityFloatingChromeView: View {
     public var activeLineWidth: Double
     public var eraserMode: IBEraserMode
     public var eraserSize: Double
+    public var lassoMode: IBLassoSelectionMode
     public var tapeStyle: TapeStyle
     public var stickyNoteStyle: StickyNotePaperStyle
     public var laserSettings: LaserSettings
@@ -1664,6 +1677,7 @@ public struct NotabilityFloatingChromeView: View {
     public var onUnpeelAllStickyNotes: (() -> Void)?
     public var onSelectLaserColor: (InkColor) -> Void
     public var onSelectLaserMode: (LaserPointerMode) -> Void
+    public var onSelectLassoMode: ((IBLassoSelectionMode) -> Void)?
     public var onLassoSendToAI: () -> Void
     public var onClearCurrentLayer: (() -> Void)?
     public var onAddTextBox: () -> Void
@@ -1705,6 +1719,7 @@ public struct NotabilityFloatingChromeView: View {
         activeLineWidth: Double,
         eraserMode: IBEraserMode,
         eraserSize: Double,
+        lassoMode: IBLassoSelectionMode = .freeform,
         tapeStyle: TapeStyle,
         stickyNoteStyle: StickyNotePaperStyle = .warmButter,
         laserSettings: LaserSettings,
@@ -1734,6 +1749,7 @@ public struct NotabilityFloatingChromeView: View {
         onUnpeelAllStickyNotes: (() -> Void)? = nil,
         onSelectLaserColor: @escaping (InkColor) -> Void,
         onSelectLaserMode: @escaping (LaserPointerMode) -> Void,
+        onSelectLassoMode: ((IBLassoSelectionMode) -> Void)? = nil,
         onLassoSendToAI: @escaping () -> Void,
         onClearCurrentLayer: (() -> Void)? = nil,
         onAddTextBox: @escaping () -> Void,
@@ -1756,6 +1772,7 @@ public struct NotabilityFloatingChromeView: View {
         self.activeLineWidth = activeLineWidth
         self.eraserMode = eraserMode
         self.eraserSize = eraserSize
+        self.lassoMode = lassoMode
         self.tapeStyle = tapeStyle
         self.stickyNoteStyle = stickyNoteStyle
         self.laserSettings = laserSettings
@@ -1785,6 +1802,7 @@ public struct NotabilityFloatingChromeView: View {
         self.onUnpeelAllStickyNotes = onUnpeelAllStickyNotes
         self.onSelectLaserColor = onSelectLaserColor
         self.onSelectLaserMode = onSelectLaserMode
+        self.onSelectLassoMode = onSelectLassoMode
         self.onLassoSendToAI = onLassoSendToAI
         self.onClearCurrentLayer = onClearCurrentLayer
         self.onAddTextBox = onAddTextBox
@@ -1873,6 +1891,7 @@ public struct NotabilityFloatingChromeView: View {
                     activeTool: activeTool,
                     activeInkColor: activeInkColor,
                     eraserMode: eraserMode,
+                    lassoMode: lassoMode,
                     laserMode: laserSettings.mode,
                     isAIEnabled: isAIEnabled,
                     onExpand: {
@@ -1897,6 +1916,7 @@ public struct NotabilityFloatingChromeView: View {
                     pencilColor: pencilColor,
                     highlighterColor: highlighterColor,
                     eraserMode: eraserMode,
+                    lassoMode: lassoMode,
                     laserMode: laserSettings.mode,
                     isRulerActive: isRulerActive,
                     canUndo: canUndo,
@@ -1939,6 +1959,7 @@ public struct NotabilityFloatingChromeView: View {
                     activeLineWidth: activeLineWidth,
                     eraserMode: eraserMode,
                     eraserSize: eraserSize,
+                    lassoMode: lassoMode,
                     tapeStyle: tapeStyle,
                     stickyNoteStyle: stickyNoteStyle,
                     laserSettings: laserSettings,
@@ -1964,6 +1985,7 @@ public struct NotabilityFloatingChromeView: View {
                     onUnpeelAllStickyNotes: { onUnpeelAllStickyNotes?() },
                     onSelectLaserColor: onSelectLaserColor,
                     onSelectLaserMode: onSelectLaserMode,
+                    onSelectLassoMode: { onSelectLassoMode?($0) },
                     onLassoSendToAI: onLassoSendToAI,
                     onClearCurrentLayer: onClearCurrentLayer,
                     onAddTextBox: onAddTextBox,
@@ -2171,6 +2193,7 @@ private struct IBToolPropertiesGroup: View {
     let activeLineWidth: Double
     let eraserMode: IBEraserMode
     let eraserSize: Double
+    let lassoMode: IBLassoSelectionMode
     let tapeStyle: TapeStyle
     let stickyNoteStyle: StickyNotePaperStyle
     let laserSettings: LaserSettings
@@ -2191,6 +2214,7 @@ private struct IBToolPropertiesGroup: View {
     let onUnpeelAllStickyNotes: () -> Void
     let onSelectLaserColor: (InkColor) -> Void
     let onSelectLaserMode: (LaserPointerMode) -> Void
+    let onSelectLassoMode: (IBLassoSelectionMode) -> Void
     let onLassoSendToAI: () -> Void
     let onClearCurrentLayer: (() -> Void)?
     let onAddTextBox: () -> Void
@@ -2218,6 +2242,7 @@ private struct IBToolPropertiesGroup: View {
                 activeLineWidth: activeLineWidth,
                 eraserMode: eraserMode,
                 eraserSize: eraserSize,
+                lassoMode: lassoMode,
                 tapeStyle: tapeStyle,
                 stickyNoteStyle: stickyNoteStyle,
                 laserSettings: laserSettings,
@@ -2237,6 +2262,7 @@ private struct IBToolPropertiesGroup: View {
                 onUnpeelAllStickyNotes: onUnpeelAllStickyNotes,
                 onSelectLaserColor: onSelectLaserColor,
                 onSelectLaserMode: onSelectLaserMode,
+                onSelectLassoMode: onSelectLassoMode,
                 onLassoSendToAI: onLassoSendToAI,
                 onClearCurrentLayer: onClearCurrentLayer,
                 onAddTextBox: onAddTextBox,
@@ -2251,6 +2277,7 @@ private struct IBNotabilityCollapsedPill: View {
     let activeTool: IBEditorTool
     let activeInkColor: InkColor
     let eraserMode: IBEraserMode
+    let lassoMode: IBLassoSelectionMode
     let laserMode: LaserPointerMode
     let isAIEnabled: Bool
     let onExpand: () -> Void
@@ -2267,7 +2294,7 @@ private struct IBNotabilityCollapsedPill: View {
         switch activeTool {
         case .eraser: return eraserMode.iconName
         case .text: return .text
-        case .lasso: return .lasso
+        case .lasso: return lassoMode.iconName
         case .tape: return .tape
         case .stickyNote: return .stickyNote
         case .laser: return laserMode == .dot ? .laserDot : .laserTrail
@@ -2342,6 +2369,7 @@ private struct IBNotabilityUnifiedMainBar<Drag: Gesture>: View {
     let pencilColor: Color
     let highlighterColor: Color
     let eraserMode: IBEraserMode
+    let lassoMode: IBLassoSelectionMode
     let laserMode: LaserPointerMode
     let isRulerActive: Bool
     let canUndo: Bool
@@ -2383,6 +2411,7 @@ private struct IBNotabilityUnifiedMainBar<Drag: Gesture>: View {
             pencilColor: pencilColor,
             highlighterColor: highlighterColor,
             eraserMode: eraserMode,
+            lassoMode: lassoMode,
             laserMode: laserMode,
             isRulerActive: isRulerActive,
             canUndo: canUndo,
@@ -2455,6 +2484,7 @@ private struct IBNotabilityMainBarContent: View {
     let pencilColor: Color
     let highlighterColor: Color
     let eraserMode: IBEraserMode
+    let lassoMode: IBLassoSelectionMode
     let laserMode: LaserPointerMode
     let isRulerActive: Bool
     let canUndo: Bool
@@ -2549,7 +2579,7 @@ private struct IBNotabilityMainBarContent: View {
         case .highlighter: return .highlighter
         case .eraser: return eraserMode.iconName
         case .text: return .text
-        case .lasso: return .lasso
+        case .lasso: return lassoMode.iconName
         case .tape: return .tape
         case .stickyNote: return .stickyNote
         case .laser: return laserMode == .dot ? .laserDot : .laserTrail
@@ -2753,6 +2783,7 @@ private struct IBNotabilityPropertiesStrip: View {
     let activeLineWidth: Double
     let eraserMode: IBEraserMode
     let eraserSize: Double
+    let lassoMode: IBLassoSelectionMode
     let tapeStyle: TapeStyle
     let stickyNoteStyle: StickyNotePaperStyle
     let laserSettings: LaserSettings
@@ -2772,6 +2803,7 @@ private struct IBNotabilityPropertiesStrip: View {
     let onUnpeelAllStickyNotes: () -> Void
     let onSelectLaserColor: (InkColor) -> Void
     let onSelectLaserMode: (LaserPointerMode) -> Void
+    let onSelectLassoMode: (IBLassoSelectionMode) -> Void
     let onLassoSendToAI: () -> Void
     let onClearCurrentLayer: (() -> Void)?
     let onAddTextBox: () -> Void
@@ -2848,7 +2880,9 @@ private struct IBNotabilityPropertiesStrip: View {
                 IBNotabilityAuxPropertiesStrip(
                     isVertical: isVertical,
                     activeTool: activeTool,
+                    lassoMode: lassoMode,
                     isRulerActive: isRulerActive,
+                    onSelectLassoMode: onSelectLassoMode,
                     onLassoSendToAI: onLassoSendToAI,
                     onClearCurrentLayer: onClearCurrentLayer,
                     onAddTextBox: onAddTextBox,
@@ -3317,7 +3351,9 @@ private struct IBNotabilityLaserPropertiesStrip: View {
 private struct IBNotabilityAuxPropertiesStrip: View {
     let isVertical: Bool
     let activeTool: IBEditorTool
+    let lassoMode: IBLassoSelectionMode
     let isRulerActive: Bool
+    let onSelectLassoMode: (IBLassoSelectionMode) -> Void
     let onLassoSendToAI: () -> Void
     let onClearCurrentLayer: (() -> Void)?
     let onAddTextBox: () -> Void
@@ -3335,7 +3371,22 @@ private struct IBNotabilityAuxPropertiesStrip: View {
         IBPropertyStack(vertical: isVertical, spacing: 8) {
             switch activeTool {
             case .lasso:
-                hint("圈选笔迹可移动、变色或算题", vertical: "圈选\n笔迹")
+                IBPropertyStack(vertical: isVertical, spacing: 2) {
+                    ForEach(IBLassoSelectionMode.allCases) { mode in
+                        IBNotabilityLassoModePill(
+                            mode: mode,
+                            vertical: isVertical,
+                            isSelected: lassoMode == mode
+                        ) {
+                            onSelectLassoMode(mode)
+                        }
+                    }
+                }
+                IBPropertyDivider(vertical: isVertical)
+                hint(
+                    lassoMode.hintText,
+                    vertical: lassoMode == .freeform ? "圈选\n笔迹" : "框选\n底图"
+                )
                 IBPropertyDivider(vertical: isVertical)
                 IBNotabilityInlineChip(title: "发给 AI", compactTitle: isVertical ? "发给\nAI" : nil, accent: true, action: onLassoSendToAI)
                 if let onClearCurrentLayer {
@@ -3357,6 +3408,61 @@ private struct IBNotabilityAuxPropertiesStrip: View {
                 IBNotabilityInlineChip(title: "隐藏标尺", compactTitle: isVertical ? "隐藏\n标尺" : nil, action: onToggleRuler)
             }
         }
+    }
+}
+
+private struct IBNotabilityLassoModePill: View {
+    let mode: IBLassoSelectionMode
+    let vertical: Bool
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            action()
+        } label: {
+            if vertical {
+                VStack(spacing: 2) {
+                    InkBridgeIcon(
+                        mode.iconName,
+                        size: 13.5,
+                        color: isSelected ? IBColor.accent : IBColor.textPrimary
+                    )
+                    Text(mode == .freeform ? "自由" : "框选")
+                        .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? IBColor.accent : IBColor.textPrimary)
+                }
+                .frame(width: 38, height: 34)
+                .background(
+                    Capsule()
+                        .fill(isSelected ? IBColor.accent.opacity(0.16) : .clear)
+                )
+            } else {
+                HStack(spacing: 4.5) {
+                    InkBridgeIcon(
+                        mode.iconName,
+                        size: 13.5,
+                        color: isSelected ? IBColor.accent : IBColor.textPrimary
+                    )
+                    Text(mode.chineseLabel)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? IBColor.accent : IBColor.textPrimary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .frame(height: 25)
+                .background(
+                    Capsule()
+                        .fill(isSelected ? IBColor.accent.opacity(0.16) : .clear)
+                )
+            }
+        }
+        .buttonStyle(IBLiquidGlassButtonStyle())
+        .ibPencilHover(shape: Capsule(), toolName: mode.chineseLabel)
+        .accessibilityLabel(mode.chineseLabel)
+        .accessibilityIdentifier("toolbar.lasso.mode.\(mode.rawValue)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

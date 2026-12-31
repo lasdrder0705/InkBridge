@@ -5,6 +5,7 @@ import InkBridgeKit
 public extension Notification.Name {
     static let inkBridgePencilSettingsChanged = Notification.Name("inkbridge.ui.pencilSettingsChanged")
     static let inkBridgePaperQuickActionRequested = Notification.Name("inkbridge.ui.paperQuickActionRequested")
+    static let inkBridgeLassoModeChanged = Notification.Name("inkbridge.ui.lassoModeChanged")
 }
 
 // MARK: - 压感曲线偏好
@@ -78,6 +79,7 @@ public final class InkBridgePreferencesStore {
         static let tapeStyle = "inkbridge.ui.tapeStyle.v1"
         static let tapeWidth = "inkbridge.ui.tapeWidth.v1"
         static let stickyNoteStyle = "inkbridge.ui.stickyNoteStyle.v1"
+        static let lassoMode = "inkbridge.ui.lassoMode.v1"
         static let dimOutsideProjection = "inkbridge.ui.dimOutsideProjection.v1"
         static let offlineFirstMath = "inkbridge.ui.offlineFirstMath.v1"
         static let lanPort = "inkbridge.ui.lanPort.v1"
@@ -176,6 +178,14 @@ public final class InkBridgePreferencesStore {
         didSet { defaults.set(stickyNoteStyle.rawValue, forKey: Keys.stickyNoteStyle) }
     }
 
+    public var lassoMode: IBLassoSelectionMode {
+        didSet {
+            guard oldValue != lassoMode else { return }
+            defaults.set(lassoMode.rawValue, forKey: Keys.lassoMode)
+            NotificationCenter.default.post(name: .inkBridgeLassoModeChanged, object: self)
+        }
+    }
+
     public var dimOutsideProjection: Bool {
         didSet { defaults.set(dimOutsideProjection, forKey: Keys.dimOutsideProjection) }
     }
@@ -232,6 +242,8 @@ public final class InkBridgePreferencesStore {
         self.tapeWidth = savedTapeWidth > 0 ? min(max(savedTapeWidth, 18), 72) : 32
         self.stickyNoteStyle = defaults.string(forKey: Keys.stickyNoteStyle)
             .flatMap(StickyNotePaperStyle.init(rawValue:)) ?? .warmButter
+        self.lassoMode = defaults.string(forKey: Keys.lassoMode)
+            .flatMap(IBLassoSelectionMode.init(rawValue:)) ?? .freeform
         self.dimOutsideProjection = defaults.object(forKey: Keys.dimOutsideProjection) as? Bool ?? true
         self.offlineFirstMath = defaults.object(forKey: Keys.offlineFirstMath) as? Bool ?? true
         let savedPort = defaults.integer(forKey: Keys.lanPort)

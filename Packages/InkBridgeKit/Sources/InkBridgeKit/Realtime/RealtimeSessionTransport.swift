@@ -1462,8 +1462,30 @@ public enum RealtimeSpeechEndpointPolicy {
         "调成", "调到", "调至", "改成", "改为", "设为", "设置为", "拉到", "拖到",
         "画一个", "画个", "画", "写一个", "写个", "写上", "写出", "写下",
         "点击", "点一下", "按一下", "打开", "切换到", "切到", "翻到", "滑到",
+        "跳到", "跳转到", "新建", "加一页", "新增一页",
+        "然后再", "然后", "接着", "并且", "之后", "以后", "再去", "并在", "再到",
+        "在新页面", "在新页", "去画", "去写",
         "空白的地方", "空白处", "的地方", "的"
     ]
+
+    private static let continuationLeadingPrefixes: [String] = [
+        "然后再", "然后", "接着", "紧接着", "之后", "以后", "并且", "顺便",
+        "再去", "再在", "再到", "再把", "再画", "再写", "再标", "再加", "再清", "再擦",
+        "并在", "并去", "并画", "并写",
+        "在新页面", "在新页", "到新页面", "到新页", "在那一页", "在那页", "在下一页", "在上面"
+    ]
+
+    /// 判断本句是否为紧接上一条口令的顺序续说（如「然后在新页面画一个抛物线」「接着标出顶点」），
+    /// 若前一条指令仍在执行（如翻页中），应等待前一条完成并刷新新画面后再续发，而非取消前一条。
+    public static func isContinuationUtterance(_ rawText: String) -> Bool {
+        let trimmed = rawText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "，,、；;")))
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if continuationLeadingPrefixes.contains(where: { lower.hasPrefix($0) }) {
+            return true
+        }
+        return lower.hasPrefix("and then ") || lower.hasPrefix("then ")
+    }
 
     private static let bareParameterNouns: [String] = [
         "倾斜角", "倾角", "偏转角", "偏转", "截线", "平行线", "角度", "滑块", "数值", "参数", "半径", "斜率", "曲率"

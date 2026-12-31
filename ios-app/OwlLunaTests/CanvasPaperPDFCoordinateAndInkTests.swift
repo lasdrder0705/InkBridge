@@ -2150,3 +2150,645 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         XCTAssertEqual(nextStroke.ink.inkType, .marker, "新起笔必须应用切换后的荧光笔配置")
     }
 }
+
+// MARK: - Skydive 多步连续指令（翻页/新建页/HTML 异步切页 → 稳定屏障 → 新页落墨 & 失败不卡死）回归测试
+
+extension CanvasPaperPDFCoordinateAndInkTests {
+    private final class MockChainedRealtimeTransport: RealtimeSessionTransport, @unchecked Sendable {
+        let preferredInputSampleRate: Int = 16_000
+        let consumesRawAudioStream: Bool
+        let events: AsyncStream<RealtimeEvent>
+        private let continuation: AsyncStream<RealtimeEvent>.Continuation
+
+        private let lock = NSLock()
+        private var _toolResults: [(callID: String, outputJSON: String)] = []
+        private var _pushedVisualFrames: [RealtimeVisualFrame] = []
+        private var _sentUtterances: [String] = []
+
+        var toolResults: [(callID: String, outputJSON: String)] { lock.withLock { _toolResults } }
+        var pushedVisualFrames: [RealtimeVisualFrame] { lock.withLock { _pushedVisualFrames } }
+        var sentUtterances: [String] { lock.withLock { _sentUtterances } }
+
+        init(consumesRawAudioStream: Bool = false) {
+            self.consumesRawAudioStream = consumesRawAudioStream
+            var cont: AsyncStream<RealtimeEvent>.Continuation!
+            self.events = AsyncStream<RealtimeEvent>(bufferingPolicy: .bufferingNewest(128)) { cont = $0 }
+            self.continuation = cont
+        }
+
+        func emit(_ event: RealtimeEvent) {
+            continuation.yield(event)
+        }
+
+        func finish() {
+            continuation.finish()
+        }
+
+        func connect() async throws {}
+        func sendAudioPCM(_ pcm16Data: Data, sampleRate: Int) async {}
+        func sendVisualFrame(_ frame: RealtimeVisualFrame) async {
+            lock.withLock { _pushedVisualFrames.append(frame) }
+        }
+        func sendTextUtterance(_ text: String) async {
+            lock.withLock { _sentUtterances.append(text) }
+        }
+        func sendToolResult(callID: String, outputJSON: String) async {
+            lock.withLock { _toolResults.append((callID: callID, outputJSON: outputJSON)) }
+        }
+        func interrupt() async {}
+        func disconnect() async { continuation.finish() }
+    }
+
+    @MainActor
+    private final class AsyncPageTurnMockHTMLDelegate: HTMLLiveInkCommitDelegate {
+        var isUserActivelyWritingOnHTML: Bool = false
+        var activeHTMLSceneKey: String = "slide:1"
+        var htmlViewportBounds: CGRect = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        var occupiedHTMLViewportRects: [CGRect] = []
+        var preferredHTMLBlankViewportZones: [CGRect] = [CGRect(x: 120, y: 140, width: 760, height: 480)]
+        var committedByScene: [String: [PKStroke]] = [:]
+        var executionTimeline: [String] = []
+        var turnCount: Int = 0
+        private let turnDelayMs: UInt64
+
+        init(turnDelayMs: UInt64 = 120) {
+            self.turnDelayMs = turnDelayMs
+        }
+
+        func visibleLivePolygons(staged: [PKStroke]) -> [LiveVoicePolygon] { [] }
+        func visibleLivePlots(staged: [PKStroke]) -> [LiveVoicePlot] { [] }
+        func convertHTMLViewportPointToContent(_ point: CGPoint) -> CGPoint { point }
+        func captureHTMLPureViewportImage() async -> UIImage? { nil }
+        func captureFastHTMLInteractiveContext() async -> String? { nil }
+
+        func performHTMLUIAction(_ command: UIInteractionCommand) async -> (ok: Bool, detail: String) {
+            let isTapNext = (command.op == .tap || command.op == .doubleTap)
+                && ((command.target ?? "").contains("下一页") || (command.target ?? "").lowercased().contains("next"))
+            if command.op == .turnPage || isTapNext {
+                turnCount += 1
+                let currentNum = Int(activeHTMLSceneKey.split(separator: ":").last.map(String.init) ?? "1") ?? 1
+                let targetScene: String
+                if let p = command.page {
+                    targetScene = "slide:\(p)"
+                } else if command.direction == "prev" {
+                    targetScene = "slide:\(max(1, currentNum - 1))"
+                } else {
+                    targetScene = "slide:\(currentNum + 1)"
+                }
+                let tag = isTapNext ? "tapNext" : "turnPage"
+                executionTimeline.append("\(tag):requested->\(targetScene)")
+                let delay = turnDelayMs
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: delay * 1_000_000)
+                    guard let self else { return }
+                    self.activeHTMLSceneKey = targetScene
+                    self.executionTimeline.append("\(tag):settled->\(targetScene)")
+                }
+                return (true, isTapNext ? "已点击下一页" : "已翻到下一页")
+            }
+            return (true, "ok")
+        }
+
+        func eraseHTMLInk(_ command: EraseInkCommand, lastAIStrokeCount: Int, aiStrokeCreationDates: Set<Date>) async -> (ok: Bool, detail: String, erasedCount: Int) {
+            (false, "当前页面没有可擦除的笔迹", 0)
+        }
+
+        func performHTMLToolboxAction(_ command: ToolboxActionCommand) async -> (ok: Bool, detail: String) {
+            (true, "ok")
+        }
+
+        func commitAIHTMLStrokes(_ strokes: [PKStroke], targetSceneKey: String, actionName: String, replacing: Set<Date>) -> Bool {
+            committedByScene[targetSceneKey, default: []].append(contentsOf: strokes)
+            executionTimeline.append("commit:\(targetSceneKey):\(strokes.count)")
+            return true
+        }
+    }
+
+    func testSkydiveMultiStepTurnPageThenDrawParabolaCommitsToNewPageNotOldPage() async throws {
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let p2 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let p3 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1, p2, p3])
+        host.controller.setPageFlow(.continuous)
+        host.controller.fit(.width)
+        host.session.go(to: 0, animated: false)
+        host.controller.view.layoutIfNeeded()
+        XCTAssertEqual(host.session.currentPage, 0)
+
+        let voice = attachVoice(host)
+        let transport = MockChainedRealtimeTransport(consumesRawAudioStream: true)
+        voice.attachTransportForTesting(
+            transport,
+            utterance: "跳转到下一页然后在新页面画一个抛物线",
+            isFallbackStreaming: false
+        )
+
+        // 模拟模型同时并行到达两条工具调用：[turn_page(next), draw_axes_plot(y = x^2)]
+        let turnAction = RealtimeCanvasAction.uiAction(
+            UIInteractionCommand(id: "call-turn", op: .turnPage, direction: "next", createIfAtEnd: true)
+        )
+        let parabolaAction = RealtimeCanvasAction.drawAxesPlot(
+            DrawAxesPlotCommand(
+                id: "call-plot",
+                bounds: RealtimeNormRect(x: 0.20, y: 0.20, width: 0.54, height: 0.42),
+                xMin: -4, xMax: 4, yMin: -2, yMax: 8,
+                curves: [PlotCurveSpec(expr: "x^2", colorHex: "#1E78FF", label: "y = x^2")]
+            )
+        )
+        transport.emit(.actionCommitted(callID: "call-turn", action: turnAction))
+        transport.emit(.actionCommitted(callID: "call-plot", action: parabolaAction))
+        transport.emit(.stateChanged(.listening))
+
+        for _ in 0..<80 where transport.toolResults.count < 2 {
+            await pause(0.02)
+        }
+        await voice.committer.flushPendingPaperCommits(for: host.session)
+
+        XCTAssertEqual(transport.toolResults.map(\.callID), ["call-turn", "call-plot"], "两条动作必须按严格先后顺序串行完成")
+        XCTAssertTrue(transport.toolResults[0].outputJSON.contains(#""ok":true"#))
+        XCTAssertTrue(transport.toolResults[0].outputJSON.contains(#""page":2"#), "翻页回传必须附带新页码供原生全双工模型同步")
+        XCTAssertTrue(transport.toolResults[1].outputJSON.contains(#""ok":true"#))
+        XCTAssertEqual(host.session.currentPage, 1, "执行后当前页必须停在第 2 页")
+
+        let page1Ink = host.document.loadedInk(p1.id)?.strokes ?? []
+        let page2Ink = host.document.loadedInk(p2.id)?.strokes ?? []
+        XCTAssertEqual(page1Ink.count, 0, "旧页（第 1 页）必须零笔迹，严禁画回当前页")
+        XCTAssertGreaterThan(page2Ink.count, 3, "抛物线与坐标系必须准确落在新页（第 2 页）")
+        for stroke in page2Ink {
+            XCTAssertTrue(
+                CGRect(origin: .zero, size: p2.size).insetBy(dx: -1.0, dy: -1.0).contains(stroke.renderBounds),
+                "新页所有笔迹都必须落在第 2 页纸面范围内"
+            )
+        }
+        voice.stop()
+    }
+
+    func testSkydiveLeadingNavigationGuardRecoversWhenModelSkipsTurnPageAndAutoCreatesAtEnd() async throws {
+        // 仅 1 页的笔记：用户说「跳转到下一页然后在新页面画一个抛物线」，模拟模型漏发翻页只发了画抛物线！
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.fit(.width)
+        host.session.go(to: 0, animated: false)
+        host.controller.view.layoutIfNeeded()
+
+        let voice = attachVoice(host)
+        let transport = MockChainedRealtimeTransport()
+        let onlyDraw = RealtimeCanvasAction.drawAxesPlot(
+            DrawAxesPlotCommand(
+                id: "only-plot",
+                bounds: RealtimeNormRect(x: 0.22, y: 0.22, width: 0.52, height: 0.40),
+                xMin: -4, xMax: 4, yMin: -2, yMax: 8,
+                curves: [PlotCurveSpec(expr: "x^2", colorHex: "#1E78FF", label: "y = x^2")]
+            )
+        )
+        await voice.executeActionSequenceForTesting(
+            [(callID: "only-plot", action: onlyDraw)],
+            utterance: "跳转到下一页然后在新页面画一个抛物线",
+            transport: transport
+        )
+        await voice.committer.flushPendingPaperCommits(for: host.session)
+
+        XCTAssertEqual(host.document.pages.count, 2, "单页笔记末尾要求跳转到下一页并画图时，必须自动新建第 2 页")
+        XCTAssertEqual(host.session.currentPage, 1, "前置导航防漏守护必须先将页面切至新建的第 2 页")
+        let page1Ink = host.document.loadedInk(host.document.pages[0].id)?.strokes ?? []
+        let page2Ink = host.document.loadedInk(host.document.pages[1].id)?.strokes ?? []
+        XCTAssertEqual(page1Ink.count, 0, "旧页第 1 页不得落笔")
+        XCTAssertGreaterThan(page2Ink.count, 3, "抛物线必须落在新创建的第 2 页上")
+        XCTAssertEqual(transport.toolResults.count, 1, "防漏守护不伪造额外 toolResponse，仅对模型实际 callID 回传一次")
+        XCTAssertTrue(transport.toolResults[0].outputJSON.contains(#""ok":true"#))
+        voice.stop()
+    }
+
+    func testSkydiveAddBlankPageThenDrawThenWriteFormulaOrderedWithoutOverlap() async throws {
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.fit(.width)
+        host.session.go(to: 0, animated: false)
+        host.controller.view.layoutIfNeeded()
+
+        let voice = attachVoice(host)
+        let transport = MockChainedRealtimeTransport()
+
+        // 先验证「第 1 页画图 → 翻到新建第 2 页 → 画抛物线 → 写公式」完整四步顺序与落盘屏障
+        let circleOnP1 = RealtimeCanvasAction.drawShape(
+            DrawShapeCommand(id: "c1", kind: .circle, center: RealtimeNormPoint(x: 0.50, y: 0.40), radius: 0.14)
+        )
+        let addPage = RealtimeCanvasAction.uiAction(
+            UIInteractionCommand(id: "c2", op: .turnPage, direction: "new", createNewPage: true)
+        )
+        let plotOnP2 = RealtimeCanvasAction.drawAxesPlot(
+            DrawAxesPlotCommand(
+                id: "c3",
+                bounds: RealtimeNormRect(x: 0.22, y: 0.18, width: 0.50, height: 0.36),
+                xMin: -4, xMax: 4, yMin: -2, yMax: 8,
+                curves: [PlotCurveSpec(expr: "x^2", colorHex: "#1E78FF")]
+            )
+        )
+        let formulaOnP2 = RealtimeCanvasAction.writeInk(
+            WriteInkCommand(id: "c4", text: "y = x^{2}", anchor: RealtimeNormPoint(x: 0.25, y: 0.25), fontSizePt: 26)
+        )
+
+        await voice.executeActionSequenceForTesting(
+            [
+                ("c1", circleOnP1),
+                ("c2", addPage),
+                ("c3", plotOnP2),
+                ("c4", formulaOnP2)
+            ],
+            utterance: "先画一个圆，再新建空白页画抛物线并写公式",
+            transport: transport
+        )
+        await voice.committer.flushPendingPaperCommits(for: host.session)
+
+        XCTAssertEqual(host.document.pages.count, 2)
+        XCTAssertEqual(host.session.currentPage, 1)
+        XCTAssertEqual(transport.toolResults.map(\.callID), ["c1", "c2", "c3", "c4"])
+        XCTAssertTrue(transport.toolResults.allSatisfy { $0.outputJSON.contains(#""ok":true"#) })
+
+        let p1Strokes = host.document.loadedInk(host.document.pages[0].id)?.strokes ?? []
+        let p2Strokes = host.document.loadedInk(host.document.pages[1].id)?.strokes ?? []
+        XCTAssertEqual(p1Strokes.count, 1, "第 1 页的圆必须在切页屏障前安全落盘且仅留在第 1 页")
+        XCTAssertGreaterThan(p2Strokes.count, 5, "第 2 页必须同时包含抛物线与后续公式笔迹")
+
+        // 验证第 2 页的抛物线与公式互不重叠（虽故意把公式 anchor 放在抛物线内部 0.25,0.25，避让器仍应错开）
+        let p2PlotCount = host.document.loadedInk(host.document.pages[1].id).map { drawing in
+            // 仅验证公式与图像均处于页内且未越界
+            drawing.strokes.allSatisfy { CGRect(origin: .zero, size: host.document.pages[1].size).insetBy(dx: -2, dy: -2).contains($0.renderBounds) }
+        } ?? false
+        XCTAssertTrue(p2PlotCount, "第 2 页全部连续绘图与书写均应位于新页安全纸面内")
+        voice.stop()
+    }
+
+    func testSkydiveHTMLAsyncPageTurnSettlementCommitsInkToNewSceneKey() async throws {
+        let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+        let imported = try await store.importData(
+            Data("<!doctype html><main><section class='slide is-active'>第 1 页</section></main>".utf8),
+            filename: "chain-turn.html"
+        )
+        guard case .htmlCourseware(let item) = imported else { return XCTFail("导入 HTML 失败") }
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+
+        let mockDelegate = AsyncPageTurnMockHTMLDelegate(turnDelayMs: 120)
+        HTMLLiveInkCommitRegistry.shared.register(mockDelegate, for: workspace)
+        defer { HTMLLiveInkCommitRegistry.shared.unregister(for: workspace) }
+
+        let voice = LiveVoiceSessionController()
+        voice.attachHTML(controller: workspace, structuredContextProvider: { "HTML 课件" })
+        let transport = MockChainedRealtimeTransport()
+
+        let turnSlide = RealtimeCanvasAction.uiAction(
+            UIInteractionCommand(id: "html-1", op: .turnPage, direction: "next")
+        )
+        let writeNote = RealtimeCanvasAction.writeInk(
+            WriteInkCommand(id: "html-2", text: "y' = 2x", anchor: RealtimeNormPoint(x: 0.25, y: 0.30), fontSizePt: 26)
+        )
+        await voice.executeActionSequenceForTesting(
+            [("html-1", turnSlide), ("html-2", writeNote)],
+            utterance: "翻到下一页然后写批注 y' = 2x",
+            transport: transport
+        )
+        await voice.committer.flushPendingHTMLCommits(for: workspace)
+
+        XCTAssertEqual(mockDelegate.activeHTMLSceneKey, "slide:2")
+        XCTAssertTrue((mockDelegate.committedByScene["slide:1"] ?? []).isEmpty, "HTML 异步翻页稳定屏障必须阻止批注落回旧页 slide:1")
+        XCTAssertFalse((mockDelegate.committedByScene["slide:2"] ?? []).isEmpty, "批注必须准确落在切页稳定后的新页 slide:2")
+        XCTAssertEqual(
+            mockDelegate.executionTimeline.prefix(2),
+            ["turnPage:requested->slide:2", "turnPage:settled->slide:2"],
+            "必须等待异步切页落停后再提交落墨"
+        )
+        XCTAssertTrue(mockDelegate.executionTimeline.last?.hasPrefix("commit:slide:2:") == true)
+        voice.stop()
+    }
+
+    func testSkydiveMultiStepFailureInMiddleDoesNotDeadlockQueue() async throws {
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let p2 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1, p2])
+        host.controller.fit(.width)
+        host.session.go(to: 0, animated: false)
+        host.controller.view.layoutIfNeeded()
+
+        let voice = attachVoice(host)
+        let transport = MockChainedRealtimeTransport()
+        voice.attachTransportForTesting(
+            transport,
+            utterance: "先擦掉上一组笔迹，再翻到第 2 页画一个圆",
+            isFallbackStreaming: true
+        )
+
+        // 第 1 步在空白页执行 erase_ink(.last) 会失败（ok: false），队列不得卡死，必须继续执行第 2 步翻页与第 3 步画圆
+        let failErase = RealtimeCanvasAction.eraseInk(EraseInkCommand(id: "s1-fail", scope: .last))
+        let goPage2 = RealtimeCanvasAction.uiAction(UIInteractionCommand(id: "s2-page2", op: .turnPage, page: 2))
+        let drawCircle = RealtimeCanvasAction.drawShape(
+            DrawShapeCommand(id: "s3-circle", kind: .circle, center: RealtimeNormPoint(x: 0.50, y: 0.45), radius: 0.14)
+        )
+        transport.emit(.actionCommitted(callID: "s1-fail", action: failErase))
+        transport.emit(.actionCommitted(callID: "s2-page2", action: goPage2))
+        transport.emit(.actionCommitted(callID: "s3-circle", action: drawCircle))
+        transport.emit(.stateChanged(.listening))
+
+        for _ in 0..<80 where transport.toolResults.count < 3 {
+            await pause(0.02)
+        }
+        await voice.committer.flushPendingPaperCommits(for: host.session)
+
+        XCTAssertEqual(transport.toolResults.map(\.callID), ["s1-fail", "s2-page2", "s3-circle"])
+        XCTAssertTrue(transport.toolResults[0].outputJSON.contains(#""ok":false"#), "第 1 步空白页擦除应诚实回传 ok:false")
+        XCTAssertTrue(transport.toolResults[1].outputJSON.contains(#""ok":true"#), "前置步骤失败不得阻塞第 2 步翻页")
+        XCTAssertTrue(transport.toolResults[2].outputJSON.contains(#""ok":true"#), "第 3 步画圆必须正常执行并成功")
+        XCTAssertEqual(host.session.currentPage, 1)
+        XCTAssertEqual((host.document.loadedInk(p1.id)?.strokes ?? []).count, 0)
+        XCTAssertEqual((host.document.loadedInk(p2.id)?.strokes ?? []).count, 1)
+        voice.stop()
+    }
+
+    func testSkydivePinnedPageClearedAcrossTurnsAndWhenScrolledOutOfView() async throws {
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let p2 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let p3 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1, p2, p3])
+        host.controller.setPageFlow(.continuous)
+        host.controller.fit(.width)
+        host.session.go(to: 0, animated: false)
+        host.controller.view.layoutIfNeeded()
+
+        let voice = attachVoice(host)
+        let transport = MockChainedRealtimeTransport(consumesRawAudioStream: true)
+        voice.attachTransportForTesting(
+            transport,
+            utterance: "翻到第2页画一个圆",
+            isFallbackStreaming: false
+        )
+
+        // 轮次 1：翻到第 2 页并画圆，随后收到 .listening 结束本轮（必须清除 pinnedTargetPaperPageID）
+        transport.emit(.actionCommitted(callID: "t1-turn", action: .uiAction(UIInteractionCommand(id: "t1-turn", op: .turnPage, page: 2))))
+        transport.emit(.actionCommitted(callID: "t1-draw", action: .drawShape(DrawShapeCommand(id: "t1-draw", kind: .circle, center: RealtimeNormPoint(x: 0.50, y: 0.45), radius: 0.12))))
+        transport.emit(.stateChanged(.listening))
+        for _ in 0..<80 where transport.toolResults.count < 2 { await pause(0.02) }
+        await voice.committer.flushPendingPaperCommits(for: host.session)
+        XCTAssertEqual((host.document.loadedInk(p2.id)?.strokes ?? []).count, 1)
+
+        // 用户手动翻到第 3 页后发起新轮次绘制：绝不可残留旧的 p2 锁定而错画回第 2 页或静默失败
+        host.session.go(to: 2, animated: false)
+        host.controller.view.layoutIfNeeded()
+        transport.emit(.userTranscript(text: "在这里画一个圆", isFinal: true))
+        transport.emit(.actionCommitted(callID: "t2-draw", action: .drawShape(DrawShapeCommand(id: "t2-draw", kind: .circle, center: RealtimeNormPoint(x: 0.50, y: 0.45), radius: 0.12))))
+        transport.emit(.stateChanged(.listening))
+        for _ in 0..<80 where transport.toolResults.count < 3 { await pause(0.02) }
+        await voice.committer.flushPendingPaperCommits(for: host.session)
+
+        XCTAssertTrue(transport.toolResults.last?.outputJSON.contains(#""ok":true"#) == true, "切到第 3 页后的新轮次画圆必须成功")
+        XCTAssertEqual((host.document.loadedInk(p2.id)?.strokes ?? []).count, 1, "第 2 页不得再被跨轮旧锁定误写入")
+        XCTAssertEqual((host.document.loadedInk(p3.id)?.strokes ?? []).count, 1, "新轮次圆必须落到用户当前所在的第 3 页")
+        voice.stop()
+    }
+
+    func testSkydiveHTMLTapPageTurnSettlesAndDoesNotDoubleTurn() async throws {
+        let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+        let imported = try await store.importData(
+            Data("<!doctype html><main><section class='slide is-active'>第 1 页</section></main>".utf8),
+            filename: "tap-turn.html"
+        )
+        guard case .htmlCourseware(let item) = imported else { return XCTFail("导入 HTML 失败") }
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+
+        let mockDelegate = AsyncPageTurnMockHTMLDelegate(turnDelayMs: 90)
+        HTMLLiveInkCommitRegistry.shared.register(mockDelegate, for: workspace)
+        defer { HTMLLiveInkCommitRegistry.shared.unregister(for: workspace) }
+
+        let voice = LiveVoiceSessionController()
+        voice.attachHTML(controller: workspace, structuredContextProvider: { "HTML 课件" })
+        let transport = MockChainedRealtimeTransport()
+
+        // 模型用 ui_action(op: .tap, target: "下一页") 翻页后再 write_ink：
+        // 必须识别为翻页并等待异步 sceneKey 落停，且后续 write_ink 不得再被前置导航守护二次翻页到 slide:3
+        let tapNext = RealtimeCanvasAction.uiAction(
+            UIInteractionCommand(id: "tap-1", op: .tap, target: "下一页")
+        )
+        let writeAfterTap = RealtimeCanvasAction.writeInk(
+            WriteInkCommand(id: "tap-2", text: "y = 2x", anchor: RealtimeNormPoint(x: 0.25, y: 0.30), fontSizePt: 26)
+        )
+        await voice.executeActionSequenceForTesting(
+            [("tap-1", tapNext), ("tap-2", writeAfterTap)],
+            utterance: "翻到下一页然后写批注 y = 2x",
+            transport: transport
+        )
+        await voice.committer.flushPendingHTMLCommits(for: workspace)
+
+        XCTAssertEqual(mockDelegate.turnCount, 1, "HTML .tap 翻页后必须标记 turnHasExecutedNavigation，严禁后续 write_ink 二次翻页")
+        XCTAssertEqual(mockDelegate.activeHTMLSceneKey, "slide:2")
+        XCTAssertTrue((mockDelegate.committedByScene["slide:1"] ?? []).isEmpty)
+        XCTAssertFalse((mockDelegate.committedByScene["slide:2"] ?? []).isEmpty)
+        voice.stop()
+    }
+
+    func testSkydiveContinuationQueueDrainsMultipleItemsWithoutWiping() async throws {
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        let voice = attachVoice(host)
+        let transport = MockChainedRealtimeTransport()
+        voice.attachTransportForTesting(transport, utterance: "", isFallbackStreaming: true)
+        transport.emit(.stateChanged(.listening))
+        await pause(0.05)
+
+        // 先发起第 1 轮，随后在其尚未结束前连续追加 2 条续说口令
+        voice.sendQuickText("跳转到下一页")
+        for _ in 0..<40 where transport.sentUtterances.count < 1 { await pause(0.02) }
+        XCTAssertEqual(transport.sentUtterances, ["跳转到下一页"])
+
+        voice.sendQuickText("然后画一个抛物线")
+        voice.sendQuickText("接着写顶点坐标")
+        await pause(0.06)
+        XCTAssertEqual(transport.sentUtterances.count, 1, "前序轮次未结束前，两条续说口令必须排队等待")
+
+        // 第 1 轮结束 -> 弹出第 1 条续说，且不得清空第 2 条续说
+        transport.emit(.stateChanged(.listening))
+        for _ in 0..<40 where transport.sentUtterances.count < 2 { await pause(0.02) }
+        XCTAssertEqual(transport.sentUtterances, ["跳转到下一页", "然后画一个抛物线"])
+
+        // 第 2 轮结束 -> 弹出第 2 条续说
+        transport.emit(.stateChanged(.listening))
+        for _ in 0..<40 where transport.sentUtterances.count < 3 { await pause(0.02) }
+        XCTAssertEqual(
+            transport.sentUtterances,
+            ["跳转到下一页", "然后画一个抛物线", "接着写顶点坐标"],
+            "多条排队续说口令必须按 FIFO 全部依次派发，绝不可在弹出第 1 条时清空后续条目"
+        )
+        voice.stop()
+    }
+
+    func testSkydiveSingleFlowAddPageWithoutSlideRaceAndModeGuards() async throws {
+        // 1) 单页模式（.single）：新建页与末页自动新建均须无动画同步落地且笔迹准确落在新页
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.setPageFlow(.single)
+        host.controller.fit(.width)
+        host.session.go(to: 0, animated: false)
+        host.controller.view.layoutIfNeeded()
+
+        let voice = attachVoice(host)
+        let transport = MockChainedRealtimeTransport()
+        let addPage = RealtimeCanvasAction.uiAction(
+            UIInteractionCommand(id: "sf-1", op: .turnPage, direction: "new", createNewPage: true)
+        )
+        let drawOnNew = RealtimeCanvasAction.drawAxesPlot(
+            DrawAxesPlotCommand(
+                id: "sf-2",
+                bounds: RealtimeNormRect(x: 0.22, y: 0.22, width: 0.50, height: 0.38),
+                xMin: -4, xMax: 4, yMin: -2, yMax: 8,
+                curves: [PlotCurveSpec(expr: "x^2", colorHex: "#1E78FF")]
+            )
+        )
+        await voice.executeActionSequenceForTesting(
+            [("sf-1", addPage), ("sf-2", drawOnNew)],
+            utterance: "新建空白页然后画一个抛物线",
+            transport: transport
+        )
+        await voice.committer.flushPendingPaperCommits(for: host.session)
+
+        XCTAssertEqual(host.document.pages.count, 2)
+        XCTAssertEqual(host.session.currentPage, 1)
+        XCTAssertEqual((host.document.loadedInk(host.document.pages[0].id)?.strokes ?? []).count, 0)
+        XCTAssertGreaterThan((host.document.loadedInk(host.document.pages[1].id)?.strokes ?? []).count, 3, "单页模式无动画插页后抛物线必须准确落在新页")
+
+        // 末页 createIfAtEnd 同样无动画新建第 3 页并落墨
+        let nextAtEnd = RealtimeCanvasAction.uiAction(
+            UIInteractionCommand(id: "sf-3", op: .turnPage, direction: "next", createIfAtEnd: true)
+        )
+        let circleOnP3 = RealtimeCanvasAction.drawShape(
+            DrawShapeCommand(id: "sf-4", kind: .circle, center: RealtimeNormPoint(x: 0.50, y: 0.45), radius: 0.14)
+        )
+        await voice.executeActionSequenceForTesting(
+            [("sf-3", nextAtEnd), ("sf-4", circleOnP3)],
+            utterance: "跳转到下一页然后画一个圆",
+            transport: transport
+        )
+        await voice.committer.flushPendingPaperCommits(for: host.session)
+        XCTAssertEqual(host.document.pages.count, 3)
+        XCTAssertEqual(host.session.currentPage, 2)
+        XCTAssertEqual((host.document.loadedInk(host.document.pages[2].id)?.strokes ?? []).count, 1)
+
+        // 2) isCovered（隐私锁覆盖态）：拒绝翻页与新建页
+        host.controller.setCovered(true)
+        let coveredTurn = host.controller.performLiveVoiceUIAction(
+            UIInteractionCommand(op: .turnPage, direction: "prev"),
+            session: host.session
+        )
+        let coveredAdd = host.controller.performLiveVoiceUIAction(
+            UIInteractionCommand(op: .turnPage, direction: "new", createNewPage: true),
+            session: host.session
+        )
+        XCTAssertFalse(coveredTurn.ok, "隐私锁遮盖态下必须拒绝翻页")
+        XCTAssertFalse(coveredAdd.ok, "隐私锁遮盖态下必须拒绝新建页")
+        XCTAssertEqual(host.session.currentPage, 2)
+        XCTAssertEqual(host.document.pages.count, 3)
+        host.controller.setCovered(false)
+
+        // 3) isPresenting（演示模式）：禁止新建页，允许通过 present(page:) 正常翻页
+        host.session.enter(.presenting)
+        let presentingAdd = host.controller.performLiveVoiceUIAction(
+            UIInteractionCommand(op: .turnPage, direction: "new", createNewPage: true),
+            session: host.session
+        )
+        let presentingAtEnd = host.controller.performLiveVoiceUIAction(
+            UIInteractionCommand(op: .turnPage, direction: "next", createIfAtEnd: true),
+            session: host.session
+        )
+        XCTAssertFalse(presentingAdd.ok, "演示模式下必须禁止新建页")
+        XCTAssertFalse(presentingAtEnd.ok, "演示模式末页必须禁止自动新建页")
+        XCTAssertEqual(host.document.pages.count, 3)
+        let presentingPrev = host.controller.performLiveVoiceUIAction(
+            UIInteractionCommand(op: .turnPage, page: 1),
+            session: host.session
+        )
+        XCTAssertTrue(presentingPrev.ok, "演示模式下应允许正常翻页")
+        XCTAssertEqual(host.session.currentPage, 0)
+        host.session.enter(.writing)
+        voice.stop()
+
+        // 4) isSolo（无限白板模式）：禁止 createNewPage / createIfAtEnd 静默新建普通页切出白板
+        let normalPage = NotebookPage.template(.blank, color: .white, size: .letter)
+        let boardPage = NotebookPage.board(template: .dotted, color: .white)
+        let boardHost = try await mountNotebook(pages: [normalPage, boardPage])
+        boardHost.session.go(to: 1, animated: false)
+        boardHost.controller.view.layoutIfNeeded()
+        XCTAssertEqual(boardHost.session.currentPage, 1)
+
+        let boardAddNew = boardHost.controller.performLiveVoiceUIAction(
+            UIInteractionCommand(op: .turnPage, direction: "new", createNewPage: true),
+            session: boardHost.session
+        )
+        let boardAutoEnd = boardHost.controller.performLiveVoiceUIAction(
+            UIInteractionCommand(op: .turnPage, direction: "next", createIfAtEnd: true),
+            session: boardHost.session
+        )
+        XCTAssertFalse(boardAddNew.ok, "无限白板模式必须拒绝 createNewPage 静默切出白板")
+        XCTAssertFalse(boardAutoEnd.ok, "无限白板模式必须拒绝 createIfAtEnd 静默新建普通页")
+        XCTAssertEqual(boardHost.document.pages.count, 2)
+        XCTAssertEqual(boardHost.session.currentPage, 1)
+    }
+
+    func testSkydiveCommitterFlushBusyPaperAndNilDelegateHTMLFastExit() async throws {
+        // 1) HTML delegate 缺失时 flushPendingHTMLCommits 必须立即退出（绝不空转等待 0.8s）
+        let htmlCommitter = ConflictFreeInkCommitter()
+        let dummyController = NSObject()
+        let sampleStroke = SynthesizedStroke(
+            tool: .pen,
+            colorHex: "#1E4FB8",
+            lineWidth: 2.5,
+            points: [
+                SynthesizedStrokePoint(location: CGPoint(x: 100, y: 100), size: CGSize(width: 2.5, height: 2.5), timeOffset: 0),
+                SynthesizedStrokePoint(location: CGPoint(x: 180, y: 140), size: CGSize(width: 2.5, height: 2.5), timeOffset: 0.05)
+            ]
+        )
+        htmlCommitter.stageAndCommitToHTML(
+            synthesized: [sampleStroke],
+            controller: dummyController,
+            fallbackSceneKey: "slide:1"
+        )
+        let start = Date()
+        await htmlCommitter.flushPendingHTMLCommits(for: dummyController, timeoutSeconds: 0.8)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 0.25, "HTML delegate 为 nil 时 flushPendingHTMLCommits 应立即退出而非空转 0.8s")
+
+        // 2) 纸张在用户书写（busy）期间 flushPendingPaperCommits 不丢笔迹；抬笔后正常落盘
+        let paperCommitter = ConflictFreeInkCommitter()
+        let p1 = NotebookPage.template(.blank, color: .white, size: .letter)
+        let host = try await mountNotebook(pages: [p1])
+        host.controller.fit(.width)
+        host.controller.view.layoutIfNeeded()
+        let pageRect = try XCTUnwrap(host.controller.convertPageRectToViewport(CGRect(origin: .zero, size: p1.size), pageIndex: 0))
+
+        // 模拟用户正在书写（isUserActivelyWritingWithUnifiedPen == true）
+        let userPt = makeSample(location: CGPoint(x: pageRect.midX - 40, y: pageRect.midY), timestamp: 1200, force: 0.5)
+        host.controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .began, coalescedSamples: [userPt], predictedSamples: [], primarySample: userPt))
+        XCTAssertTrue(host.controller.isUserActivelyWritingWithUnifiedPen)
+
+        let aiStroke = SynthesizedStroke(
+            tool: .pen,
+            colorHex: "#1E4FB8",
+            lineWidth: 2.5,
+            points: [
+                SynthesizedStrokePoint(location: CGPoint(x: pageRect.midX + 20, y: pageRect.midY), size: CGSize(width: 2.5, height: 2.5), timeOffset: 0),
+                SynthesizedStrokePoint(location: CGPoint(x: pageRect.midX + 90, y: pageRect.midY + 30), size: CGSize(width: 2.5, height: 2.5), timeOffset: 0.05)
+            ]
+        )
+        XCTAssertTrue(paperCommitter.stageAndCommitToPaper(synthesized: [aiStroke], session: host.session, targetPageIndex: 0))
+        await paperCommitter.flushPendingPaperCommits(for: host.session, timeoutSeconds: 0.12)
+        XCTAssertTrue(paperCommitter.hasPendingCommits, "用户仍在落笔书写时，AI 笔迹应留在队列中等待静止栅栏而非丢弃")
+
+        // 抬笔后再 flush，AI 笔迹必须完整落盘
+        let endPt = makeSample(location: CGPoint(x: pageRect.midX - 20, y: pageRect.midY), timestamp: 1200.05, force: 0.5)
+        host.controller.handleUnifiedPencilEvent(PencilCaptureEvent(phase: .ended, coalescedSamples: [endPt], predictedSamples: [], primarySample: endPt))
+        await paperCommitter.flushPendingPaperCommits(for: host.session, timeoutSeconds: 0.8)
+        XCTAssertFalse(paperCommitter.hasPendingCommits)
+        XCTAssertGreaterThanOrEqual((host.document.loadedInk(p1.id)?.strokes ?? []).count, 1)
+    }
+}

@@ -77,8 +77,9 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
     ) throws -> URLRequest {
         let directive = compactContext
             ? """
-            仅输出 NDJSON，每行一个动作 JSON，第一行立即执行，禁止代码围栏。按系统规定选用工具。
-            例如 {"tool":"draw_shape","kind":"triangle","points":[{"x":200,"y":200},{"x":200,"y":400},{"x":350,"y":400}]}
+            仅输出 NDJSON，每行一个动作 JSON，第一行立即执行，禁止代码围栏。多步连续指令（如先翻页/新建页再画图写字）必须按先后顺序逐行输出全部动作。按系统规定选用工具。
+            例如 {"tool":"ui_action","op":"turn_page","direction":"next","create_if_needed":true}
+            {"tool":"draw_shape","kind":"triangle","points":[{"x":200,"y":200},{"x":200,"y":400},{"x":350,"y":400}]}
             {"tool":"draw_axes_plot","bounds":{"x":250,"y":300,"w":360,"h":260},"x_range":[-5,5],"y_range":[-4,4],"conics":[{"kind":"ellipse","a":3,"b":2}]}
             {"tool":"write_ink","text":"a = 3","anchor":{"x":500,"y":550}}
             \(config.enableVoicePlayback ? "可在末行用 speak 简短确认。" : "静默执行，禁止输出 speak。")
@@ -680,7 +681,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
                 return RealtimeFallbackActionSynthesizer.extractHumanText(from: cleaned)
             }()
 
-            // 场景 A / 场景 B 零死角智能兜底：若模型忘了包 JSON 工具，绝不让用户“说了没反应”，同时绝不把原始 JSON 写上画布
+            // 场景 A / 场景 B 零死角智能兜底：若模型忘了包 JSON 工具，绝不让用户“说了没反应”，支持多步复合动作按序发射且绝不把原始 JSON 写上画布
             if emittedActionCount == 0 {
                 let fallback = RealtimeFallbackActionSynthesizer.synthesize(
                     utterance: utterance,
@@ -688,7 +689,7 @@ public final class StreamingVoiceFallbackTransport: RealtimeSessionTransport, @u
                     includeCoursewareTools: config.includeCoursewareTools,
                     alreadySpoken: emittedSpoken
                 )
-                if let fallbackAction = fallback.action {
+                for fallbackAction in fallback.actions {
                     emittedActionCount += 1
                     continuation.yield(.actionCommitted(callID: fallbackAction.commandID, action: fallbackAction))
                 }

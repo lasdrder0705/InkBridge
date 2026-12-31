@@ -691,6 +691,30 @@ final class AIInkCaptureCoordinator {
         triggerNow(taskModeOverride: taskModeOverride)
     }
 
+    /// 方形框选「含背景 HTML/PDF + 笔迹」精确区域直发 AI：
+    /// - 严格保留用户框选的精确范围（仅做边界钳制，不额外大幅外扩以免误带相邻题目）；
+    /// - 即使框内 0 条笔迹也正常触发背景 + 笔迹高清合成与 HTML/DOM 结构化上下文识别。
+    func triggerForRegionSelection(_ viewportRect: CGRect, viewportBounds: CGRect, taskModeOverride: AITaskMode? = nil) {
+        guard viewportBounds.width > 10, viewportBounds.height > 10 else { return }
+        let clamped = viewportRect.intersection(viewportBounds)
+        guard !clamped.isNull, clamped.width >= 8, clamped.height >= 8 else { return }
+        lastViewportBounds = viewportBounds
+        lastRetryableSubmission = nil
+        lastFailedCaptureTarget = nil
+        captureGeneration &+= 1
+        pendingHandwritingUnionRect = nil
+        pendingGroupInkColors.removeAll(keepingCapacity: true)
+        lastCircleStrokeInkColor = nil
+        pendingCaptureRect = clamped
+        pendingHighlightPolygon = nil
+        pendingCaptureKind = .manualSelection
+        if let taskModeOverride {
+            selectedTaskMode = taskModeOverride
+        }
+        cardTheme = resolveTheme(forCaptureRect: clamped, kind: .manualSelection)
+        triggerNow(taskModeOverride: taskModeOverride)
+    }
+
     /// 面向套索浮条的一键指定模式识别（如「转公式」`.typeset` 或「发给 AI」当前模式）。
     func triggerAnalysisForLassoRect(_ screenRect: CGRect, mode: AITaskMode) {
         selectedTaskMode = mode

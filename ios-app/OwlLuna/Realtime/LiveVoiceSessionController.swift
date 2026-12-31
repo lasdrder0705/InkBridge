@@ -84,6 +84,18 @@ final class LiveVoiceSessionController {
     @ObservationIgnored private var turnUserUtterance: String = ""
     @ObservationIgnored private var turnAssistantText: String = ""
     @ObservationIgnored private var turnCommittedActionCount: Int = 0
+    /// 本轮是否已经执行过页面跳转/新建页导航动作（用于前置导航防漏守护去重）。
+    @ObservationIgnored private var turnHasExecutedNavigation: Bool = false
+    /// 本轮是否已发生过翻页/滚动/缩放等改变视口的导航（发生后旧页截图、旧导演决策与旧页避让均作废）。
+    @ObservationIgnored private var navigatedDuringCurrentTurn: Bool = false
+    /// 本轮翻页/新建页后锁定的纸张目标页 ID，防止连续滚动多页同屏时后续画图误落回相邻页。
+    @ObservationIgnored private var pinnedTargetPaperPageID: UUID?
+    /// 当前是否处于一轮指令执行中（供连续续说口令等待前一轮完成再接续，避免过早取消前置翻页）。
+    @ObservationIgnored private var isTurnRequestInFlight: Bool = false
+    /// 防止 `connect()` 异步投递的首个握手 `.listening` 被晚消费时误结束刚发起的 `sendQuickText` 轮次。
+    @ObservationIgnored private var ignoreInitialConnectListening: Bool = false
+    @ObservationIgnored private var pendingContinuationUtterances: [String] = []
+    @ObservationIgnored private var turnInFlightSafetyTask: Task<Void, Never>?
     @ObservationIgnored private var deepSeekCloudASRDisabled: Bool = false
     @ObservationIgnored private var deepSeekASRTask: Task<Void, Never>?
     @ObservationIgnored private var pendingLocalFallbackTask: Task<Void, Never>?
@@ -530,6 +542,11 @@ final class LiveVoiceSessionController {
         deepSeekASRTask = nil
         pendingLocalFallbackTask?.cancel()
         pendingLocalFallbackTask = nil
+        turnInFlightSafetyTask?.cancel()
+        turnInFlightSafetyTask = nil
+        isTurnRequestInFlight = false
+        ignoreInitialConnectListening = false
+        pendingContinuationUtterances.removeAll()
         latestLocalSpeechPreview = ""
 
         fusionCoordinator.stopObservingLaser()
@@ -603,6 +620,10 @@ final class LiveVoiceSessionController {
     /// 立即打断 AI 当前播报并清空待播音缓冲（同时立即取消在途视觉排版导演任务并递增轮次序号防串轮）。
     func interruptNow() {
         cancelLayoutDirectorAndResetTurn()
+        pendingContinuationUtterances.removeAll()
+        isTurnRequestInFlight = false
+        turnInFlightSafetyTask?.cancel()
+        turnInFlightSafetyTask = nil
         audioEngine.flushPlaybackImmediately()
         if let transport {
             suppressOutputAudioUntilInterrupted = true
@@ -644,10 +665,19 @@ final class LiveVoiceSessionController {
             }
 
             guard !self.isSuspendedForTeaching, let activeTransport = self.transport else { return }
+            if self.isTurnRequestInFlight && RealtimeSpeechEndpointPolicy.isContinuationUtterance(trimmed) {
+                self.enqueueContinuationUtterance(trimmed)
+                return
+            }
+            self.pendingContinuationUtterances.removeAll()
+            self.beginInFlightTurnTracking()
             self.suppressOutputAudioUntilInterrupted = false
             self.turnUserUtterance = trimmed
             self.turnAssistantText = ""
             self.turnCommittedActionCount = 0
+            self.turnHasExecutedNavigation = false
+            self.navigatedDuringCurrentTurn = false
+            self.pinnedTargetPaperPageID = nil
             self.fusionCoordinator.reEvaluateLatestAnchor(withUtterance: trimmed)
             let activeLaserBox = (self.fusionCoordinator.latestLaserAnchor?.isFresh == true)
                 ? self.fusionCoordinator.latestLaserAnchor?.laserBoxInViewport
@@ -774,6 +804,7 @@ final class LiveVoiceSessionController {
             localTTSEngine: NeuTTSLocalEngine.shared
         )
         transport = streamingTransport
+        ignoreInitialConnectListening = true
         startEventLoop(for: streamingTransport)
         try await streamingTransport.connect()
         try await finishActivatingSession(with: streamingTransport, config: fallbackConfig)
@@ -840,6 +871,7 @@ final class LiveVoiceSessionController {
             localTTSEngine: NeuTTSLocalEngine.shared
         )
         transport = streamingTransport
+        ignoreInitialConnectListening = true
         startEventLoop(for: streamingTransport)
         try await streamingTransport.connect()
 
@@ -861,6 +893,44 @@ final class LiveVoiceSessionController {
         turnUserUtterance = ""
         turnAssistantText = ""
         turnCommittedActionCount = 0
+        turnHasExecutedNavigation = false
+        navigatedDuringCurrentTurn = false
+        pinnedTargetPaperPageID = nil
+    }
+
+    private func beginInFlightTurnTracking() {
+        isTurnRequestInFlight = true
+        turnInFlightSafetyTask?.cancel()
+        turnInFlightSafetyTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(8.0))
+            guard let self, !Task.isCancelled else { return }
+            self.finishInFlightTurnAndDrainContinuations()
+        }
+    }
+
+    private func enqueueContinuationUtterance(_ text: String) {
+        if pendingContinuationUtterances.count < 4 {
+            pendingContinuationUtterances.append(text)
+        }
+        showUserTranscript(text, autoClearAfter: 4.0)
+        showTransientActionHint("待当前步骤完成后继续执行…", duration: 1.8)
+    }
+
+    private func finishInFlightTurnAndDrainContinuations() {
+        turnInFlightSafetyTask?.cancel()
+        turnInFlightSafetyTask = nil
+        isTurnRequestInFlight = false
+        guard isActive, !isSuspendedForTeaching, let activeTransport = transport,
+              !pendingContinuationUtterances.isEmpty else {
+            return
+        }
+        let nextText = pendingContinuationUtterances.removeFirst()
+        dispatchFinalUtteranceIfUnique(
+            nextText,
+            to: activeTransport,
+            bypassDuplicateWindow: true,
+            preserveQueuedContinuations: true
+        )
     }
 
     // MARK: - 音频回调与事件循环
@@ -904,6 +974,10 @@ final class LiveVoiceSessionController {
 
         audioEngine.onBargeInDetected = { [weak self, weak activeTransport] in
             self?.cancelLayoutDirectorAndResetTurn()
+            self?.pendingContinuationUtterances.removeAll()
+            self?.isTurnRequestInFlight = false
+            self?.turnInFlightSafetyTask?.cancel()
+            self?.turnInFlightSafetyTask = nil
             if activeTransport != nil {
                 self?.suppressOutputAudioUntilInterrupted = true
             }
@@ -1005,23 +1079,38 @@ final class LiveVoiceSessionController {
 
     private func dispatchFinalUtteranceIfUnique(
         _ rawText: String,
-        to activeTransport: any RealtimeSessionTransport
+        to activeTransport: any RealtimeSessionTransport,
+        bypassDuplicateWindow: Bool = false,
+        preserveQueuedContinuations: Bool = false
     ) {
         guard !isSuspendedForTeaching else { return }
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, isActive else { return }
         if handoffToTeachingModeIfRequested(trimmed) { return }
         let now = Date()
-        if trimmed == lastDispatchedUtteranceText && now.timeIntervalSince(lastDispatchedUtteranceAt) < 1.5 {
+        if !bypassDuplicateWindow && trimmed == lastDispatchedUtteranceText && now.timeIntervalSince(lastDispatchedUtteranceAt) < 1.5 {
+            return
+        }
+        if isTurnRequestInFlight && RealtimeSpeechEndpointPolicy.isContinuationUtterance(trimmed) {
+            if pendingContinuationUtterances.last != trimmed {
+                enqueueContinuationUtterance(trimmed)
+            }
             return
         }
         lastDispatchedUtteranceText = trimmed
         lastDispatchedUtteranceAt = now
         latestLocalSpeechPreview = ""
+        if !preserveQueuedContinuations {
+            pendingContinuationUtterances.removeAll()
+        }
+        beginInFlightTurnTracking()
         suppressOutputAudioUntilInterrupted = false
         turnUserUtterance = trimmed
         turnAssistantText = ""
         turnCommittedActionCount = 0
+        turnHasExecutedNavigation = false
+        navigatedDuringCurrentTurn = false
+        pinnedTargetPaperPageID = nil
         fusionCoordinator.reEvaluateLatestAnchor(withUtterance: trimmed)
         let activeLaserBox = (fusionCoordinator.latestLaserAnchor?.isFresh == true)
             ? fusionCoordinator.latestLaserAnchor?.laserBoxInViewport
@@ -1077,7 +1166,19 @@ final class LiveVoiceSessionController {
         case .stateChanged(let nextState):
             let previousState = state
             if nextState == .thinking {
+                ignoreInitialConnectListening = false
                 suppressOutputAudioUntilInterrupted = false
+            } else if (nextState == .connecting || nextState == .connected),
+                      ignoreInitialConnectListening,
+                      isTurnRequestInFlight {
+                // 启动握手事件晚于 `sendQuickText` 消费：不覆盖进行中的 `.thinking`
+                return
+            } else if nextState == .listening && ignoreInitialConnectListening {
+                ignoreInitialConnectListening = false
+                if isTurnRequestInFlight {
+                    // 消费 `connect()` 投递的首个握手 `.listening`，严禁误结束刚刚发起的 `sendQuickText` 轮次
+                    return
+                }
             }
             if isActive || nextState == .connecting || nextState == .failed {
                 state = nextState
@@ -1090,8 +1191,24 @@ final class LiveVoiceSessionController {
                (!turnAssistantText.isEmpty || !turnUserUtterance.isEmpty) {
                 await applyTurnEndFallbackIfNeeded(transport: activeTransport)
             }
+            let turnCompleted = nextState == .listening
+                && (previousState == .thinking || previousState == .speaking || isTurnRequestInFlight
+                    || turnCommittedActionCount > 0 || turnHasExecutedNavigation || pinnedTargetPaperPageID != nil)
+            if turnCompleted {
+                // 本轮结束后立即清除旧页锁定与导航标记，防止跨轮残留导致新轮次强行画回旧页
+                resetTurnTracking()
+                finishInFlightTurnAndDrainContinuations()
+            } else if nextState == .failed || nextState == .disconnected {
+                ignoreInitialConnectListening = false
+                resetTurnTracking()
+                isTurnRequestInFlight = false
+                pendingContinuationUtterances.removeAll()
+                turnInFlightSafetyTask?.cancel()
+                turnInFlightSafetyTask = nil
+            }
 
         case .audioOutputPCM(let pcmData, let sampleRate):
+            ignoreInitialConnectListening = false
             guard !suppressOutputAudioUntilInterrupted else { return }
             if !isSpeakerMuted && !isTextOnlySession {
                 audioEngine.enqueueOutputPCM16(pcmData, sampleRate: sampleRate)
@@ -1101,6 +1218,10 @@ final class LiveVoiceSessionController {
             }
 
         case .userTranscript(let text, let isFinal):
+            if isFinal && activeTransport.consumesRawAudioStream && (state == .listening || turnCommittedActionCount == 0) {
+                // 原生全双工通道开始新一句最终转写前重置上一轮翻页锁定与导航计数（若本轮已在执行工具则不误清空）
+                resetTurnTracking()
+            }
             turnUserUtterance = text
             if isFinal {
                 if handoffToTeachingModeIfRequested(text) {
@@ -1148,11 +1269,16 @@ final class LiveVoiceSessionController {
             showTransientActionHint(hint, duration: 2.0)
 
         case .actionCommitted(let callID, let action):
+            ignoreInitialConnectListening = false
             turnCommittedActionCount += 1
             await executeCommittedAction(callID: callID, action: action, transport: activeTransport)
 
         case .interrupted:
             cancelLayoutDirectorAndResetTurn()
+            pendingContinuationUtterances.removeAll()
+            isTurnRequestInFlight = false
+            turnInFlightSafetyTask?.cancel()
+            turnInFlightSafetyTask = nil
             suppressOutputAudioUntilInterrupted = false
             audioEngine.flushPlaybackImmediately()
             if isActive {
@@ -1221,9 +1347,55 @@ final class LiveVoiceSessionController {
             currentPage: harnessPage,
             pageLandmarks: currentLandmarks
         )
-        if let action = fallback.action {
+        for action in fallback.actions {
+            guard isActive, !isSuspendedForTeaching, transport === activeTransport, !Task.isCancelled else { break }
             turnCommittedActionCount += 1
             await executeCommittedAction(callID: action.commandID, action: action, transport: activeTransport)
+        }
+    }
+
+    // MARK: - 测试注入与多步动作队列入口（供自动化回归验证完整事件循环与导航屏障）
+
+    /// 绑定受控测试传输层并启动真实串行事件循环（不依赖麦克风或真实网络），供单元测试验证多步连续指令全链路。
+    func attachTransportForTesting(
+        _ testTransport: any RealtimeSessionTransport,
+        utterance: String = "",
+        isFallbackStreaming: Bool = true
+    ) {
+        isActive = true
+        isTextOnlySession = true
+        isFallbackStreamingMode = isFallbackStreaming
+        state = .thinking
+        suppressOutputAudioUntilInterrupted = true
+        resetTurnTracking()
+        turnUserUtterance = utterance
+        beginTurnLayoutTracking(utterance: utterance, activeLaserBox: nil)
+        beginDualAITurn()
+        // 测试传输层不发起真实外部视觉导演 HTTP 请求
+        activeTurnLayoutDirective = nil
+        hasResolvedTurnLayoutDirective = true
+        transport = testTransport
+        startEventLoop(for: testTransport)
+    }
+
+    /// 按严格串行顺序直接执行一组动作并等待全部屏障完成（含前置导航稳定与新页上下文刷新）。
+    func executeActionSequenceForTesting(
+        _ actions: [(callID: String, action: RealtimeCanvasAction)],
+        utterance: String,
+        transport activeTransport: any RealtimeSessionTransport
+    ) async {
+        isActive = true
+        isTextOnlySession = true
+        transport = activeTransport
+        resetTurnTracking()
+        turnUserUtterance = utterance
+        beginTurnLayoutTracking(utterance: utterance, activeLaserBox: nil)
+        beginDualAITurn()
+        activeTurnLayoutDirective = nil
+        hasResolvedTurnLayoutDirective = true
+        for item in actions {
+            turnCommittedActionCount += 1
+            await executeCommittedAction(callID: item.callID, action: item.action, transport: activeTransport)
         }
     }
 
@@ -1234,6 +1406,20 @@ final class LiveVoiceSessionController {
         action: RealtimeCanvasAction,
         transport activeTransport: any RealtimeSessionTransport
     ) async {
+        // 1) 前置导航防漏守护：若用户明确说「先翻到下一页/第 N 页/新建一页，再画图/写字」，
+        //    但模型跳过翻页直接发了画布动作，先自动执行前置导航并等待新页稳定，绝不画回旧页！
+        if !turnHasExecutedNavigation,
+           action.isCanvasInkMutation,
+           let leadingNav = RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: turnUserUtterance) {
+            await flushPendingInkCommitsBeforeBarrier()
+            _ = await performUIInteractionWithSettlement(leadingNav, transport: nil)
+        }
+
+        // 2) 多步顺序屏障：翻页/视口变换、擦除、套索或撤销前，先将前序在途落墨批次彻底落盘并清动画
+        if action.isPageOrViewportNavigation || requiresCommittedInkBarrier(before: action) {
+            await flushPendingInkCommitsBeforeBarrier()
+        }
+
         if let result = placePlotCaptions(for: action, utterance: turnUserUtterance) {
             showTransientActionHint(result.detail, duration: result.ok ? 2.0 : 3.8)
             if result.count > 0 { committedActionCount += 1 }
@@ -1272,6 +1458,11 @@ final class LiveVoiceSessionController {
             showTransientActionHint("正在\(opTitle)…", duration: 2.2)
             let resultJSON = await harnessBridge.dispatch(resolvedCommand)
             committedActionCount += 1
+            if [.nextSlide, .prevSlide, .createSlide].contains(resolvedCommand.op) {
+                turnHasExecutedNavigation = true
+                navigatedDuringCurrentTurn = true
+                fusionCoordinator.invalidateCachedFrame()
+            }
             showTransientActionHint("已下发：\(opTitle)", duration: 2.4)
             await activeTransport.sendToolResult(callID: callID, outputJSON: resultJSON)
             return
@@ -1390,8 +1581,9 @@ final class LiveVoiceSessionController {
         case .drawOnMainCanvas(let canvasAction, let effectiveDirective):
             var context = baseContext
             context.layoutDirective = effectiveDirective
-            // 没有排版指令时仍尊重内容模型给的纸面坐标，不用避让器擅自移动整张图。
+            // 没有排版指令且本轮未跨页导航时尊重内容模型给的纸面坐标；若刚跨页导航到模型尚未见过的新页，则保留避让防压字
             if case .paper = surface, effectiveDirective?.hasActivePlacement != true,
+               !navigatedDuringCurrentTurn,
                context.laserBoxInViewport == nil, !context.isSupplementingRecentFigure {
                 switch canvasAction {
                 case .drawShape(let c) where c.nearLandmarkID == nil && (c.center != nil || !c.points.isEmpty):
@@ -1458,7 +1650,24 @@ final class LiveVoiceSessionController {
                     await activeTransport.sendToolResult(callID: callID, outputJSON: #"{"ok":false,"reason":"paper_session_unavailable"}"#)
                     return
                 }
-                guard committer.stageAndCommitToPaper(synthesized: synthesized, session: session, plot: plot) else {
+                let explicitTargetPageIndex: Int?
+                if let pinnedID = pinnedTargetPaperPageID,
+                   let pinnedIndex = session.document.index(of: pinnedID),
+                   let pageStack = session.canvas as? PageStackController,
+                   pageStack.liveVoiceVisiblePages.contains(where: { $0.index == pinnedIndex }) {
+                    explicitTargetPageIndex = pinnedIndex
+                } else {
+                    if pinnedTargetPaperPageID != nil {
+                        pinnedTargetPaperPageID = nil
+                    }
+                    explicitTargetPageIndex = nil
+                }
+                guard committer.stageAndCommitToPaper(
+                    synthesized: synthesized,
+                    session: session,
+                    targetPageIndex: explicitTargetPageIndex,
+                    plot: plot
+                ) else {
                     let detail = "落点超出当前纸面或页面不可写，请在可见纸面内重新选位"
                     showTransientActionHint(detail, duration: 2.8)
                     await activeTransport.sendToolResult(callID: callID,
@@ -2170,6 +2379,7 @@ final class LiveVoiceSessionController {
         activeTurnLayoutDirective = nil
         hasResolvedTurnLayoutDirective = false
         dualAITurnRouter.beginTurn()
+        resetTurnTracking()
     }
 
     private func currentVisibleStickyNotes() -> [StickyNoteViewportSummary] {
@@ -2189,6 +2399,12 @@ final class LiveVoiceSessionController {
     ) {
         let trimmed = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let config = configCache else {
+            hasResolvedTurnLayoutDirective = true
+            return
+        }
+        // 跨页复合指令（如「跳转到下一页然后在新页面画抛物线」）当前截图仍为旧页，跳过旧页导演请求，待切页稳定后由新页上下文接管
+        if RealtimeFallbackActionSynthesizer.inferLeadingNavigationAction(from: trimmed) != nil {
+            activeTurnLayoutDirective = nil
             hasResolvedTurnLayoutDirective = true
             return
         }
@@ -2725,11 +2941,56 @@ final class LiveVoiceSessionController {
         return "解题过程"
     }
 
+    private func requiresCommittedInkBarrier(before action: RealtimeCanvasAction) -> Bool {
+        switch action {
+        case .eraseInk:
+            return true
+        case .toolboxAction(let cmd):
+            return [.lassoDelete, .lassoRecolor, .lassoMove, .lassoRotate, .lassoScale].contains(cmd.op)
+        case .uiAction(let cmd):
+            return [.undo, .redo, .clearAnnotations].contains(cmd.op)
+        default:
+            return false
+        }
+    }
+
+    private func flushPendingInkCommitsBeforeBarrier() async {
+        guard committer.hasPendingCommits else { return }
+        switch surface {
+        case .paper(let sessionBox, _, _, _):
+            if let session = sessionBox.value {
+                await committer.flushPendingPaperCommits(for: session)
+            }
+        case .html(let controllerBox):
+            if let controller = controllerBox.value {
+                await committer.flushPendingHTMLCommits(for: controller)
+            }
+        case .harness, .none:
+            break
+        }
+    }
+
     private func executeUIInteractionAction(
         callID: String,
         command: UIInteractionCommand,
         transport activeTransport: any RealtimeSessionTransport
     ) async {
+        let outcome = await performUIInteractionWithSettlement(command, transport: activeTransport)
+        await activeTransport.sendToolResult(
+            callID: callID,
+            outputJSON: Self.encodeUIActionResult(
+                ok: outcome.ok,
+                summary: outcome.detail,
+                extra: outcome.meta
+            )
+        )
+    }
+
+    @discardableResult
+    private func performUIInteractionWithSettlement(
+        _ command: UIInteractionCommand,
+        transport activeTransport: (any RealtimeSessionTransport)?
+    ) async -> (ok: Bool, detail: String, meta: [String: Any]) {
         let viewportBounds = buildSynthesisAnchorContext().viewportBounds
 
         // 统一在只读 120Hz 动画层上给出克制的 Skydive 指针点击波纹或滑动光轨反馈
@@ -2769,6 +3030,16 @@ final class LiveVoiceSessionController {
             }
         }
 
+        // 记录导航前的页面/视口快照，供 HTML 异步切页与滚动稳定检测对照
+        var htmlBeforeSceneKey: String?
+        var htmlBeforeGeoSig: String?
+        if case .html(let controllerBox) = surface,
+           let controller = controllerBox.value,
+           let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+            htmlBeforeSceneKey = delegate.activeHTMLSceneKey
+            htmlBeforeGeoSig = controller.viewportGeometrySignature
+        }
+
         var ok = false
         var detail = ""
 
@@ -2777,6 +3048,12 @@ final class LiveVoiceSessionController {
             if command.op == .switchTool, let toolName = command.tool, let toolSwitch {
                 ok = toolSwitch(toolName)
                 detail = ok ? "已切换工具" : "未识别的工具"
+            } else if command.op == .clearAnnotations,
+                      let session = sessionBox.value,
+                      let pageStack = session.canvas as? PageStackController {
+                let res = await pageStack.eraseLiveVoiceInk(EraseInkCommand(scope: .all), lastAIStrokeCount: 0, session: session)
+                ok = res.ok
+                detail = res.detail
             } else if let session = sessionBox.value, let pageStack = session.canvas as? PageStackController {
                 let res = pageStack.performLiveVoiceUIAction(command, session: session)
                 ok = res.ok
@@ -2793,8 +3070,11 @@ final class LiveVoiceSessionController {
             }
 
         case .html(let controllerBox):
-            if let controller = controllerBox.value,
-               let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+            if command.op == .turnPage && command.createNewPage {
+                ok = false
+                detail = "HTML 互动课件暂不支持新建空白纸页"
+            } else if let controller = controllerBox.value,
+                      let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
                 let res = await delegate.performHTMLUIAction(command)
                 ok = res.ok
                 detail = res.detail
@@ -2811,23 +3091,216 @@ final class LiveVoiceSessionController {
             detail = "未绑定任何可操作视图"
         }
 
+        var htmlSceneChangedByTap = false
+        if ok,
+           [.tap, .doubleTap].contains(command.op),
+           case .html(let controllerBox) = surface,
+           let controller = controllerBox.value,
+           let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+            if delegate.activeHTMLSceneKey != htmlBeforeSceneKey
+                || Self.isHTMLPageTurnTap(target: command.target, detail: detail) {
+                htmlSceneChangedByTap = true
+            }
+        }
+        let isPageTurnOperation = (command.op == .turnPage) || htmlSceneChangedByTap
+        if isPageTurnOperation {
+            turnHasExecutedNavigation = true
+        }
+        var meta: [String: Any] = [:]
         if ok {
             committedActionCount += 1
             showTransientActionHint(detail.isEmpty ? RealtimeCanvasAction.uiAction(command).summary : detail, duration: 1.8)
-            // 页面发生点击/滚动/翻页后，延迟 350ms 在后台静默刷新预缓存帧，确保下一句 0ms 看到最新画面
-            fusionCoordinator.invalidateCachedFrame()
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(350))
-                guard let self, self.isActive else { return }
-                self.fusionCoordinator.warmVisualFrameInBackground()
+
+            let isViewportOrPageChange = [.turnPage, .scroll, .swipe, .zoom].contains(command.op) || htmlSceneChangedByTap
+            if isViewportOrPageChange {
+                meta = await settleAfterNavigationAction(
+                    command: command,
+                    isPageSwitchOverride: isPageTurnOperation,
+                    htmlBeforeSceneKey: htmlBeforeSceneKey,
+                    htmlBeforeGeoSig: htmlBeforeGeoSig,
+                    transport: activeTransport
+                )
+            } else {
+                // 非导航点击/调滑块后，失效旧截图缓存并异步预热下一帧
+                fusionCoordinator.invalidateCachedFrame()
+                if case .html(let controllerBox) = surface,
+                   let controller = controllerBox.value {
+                    await controller.refreshInteractiveContextForLiveVoice()
+                    // 若坐标点击在刷新后实际触发了 HTML 切页，同步补齐导航标记与新页布局重置，避免后续重复翻页
+                    if let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller),
+                       let beforeScene = htmlBeforeSceneKey,
+                       delegate.activeHTMLSceneKey != beforeScene {
+                        turnHasExecutedNavigation = true
+                        navigatedDuringCurrentTurn = true
+                        beginTurnLayoutTracking(utterance: turnUserUtterance, activeLaserBox: nil)
+                        meta["scene"] = delegate.activeHTMLSceneKey
+                    }
+                }
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard let self, self.isActive else { return }
+                    self.fusionCoordinator.warmVisualFrameInBackground()
+                }
             }
         } else {
             showTransientActionHint(detail, duration: 2.0)
         }
-        await activeTransport.sendToolResult(
-            callID: callID,
-            outputJSON: Self.encodeCommitResult(strokes: 0, summary: detail, ok: ok)
-        )
+        return (ok, detail, meta)
+    }
+
+    private static func isHTMLPageTurnTap(target: String?, detail: String) -> Bool {
+        let lowerTarget = (target ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerDetail = detail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let markers = [
+            "下一页", "下页", "下一张", "上一页", "上页", "上一张", "前一页", "翻页",
+            "next", "prev", "previous", "next page", "prev page", "next slide", "prev slide"
+        ]
+        if !lowerTarget.isEmpty && markers.contains(where: { lowerTarget.contains($0) }) {
+            return true
+        }
+        let detailMarkers = ["已翻", "已切至", "已跳转至", "下一页", "上一页", "第 "]
+        return !lowerDetail.isEmpty && detailMarkers.contains(where: { lowerDetail.contains($0) })
+    }
+
+    /// 导航/翻页/新建页/滚动/缩放后的页面稳定与新页上下文刷新屏障：
+    /// 1. 等待纸张/HTML 视口与目标页布局稳定、预加载新页 ink 与 DOM/PDF 语义锚点；
+    /// 2. 彻底作废基于旧页面算出的视觉排版导演决策、旧页激光红圈、旧页图形记忆与旧页便签绑定；
+    /// 3. 以新页面 `sceneKey` 重置 `turnLayoutCoordinator` 并锁定新页目标，确保紧随其后的绘图/书写 100% 落在新页干净区域。
+    private func settleAfterNavigationAction(
+        command: UIInteractionCommand,
+        isPageSwitchOverride: Bool = false,
+        htmlBeforeSceneKey: String?,
+        htmlBeforeGeoSig: String?,
+        transport activeTransport: (any RealtimeSessionTransport)?
+    ) async -> [String: Any] {
+        var meta: [String: Any] = [:]
+        let isPageSwitch = isPageSwitchOverride || (command.op == .turnPage)
+        if isPageSwitch {
+            turnHasExecutedNavigation = true
+        }
+        navigatedDuringCurrentTurn = true
+
+        // 1) 作废旧页面视觉排版导演任务与旧页便签/激光/图形状态
+        cancelActiveLayoutDirectorTask()
+        activeTurnLayoutDirective = nil
+        hasResolvedTurnLayoutDirective = true
+        dualAITurnRouter.beginTurn()
+        constructedThisTurn.removeAll()
+        captionedThisTurn.removeAll()
+        fusionCoordinator.clearAnchor()
+        fusionCoordinator.invalidateCachedFrame()
+
+        // 2) 按画布类型完成物理翻页/渲染稳定与新页上下文同步
+        switch surface {
+        case .paper(let sessionBox, _, _, _):
+            if let session = sessionBox.value,
+               let pageStack = session.canvas as? PageStackController {
+                pageStack.view.layoutIfNeeded()
+                let currentIdx = session.currentPage
+                if session.document.pages.indices.contains(currentIdx) {
+                    let page = session.document.pages[currentIdx]
+                    pinnedTargetPaperPageID = isPageSwitch ? page.id : nil
+                    if session.document.loadedInk(page.id) == nil {
+                        _ = await session.document.ink(page.id)
+                    }
+                    if case .pdf = page.background,
+                       let sig = resolvePaperGeometrySignature(for: session),
+                       sig != pdfLandmarks?.signature {
+                        let lines = await pageStack.visiblePDFTextLines()
+                        if sig == resolvePaperGeometrySignature(for: session) {
+                            pdfLandmarks = (sig, lines)
+                        }
+                    }
+                    meta["page"] = currentIdx + 1
+                    meta["total_pages"] = session.document.pages.count
+                    meta["page_id"] = page.id.uuidString
+                    meta["scene"] = "page:\(currentIdx + 1)"
+                }
+            }
+
+        case .html(let controllerBox):
+            if let controller = controllerBox.value,
+               let delegate = HTMLLiveInkCommitRegistry.shared.delegate(for: controller) {
+                // 等待 WebView 切页/平滑滚动完成并让 `activeHTMLSceneKey` 与 `viewportGeometrySignature` 落停
+                var sawChange = false
+                var stableSamples = 0
+                var lastScene = delegate.activeHTMLSceneKey
+                var lastSig = controller.viewportGeometrySignature
+                var didProbeRefresh = false
+
+                for step in 0..<18 {
+                    if Task.isCancelled { break }
+                    let curScene = delegate.activeHTMLSceneKey
+                    let curSig = controller.viewportGeometrySignature
+                    if curScene != htmlBeforeSceneKey || curSig != htmlBeforeGeoSig {
+                        sawChange = true
+                    }
+                    if sawChange {
+                        if curScene == lastScene && curSig == lastSig {
+                            stableSamples += 1
+                            if stableSamples >= 2 { break }
+                        } else {
+                            stableSamples = 0
+                        }
+                    } else if step == 4 && !didProbeRefresh {
+                        didProbeRefresh = true
+                        _ = await controller.refreshInteractiveContextForLiveVoice()
+                        let probedScene = delegate.activeHTMLSceneKey
+                        let probedSig = controller.viewportGeometrySignature
+                        if probedScene != htmlBeforeSceneKey || probedSig != htmlBeforeGeoSig {
+                            sawChange = true
+                            lastScene = probedScene
+                            lastSig = probedSig
+                            stableSamples = 1
+                            continue
+                        }
+                    } else if step >= 8 {
+                        // 某些纯 DOM 单页或测试桩在同步返回时即已完成切页，避免无谓拖延
+                        break
+                    }
+                    lastScene = curScene
+                    lastSig = curSig
+                    try? await Task.sleep(for: .milliseconds(35))
+                }
+                // 稳定后强制刷新新页面的 DOM 锚点、正文占用框与空白区候选
+                _ = await controller.refreshInteractiveContextForLiveVoice()
+                meta["scene"] = delegate.activeHTMLSceneKey
+            }
+
+        case .harness, .none:
+            break
+        }
+
+        // 3) 以新页面 `sceneKey` 重置本轮布局追踪器与纸面几何签名，确保紧随其后的连续绘图/书写基于新页有序防重叠
+        beginTurnLayoutTracking(utterance: turnUserUtterance, activeLaserBox: nil)
+
+        // 4) 原生全双工通道（Gemini Live / OpenAI Realtime）翻页稳定后立刻推送新页画面帧，便于模型多轮工具衔接
+        if let activeTransport, activeTransport.consumesRawAudioStream, isActive {
+            _ = await pushVisualFrame(to: activeTransport, force: true)
+        } else {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, self.isActive else { return }
+                self.fusionCoordinator.warmVisualFrameInBackground()
+            }
+        }
+        return meta
+    }
+
+    private static func encodeUIActionResult(ok: Bool, summary: String, extra: [String: Any]) -> String {
+        var dict: [String: Any] = [
+            "ok": ok,
+            "strokes": 0,
+            "summary": summary
+        ]
+        for (k, v) in extra {
+            dict[k] = v
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return encodeCommitResult(strokes: 0, summary: summary, ok: ok)
+        }
+        return json
     }
 
     private func visiblePolygons() -> [LiveVoicePolygon] {
@@ -3430,7 +3903,16 @@ final class LiveVoiceSessionController {
     }
 
     private func resolveVisiblePaperClipBounds(for session: EditorSession?, fallbackViewport viewport: CGRect, target: CGPoint? = nil) -> CGRect? {
-        guard let stack = session?.canvas as? PageStackController else { return nil }
+        guard let session, let stack = session.canvas as? PageStackController else { return nil }
+        // 若本轮刚刚翻页/新建页并锁定目标页，在连续滚动多页同屏时优先锁定该新页的可见纸面，严禁误落相邻页！
+        if let pinnedID = pinnedTargetPaperPageID,
+           let pinnedIndex = session.document.index(of: pinnedID),
+           let pinnedVisible = stack.liveVoiceVisiblePages.first(where: { $0.index == pinnedIndex }) {
+            let clipped = pinnedVisible.frame.intersection(viewport)
+            if clipped.width >= 40 && clipped.height >= 40 {
+                return clipped
+            }
+        }
         let point = target ?? CGPoint(x: viewport.midX, y: viewport.midY)
         let candidates = stack.liveVoiceVisiblePages.map { $0.frame.intersection(viewport) }
             .filter { $0.width >= 40 && $0.height >= 40 }

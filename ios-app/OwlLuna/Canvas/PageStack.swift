@@ -6102,17 +6102,73 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             return (true, "已滑动页面", fbStart, fbEnd)
 
         case .turnPage:
+            guard !isCovered else {
+                return (false, "笔记已锁定，请先解锁后再翻页或新建页面", nil, nil)
+            }
+            guard replay == nil else {
+                return (false, "回放模式下无法翻页或新建页面", nil, nil)
+            }
             let total = pages.count
             guard total > 0 else { return (false, "当前笔记无页面", nil, nil) }
+            if command.createNewPage {
+                guard !isSolo else {
+                    return (false, "当前处于无限白板模式，无需新建普通页面", nil, nil)
+                }
+                guard !isPresenting else {
+                    return (false, "演示模式下无法新建页面", nil, nil)
+                }
+                guard !session.document.isReadOnly else {
+                    return (false, "当前文档为只读，无法新建页面", nil, nil)
+                }
+                let targetIndex = min(max(session.currentPage + 1, 0), total)
+                // 直接无动画插页并同步切至目标页，彻底规避单页模式下 `addPage` 触发 0.3s `turn(animated:true)` 滑屏形变竞态
+                let newPage = session.document.newPage(after: session.currentPage)
+                session.document.insertPages([newPage], at: targetIndex)
+                session.go(to: targetIndex, animated: false)
+                session.refreshUndoState()
+                view.layoutIfNeeded()
+                return (true, "已新建并跳至第 \(session.currentPage + 1) 页", nil, nil)
+            }
             let targetIndex: Int
             if let explicitPage = command.page {
                 targetIndex = min(max(explicitPage - 1, 0), total - 1)
             } else if command.direction == "prev" {
-                targetIndex = max(0, session.currentPage - 1)
+                guard session.currentPage > 0 else {
+                    return (false, "已是第 1 页", nil, nil)
+                }
+                targetIndex = session.currentPage - 1
             } else {
-                targetIndex = min(total - 1, session.currentPage + 1)
+                if session.currentPage + 1 < total {
+                    targetIndex = session.currentPage + 1
+                } else if command.createIfAtEnd {
+                    guard !isSolo else {
+                        return (false, "当前处于无限白板模式，无需新建普通页面", nil, nil)
+                    }
+                    guard !isPresenting else {
+                        return (false, "演示模式下无法新建页面", nil, nil)
+                    }
+                    guard !session.document.isReadOnly else {
+                        return (false, "当前文档为只读，无法新建页面", nil, nil)
+                    }
+                    let newIndex = session.document.pages.count
+                    let newPage = session.document.newPageAtEnd()
+                    session.document.insertPages([newPage], at: newIndex)
+                    session.go(to: newIndex, animated: false)
+                    session.refreshUndoState()
+                    view.layoutIfNeeded()
+                    return (true, "已新建并翻至第 \(session.currentPage + 1) 页", nil, nil)
+                } else {
+                    return (false, "已是最后一页（共 \(total) 页）", nil, nil)
+                }
             }
-            session.go(to: targetIndex, animated: false)
+            if isPresenting {
+                present(page: targetIndex)
+                session.pageDidChange(targetIndex)
+                view.layoutIfNeeded()
+            } else {
+                session.go(to: targetIndex, animated: false)
+                view.layoutIfNeeded()
+            }
             return (true, "已翻至第 \(targetIndex + 1) 页", nil, nil)
 
         case .zoom:

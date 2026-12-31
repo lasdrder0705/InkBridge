@@ -67,6 +67,8 @@ struct HTMLCoursewareEditorView: View {
     @State private var archiveFeedback: String?
     @State private var archiveFeedbackIsError = false
     @State private var formulaReplacementFailed = false
+    @State private var didCopyLassoSnapshot = false
+    @State private var lassoFloatingBarWidth: CGFloat = 0
     private var authoring: CourseAuthoringPresenter { editorOwner.authoring }
     @State private var htmlCanvasProvider: HTMLCoursewareCanvasProvider?
     private var liveVoice: LiveVoiceSessionController { editorOwner.liveVoice }
@@ -139,6 +141,7 @@ struct HTMLCoursewareEditorView: View {
                     pencilColor: prefs.toolbarStyle(.pencil, current: controller.writingStyle).color.swiftUIColor,
                     highlighterColor: prefs.toolbarStyle(.highlighter, current: controller.writingStyle).color.swiftUIColor,
                     eraserMode: controller.eraserStyle.mode,
+                    lassoMode: controller.lassoMode,
                     laserMode: controller.laserSettings.mode,
                     laserColor: controller.laserSettings.color.swiftUIColor,
                     isRulerActive: controller.isRulerVisible,
@@ -578,7 +581,7 @@ struct HTMLCoursewareEditorView: View {
                         : anchors[popoverTool.rawValue]
                     let anchorRect = preferredAnchor.map { proxy[$0] }
                         ?? CGRect(x: proxy.size.width * 0.5, y: defaultAnchorY, width: 40, height: 36)
-                    let estHeight: CGFloat = popoverTool.isWritingTool ? 518 : (popoverTool == .eraser ? 210 : 295)
+                    let estHeight: CGFloat = popoverTool.isWritingTool ? 518 : (popoverTool == .eraser ? 210 : (popoverTool == .lasso ? 244 : 295))
                     let placement = IBSmartPopoverPlacement.calculate(
                         anchorRect: anchorRect,
                         containerSize: proxy.size,
@@ -597,12 +600,24 @@ struct HTMLCoursewareEditorView: View {
                             activeTool: popoverTool,
                             writingStyle: writingStyleBinding,
                             eraserStyle: $workspace.eraserStyle,
+                            lassoMode: $workspace.lassoMode,
                             tapeState: tapeStateBinding,
                             stickyNoteStyle: $workspace.stickyNoteStyle,
                             laserSettings: $workspace.laserSettings,
                             canAddFavorite: !coursewareStore.favoriteToolBar.isFull,
                             caretOffsetX: placement.caretOffsetX,
                             onAddToFavorites: addCurrentBrushToFavorites,
+                            onLassoSendToAI: {
+                                openStylePopoverTool = nil
+                                if !aiCoordinator.isAIEnabled {
+                                    aiCoordinator.isAIEnabled = true
+                                }
+                                controller.sendLassoSelectionToAI()
+                            },
+                            onClearCurrentLayer: {
+                                openStylePopoverTool = nil
+                                controller.clearCurrentLayer()
+                            },
                             onRevealAllTapes: { controller.revealAllTapes() },
                             onCoverAllTapes: { controller.coverAllTapes() },
                             onAddStickyNote: {
@@ -678,6 +693,9 @@ struct HTMLCoursewareEditorView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .inkBridgePencilSettingsChanged)) { _ in
             controller.pencilController.preferences = prefs.pencilPreferences
+        }
+        .onChange(of: prefs.lassoMode) { _, _ in
+            controller.hostViewController?.syncToolStateFromController()
         }
         .confirmationDialog("插入与导入", isPresented: $showInsertActionMenu, titleVisibility: .visible) {
             Button("AI 改课件") { openHTMLCourseAuthoring() }
@@ -809,6 +827,7 @@ struct HTMLCoursewareEditorView: View {
             activeLineWidth: Double(controller.brush.lineWidth),
             eraserMode: controller.eraserStyle.mode,
             eraserSize: controller.eraserStyle.size,
+            lassoMode: controller.lassoMode,
             tapeStyle: controller.tapeStyle,
             stickyNoteStyle: controller.stickyNoteStyle,
             laserSettings: controller.laserSettings,
@@ -861,6 +880,9 @@ struct HTMLCoursewareEditorView: View {
             },
             onSelectLaserMode: { mode in
                 controller.laserSettings.mode = mode
+            },
+            onSelectLassoMode: { mode in
+                controller.lassoMode = mode
             },
             onLassoSendToAI: {
                 if !aiCoordinator.isAIEnabled {
@@ -938,6 +960,7 @@ struct HTMLCoursewareEditorView: View {
             activeLineWidth: Double(controller.brush.lineWidth),
             eraserMode: controller.eraserStyle.mode,
             eraserSize: controller.eraserStyle.size,
+            lassoMode: controller.lassoMode,
             tapeStyle: controller.tapeStyle,
             stickyNoteStyle: controller.stickyNoteStyle,
             laserMode: controller.laserSettings.mode,
@@ -990,6 +1013,9 @@ struct HTMLCoursewareEditorView: View {
             },
             onSelectLaserMode: { mode in
                 controller.laserSettings.mode = mode
+            },
+            onSelectLassoMode: { mode in
+                controller.lassoMode = mode
             },
             onLassoSendToAI: {
                 if !aiCoordinator.isAIEnabled {
@@ -1324,15 +1350,33 @@ struct HTMLCoursewareEditorView: View {
         .ibLiquidGlass(in: Capsule())
     }
 
+    private func copyHTMLLassoSnapshot() {
+        Task { @MainActor in
+            guard await controller.copyLassoRegionSnapshotToPasteboard() != nil else { return }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            didCopyLassoSnapshot = true
+            try? await Task.sleep(for: .milliseconds(1400))
+            didCopyLassoSnapshot = false
+        }
+    }
+
     private func lassoFloatingBar(_ lasso: CanvasLassoSelectionSnapshot) -> some View {
         GeometryReader { geo in
             let teachingEnabled = UnifiedAIServiceStore.shared.bindings.teaching.isEnabled
             let stageWidth = max(geo.size.width, 360)
             let stageHeight = max(geo.size.height, 320)
-            let safeHalfWidth = min(teachingEnabled ? 278 : 204, stageWidth * 0.47)
+            let fallbackHalfWidth: CGFloat = {
+                if lasso.isRegionSelection {
+                    let base: CGFloat = teachingEnabled ? 176 : 138
+                    return lasso.hasSelectedStrokes ? base + 56 : base
+                }
+                return teachingEnabled ? 278 : 204
+            }()
+            let measuredHalf = lassoFloatingBarWidth > 40 ? (lassoFloatingBarWidth * 0.5) : fallbackHalfWidth
+            let safeHalfWidth = min(measuredHalf, max(80, stageWidth * 0.5 - 12))
             let clampedX = min(
                 max(lasso.screenBounds.midX, safeHalfWidth + 12),
-                stageWidth - safeHalfWidth - 12
+                max(safeHalfWidth + 12, stageWidth - safeHalfWidth - 12)
             )
             let topClearance: CGFloat = {
                 var clearance = aiTopOverlayBasePadding
@@ -1346,6 +1390,17 @@ struct HTMLCoursewareEditorView: View {
             }()
             let minSafeCenterY = topClearance + 18
             let targetY: CGFloat = {
+                if lasso.isRegionSelection {
+                    let aboveSelectionY = lasso.screenBounds.minY - 28
+                    if aboveSelectionY >= minSafeCenterY {
+                        return aboveSelectionY
+                    }
+                    let belowSelectionY = lasso.screenBounds.maxY + 28
+                    if belowSelectionY <= stageHeight - 28 {
+                        return belowSelectionY
+                    }
+                    return min(stageHeight - 28, max(minSafeCenterY, lasso.screenBounds.maxY - 28))
+                }
                 switch lasso.rotationHandleSide {
                 case .bottom:
                     let aboveSelectionY = lasso.screenBounds.minY - 30
@@ -1367,93 +1422,181 @@ struct HTMLCoursewareEditorView: View {
             }()
 
             HStack(spacing: 8) {
-                Text("已选 \(lasso.count) 笔")
-                    .font(IBFont.caption.monospacedDigit())
-                    .foregroundStyle(IBColor.textTertiary)
-
-                ForEach(IBPalette.radialQuickColors.prefix(4)) { swatch in
-                    Button {
-                        controller.recolorLassoSelection(swatch.inkColor.uiColor)
-                    } label: {
-                        Circle()
-                            .fill(swatch.color)
-                            .frame(width: 16, height: 16)
-                            .overlay(Circle().stroke(Color.black.opacity(0.12), lineWidth: 0.5))
+                if lasso.isRegionSelection {
+                    HStack(spacing: 5) {
+                        InkBridgeIcon(.lassoRect, size: 12.5, color: IBColor.accent)
+                        Text(lasso.hasSelectedStrokes ? "框选 · \(lasso.count) 笔" : "已框选区域")
+                            .font(IBFont.caption.monospacedDigit())
+                            .foregroundStyle(IBColor.textSecondary)
+                            .lineLimit(1)
                     }
+
+                    Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
+
+                    Button("发给 AI") {
+                        if !aiCoordinator.isAIEnabled {
+                            aiCoordinator.isAIEnabled = true
+                        }
+                        controller.sendLassoSelectionToAI()
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(IBColor.accent)
                     .buttonStyle(.plain)
-                }
+                    .accessibilityIdentifier("html.lasso.rect.sendAI")
 
-                Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
+                    if teachingEnabled {
+                        Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
 
-                Button("复制") { controller.duplicateLassoSelection() }
-                    .font(IBFont.caption)
-                    .foregroundStyle(IBColor.textPrimary)
-                    .buttonStyle(.plain)
-
-                Button("转公式") {
-                    if !aiCoordinator.isAIEnabled {
-                        aiCoordinator.isAIEnabled = true
+                        Button {
+                            startTeachingFromHTMLLasso(lasso, preferredMode: .composite)
+                        } label: {
+                            HStack(spacing: 3) {
+                                InkBridgeIcon(.aiTutor, size: 12, color: IBColor.accent)
+                                Text("连底图讲")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(IBColor.accent)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("html.lasso.teachWithBackdrop")
                     }
-                    controller.sendLassoSelectionToAI(mode: .typeset)
-                }
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(IBColor.aiCyan)
-                .buttonStyle(.plain)
 
-                Button("发给 AI") {
-                    if !aiCoordinator.isAIEnabled {
-                        aiCoordinator.isAIEnabled = true
-                    }
-                    controller.sendLassoSelectionToAI()
-                }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(IBColor.accent)
-                .buttonStyle(.plain)
-
-                if teachingEnabled {
                     Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
 
                     Button {
-                        startTeachingFromHTMLLasso(lasso, preferredMode: .inkOnly)
+                        copyHTMLLassoSnapshot()
                     } label: {
-                        Text("讲手写")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(IBColor.textPrimary)
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("html.lasso.teachInkOnly")
-
-                    Button {
-                        startTeachingFromHTMLLasso(lasso, preferredMode: .composite)
-                    } label: {
-                        HStack(spacing: 3) {
-                            InkBridgeIcon(.aiTutor, size: 12, color: IBColor.accent)
-                            Text("连底图讲")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(IBColor.accent)
+                        HStack(spacing: 3.5) {
+                            InkBridgeIcon(didCopyLassoSnapshot ? .check : .copy, size: 12, color: didCopyLassoSnapshot ? IBColor.success : IBColor.textPrimary)
+                            Text(didCopyLassoSnapshot ? "已复制" : "截图复制")
+                                .font(IBFont.caption)
+                                .foregroundStyle(didCopyLassoSnapshot ? IBColor.success : IBColor.textPrimary)
                                 .lineLimit(1)
                         }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("html.lasso.teachWithBackdrop")
-                }
+                    .accessibilityIdentifier("html.lasso.rect.copySnapshot")
 
-                Button("删除") { controller.deleteLassoSelection() }
-                    .font(IBFont.caption)
-                    .foregroundStyle(IBColor.danger)
+                    if lasso.hasSelectedStrokes {
+                        Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
+
+                        Button("转公式") {
+                            if !aiCoordinator.isAIEnabled {
+                                aiCoordinator.isAIEnabled = true
+                            }
+                            controller.sendLassoSelectionToAI(mode: .typeset)
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(IBColor.aiCyan)
+                        .buttonStyle(.plain)
+
+                        Button("删笔迹") { controller.deleteLassoSelection() }
+                            .font(IBFont.caption)
+                            .foregroundStyle(IBColor.danger)
+                            .buttonStyle(.plain)
+                    }
+
+                    Button {
+                        controller.clearLassoSelection()
+                    } label: {
+                        InkBridgeIcon(.close, size: 13, color: IBColor.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("取消框选")
+                    .accessibilityIdentifier("html.lasso.rect.dismiss")
+                } else {
+                    Text("已选 \(lasso.count) 笔")
+                        .font(IBFont.caption.monospacedDigit())
+                        .foregroundStyle(IBColor.textTertiary)
+
+                    ForEach(IBPalette.radialQuickColors.prefix(4)) { swatch in
+                        Button {
+                            controller.recolorLassoSelection(swatch.inkColor.uiColor)
+                        } label: {
+                            Circle()
+                                .fill(swatch.color)
+                                .frame(width: 16, height: 16)
+                                .overlay(Circle().stroke(Color.black.opacity(0.12), lineWidth: 0.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
+
+                    Button("复制") { controller.duplicateLassoSelection() }
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textPrimary)
+                        .buttonStyle(.plain)
+
+                    Button("转公式") {
+                        if !aiCoordinator.isAIEnabled {
+                            aiCoordinator.isAIEnabled = true
+                        }
+                        controller.sendLassoSelectionToAI(mode: .typeset)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(IBColor.aiCyan)
                     .buttonStyle(.plain)
 
-                Button {
-                    controller.clearLassoSelection()
-                } label: {
-                    InkBridgeIcon(.close, size: 13, color: IBColor.textTertiary)
+                    Button("发给 AI") {
+                        if !aiCoordinator.isAIEnabled {
+                            aiCoordinator.isAIEnabled = true
+                        }
+                        controller.sendLassoSelectionToAI()
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(IBColor.accent)
+                    .buttonStyle(.plain)
+
+                    if teachingEnabled {
+                        Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
+
+                        Button {
+                            startTeachingFromHTMLLasso(lasso, preferredMode: .inkOnly)
+                        } label: {
+                            Text("讲手写")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(IBColor.textPrimary)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("html.lasso.teachInkOnly")
+
+                        Button {
+                            startTeachingFromHTMLLasso(lasso, preferredMode: .composite)
+                        } label: {
+                            HStack(spacing: 3) {
+                                InkBridgeIcon(.aiTutor, size: 12, color: IBColor.accent)
+                                Text("连底图讲")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(IBColor.accent)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("html.lasso.teachWithBackdrop")
+                    }
+
+                    Button("删除") { controller.deleteLassoSelection() }
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.danger)
+                        .buttonStyle(.plain)
+
+                    Button {
+                        controller.clearLassoSelection()
+                    } label: {
+                        InkBridgeIcon(.close, size: 13, color: IBColor.textTertiary)
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .frame(height: 36)
             .ibLiquidGlass(in: Capsule())
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                if width > 40 { lassoFloatingBarWidth = width }
+            }
             .position(x: clampedX, y: targetY)
             .opacity(lasso.screenBounds.intersects(CGRect(origin: .zero, size: geo.size)) ? 1 : 0)
             .allowsHitTesting(lasso.screenBounds.intersects(CGRect(origin: .zero, size: geo.size)))
@@ -1986,17 +2129,24 @@ struct HTMLCoursewareEditorView: View {
     ) async -> LessonMaterialDraft {
         let host = controller.hostViewController
         let viewportBounds = host?.htmlViewportBounds ?? CGRect(x: 0, y: 0, width: max(stageWidth, 360), height: max(stageHeight, 480))
-        let expandedRect = lasso.screenBounds
-            .insetBy(dx: -44, dy: -36)
-            .intersection(viewportBounds)
-        let effectiveCropViewport = (expandedRect.isNull || expandedRect.width < 40 || expandedRect.height < 40)
+        let expandedRect: CGRect
+        if lasso.isRegionSelection {
+            // 方形框选：尊重用户精确框选的题目区域边界，避免外扩误带相邻题干
+            expandedRect = lasso.screenBounds.intersection(viewportBounds)
+        } else {
+            expandedRect = lasso.screenBounds
+                .insetBy(dx: -44, dy: -36)
+                .intersection(viewportBounds)
+        }
+        let effectiveCropViewport = (expandedRect.isNull || expandedRect.width < 20 || expandedRect.height < 20)
             ? viewportBounds
             : expandedRect
 
-        // (a) 仅套索选中的手写笔迹图
-        let lassoContentRect = aiCoordinator.viewportToContentRectConverter?(lasso.screenBounds.insetBy(dx: -6, dy: -6))
-            ?? lasso.screenBounds
+        // (a) 仅套索选中的手写笔迹图（方形框选 0 笔迹时安全为 nil）
         let inkOnlyData: Data? = {
+            guard lasso.hasSelectedStrokes else { return nil }
+            let lassoContentRect = aiCoordinator.viewportToContentRectConverter?(lasso.screenBounds.insetBy(dx: -6, dy: -6))
+                ?? lasso.screenBounds
             if let src = aiCoordinator.sourceProvider?(lassoContentRect) {
                 return AILassoCapture(sources: [src], viewportRect: lasso.screenBounds).imageData()
             }

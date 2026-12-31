@@ -25,6 +25,10 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
     private var pendingTextUtterances: [String] = []
     private var partialCallNames: [String: String] = [:]
     private var partialCallBuffers: [String: String] = [:]
+    private var inFlightOutputToolCallIDs: Set<String> = []
+    private var pendingToolResultCallIDs: Set<String> = []
+    private var responseInProgress: Bool = false
+    private var needsResponseCreateAfterTools: Bool = false
 
     public init(
         config: RealtimeSessionConfig,
@@ -153,8 +157,8 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
         return [item, create]
     }
 
-    public static func buildToolResultPayloads(callID: String, outputJSON: String) throws -> [String] {
-        let output = try encodeJSON([
+    public static func buildToolOutputItemPayload(callID: String, outputJSON: String) throws -> String {
+        try encodeJSON([
             "type": "conversation.item.create",
             "item": [
                 "type": "function_call_output",
@@ -162,7 +166,15 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
                 "output": outputJSON
             ]
         ])
-        let create = try encodeJSON(["type": "response.create"])
+    }
+
+    public static func buildResponseCreatePayload() throws -> String {
+        try encodeJSON(["type": "response.create"])
+    }
+
+    public static func buildToolResultPayloads(callID: String, outputJSON: String) throws -> [String] {
+        let output = try buildToolOutputItemPayload(callID: callID, outputJSON: outputJSON)
+        let create = try buildResponseCreatePayload()
         return [output, create]
     }
 
@@ -183,6 +195,8 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
             return [.stateChanged(.listening)]
 
         case "input_audio_buffer.speech_started":
+            partialNames.removeAll()
+            partialBuffers.removeAll()
             return [.interrupted, .stateChanged(.listening)]
 
         case "input_audio_buffer.speech_stopped":
@@ -252,6 +266,24 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
             return [.actionCommitted(callID: callID, action: action)]
 
         case "response.done":
+            partialNames.removeAll()
+            partialBuffers.removeAll()
+            return [.stateChanged(.listening)]
+
+        case "response.cancelled":
+            partialNames.removeAll()
+            partialBuffers.removeAll()
+            return [.interrupted, .stateChanged(.listening)]
+
+        case "response.failed":
+            partialNames.removeAll()
+            partialBuffers.removeAll()
+            if let resp = root["response"] as? [String: Any],
+               let details = resp["status_details"] as? [String: Any],
+               let err = details["error"] as? [String: Any],
+               let msg = err["message"] as? String, !msg.isEmpty {
+                return [.error(msg, isFatal: false), .stateChanged(.listening)]
+            }
             return [.stateChanged(.listening)]
 
         case "error":
@@ -295,8 +327,7 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
             self.hasReceivedSessionReady = false
             self.pendingVisualFrame = nil
             self.pendingTextUtterances.removeAll()
-            self.partialCallNames.removeAll()
-            self.partialCallBuffers.removeAll()
+            self.resetResponseAndToolTrackingLocked()
             self.webSocketClient = client
         }
         client.resume()
@@ -396,15 +427,30 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
 
     public func sendToolResult(callID: String, outputJSON: String) async {
         guard let client = readySocket(),
-              let payloads = try? Self.buildToolResultPayloads(callID: callID, outputJSON: outputJSON) else {
+              let outputPayload = try? Self.buildToolOutputItemPayload(callID: callID, outputJSON: outputJSON) else {
             return
         }
-        for item in payloads {
-            try? await client.send(.string(item))
+        try? await client.send(.string(outputPayload))
+        let shouldTriggerResponseCreate: Bool = stateLock.withLock {
+            inFlightOutputToolCallIDs.remove(callID)
+            pendingToolResultCallIDs.remove(callID)
+            if pendingToolResultCallIDs.isEmpty && inFlightOutputToolCallIDs.isEmpty && !responseInProgress {
+                needsResponseCreateAfterTools = false
+                return true
+            }
+            needsResponseCreateAfterTools = true
+            return false
+        }
+        if shouldTriggerResponseCreate,
+           let createPayload = try? Self.buildResponseCreatePayload() {
+            try? await client.send(.string(createPayload))
         }
     }
 
     public func interrupt() async {
+        stateLock.withLock {
+            self.resetResponseAndToolTrackingLocked()
+        }
         continuation.yield(.interrupted)
         guard let client = readySocket(),
               let json = try? Self.encodeJSON(["type": "response.cancel"]) else { return }
@@ -424,14 +470,22 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
             self.webSocketClient = nil
             self.receiveTask = nil
             self.handshakeContinuation = nil
-            self.partialCallNames.removeAll()
-            self.partialCallBuffers.removeAll()
+            self.resetResponseAndToolTrackingLocked()
             return (c, l, h)
         }
         pendingHandshake?.resume(throwing: CancellationError())
         loop?.cancel()
         client?.cancel(with: .normalClosure, reason: nil)
         continuation.yield(.stateChanged(.disconnected))
+    }
+
+    private func resetResponseAndToolTrackingLocked() {
+        self.partialCallNames.removeAll()
+        self.partialCallBuffers.removeAll()
+        self.inFlightOutputToolCallIDs.removeAll()
+        self.pendingToolResultCallIDs.removeAll()
+        self.responseInProgress = false
+        self.needsResponseCreateAfterTools = false
     }
 
     private func readySocket() -> (any RealtimeWebSocketClient)? {
@@ -509,12 +563,62 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
                 @unknown default: rawText = nil
                 }
                 guard let rawText else { continue }
-                let parsed = stateLock.withLock {
-                    Self.parseServerEvent(
+                let (parsed, shouldSendDeferredResponseCreate) = stateLock.withLock { () -> ([RealtimeEvent], Bool) in
+                    let type = Self.extractEventType(from: rawText)
+                    switch type {
+                    case "response.created":
+                        self.responseInProgress = true
+                        self.inFlightOutputToolCallIDs.removeAll()
+                        self.pendingToolResultCallIDs.removeAll()
+                        self.needsResponseCreateAfterTools = false
+                    case "response.output_item.added":
+                        if let callID = Self.extractAddedFunctionCallID(from: rawText) {
+                            self.inFlightOutputToolCallIDs.insert(callID)
+                        }
+                    case "input_audio_buffer.speech_started", "response.cancelled", "response.failed":
+                        self.resetResponseAndToolTrackingLocked()
+                    default:
+                        break
+                    }
+                    let events = Self.parseServerEvent(
                         rawText,
                         partialNames: &self.partialCallNames,
                         partialBuffers: &self.partialCallBuffers
                     )
+                    if type == "response.function_call_arguments.done" {
+                        if let doneID = Self.extractDoneFunctionCallID(from: rawText) {
+                            self.inFlightOutputToolCallIDs.remove(doneID)
+                        }
+                        for e in events {
+                            if case .actionCommitted(let cid, _) = e {
+                                self.inFlightOutputToolCallIDs.remove(cid)
+                                self.pendingToolResultCallIDs.insert(cid)
+                            }
+                        }
+                    }
+                    var triggerCreate = false
+                    if type == "response.done" {
+                        let status = Self.extractResponseStatus(from: rawText)
+                        if let status, status != "completed" {
+                            // 取消、失败或残缺响应：彻底清空挂起工具状态，避免永久阻塞后续轮次 response.create
+                            self.resetResponseAndToolTrackingLocked()
+                        } else {
+                            self.responseInProgress = false
+                            // 未闭合到 function_call_arguments.done 的输出项随 response.done 释放，防止死锁
+                            self.inFlightOutputToolCallIDs.removeAll()
+                            self.partialCallNames.removeAll()
+                            self.partialCallBuffers.removeAll()
+                            if self.needsResponseCreateAfterTools && self.pendingToolResultCallIDs.isEmpty {
+                                self.needsResponseCreateAfterTools = false
+                                triggerCreate = true
+                            }
+                        }
+                    }
+                    return (events, triggerCreate)
+                }
+                if shouldSendDeferredResponseCreate,
+                   let createPayload = try? Self.buildResponseCreatePayload() {
+                    try? await client.send(.string(createPayload))
                 }
                 for event in parsed {
                     let wasReady = stateLock.withLock { self.hasReceivedSessionReady }
@@ -560,6 +664,42 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
                 break
             }
         }
+    }
+
+    private static func extractEventType(from rawJSON: String) -> String? {
+        guard let data = rawJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return root["type"] as? String
+    }
+
+    private static func extractAddedFunctionCallID(from rawJSON: String) -> String? {
+        guard let data = rawJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let item = root["item"] as? [String: Any],
+              (item["type"] as? String) == "function_call" else {
+            return nil
+        }
+        return item["call_id"] as? String
+    }
+
+    private static func extractDoneFunctionCallID(from rawJSON: String) -> String? {
+        guard let data = rawJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return root["call_id"] as? String
+    }
+
+    private static func extractResponseStatus(from rawJSON: String) -> String? {
+        guard let data = rawJSON.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let response = root["response"] as? [String: Any],
+              let status = response["status"] as? String else {
+            return nil
+        }
+        return status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private static func encodeJSON(_ object: Any) throws -> String {
