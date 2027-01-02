@@ -38,6 +38,37 @@ public enum IBPressureCurve: String, Codable, Hashable, Sendable, CaseIterable, 
     }
 }
 
+// MARK: - 直尺刻度基准偏好
+
+/// 直尺厘米刻度基准模式：跟随页面尺寸与缩放 / 按平板物理屏幕长度固定。
+public enum IBRulerScaleMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case followPageScale
+    case fixedDeviceLength
+
+    public var id: String { rawValue }
+
+    public var chineseLabel: String {
+        switch self {
+        case .followPageScale: return "跟随页面尺寸与缩放（HTML 随缩放 / PDF 匹配 A4·A3）"
+        case .fixedDeviceLength: return "按平板物理屏幕长度固定"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .followPageScale: return "跟随页面缩放"
+        case .fixedDeviceLength: return "物理长度固定"
+        }
+    }
+
+    public var descriptionText: String {
+        switch self {
+        case .followPageScale: return "HTML 课件随画布缩放比例同步刻度，PDF/纸张自动匹配 A4、A3 等真实纸面尺寸"
+        case .fixedDeviceLength: return "按当前 iPad 屏幕物理像素密度恒定显示真实厘米长度，不随页面缩放变化"
+        }
+    }
+}
+
 // MARK: - 编辑器界面风格偏好
 
 /// 默认使用悬浮工具箱，可随时切回经典顶部固定栏。
@@ -87,7 +118,19 @@ public final class InkBridgePreferencesStore {
         static let showLeftFavoritesBarInHTML = "inkbridge.ui.showLeftFavoritesBarInHTML.v1"
         static let inkStabilization = "inkbridge.ui.inkStabilization.v1"
         static let autoEnterScreenSharingOnMirror = "inkbridge.ui.autoEnterScreenSharingOnMirror.v1"
+        static let rulerScaleMode = "inkbridge.ui.rulerScaleMode.v1"
+        static let primaryToolbarTools = "inkbridge.ui.primaryToolbarTools.v1"
     }
+
+    /// 默认第一页常用工具（6 项精简排布，大幅缩短工具栏宽度）。
+    public static let defaultPrimaryToolbarTools: [IBEditorTool] = [
+        .pen, .pencil, .highlighter, .eraser, .lasso, .ruler
+    ]
+
+    /// 工具自然顺序（用于生成第二页剩余工具与自定义列表）。
+    public static let canonicalToolbarToolOrder: [IBEditorTool] = [
+        .pen, .pencil, .highlighter, .eraser, .lasso, .ruler, .text, .tape, .stickyNote, .laser
+    ]
 
     @ObservationIgnored private let defaults: UserDefaults
 
@@ -226,6 +269,47 @@ public final class InkBridgePreferencesStore {
         }
     }
 
+    /// 直尺刻度基准（默认 `.followPageScale`：HTML 随缩放、PDF 自动匹配 A4/A3）。
+    public var rulerScaleMode: IBRulerScaleMode {
+        didSet {
+            guard oldValue != rulerScaleMode else { return }
+            defaults.set(rulerScaleMode.rawValue, forKey: Keys.rulerScaleMode)
+            NotificationCenter.default.post(name: .inkBridgePencilSettingsChanged, object: nil)
+        }
+    }
+
+    /// 工具栏第一页显示的常用工具（默认 6 项，可在 `•••` 菜单自由增删与排序）。
+    public var primaryToolbarTools: [IBEditorTool] {
+        didSet {
+            let sanitized = Self.sanitizedPrimaryTools(primaryToolbarTools)
+            if sanitized != primaryToolbarTools {
+                primaryToolbarTools = sanitized
+                return
+            }
+            persist(sanitized, key: Keys.primaryToolbarTools)
+        }
+    }
+
+    /// 第二页显示的剩余核心工具（自动排除已在第一页展示的工具）。
+    public var secondaryToolbarTools: [IBEditorTool] {
+        let primarySet = Set(primaryToolbarTools)
+        return Self.canonicalToolbarToolOrder.filter { !primarySet.contains($0) }
+    }
+
+    public func resetPrimaryToolbarTools() {
+        primaryToolbarTools = Self.defaultPrimaryToolbarTools
+    }
+
+    private static func sanitizedPrimaryTools(_ tools: [IBEditorTool]) -> [IBEditorTool] {
+        var seen = Set<IBEditorTool>()
+        var result: [IBEditorTool] = []
+        for tool in tools where !seen.contains(tool) {
+            seen.insert(tool)
+            result.append(tool)
+        }
+        return result.isEmpty ? defaultPrimaryToolbarTools : result
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.writingStyles = Self.load(WritingStyles.self, key: Keys.writingStyles, from: defaults)
@@ -257,6 +341,13 @@ public final class InkBridgePreferencesStore {
             self.inkStabilization = 0.24
         }
         self.autoEnterScreenSharingOnMirror = defaults.object(forKey: Keys.autoEnterScreenSharingOnMirror) as? Bool ?? true
+        self.rulerScaleMode = defaults.string(forKey: Keys.rulerScaleMode)
+            .flatMap(IBRulerScaleMode.init(rawValue:)) ?? .followPageScale
+        if let savedTools = Self.load([IBEditorTool].self, key: Keys.primaryToolbarTools, from: defaults) {
+            self.primaryToolbarTools = Self.sanitizedPrimaryTools(savedTools)
+        } else {
+            self.primaryToolbarTools = Self.defaultPrimaryToolbarTools
+        }
         syncSqueezeRawFromPreferences()
         syncOwlLunaPencilDefaults()
     }

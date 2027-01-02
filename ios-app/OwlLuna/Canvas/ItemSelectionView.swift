@@ -6,6 +6,8 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
     enum Side: CaseIterable { case top, left, bottom, right }
     /// What a handle does: the one knob resizes and turns, a text box's tab only resizes and its knob on a stalk only turns.
     enum Hold { case both, resize, turn }
+    enum TransformPhase { case began, changed, ended, cancelled }
+    enum PictureCorner: Int, CaseIterable { case topLeft = 0, topRight = 1, bottomRight = 2, bottomLeft = 3 }
 
     nonisolated static let outset: CGFloat = 8
     private static let handleSize: CGFloat = 44
@@ -18,6 +20,8 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
     /// Width over height of the part of a picture that shows, as the file has it. Squeezing settles on it.
     var naturalAspect: () -> CGFloat? = { nil }
     var onChange: ((PageItem, _ final: Bool) -> Void)?
+    /// 图片/条目变换会话回调（开始、实时更新、提交或取消），供 PageStack 同步仿射变换落在图片上方的手写笔迹并纳入同一步 Undo。
+    var onTransformSession: ((_ startItem: PageItem, _ currentItem: PageItem, _ phase: TransformPhase) -> Void)?
     /// Where it was tapped, in page points from the item's top left.
     var onTap: ((CGPoint) -> Void)?
     /// Brings the item a step forward or back among the page's items; false when it can go no further.
@@ -37,6 +41,9 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
     private let handle = Handle()
     private let turner = Handle(hold: .turn)
     private let grips = Side.allCases.map { SideGrip(side: $0) }
+    /// 图片专属四角圆环缩放柄（1:1 对标 2e379463.jpg / fa352d8b.jpg）与底部独立圆形旋转柄。
+    private let pictureCorners = PictureCorner.allCases.map { PictureCornerHandle(corner: $0) }
+    private let bottomRotateHandle = BottomRotateHandle()
     private var base: PageItem?
     private var pinch: CGFloat = 1
     private var twist: CGFloat = 0
@@ -47,8 +54,11 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
     ]
     private lazy var handlePan = GripPan(target: self, action: #selector(dragHandle))
     private lazy var turnPan = GripPan(target: self, action: #selector(dragHandle))
+    private lazy var bottomRotatePan = GripPan(target: self, action: #selector(dragBottomRotate))
     /// Everything that is dragged apart from the item itself.
-    private var handles: [UIView] { [handle, turner] + grips }
+    private var handles: [UIView] { [handle, turner, bottomRotateHandle] + grips + pictureCorners }
+
+    private var isPictureMode: Bool { item.assetFile != nil }
 
     init(item: PageItem, pageSize: CGSize) {
         self.item = item
@@ -88,6 +98,15 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
             grip.pan.delegate = self
             grip.onStep = { [weak self, side = grip.side] direction in self?.step(side, by: direction) }
         }
+        for corner in pictureCorners {
+            addSubview(corner)
+            corner.pan.addTarget(self, action: #selector(dragPictureCorner))
+            corner.pan.delegate = self
+        }
+        addSubview(bottomRotateHandle)
+        bottomRotatePan.maximumNumberOfTouches = 1
+        bottomRotatePan.delegate = self
+        bottomRotateHandle.addGestureRecognizer(bottomRotatePan)
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (view: ItemSelectionView, _) in view.colour() }
     }
@@ -108,23 +127,27 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
         let outset = Self.outset
         placeTurned(bounds: CGRect(x: 0, y: 0, width: item.size.width * scale + outset * 2, height: item.size.height * scale + outset * 2),
                     center: CGPoint(x: item.center.x * scale, y: item.center.y * scale), transform: CGAffineTransform(rotationAngle: item.rotation))
-        let path = UIBezierPath(roundedRect: bounds.insetBy(dx: outset / 2, dy: outset / 2), cornerRadius: 4).cgPath
+        let path = UIBezierPath(roundedRect: bounds.insetBy(dx: outset / 2, dy: outset / 2), cornerRadius: isPictureMode && item.isRoundedCorners ? min(12 * scale, min(bounds.width, bounds.height) * 0.25) : 4).cgPath
         CATransaction.withoutActions {
             outline.path = path
             underline.path = path
+            outline.lineDashPattern = isPictureMode ? nil : [7, 5]
+            outline.lineWidth = isPictureMode ? 1.6 : 2.0
+            underline.isHidden = isPictureMode
         }
         colour()
         let layout = ItemHandleLayout(item: item, page: pageSize, scale: scale, covered: covered)
         let hasGrip = item.text != nil || item.tape != nil, squeezes = item.assetFile != nil
-        // A text box has a tab that resizes it and a knob that turns it; anything else has the one knob for both.
+        let locked = item.isLocked
+        // 保留原有无障碍与拖拽手柄（handle 的 "Resize and rotate" 与 4 条边 page.grip.*），图片同时叠加其余三角圆环与底部独立旋转柄。
         handle.hold = item.text == nil ? .both : .resize
         handle.center = layout.corner
-        handle.isHidden = isEditing
+        handle.isHidden = isEditing || locked
         handle.accessibilityValue = item.text == nil ? item.spokenSize : item.spokenSides
         handle.accessibilityCustomActions = arrangeActions
         let knob = layout.knob
         turner.center = knob.center
-        turner.isHidden = isEditing || item.text == nil
+        turner.isHidden = isEditing || item.text == nil || locked
         turner.accessibilityValue = item.spokenTurn
         let stem = UIBezierPath()
         stem.move(to: knob.foot)
@@ -133,19 +156,34 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
             stalk.path = turner.isHidden ? nil : stem.cgPath
             stalkUnder.path = stalk.path
         }
+        let inset = outset / 2
+        let cornerPoints: [CGPoint] = [
+            CGPoint(x: inset, y: inset),
+            CGPoint(x: bounds.width - inset, y: inset),
+            CGPoint(x: bounds.width - inset, y: bounds.height - inset),
+            CGPoint(x: inset, y: bounds.height - inset)
+        ]
+        for (idx, corner) in pictureCorners.enumerated() {
+            // 右下角由 handle("Resize and rotate") 承接，其余三角使用图片等比缩放圆环柄，避免与 handle 重叠。
+            corner.isHidden = isEditing || !isPictureMode || locked || corner.corner == .bottomRight
+            corner.center = cornerPoints[idx]
+        }
+        bottomRotateHandle.isHidden = isEditing || !isPictureMode || locked
+        bottomRotateHandle.center = CGPoint(x: bounds.midX, y: bounds.maxY + 34)
         for grip in grips {
             let across = grip.side == .top || grip.side == .bottom
             // A picture's grips stand only where they are clear of the corner handle.
             let room = (across ? bounds.width : bounds.height) - outset * 2 >= Self.handleSize * 2
-            grip.isHidden = isEditing || !(hasGrip ? grip.side == .right : squeezes && room)
+            grip.isHidden = isEditing || locked || !(hasGrip ? grip.side == .right : squeezes && room)
             grip.center = layout.grip(grip.side)
             grip.show(item)
         }
     }
 
     private func colour() {
+        let pictureBlue = UIColor(red: 0.17, green: 0.50, blue: 0.98, alpha: item.isLocked ? 0.45 : 0.95)
         CATransaction.withoutActions {
-            outline.strokeColor = UIColor.mustard.resolvedColor(with: traitCollection).cgColor
+            outline.strokeColor = isPictureMode ? pictureBlue.cgColor : UIColor.mustard.resolvedColor(with: traitCollection).cgColor
             underline.strokeColor = UIColor.ink.resolvedColor(with: traitCollection).withAlphaComponent(0.55).cgColor
             stalk.strokeColor = outline.strokeColor
             stalkUnder.strokeColor = underline.strokeColor
@@ -175,10 +213,12 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func begin() {
+        guard !item.isLocked else { return }
         if base == nil {
             base = item
             pinch = 1
             twist = 0
+            onTransformSession?(item, item, .began)
         }
     }
 
@@ -192,18 +232,24 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
 
     private func report(_ changed: PageItem, state: UIGestureRecognizer.State) {
         let changed = keptOnPage(changed)
-        let others = (recognizers + [handlePan, turnPan] + grips.map(\.pan)).contains { $0.state == .began || $0.state == .changed }
+        let activeRecognizers = recognizers + [handlePan, turnPan, bottomRotatePan] + grips.map(\.pan) + pictureCorners.map(\.pan)
+        let others = activeRecognizers.contains { $0.state == .began || $0.state == .changed }
         switch state {
         case .changed:
+            if let base { onTransformSession?(base, changed, .changed) }
             onChange?(changed, false)
         case .ended where others:
+            if let base { onTransformSession?(base, changed, .changed) }
             onChange?(changed, false)
         case .ended:
+            let start = base ?? item
             base = nil
+            onTransformSession?(start, changed, .ended)
             onChange?(changed, true)
         case .cancelled, .failed:
             guard !others, let base else { return }
             self.base = nil
+            onTransformSession?(base, base, .cancelled)
             onChange?(base, false)
         default:
             break
@@ -289,7 +335,7 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
     /// A side grip moves its side and holds the opposite one still: a picture is squeezed, a text box wraps again and
     /// grows downwards, tape gets longer.
     @objc private func dragSide(_ gesture: GripPan) {
-        guard let superview, let side = (gesture.view as? SideGrip)?.side else { return }
+        guard !item.isLocked, let superview, let side = (gesture.view as? SideGrip)?.side else { return }
         if gesture.state == .began { begin() }
         guard let base else { return }
         let point = gesture.location(in: superview), start = gesture.start(in: superview), turn = base.rotation
@@ -297,6 +343,53 @@ final class ItemSelectionView: UIView, UIGestureRecognizerDelegate {
         let along = side == .left || side == .right ? moved.x * cos(turn) + moved.y * sin(turn) : moved.y * cos(turn) - moved.x * sin(turn)
         let outwards = side == .left || side == .top ? -along : along
         report(stretched(base, side: side, by: outwards / max(scale, 0.01)), state: gesture.state)
+    }
+
+    /// 图片四角圆环拖拽：固定对角顶点等比缩放图片（同步联动图片上方手写笔迹）。
+    @objc private func dragPictureCorner(_ gesture: GripPan) {
+        guard !item.isLocked, let superview, let corner = (gesture.view as? PictureCornerHandle)?.corner else { return }
+        if gesture.state == .began { begin() }
+        guard let base else { return }
+        let unit = 1 / max(scale, 0.01)
+        let currentPagePt = CGPoint(x: gesture.location(in: superview).x * unit, y: gesture.location(in: superview).y * unit)
+        let startPagePt = CGPoint(x: gesture.start(in: superview).x * unit, y: gesture.start(in: superview).y * unit)
+        let heldUnit: CGPoint = switch corner {
+        case .topLeft: CGPoint(x: 1, y: 1)
+        case .topRight: CGPoint(x: 0, y: 1)
+        case .bottomRight: CGPoint(x: 0, y: 0)
+        case .bottomLeft: CGPoint(x: 1, y: 0)
+        }
+        let anchorLocal = CGPoint(x: (heldUnit.x - 0.5) * base.size.width, y: (heldUnit.y - 0.5) * base.size.height)
+        let cosR = cos(base.rotation), sinR = sin(base.rotation)
+        let anchorOnPage = CGPoint(
+            x: base.center.x + anchorLocal.x * cosR - anchorLocal.y * sinR,
+            y: base.center.y + anchorLocal.x * sinR + anchorLocal.y * cosR
+        )
+        let startDist = max(hypot(startPagePt.x - anchorOnPage.x, startPagePt.y - anchorOnPage.y), 12)
+        let currDist = max(hypot(currentPagePt.x - anchorOnPage.x, currentPagePt.y - anchorOnPage.y), 12)
+        let rawFactor = currDist / startDist
+        let limit = max(pageSize.width, pageSize.height) * 1.5
+        let longSide = max(base.size.width, base.size.height, 1)
+        let shortSide = max(min(base.size.width, base.size.height), 1)
+        let clampedFactor = min(max(rawFactor, PageItem.minimumSide / shortSide), max(limit / longSide, PageItem.minimumSide / shortSide))
+        let nextSize = CGSize(width: base.size.width * clampedFactor, height: base.size.height * clampedFactor)
+        report(base.resized(to: nextSize, holding: heldUnit), state: gesture.state)
+    }
+
+    /// 图片底部圆形旋转柄拖拽：绕中心平滑旋转并支持 90° 磁吸。
+    @objc private func dragBottomRotate(_ gesture: GripPan) {
+        guard !item.isLocked, let superview else { return }
+        if gesture.state == .began { begin() }
+        guard let base else { return }
+        let unit = 1 / max(scale, 0.01)
+        let startPt = CGPoint(x: gesture.start(in: superview).x * unit, y: gesture.start(in: superview).y * unit)
+        let currPt = CGPoint(x: gesture.location(in: superview).x * unit, y: gesture.location(in: superview).y * unit)
+        let a0 = atan2(startPt.y - base.center.y, startPt.x - base.center.x)
+        let a1 = atan2(currPt.y - base.center.y, currPt.x - base.center.x)
+        let delta = remainder(a1 - a0, 2 * .pi)
+        var changed = base
+        changed.rotation = Self.snapped(base.rotation + delta)
+        report(changed, state: gesture.state)
     }
 
     /// A step from VoiceOver or the keyboard, as one undo step. Returns the item as it now is, or nil when it couldn't
@@ -605,4 +698,81 @@ enum Grip {
     static func edge(_ traits: UITraitCollection) -> CGColor {
         ink.resolvedColor(with: traits).withAlphaComponent(traits.accessibilityContrast == .high ? 0.75 : 0.35).cgColor
     }
+}
+
+/// 图片选中框四角白色填充、蓝色描边的精致圆环缩放柄（44×44pt 触控热区）。
+private final class PictureCornerHandle: UIView {
+    let corner: ItemSelectionView.PictureCorner
+    let pan = GripPan()
+    private let dot = UIView()
+
+    init(corner: ItemSelectionView.PictureCorner) {
+        self.corner = corner
+        super.init(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+        backgroundColor = .clear
+        let d: CGFloat = 12
+        dot.frame = CGRect(x: (44 - d) * 0.5, y: (44 - d) * 0.5, width: d, height: d)
+        dot.backgroundColor = .white
+        dot.layer.cornerRadius = d * 0.5
+        dot.layer.borderWidth = 2.0
+        dot.layer.borderColor = UIColor(red: 0.17, green: 0.50, blue: 0.98, alpha: 1.0).cgColor
+        dot.layer.shadowColor = UIColor.black.cgColor
+        dot.layer.shadowOpacity = 0.18
+        dot.layer.shadowRadius = 2
+        dot.layer.shadowOffset = CGSize(width: 0, height: 1)
+        dot.isUserInteractionEnabled = false
+        addSubview(dot)
+        pan.maximumNumberOfTouches = 1
+        addGestureRecognizer(pan)
+        isAccessibilityElement = true
+        accessibilityLabel = "缩放图片"
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+/// 图片底部独立圆形旋转柄（1:1 对标 2e379463.jpg 底部蓝色双箭头圆环按钮）。
+private final class BottomRotateHandle: UIView {
+    private let ring = UIView()
+    private let glyph = CAShapeLayer()
+
+    init() {
+        super.init(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+        backgroundColor = .clear
+        let d: CGFloat = 28
+        ring.frame = CGRect(x: (44 - d) * 0.5, y: (44 - d) * 0.5, width: d, height: d)
+        ring.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.95)
+        ring.layer.cornerRadius = d * 0.5
+        ring.layer.borderWidth = 1.2
+        ring.layer.borderColor = UIColor(red: 0.17, green: 0.50, blue: 0.98, alpha: 0.45).cgColor
+        ring.layer.shadowColor = UIColor.black.cgColor
+        ring.layer.shadowOpacity = 0.14
+        ring.layer.shadowRadius = 4
+        ring.layer.shadowOffset = CGSize(width: 0, height: 1.5)
+        ring.isUserInteractionEnabled = false
+        addSubview(ring)
+
+        // 自绘矢量环形旋转箭头（零 Emoji）
+        let p = UIBezierPath()
+        let c = CGPoint(x: d * 0.5, y: d * 0.5)
+        let r: CGFloat = 6.2
+        p.addArc(withCenter: c, radius: r, startAngle: -.pi * 0.85, endAngle: .pi * 0.65, clockwise: true)
+        let arrowTip = CGPoint(x: c.x + r * cos(.pi * 0.65), y: c.y + r * sin(.pi * 0.65))
+        p.move(to: CGPoint(x: arrowTip.x + 3.2, y: arrowTip.y - 1.2))
+        p.addLine(to: arrowTip)
+        p.addLine(to: CGPoint(x: arrowTip.x + 0.6, y: arrowTip.y - 3.6))
+
+        glyph.path = p.cgPath
+        glyph.fillColor = nil
+        glyph.strokeColor = UIColor(red: 0.17, green: 0.50, blue: 0.98, alpha: 1.0).cgColor
+        glyph.lineWidth = 1.65
+        glyph.lineCap = .round
+        glyph.lineJoin = .round
+        ring.layer.addSublayer(glyph)
+
+        isAccessibilityElement = true
+        accessibilityLabel = "旋转图片"
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 }

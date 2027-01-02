@@ -12,6 +12,8 @@ struct ShapeHandle: Equatable {
         case radius
         /// An ellipse's rim at the end of one axis: 0 along its rotation, 1 across it.
         case axis
+        /// 三点光滑曲线的中间拖拽控制点。
+        case control
     }
 
     let kind: Kind
@@ -24,7 +26,7 @@ struct ShapeHandle: Equatable {
 /// transform applied.
 enum ShapeGeometry {
     enum Kind: Equatable {
-        case line, arrow, polyline, triangle, rectangle, quadrilateral, polygon, circle, ellipse
+        case line, arrow, polyline, triangle, rectangle, quadrilateral, polygon, circle, ellipse, curve
     }
 
     /// What dragging a rectangle's corner does.
@@ -62,7 +64,7 @@ enum ShapeGeometry {
         guard stroke.mask == nil else { return nil }
         let points = stroke.path.map { $0.location.applying(stroke.transform) }
         guard points.count >= 6 else { return nil }
-        return straight(points) ?? ellipse(points)
+        return straight(points) ?? ellipse(points) ?? curve(points)
     }
 
     /// The shape the lasso holds when it holds one stroke and that stroke is a shape.
@@ -80,6 +82,7 @@ enum ShapeGeometry {
         case .polyline: .polyline
         case .polygon(let corners): corners.count == 3 ? .triangle : corners.count == 4 ? (isRectangle(corners) ? .rectangle : .quadrilateral) : .polygon
         case .ellipse(_, let radii, _): isRound(radii) ? .circle : .ellipse
+        case .curve: .curve
         }
     }
 
@@ -178,6 +181,30 @@ enum ShapeGeometry {
         return .ellipse(center: centre, radii: radii, rotation: rotation)
     }
 
+    /// 精确读取由 `SnappedShape.curve(start:mid:end:)` 生成的二次 Bézier 曲线（仿射不变，套索移动/缩放/旋转后仍可精确还原三控制点）。
+    private static func curve(_ points: [CGPoint]) -> SnappedShape? {
+        guard points.count >= 25, points.count % 2 == 1,
+              let start = points.first, let end = points.last else { return nil }
+        let mid = points[points.count / 2]
+        guard ShapeRecognizer.distance(start, end) >= minimumSize,
+              ShapeRecognizer.distance(mid, toSegment: start, end) > tolerance else { return nil }
+        let ctrl = CGPoint(
+            x: 2 * mid.x - 0.5 * (start.x + end.x),
+            y: 2 * mid.y - 0.5 * (start.y + end.y)
+        )
+        let steps = CGFloat(points.count - 1)
+        for (idx, pt) in points.enumerated() {
+            let t = CGFloat(idx) / steps
+            let u = 1 - t
+            let expected = CGPoint(
+                x: u * u * start.x + 2 * u * t * ctrl.x + t * t * end.x,
+                y: u * u * start.y + 2 * u * t * ctrl.y + t * t * end.y
+            )
+            guard ShapeRecognizer.distance(pt, expected) <= tolerance else { return nil }
+        }
+        return .curve(start: start, mid: mid, end: end)
+    }
+
     // MARK: Handles
 
     static func handles(of shape: SnappedShape) -> [ShapeHandle] {
@@ -190,6 +217,12 @@ enum ShapeGeometry {
             let along = CGPoint(x: cos(rotation), y: sin(rotation)), across = CGPoint(x: -sin(rotation), y: cos(rotation))
             if isRound(radii) { return [ShapeHandle(kind: .radius, index: 0, point: centre + along * radii.width)] }
             return [ShapeHandle(kind: .axis, index: 0, point: centre + along * radii.width), ShapeHandle(kind: .axis, index: 1, point: centre + across * radii.height)]
+        case .curve(let start, let mid, let end):
+            return [
+                ShapeHandle(kind: .end, index: 0, point: start),
+                ShapeHandle(kind: .control, index: 1, point: mid),
+                ShapeHandle(kind: .end, index: 2, point: end)
+            ]
         }
     }
 
@@ -230,6 +263,17 @@ enum ShapeGeometry {
             default:
                 return shape
             }
+        case .curve(let start, let mid, let end):
+            switch handle.kind {
+            case .end where handle.index == 0:
+                return .curve(start: atLeast(minimumSize, from: end, toward: point, else: start), mid: mid, end: end)
+            case .control:
+                return .curve(start: start, mid: point, end: end)
+            case .end:
+                return .curve(start: start, mid: mid, end: atLeast(minimumSize, from: start, toward: point, else: end))
+            default:
+                return shape
+            }
         }
     }
 
@@ -255,6 +299,10 @@ enum ShapeGeometry {
         case .ellipse(let centre, _, _):
             guard let point = point(of: handle, in: shape) else { return nil }
             return moving(handle, of: shape, to: centre + (point - centre) * growth)
+        case .curve(let start, _, let end):
+            let center = CGPoint(x: (start.x + end.x) * 0.5, y: (start.y + end.y) * 0.5)
+            guard let pt = point(of: handle, in: shape) else { return nil }
+            return moving(handle, of: shape, to: center + (pt - center) * growth)
         }
     }
 

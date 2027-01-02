@@ -304,6 +304,68 @@ struct PageItem: Sendable, Hashable, Identifiable {
         set { raw["source"] = newValue.map(JSONValue.string) }
     }
 
+    /// 锁定图片/条目防止误拖动、缩放或旋转。
+    var isLocked: Bool {
+        get { raw["locked"]?.boolValue ?? false }
+        set { raw["locked"] = newValue ? .bool(true) : nil }
+    }
+
+    /// 水平翻转状态标记（与位图同步）。
+    var isFlippedHorizontally: Bool {
+        get { raw["flipH"]?.boolValue ?? false }
+        set { raw["flipH"] = newValue ? .bool(true) : nil }
+    }
+
+    /// 垂直翻转状态标记（与位图同步）。
+    var isFlippedVertically: Bool {
+        get { raw["flipV"]?.boolValue ?? false }
+        set { raw["flipV"] = newValue ? .bool(true) : nil }
+    }
+
+    /// 图片是否启用圆角（默认方角 `false`，切换为 `true` 时渲染 12pt 圆角）。
+    var isRoundedCorners: Bool {
+        get { raw["rounded"]?.boolValue ?? false }
+        set { raw["rounded"] = newValue ? .bool(true) : nil }
+    }
+
+    /// 图片是否启用文本绕排（默认 `true`）。
+    var textWrapEnabled: Bool {
+        get { raw["textWrap"]?.boolValue ?? true }
+        set { raw["textWrap"] = newValue ? nil : .bool(false) }
+    }
+
+    /// 图片底部是否启用说明文字。
+    var showsCaption: Bool {
+        get { raw["showsCaption"]?.boolValue ?? false }
+        set { raw["showsCaption"] = newValue ? .bool(true) : nil }
+    }
+
+    /// 图片说明文字内容。
+    var captionText: String {
+        get { raw["caption"]?.stringValue ?? "" }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            raw["caption"] = trimmed.isEmpty ? nil : .string(trimmed)
+        }
+    }
+
+    /// 是否已转换为墨印样式。
+    var isInkStamp: Bool {
+        get { raw["inkStamp"]?.boolValue ?? false }
+        set { raw["inkStamp"] = newValue ? .bool(true) : nil }
+    }
+
+    /// 计算将 `start` 仿射映射到 `end` 的精确页内坐标变换（用于图片拖动/缩放/旋转时联动其上方手写笔迹）。
+    static func affineTransform(from start: PageItem, to end: PageItem) -> CGAffineTransform {
+        let sx = end.size.width / max(start.size.width, 0.001)
+        let sy = end.size.height / max(start.size.height, 0.001)
+        return CGAffineTransform(translationX: -start.center.x, y: -start.center.y)
+            .concatenating(CGAffineTransform(rotationAngle: -start.rotation))
+            .concatenating(CGAffineTransform(scaleX: sx, y: sy))
+            .concatenating(CGAffineTransform(rotationAngle: end.rotation))
+            .concatenating(CGAffineTransform(translationX: end.center.x, y: end.center.y))
+    }
+
     static let wholePicture = CGRect(x: 0, y: 0, width: 1, height: 1)
 
     /// The part of a picture that shows, in its unit square from the top left. Nil shows all of it; the file is never cut.

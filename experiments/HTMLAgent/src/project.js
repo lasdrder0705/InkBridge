@@ -4,8 +4,10 @@ import { bundleVirtualFiles, injectOfflineAutoMath, normalizeVirtualPath } from 
 // This module only processes caller-selected bytes. No DOM, filesystem, fetch, or script execution.
 const MiB = 1024 * 1024;
 const MAX_HTML = 20 * MiB;
+const MAX_ASSET_LIBRARY = 64 * MiB;
 const MAX_IMAGE = 8 * MiB;
 const MAX_PDF = 16 * MiB;
+const MAX_PROJECT_FILE = 24 * MiB;
 const MAX_FILES = 512;
 const TOKEN = 'inkasset://';
 const encoder = new TextEncoder();
@@ -23,9 +25,74 @@ const fontTypes = new Map(Object.entries({
   woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf',
   eot: 'application/vnd.ms-fontobject',
 }));
+const extraMimeTypes = new Map(Object.entries({
+  html: 'text/html', htm: 'text/html', css: 'text/css',
+  js: 'text/javascript', mjs: 'text/javascript', cjs: 'text/javascript',
+  ts: 'text/typescript', tsx: 'text/tsx', jsx: 'text/jsx', vue: 'text/x-vue',
+  json: 'application/json', md: 'text/markdown', markdown: 'text/markdown',
+  txt: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values',
+  py: 'text/x-python', xml: 'application/xml', yaml: 'text/yaml', yml: 'text/yaml',
+  pdf: 'application/pdf',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  xls: 'application/vnd.ms-excel',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', flac: 'audio/flac',
+  ogg: 'audio/ogg', aac: 'audio/aac',
+  mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', m4v: 'video/mp4'
+}));
 const extensions = new Map([...imageTypes, ...fontTypes].map(([ext, mime]) => [mime, ext]));
 extensions.set('image/jpeg', 'jpg');
 extensions.set('application/pdf', 'pdf');
+
+export const PROJECT_TEXT_EXTENSIONS = new Set([
+  'html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'vue', 'json', 'svg',
+  'md', 'markdown', 'txt', 'csv', 'tsv', 'py', 'xml', 'yaml', 'yml'
+]);
+
+/** 归一化工程内文本/代码/Markdown/CSV 文件路径（兼容现有 code 路径与文档类文本文件）。 */
+export function normalizeProjectTextPath(raw) {
+  const clean = String(raw || '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '');
+  if (!clean || clean.length > 160 || clean.includes('\0') || /[\x00-\x1f:*?"<>|]/.test(clean)) return '';
+  const parts = clean.split('/').filter(Boolean);
+  if (!parts.length || parts.some(p => p === '.' || p === '..' || p.startsWith('.'))) return '';
+  const joined = parts.join('/');
+  const ext = joined.includes('.') ? joined.split('.').pop().toLowerCase() : '';
+  if (!PROJECT_TEXT_EXTENSIONS.has(ext)) return '';
+  // 代码路径保持严格 ASCII（与 compiler.js 一致），文档/数据路径允许中文与空格
+  const codeStrict = normalizeVirtualPath(joined);
+  if (codeStrict) return codeStrict;
+  if (['md', 'markdown', 'txt', 'csv', 'tsv', 'py', 'xml', 'yaml', 'yml'].includes(ext)) {
+    if (!/^[\p{L}\p{N}_./ -]+$/u.test(joined)) return '';
+    return joined;
+  }
+  return '';
+}
+
+export function detectFileMime(name, fallbackMime = '') {
+  const ext = extension(String(name || ''));
+  if (imageTypes.has(ext)) return imageTypes.get(ext);
+  if (fontTypes.has(ext)) return fontTypes.get(ext);
+  if (extraMimeTypes.has(ext)) return extraMimeTypes.get(ext);
+  const cleanFallback = String(fallbackMime || '').split(';')[0].trim().toLowerCase();
+  if (/^[\w.+-]+\/[\w.+-]+$/.test(cleanFallback)) return cleanFallback;
+  return 'application/octet-stream';
+}
+
+export function classifyProjectFile(name = '', mime = '') {
+  const ext = extension(String(name || ''));
+  const m = String(mime || detectFileMime(name)).toLowerCase();
+  if (['md', 'markdown'].includes(ext) || m === 'text/markdown') return 'markdown';
+  if (['xlsx', 'xls', 'csv', 'tsv'].includes(ext) || m.includes('spreadsheet') || m === 'application/vnd.ms-excel' || m === 'text/csv' || m === 'text/tab-separated-values') return 'table';
+  if (ext === 'docx' || m.includes('wordprocessingml')) return 'document';
+  if (ext === 'pptx' || m.includes('presentationml')) return 'presentation';
+  if (ext === 'pdf' || m === 'application/pdf') return 'pdf';
+  if (['mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac'].includes(ext) || m.startsWith('audio/')) return 'audio';
+  if (['mp4', 'mov', 'webm', 'm4v'].includes(ext) || m.startsWith('video/')) return 'video';
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'bmp', 'ico'].includes(ext) || (m.startsWith('image/') && ext !== 'svg')) return 'image';
+  if (['html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'vue', 'json', 'svg', 'py', 'xml', 'yaml', 'yml', 'txt'].includes(ext)) return 'code';
+  return 'other';
+}
 
 function check(ok, message) {
   if (!ok) throw new Error(message);
@@ -86,7 +153,7 @@ function validate(project, render) {
     check(keys.length <= MAX_FILES, '多文件数量超过 512 个，请精简工程。');
     let filesBytes = 0;
     for (const k of keys) {
-      check(normalizeVirtualPath(k) === k && typeof project.files[k] === 'string', '虚拟文件路径或内容无效：' + k);
+      check(normalizeProjectTextPath(k) === k && typeof project.files[k] === 'string', '虚拟文件路径或内容无效：' + k);
       filesBytes += bytesOf(project.files[k]);
       check(filesBytes <= MAX_HTML, sizeError);
     }
@@ -101,7 +168,7 @@ function validate(project, render) {
     const token = assetToken(asset.id);
     check(!urls.has(token), '课件中有重复的资源编号。');
     library += asset.url.length;
-    check(library <= MAX_HTML, '资源库超过 20 MB，请减少图片。');
+    check(library <= MAX_ASSET_LIBRARY, '资源库超过 64 MB，请精简附件或图片。');
     const header = new RegExp('^' + dataHead.source, 'i').exec(asset.url);
     check(header && header[1].toLowerCase() === asset.mime.toLowerCase(), '资源类型或本地数据地址无效。');
     const length = payloadLength(asset.url, header[0].length);
@@ -906,13 +973,18 @@ export function fromHTML(name, html) {
 export function fromFiles(name, rawFiles, options = {}) {
   check(rawFiles && typeof rawFiles === 'object' && !Array.isArray(rawFiles), '请提供有效的虚拟文件映射。');
   const cleanFiles = {};
+  const webFiles = {};
   for (const [rawPath, content] of Object.entries(rawFiles)) {
-    const clean = normalizeVirtualPath(rawPath);
+    const clean = normalizeProjectTextPath(rawPath);
     check(clean, '虚拟文件路径不受支持：' + rawPath);
     check(typeof content === 'string', '虚拟文件内容必须为文本：' + clean);
     cleanFiles[clean] = content;
+    if (normalizeVirtualPath(clean) === clean) {
+      webFiles[clean] = content;
+    }
   }
-  const compiled = bundleVirtualFiles(cleanFiles);
+  const bundleInput = Object.keys(webFiles).length ? webFiles : { 'index.html': '<!doctype html><html><body></body></html>' };
+  const compiled = bundleVirtualFiles(bundleInput);
   const library = assetLibrary(options.assets || []);
   const extractedHTML = library.extract(compiled.html);
   const { source, warnings } = processSource(extractedHTML, '', library, null, undefined, options.packageImages);
@@ -927,6 +999,216 @@ export function fromFiles(name, rawFiles, options = {}) {
     assets: library.assets,
     warnings
   });
+}
+
+function sanitizeAssetFileName(name, fallbackMime) {
+  const leaf = basename(name).replace(/[/\\:*?"<>|\r\n]+/g, ' ').trim();
+  if (leaf) return leaf.slice(0, 120);
+  const ext = extensions.get(fallbackMime) || 'bin';
+  return '附件.' + ext;
+}
+
+/**
+ * 向工程导入任意格式文件：
+ * - 文本/代码/Markdown/CSV/TSV 存入 `project.files`（自动保留现有 `index.html`）；
+ * - Excel/Word/PPT/PDF/音视频/图片等二进制文件以安全 Data URL 存入 `project.assets`。
+ */
+export function addProjectFile(project, { name = '', bytes = null, text = null, mime = '', path = '' } = {}) {
+  assertProject(project);
+  const rawName = String(path || name || '').trim();
+  check(rawName.length > 0, '请提供导入的文件名。');
+  const resolvedMime = detectFileMime(rawName, mime);
+  const category = classifyProjectFile(rawName, resolvedMime);
+  const ext = extension(rawName);
+  const isTextKind = PROJECT_TEXT_EXTENSIONS.has(ext) && ext !== 'svg'
+    ? true
+    : (ext === 'svg' && (typeof text === 'string' || !bytes));
+
+  if (isTextKind) {
+    const candidatePath = normalizeProjectTextPath(rawName) || normalizeProjectTextPath(basename(rawName));
+    check(candidatePath, '文本文件路径或后缀无效：' + rawName);
+    const content = typeof text === 'string'
+      ? text
+      : (bytes instanceof Uint8Array ? decode(bytes, basename(candidatePath)).replace(/^\uFEFF/, '') : '');
+    const currentFiles = project.files && Object.keys(project.files).length
+      ? { ...project.files }
+      : { 'index.html': project.source };
+    currentFiles[candidatePath] = content;
+    const nextProject = updateProjectFiles(project, currentFiles);
+    return {
+      project: nextProject,
+      kind: 'text',
+      path: candidatePath,
+      name: basename(candidatePath),
+      mime: resolvedMime,
+      byteLength: encoder.encode(content).byteLength,
+      category
+    };
+  }
+
+  check(bytes instanceof Uint8Array && bytes.length > 0, '文件内容为空，无法导入：' + rawName);
+  if (resolvedMime === 'application/pdf') {
+    const res = addPDF(project, rawName, bytes);
+    return { ...res, kind: 'asset', path: res.name, mime: 'application/pdf', category: 'pdf' };
+  }
+  if (resolvedMime.startsWith('image/') && resolvedMime !== 'image/svg+xml') {
+    const res = addImage(project, rawName, bytes);
+    const added = res.project.assets.find(a => a.id === res.id);
+    return {
+      project: res.project,
+      kind: 'asset',
+      id: res.id,
+      token: res.token,
+      path: added?.name || basename(rawName),
+      name: added?.name || basename(rawName),
+      mime: added?.mime || resolvedMime,
+      byteLength: bytes.length,
+      category: 'image'
+    };
+  }
+
+  check(bytes.length <= MAX_PROJECT_FILE, '单个导入文件不能超过 24 MB。');
+  const id = 'a' + nextNumber(project.assets);
+  const finalName = sanitizeAssetFileName(rawName, resolvedMime);
+  const assets = [...project.assets, { id, name: finalName, mime: resolvedMime, url: dataURL(resolvedMime, bytes) }];
+  const nextProject = assertProject({ ...project, assets });
+  if (project[localImages]) nextProject[localImages] = project[localImages];
+  return {
+    project: nextProject,
+    kind: 'asset',
+    id,
+    token: assetToken(id),
+    path: finalName,
+    name: finalName,
+    mime: resolvedMime,
+    byteLength: bytes.length,
+    category
+  };
+}
+
+function estimateAssetBytes(asset) {
+  const comma = String(asset?.url || '').indexOf(',');
+  if (comma < 0) return 0;
+  const b64Len = asset.url.length - comma - 1;
+  const pad = asset.url.endsWith('==') ? 2 : asset.url.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor(b64Len * 3 / 4) - pad);
+}
+
+/** 列出工程内全部文件（代码/Markdown 虚拟文件 + 全部导入的表格/文档/PPT/PDF/音视频/图片资源）。 */
+export function listAllProjectFiles(project) {
+  if (!project) return [];
+  const out = [];
+  if (project.files && Object.keys(project.files).length) {
+    for (const filePath of Object.keys(project.files).sort()) {
+      const content = String(project.files[filePath] || '');
+      const mime = detectFileMime(filePath);
+      out.push({
+        path: filePath,
+        name: basename(filePath),
+        source: 'files',
+        category: classifyProjectFile(filePath, mime),
+        mime,
+        byteLength: encoder.encode(content).byteLength,
+        lines: content.split('\n').length
+      });
+    }
+  } else if (typeof project.source === 'string') {
+    for (const seg of sourceFiles(project.source).files) {
+      const body = project.source.slice(seg.start, seg.end);
+      const mime = detectFileMime(seg.path);
+      out.push({
+        path: seg.path,
+        name: basename(seg.path),
+        source: 'inline',
+        category: classifyProjectFile(seg.path, mime),
+        mime,
+        byteLength: encoder.encode(body).byteLength,
+        lines: body.split('\n').length
+      });
+    }
+  }
+  for (const asset of project.assets || []) {
+    if (!asset?.id) continue;
+    const category = classifyProjectFile(asset.name, asset.mime);
+    out.push({
+      path: asset.name,
+      name: asset.name,
+      id: asset.id,
+      token: assetToken(asset.id),
+      source: 'asset',
+      category,
+      mime: asset.mime,
+      byteLength: estimateAssetBytes(asset)
+    });
+  }
+  return out;
+}
+
+/** 按路径、文件名、资源 ID 或 inkasset:// token 查找工程内任意文件（代码/文本或二进制资源）。 */
+export function findProjectFile(project, ref) {
+  if (!project || !ref) return null;
+  const query = String(ref).trim();
+  const stripped = query.startsWith(TOKEN) ? query.slice(TOKEN.length) : query;
+  const lower = stripped.toLowerCase();
+
+  if (project.files && Object.keys(project.files).length) {
+    if (Object.hasOwn(project.files, stripped)) {
+      const mime = detectFileMime(stripped);
+      return { source: 'files', path: stripped, name: basename(stripped), mime, category: classifyProjectFile(stripped, mime), content: project.files[stripped] };
+    }
+    const foundKey = Object.keys(project.files).find(k => k.toLowerCase() === lower || basename(k).toLowerCase() === lower);
+    if (foundKey) {
+      const mime = detectFileMime(foundKey);
+      return { source: 'files', path: foundKey, name: basename(foundKey), mime, category: classifyProjectFile(foundKey, mime), content: project.files[foundKey] };
+    }
+  }
+
+  const asset = (project.assets || []).find(a =>
+    a.id === stripped || a.name === stripped || a.name.toLowerCase() === lower
+  );
+  if (asset) {
+    return {
+      source: 'asset',
+      id: asset.id,
+      token: assetToken(asset.id),
+      path: asset.name,
+      name: asset.name,
+      mime: asset.mime,
+      category: classifyProjectFile(asset.name, asset.mime),
+      url: asset.url,
+      asset
+    };
+  }
+
+  if (typeof project.source === 'string') {
+    const seg = sourceFiles(project.source).files.find(f => f.path === stripped || f.path.toLowerCase() === lower);
+    if (seg) {
+      const mime = detectFileMime(seg.path);
+      return {
+        source: 'inline',
+        path: seg.path,
+        name: basename(seg.path),
+        mime,
+        category: classifyProjectFile(seg.path, mime),
+        content: project.source.slice(seg.start, seg.end)
+      };
+    }
+  }
+  return null;
+}
+
+export function removeProjectFile(project, pathOrId) {
+  assertProject(project);
+  const target = findProjectFile(project, pathOrId);
+  check(target, '找不到要删除的工程文件：' + pathOrId);
+  if (target.source === 'asset') {
+    return removeAsset(project, target.id);
+  }
+  check(target.source === 'files', '单文件模式下不能删除内联切片。');
+  check(target.path !== 'index.html', '不能删除入口文件 index.html。');
+  const nextFiles = { ...project.files };
+  delete nextFiles[target.path];
+  return updateProjectFiles(project, nextFiles);
 }
 
 export function updateProjectFiles(project, nextFiles, options = {}) {

@@ -65,6 +65,15 @@ public enum InkBridgeIconName: String, CaseIterable, Hashable, Sendable {
     case exitFullscreen = "exit-fullscreen"
     case aiTutor = "ai-tutor"
     case qaDesk = "qa-desk"
+    case addImage = "add-image"
+    case audioMic = "audio-mic"
+    case timer = "timer"
+    case diagnostics = "diagnostics"
+    case play = "play"
+    case pause = "pause"
+    case stop = "stop"
+    case rotateReset = "rotate-reset"
+    case customize = "customize"
 
     /// 原始 `design/design-tokens.json` 中完全一致的 SVG `path d` 数组（viewBox `0 0 24 24`）。
     public var svgPathStrings: [String] {
@@ -421,6 +430,60 @@ public enum InkBridgeIconName: String, CaseIterable, Hashable, Sendable {
                 "M7.5 8.75h6.5",
                 "M7.5 11.75h3.75",
                 "M18.2 12.8a1.45 1.45 0 0 1 2.05 2.05l-4.4 4.4-2.85.55.55-2.85z"
+            ]
+        case .addImage:
+            // 添加图片：圆角相框 + 山峰轮廓 + 太阳圆点 + 右上加号
+            return [
+                "M14 4.75H6.25a2 2 0 0 0-2 2v10.5a2 2 0 0 0 2 2h11.5a2 2 0 0 0 2-2V11",
+                "M8.25 9.25a1.25 1.25 0 1 0 2.5 0 1.25 1.25 0 1 0-2.5 0",
+                "M4.75 16.5l4.25-4.25 2.8 2.8 2.45-2.45 4.75 4.4",
+                "M18.25 3.75v5",
+                "M15.75 6.25h5"
+            ]
+        case .audioMic:
+            // 录音麦克风 + 两侧声波
+            return [
+                "M12 4.25a2.5 2.5 0 0 1 2.5 2.5v4.25a2.5 2.5 0 0 1-5 0V6.75a2.5 2.5 0 0 1 2.5-2.5z",
+                "M6.75 10.75a5.25 5.25 0 0 0 10.5 0",
+                "M12 16v3.75",
+                "M9 19.75h6",
+                "M3.75 9.25v3",
+                "M20.25 9.25v3"
+            ]
+        case .timer:
+            // 计时秒表：顶冠 + 圆形表盘 + 指针 + 右上侧键
+            return [
+                "M9.25 3.25h5.5",
+                "M12 3.25v2.25",
+                "M4.75 13a7.25 7.25 0 1 0 14.5 0 7.25 7.25 0 1 0-14.5 0",
+                "M12 13l3-3",
+                "M17.25 7.5l1.6-1.6"
+            ]
+        case .diagnostics:
+            // 运行诊断与日志：圆角监测窗 + 心电波形
+            return [
+                "M5 5.25h14a1.75 1.75 0 0 1 1.75 1.75v10a1.75 1.75 0 0 1-1.75 1.75H5A1.75 1.75 0 0 1 3.25 17V7A1.75 1.75 0 0 1 5 5.25z",
+                "M6 12.25h3l1.6-3.5 2.6 6.5 1.6-3h3.2"
+            ]
+        case .play:
+            return ["M7.75 5.25l10.5 6.75-10.5 6.75z"]
+        case .pause:
+            return ["M8.25 5.5v13", "M15.75 5.5v13"]
+        case .stop:
+            return ["M6.75 6.75h10.5v10.5H6.75z"]
+        case .rotateReset:
+            return [
+                "M6.5 8.5A7 7 0 1 1 5 13",
+                "M5.25 5v3.75H9"
+            ]
+        case .customize:
+            return [
+                "M4.75 7.25h14.5",
+                "M4.75 12h14.5",
+                "M4.75 16.75h14.5",
+                "M8.5 5.5v3.5",
+                "M15.5 10.25v3.5",
+                "M10.5 15v3.5"
             ]
         }
     }

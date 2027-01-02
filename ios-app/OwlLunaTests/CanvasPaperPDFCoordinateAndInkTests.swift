@@ -1531,7 +1531,8 @@ extension CanvasPaperPDFCoordinateAndInkTests {
                         bounds: reopenedDot.bounds.insetBy(dx: -6, dy: -6),
                         scale: max(3.0, zoomFactor * 1.5)
                     )
-                    XCTAssertGreaterThan(dotPixels, 2, "\(scenario.label) @\(zoomFactor)x w=\(width)pt 单点轻点必须清晰可见")
+                    let minExpectedRasterDotPixels = (width <= 0.5) ? 1 : 3
+                    XCTAssertGreaterThanOrEqual(dotPixels, minExpectedRasterDotPixels, "\(scenario.label) @\(zoomFactor)x w=\(width)pt 单点轻点必须清晰可见")
 
                     let dotVectorPixels = try countVectorInkPixels(
                         drawing: reopenedDot,

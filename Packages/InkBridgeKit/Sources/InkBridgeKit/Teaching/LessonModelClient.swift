@@ -99,7 +99,9 @@ public struct LessonModelRequest: Sendable {
             capabilities: endpoint.capabilities,
             teachingStyle: endpoint.teachingStyle,
             includePartialCompletion: !contextPayload.partialInk.isEmpty,
-            gradeLevel: gradeLevel
+            gradeLevel: gradeLevel,
+            problemText: contextPayload.material,
+            question: contextPayload.question
         )
         self.contextPayload = contextPayload
         self.attachments = attachments

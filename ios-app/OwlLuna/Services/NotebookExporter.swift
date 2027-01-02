@@ -18,6 +18,8 @@ enum NotebookExporter {
         var quality = Quality.sharper
         var searchable = true
         var markdown = false
+        /// 是否包含手写笔迹与荧光笔（局域网互传或导出干净底页 PDF 时可设为 `false`）。
+        var includeInk = true
         /// Highlights as flat shapes that keep one strength where they cross, as the setting was when the export began.
         var evenHighlights = EvenHighlights.isOn
 
@@ -104,8 +106,8 @@ enum NotebookExporter {
                 for (index, page) in input.pages.enumerated() {
                     if cancelled.withLock({ $0 }) { return }
                     autoreleasepool {
-                        let unsaved = input.inMemoryInk[page.id]
-                        let ink = unsaved ?? savedInk(page, in: input.package)
+                        let unsaved = options.includeInk ? input.inMemoryInk[page.id] : nil
+                        let ink = options.includeInk ? (unsaved ?? savedInk(page, in: input.package)) : PKDrawing()
                         // A whiteboard goes out as one sheet, as large as what is on it.
                         let page = Whiteboard.whole(page, ink: ink)
                         let bounds = CGRect(origin: .zero, size: page.size)
@@ -125,13 +127,15 @@ enum NotebookExporter {
                                 }
                             }
                         }
-                        if options.searchable {
+                        if options.searchable && options.includeInk {
                             PageWords.draw(PageWords.read(page, ink: ink, package: input.package, unsaved: unsaved != nil), in: context.cgContext)
                         }
-                        if !ink.strokes.isEmpty {
+                        if options.includeInk && !ink.strokes.isEmpty {
                             InkVectors.draw(ink, from: page.inkRect, in: context.cgContext, size: page.size, style: inkStyle(for: page, options: options))
                         }
-                        PageRenderer.drawOverInk(page, assets: assets, in: context.cgContext, size: page.size)
+                        if options.includeInk {
+                            PageRenderer.drawOverInk(page, assets: assets, in: context.cgContext, size: page.size)
+                        }
                     }
                     let fraction = Double(index + 1) / count
                     Task { await progress(fraction) }
@@ -295,6 +299,22 @@ extension NotebookExporter.Input {
         copy.pages = Array(all[range])
         copy.notebook = all
         copy.inMemoryInk = inMemoryInk.filter { id, _ in copy.pages.contains { $0.id == id } }
+        return copy
+    }
+
+    /// 按升序 0-based 页码索引子集筛选要导出的页面（用于局域网互传自定义页码如 `1-3, 5`）。
+    func narrowed(toIndices indices: [Int]) -> Self {
+        let all = allPages
+        guard !all.isEmpty else { return self }
+        var seen = Set<Int>()
+        let valid = indices.filter { $0 >= 0 && $0 < all.count && seen.insert($0).inserted }.sorted()
+        guard !valid.isEmpty else { return self }
+        let selected = valid.map { all[$0] }
+        let selectedIDs = Set(selected.map(\.id))
+        var copy = self
+        copy.pages = selected
+        copy.notebook = all
+        copy.inMemoryInk = inMemoryInk.filter { selectedIDs.contains($0.key) }
         return copy
     }
 }

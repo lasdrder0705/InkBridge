@@ -212,6 +212,7 @@ struct CanvasContextMenuRequest: Equatable, Sendable {
 
 /// 空白处上下文快捷菜单动作。
 enum CanvasQuickContextAction: String, CaseIterable, Hashable, Sendable {
+    case paste
     case pickColor
     case newTextBox
     case newTape
@@ -220,6 +221,7 @@ enum CanvasQuickContextAction: String, CaseIterable, Hashable, Sendable {
 
     var displayName: String {
         switch self {
+        case .paste: return "粘贴"
         case .pickColor: return "吸色 / 调色盘"
         case .newTextBox: return "新建文本框"
         case .newTape: return "新建记忆胶带"
@@ -227,6 +229,81 @@ enum CanvasQuickContextAction: String, CaseIterable, Hashable, Sendable {
         case .clearCurrentLayer: return "清空当前层"
         }
     }
+}
+
+// MARK: - HTML 课件贴图模型与选中快照（支持裁剪、翻转、圆角、墨印、说明文字、笔迹联动与跨滚动窗口归属）
+
+struct HTMLCanvasImageItem: Codable, Hashable, Sendable, Identifiable {
+    var id: UUID
+    /// 持久化图片文件名（位于 `annotationsRootURL/<itemID>/html_images/` 下）。
+    var imageFileName: String
+    /// 未旋转基准内容坐标系外框（锚定至所属滚动卡片或页面根坐标）。
+    var rect: CGRect
+    /// 旋转弧度。
+    var rotation: CGFloat
+    /// 非破坏性归一化裁剪框（`[0,1]×[0,1]`）。
+    var cropRect: CGRect
+    var flipHorizontal: Bool
+    var flipVertical: Bool
+    var isLocked: Bool
+    var zIndex: Int
+    var isRoundedCorners: Bool
+    var textWrapEnabled: Bool
+    var captionEnabled: Bool
+    var captionText: String
+    /// 转换为墨印模式（去除白底并以墨迹叠色呈现，便于直接在其上批注）。
+    var isInkStamp: Bool
+    var updatedAt: Date
+
+    init(
+        id: UUID = UUID(),
+        imageFileName: String,
+        rect: CGRect,
+        rotation: CGFloat = 0,
+        cropRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1),
+        flipHorizontal: Bool = false,
+        flipVertical: Bool = false,
+        isLocked: Bool = false,
+        zIndex: Int = 0,
+        isRoundedCorners: Bool = false,
+        textWrapEnabled: Bool = false,
+        captionEnabled: Bool = false,
+        captionText: String = "",
+        isInkStamp: Bool = false,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.imageFileName = imageFileName
+        self.rect = rect
+        self.rotation = rotation
+        self.cropRect = cropRect
+        self.flipHorizontal = flipHorizontal
+        self.flipVertical = flipVertical
+        self.isLocked = isLocked
+        self.zIndex = zIndex
+        self.isRoundedCorners = isRoundedCorners
+        self.textWrapEnabled = textWrapEnabled
+        self.captionEnabled = captionEnabled
+        self.captionText = captionText
+        self.isInkStamp = isInkStamp
+        self.updatedAt = updatedAt
+    }
+}
+
+struct HTMLCanvasImageSelectionSnapshot: Equatable, Sendable {
+    var item: HTMLCanvasImageItem
+    /// 选中图片在当前屏幕坐标系中的无旋转包围框（供浮动操作栏智能定位）。
+    var screenBounds: CGRect
+    var isCropping: Bool
+    var canBringForward: Bool
+    var canSendBackward: Bool
+}
+
+enum HTMLCanvasImageTransformPhase: Sendable {
+    case began
+    case changed
+    case ended
+    case cancelled
 }
 
 // MARK: - Notability 级实时在线稳笔、压感速度物理建模与抬笔微钩裁剪引擎（纯值类型，零 UIKit 依赖）
@@ -883,6 +960,30 @@ struct UnifiedInkStrokeSession: Sendable {
                 } else if aligned.snappedAngleDegrees == nil {
                     lastLineAlignmentDegrees = nil
                 }
+            case .curve(let start, let oldMid, let oldEnd):
+                let oldDx = oldEnd.x - start.x
+                let oldDy = oldEnd.y - start.y
+                let oldChord = hypot(oldDx, oldDy)
+                let newDx = cur.x - start.x
+                let newDy = cur.y - start.y
+                let newChord = hypot(newDx, newDy)
+                if oldChord > 4, newChord > 4 {
+                    let oldMidX = (start.x + oldEnd.x) * 0.5
+                    let oldMidY = (start.y + oldEnd.y) * 0.5
+                    let ux = oldDx / oldChord, uy = oldDy / oldChord
+                    let nx = -uy, ny = ux
+                    let bulgeAlong = ((oldMid.x - oldMidX) * ux + (oldMid.y - oldMidY) * uy) / oldChord
+                    let bulgePerp = ((oldMid.x - oldMidX) * nx + (oldMid.y - oldMidY) * ny) / oldChord
+                    let nux = newDx / newChord, nuy = newDy / newChord
+                    let nnx = -nuy, nny = nux
+                    let newMidBaseX = (start.x + cur.x) * 0.5
+                    let newMidBaseY = (start.y + cur.y) * 0.5
+                    let updatedMid = CGPoint(
+                        x: newMidBaseX + (nux * bulgeAlong + nnx * bulgePerp) * newChord,
+                        y: newMidBaseY + (nuy * bulgeAlong + nny * bulgePerp) * newChord
+                    )
+                    snapped = .curve(start: start, mid: updatedMid, end: cur)
+                }
             default:
                 break
             }
@@ -943,13 +1044,18 @@ struct UnifiedInkStrokeSession: Sendable {
 
         let rawPoints = sourceSamples.map(\.location)
         let box = ShapeRecognizer.bounds(of: rawPoints)
-        guard hypot(box.width, box.height) >= 48.0 else { return nil }
+        guard hypot(box.width, box.height) >= 30.0 else { return nil }
         guard var recognized = ShapeRecognizer.recognize(rawPoints) else { return nil }
 
         // 彻底禁用 .polyline 开折线吸附，杜绝中文折笔/数字误判为折线
         if case .polyline = recognized { return nil }
         if holdSnapMode == .straightLinesOnly {
-            guard case .line = recognized else { return nil }
+            switch recognized {
+            case .line, .curve:
+                break
+            default:
+                return nil
+            }
         }
 
         var alignedPoint: CGPoint?
@@ -4657,6 +4763,15 @@ final class InteractiveRulerView: UIView, UIGestureRecognizerDelegate {
 
     private(set) var angleRadians: CGFloat = 0
     private(set) var rulerCenter: CGPoint = CGPoint(x: 420, y: 360)
+    /// 当前 HTML 页面实时缩放倍率（在 `.followPageScale` 模式下同步缩放厘米刻度）。
+    var pageZoomScale: CGFloat = 1.0 {
+        didSet {
+            if abs(pageZoomScale - oldValue) > 0.002 {
+                updateScaleModeBadge()
+                setNeedsDisplay()
+            }
+        }
+    }
 
     var angleDegrees: Double {
         Self.normalizedDegrees(Double(angleRadians) * 180.0 / .pi)
@@ -4676,7 +4791,9 @@ final class InteractiveRulerView: UIView, UIGestureRecognizerDelegate {
     private let rotationRecognizer = UIRotationGestureRecognizer()
     private let degreeBadgeDoubleTap = UITapGestureRecognizer()
     private let degreeBadge = UILabel()
+    private let scaleUnitBadge = UILabel()
     private let backdropView: UIVisualEffectView
+    private nonisolated(unsafe) var settingsObserver: NSObjectProtocol?
 
     override init(frame: CGRect) {
         if #available(iOS 26.0, *) {
@@ -4722,6 +4839,30 @@ final class InteractiveRulerView: UIView, UIGestureRecognizerDelegate {
         degreeBadge.accessibilityHint = "双击直接输入精确角度"
         addSubview(degreeBadge)
 
+        scaleUnitBadge.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+        scaleUnitBadge.textColor = .secondaryLabel
+        scaleUnitBadge.textAlignment = .left
+        scaleUnitBadge.frame = CGRect(
+            x: degreeBadge.frame.maxX + 8,
+            y: (Self.rulerHeight - 16) * 0.5,
+            width: 84,
+            height: 16
+        )
+        scaleUnitBadge.isUserInteractionEnabled = false
+        addSubview(scaleUnitBadge)
+        updateScaleModeBadge()
+
+        settingsObserver = NotificationCenter.default.addObserver(
+            forName: .inkBridgePencilSettingsChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.updateScaleModeBadge()
+                self?.setNeedsDisplay()
+            }
+        }
+
         degreeBadgeDoubleTap.addTarget(self, action: #selector(handleDegreeBadgeDoubleTap))
         degreeBadgeDoubleTap.numberOfTapsRequired = 2
         degreeBadgeDoubleTap.numberOfTouchesRequired = 1
@@ -4744,6 +4885,43 @@ final class InteractiveRulerView: UIView, UIGestureRecognizerDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let settingsObserver {
+            NotificationCenter.default.removeObserver(settingsObserver)
+        }
+    }
+
+    /// 计算当前 iPad 屏幕物理 1cm 对应的 UIKit 逻辑点数（iPad mini 326 PPI / @2x = 163 pt/in；其余 iPad 264 PPI / @2x = 132 pt/in）。
+    static func physicalPointsPerCentimeter() -> CGFloat {
+        let screenBounds = UIScreen.main.bounds
+        let shortSide = min(screenBounds.width, screenBounds.height)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let pointsPerInch: CGFloat = shortSide <= 760 ? 163.0 : 132.0
+            return pointsPerInch / 2.54
+        }
+        return 153.0 / 2.54
+    }
+
+    /// 按当前设置的直尺刻度基准（跟随 HTML 缩放 vs 按平板物理长度固定）计算每厘米点数。
+    func pointsPerCentimeter() -> CGFloat {
+        switch InkBridgePreferencesStore.shared.rulerScaleMode {
+        case .followPageScale:
+            return (96.0 / 2.54) * max(0.25, pageZoomScale)
+        case .fixedDeviceLength:
+            return Self.physicalPointsPerCentimeter()
+        }
+    }
+
+    private func updateScaleModeBadge() {
+        switch InkBridgePreferencesStore.shared.rulerScaleMode {
+        case .followPageScale:
+            let pct = Int((max(0.25, pageZoomScale) * 100.0).rounded())
+            scaleUnitBadge.text = pct == 100 ? "缩放 · cm" : "\(pct)% · cm"
+        case .fixedDeviceLength:
+            scaleUnitBadge.text = "实物 · cm"
+        }
+    }
 
     static func normalizedDegrees(_ degrees: Double) -> Double {
         guard degrees.isFinite else { return 0 }
@@ -5007,27 +5185,703 @@ final class InteractiveRulerView: UIView, UIGestureRecognizerDelegate {
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         ctx.saveGState()
-        let tickColor = UIColor.label.withAlphaComponent(0.52).cgColor
-        ctx.setStrokeColor(tickColor)
 
-        let step: CGFloat = 8.0
-        var x: CGFloat = 12
-        var idx = 0
-        while x < bounds.width - 12 {
-            let isMajor = (idx % 5 == 0)
-            let tickLen: CGFloat = isMajor ? 14 : 7
-            ctx.setLineWidth(isMajor ? 1.25 : 0.8)
-            // 上边缘刻度
+        let ptPerCm = max(10.0, pointsPerCentimeter())
+        let mmStep = ptPerCm / 10.0
+        let drawFineMM = mmStep >= 2.6
+        let margin: CGFloat = 18.0
+        let totalSpan = bounds.width - margin * 2.0
+        let maxMM = Int(floor(totalSpan / mmStep))
+
+        let minorColor = UIColor.label.withAlphaComponent(0.36).cgColor
+        let halfCmColor = UIColor.label.withAlphaComponent(0.56).cgColor
+        let majorColor = UIColor.label.withAlphaComponent(0.84).cgColor
+
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
+            .foregroundColor: UIColor.label.withAlphaComponent(0.76)
+        ]
+        let badgeAvoidRect = degreeBadge.frame.insetBy(dx: -8, dy: -2).union(scaleUnitBadge.frame.insetBy(dx: -4, dy: -2))
+
+        for mm in 0...maxMM {
+            let isMajor = (mm % 10 == 0)
+            let isHalf = (mm % 5 == 0) && !isMajor
+            if !isMajor && !isHalf && !drawFineMM { continue }
+
+            let x = margin + CGFloat(mm) * mmStep
+            let tickLen: CGFloat = isMajor ? 15.0 : (isHalf ? 10.5 : 6.0)
+            ctx.setStrokeColor(isMajor ? majorColor : (isHalf ? halfCmColor : minorColor))
+            ctx.setLineWidth(isMajor ? 1.3 : (isHalf ? 1.0 : 0.72))
+
+            // 上边缘精密刻度
+            ctx.beginPath()
             ctx.move(to: CGPoint(x: x, y: 0))
             ctx.addLine(to: CGPoint(x: x, y: tickLen))
-            // 下边缘刻度
+            // 下边缘精密刻度
             ctx.move(to: CGPoint(x: x, y: bounds.height))
             ctx.addLine(to: CGPoint(x: x, y: bounds.height - tickLen))
-            x += step
-            idx += 1
+            ctx.strokePath()
+
+            if isMajor {
+                let cm = mm / 10
+                let text = (cm == 0 ? "0 cm" : "\(cm)") as NSString
+                let size = text.size(withAttributes: labelAttrs)
+                let labelOrigin = CGPoint(x: x - (cm == 0 ? 2 : size.width * 0.5), y: tickLen + 2.0)
+                let labelRect = CGRect(origin: labelOrigin, size: size)
+                if labelRect.minX >= 6 && labelRect.maxX <= bounds.width - 6 && !labelRect.intersects(badgeAvoidRect) {
+                    text.draw(at: labelOrigin, withAttributes: labelAttrs)
+                }
+            }
         }
-        ctx.strokePath()
         ctx.restoreGState()
+    }
+}
+
+// MARK: - HTML 贴图渲染层（位于笔迹层下方，保障贴图上的手写笔迹始终清晰可见）与选中手柄编辑覆层
+
+final class HTMLCanvasImageLayerView: UIView {
+    private var items: [HTMLCanvasImageItem] = []
+    private var imageProvider: ((HTMLCanvasImageItem) -> UIImage?)?
+    private var cardViews: [UUID: HTMLRenderedImageCardView] = [:]
+    private var scrollLayout = CoursewareScrollLayout()
+    private var anchorTransform = InkAnchorTransform(
+        contentToScreen: .identity,
+        screenToContent: .identity,
+        visibleContainerClipRect: .zero,
+        isGlobalBlackboard: false
+    )
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func sync(
+        items: [HTMLCanvasImageItem],
+        scrollLayout: CoursewareScrollLayout,
+        transform: InkAnchorTransform,
+        imageProvider: @escaping (HTMLCanvasImageItem) -> UIImage?
+    ) {
+        self.items = items
+        self.scrollLayout = scrollLayout
+        self.anchorTransform = transform
+        self.imageProvider = imageProvider
+
+        let sorted = items.sorted {
+            if $0.zIndex != $1.zIndex { return $0.zIndex < $1.zIndex }
+            return $0.updatedAt < $1.updatedAt
+        }
+        let validIDs = Set(sorted.map(\.id))
+        for (id, view) in cardViews where !validIDs.contains(id) {
+            view.removeFromSuperview()
+            cardViews.removeValue(forKey: id)
+        }
+
+        for item in sorted {
+            let card: HTMLRenderedImageCardView
+            if let existing = cardViews[item.id] {
+                card = existing
+            } else {
+                card = HTMLRenderedImageCardView()
+                addSubview(card)
+                cardViews[item.id] = card
+            }
+            bringSubviewToFront(card)
+            card.configure(item: item, image: imageProvider(item))
+            layoutCard(card, for: item)
+        }
+        applyContainerClipMask()
+    }
+
+    func updateTransform(_ transform: InkAnchorTransform, scrollLayout: CoursewareScrollLayout) {
+        self.anchorTransform = transform
+        self.scrollLayout = scrollLayout
+        for item in items {
+            guard let card = cardViews[item.id] else { continue }
+            layoutCard(card, for: item)
+        }
+        applyContainerClipMask()
+    }
+
+    func previewItem(_ item: HTMLCanvasImageItem, scrollLayout: CoursewareScrollLayout) {
+        self.scrollLayout = scrollLayout
+        guard let card = cardViews[item.id] else { return }
+        card.configure(item: item, image: imageProvider?(item))
+        layoutCard(card, for: item)
+    }
+
+    private func layoutCard(_ card: HTMLRenderedImageCardView, for item: HTMLCanvasImageItem) {
+        let displayedContent = scrollLayout.displayed(item.rect, id: item.id)
+        let screenRect = displayedContent.applying(anchorTransform.contentToScreen)
+        UIView.performWithoutAnimation {
+            card.transform = .identity
+            card.bounds = CGRect(origin: .zero, size: screenRect.size)
+            card.center = CGPoint(x: screenRect.midX, y: screenRect.midY)
+            card.transform = CGAffineTransform(rotationAngle: item.rotation)
+        }
+        // 旋转后对卡片应用所属滚动分栏裁切（拖拽跨窗口时 scrollLayout.clip 返回 nil 自动解除裁切）
+        if let clip = scrollLayout.clip(for: item.id) {
+            let clipInScreen = clip.applying(anchorTransform.contentToScreen)
+            let localClip = card.convert(clipInScreen, from: self)
+            let mask = (card.layer.mask as? CAShapeLayer) ?? CAShapeLayer()
+            mask.path = clipInScreen.isNull || clipInScreen.isEmpty ? CGMutablePath() : CGPath(rect: localClip, transform: nil)
+            if card.layer.mask !== mask { card.layer.mask = mask }
+        } else {
+            card.layer.mask = nil
+        }
+    }
+
+    private func applyContainerClipMask() {
+        if anchorTransform.isGlobalBlackboard || anchorTransform.visibleContainerClipRect.isEmpty {
+            layer.mask = nil
+            return
+        }
+        let maskLayer = CAShapeLayer()
+        maskLayer.path = UIBezierPath(rect: anchorTransform.visibleContainerClipRect).cgPath
+        layer.mask = maskLayer
+    }
+
+    /// 供快照合成/导出把当前可见贴图绘制进指定 `CGContext`。
+    func drawForComposite(in ctx: CGContext, cropOrigin: CGPoint, targetSize: CGSize) {
+        let sorted = items.sorted {
+            if $0.zIndex != $1.zIndex { return $0.zIndex < $1.zIndex }
+            return $0.updatedAt < $1.updatedAt
+        }
+        let targetBounds = CGRect(origin: .zero, size: targetSize)
+        for item in sorted {
+            guard let rawImage = imageProvider?(item),
+                  let rendered = HTMLRenderedImageCardView.processedImage(from: rawImage, item: item) else { continue }
+            let displayed = scrollLayout.displayed(item.rect, id: item.id)
+            let screenRect = displayed.applying(anchorTransform.contentToScreen)
+            let shifted = screenRect.offsetBy(dx: -cropOrigin.x, dy: -cropOrigin.y)
+            let inflated = shifted.insetBy(dx: -max(shifted.width, shifted.height) * 0.5, dy: -max(shifted.width, shifted.height) * 0.5)
+            guard inflated.intersects(targetBounds) else { continue }
+
+            ctx.saveGState()
+            if let clip = scrollLayout.clip(for: item.id) {
+                guard !clip.isEmpty else { ctx.restoreGState(); continue }
+                let clipShifted = clip.applying(anchorTransform.contentToScreen).offsetBy(dx: -cropOrigin.x, dy: -cropOrigin.y)
+                ctx.clip(to: clipShifted)
+            }
+            ctx.translateBy(x: shifted.midX, y: shifted.midY)
+            ctx.rotate(by: item.rotation)
+            let localRect = CGRect(x: -shifted.width * 0.5, y: -shifted.height * 0.5, width: shifted.width, height: shifted.height)
+            if item.isRoundedCorners {
+                UIBezierPath(roundedRect: localRect, cornerRadius: 12).addClip()
+            }
+            if item.isInkStamp {
+                ctx.setBlendMode(.multiply)
+            }
+            rendered.draw(in: localRect)
+            ctx.restoreGState()
+        }
+    }
+}
+
+private final class HTMLRenderedImageCardView: UIView {
+    private let imageView = UIImageView()
+    private let captionLabel = UILabel()
+    private let lockBadge = UIImageView()
+    private var lastCacheKey: String = ""
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        clipsToBounds = false
+
+        imageView.contentMode = .scaleToFill
+        imageView.clipsToBounds = true
+        addSubview(imageView)
+
+        captionLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        captionLabel.textColor = .secondaryLabel
+        captionLabel.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.88)
+        captionLabel.textAlignment = .center
+        captionLabel.numberOfLines = 2
+        captionLabel.layer.cornerRadius = 6
+        captionLabel.layer.masksToBounds = true
+        captionLabel.isHidden = true
+        addSubview(captionLabel)
+
+        lockBadge.image = UIImage(systemName: "lock.fill")
+        lockBadge.tintColor = .white
+        lockBadge.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        lockBadge.contentMode = .center
+        lockBadge.layer.cornerRadius = 11
+        lockBadge.clipsToBounds = true
+        lockBadge.isHidden = true
+        addSubview(lockBadge)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        imageView.frame = bounds
+        lockBadge.frame = CGRect(x: bounds.width - 28, y: 6, width: 22, height: 22)
+        if !captionLabel.isHidden {
+            let capH: CGFloat = 26
+            captionLabel.frame = CGRect(x: 4, y: bounds.height + 4, width: max(40, bounds.width - 8), height: capH)
+        }
+    }
+
+    func configure(item: HTMLCanvasImageItem, image: UIImage?) {
+        imageView.layer.cornerRadius = item.isRoundedCorners ? 12 : 0
+        imageView.layer.borderWidth = item.textWrapEnabled ? 1.0 : 0
+        imageView.layer.borderColor = item.textWrapEnabled ? InkColor.notabilityBlue.uiColor.withAlphaComponent(0.45).cgColor : nil
+        imageView.alpha = item.isInkStamp ? 0.88 : 1.0
+        lockBadge.isHidden = !item.isLocked
+        captionLabel.isHidden = !item.captionEnabled
+        captionLabel.text = item.captionText.isEmpty ? "图片说明" : item.captionText
+
+        let key = "\(item.id.uuidString)-\(item.cropRect)-\(item.flipHorizontal)-\(item.flipVertical)-\(item.isInkStamp)"
+        if key != lastCacheKey || imageView.image == nil {
+            lastCacheKey = key
+            imageView.image = image.flatMap { Self.processedImage(from: $0, item: item) }
+        }
+        setNeedsLayout()
+    }
+
+    static func processedImage(from source: UIImage, item: HTMLCanvasImageItem) -> UIImage? {
+        guard let baseCG = normalizedCGImage(from: source) else { return source }
+        let w = CGFloat(baseCG.width)
+        let h = CGFloat(baseCG.height)
+        let cropX = min(max(item.cropRect.minX, 0), 0.95) * w
+        let cropY = min(max(item.cropRect.minY, 0), 0.95) * h
+        let cropW = max(8, min(w - cropX, item.cropRect.width * w))
+        let cropH = max(8, min(h - cropY, item.cropRect.height * h))
+        let croppedCG = baseCG.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH).integral) ?? baseCG
+
+        let targetCG: CGImage
+        if item.isInkStamp {
+            targetCG = makeInkStampCGImage(from: croppedCG) ?? croppedCG
+        } else {
+            targetCG = croppedCG
+        }
+
+        if !item.flipHorizontal && !item.flipVertical {
+            return UIImage(cgImage: targetCG, scale: source.scale, orientation: .up)
+        }
+        let size = CGSize(width: CGFloat(targetCG.width), height: CGFloat(targetCG.height))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+            let cg = ctx.cgContext
+            cg.translateBy(x: item.flipHorizontal ? size.width : 0, y: item.flipVertical ? size.height : 0)
+            cg.scaleBy(x: item.flipHorizontal ? -1 : 1, y: item.flipVertical ? -1 : 1)
+            UIImage(cgImage: targetCG).draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+
+    private static func normalizedCGImage(from image: UIImage) -> CGImage? {
+        if image.imageOrientation == .up, let cg = image.cgImage {
+            return cg
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
+        }.cgImage
+    }
+
+    /// 转换为墨印：将近白色背景透明化，深色线稿转为清晰纸墨主色。
+    private static func makeInkStampCGImage(from cgImage: CGImage) -> CGImage? {
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+        let bytesPerPixel = 4
+        let bytesPerRow = width * bytesPerPixel
+        var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        for offset in stride(from: 0, to: pixels.count, by: 4) {
+            let r = Int(pixels[offset])
+            let g = Int(pixels[offset + 1])
+            let b = Int(pixels[offset + 2])
+            let a = Int(pixels[offset + 3])
+            guard a > 8 else { continue }
+            let luma = (299 * r + 587 * g + 114 * b) / 1000
+            if luma >= 232 {
+                pixels[offset] = 0
+                pixels[offset + 1] = 0
+                pixels[offset + 2] = 0
+                pixels[offset + 3] = 0
+            } else {
+                let inkStrength = min(255, max(0, (235 - luma) * 255 / 190))
+                let outA = (inkStrength * a) / 255
+                // 纸墨深蓝灰墨印色调
+                pixels[offset] = UInt8((24 * outA) / 255)
+                pixels[offset + 1] = UInt8((34 * outA) / 255)
+                pixels[offset + 2] = UInt8((54 * outA) / 255)
+                pixels[offset + 3] = UInt8(outA)
+            }
+        }
+        return ctx.makeImage()
+    }
+}
+
+/// 选中贴图交互控制框：四角缩放蓝白圆点、底部旋转旋钮（含磁吸角标）、移动与非破坏性四边裁剪模式。
+private final class HTMLCanvasImageSelectionOverlayView: UIView, UIGestureRecognizerDelegate {
+    var onMoveDelta: ((CGSize, HTMLCanvasImageTransformPhase) -> Void)?
+    var onResizeRect: ((CGRect, HTMLCanvasImageTransformPhase) -> Void)?
+    var onRotateAngle: ((CGFloat, HTMLCanvasImageTransformPhase) -> Void)?
+    var onCropRectChanged: ((CGRect) -> Void)?
+    var onAngleAlignedHaptic: ((CGPoint) -> Void)?
+
+    private(set) var isInteracting = false
+    private(set) var isLocked = false
+    private(set) var isCropping = false
+    private(set) var currentRotation: CGFloat = 0
+    private(set) var currentCropRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+
+    private let borderLayer = CAShapeLayer()
+    private let cropMaskLayer = CAShapeLayer()
+    private let cropBorderLayer = CAShapeLayer()
+    private var cornerGrips: [LassoCornerGripView] = []
+    private let rotationHandle = LassoRotationHandleView()
+    private let angleBadge = UILabel()
+    private let movePan = UIPanGestureRecognizer()
+    private let rotatePan = UIPanGestureRecognizer()
+    private var cornerPans: [UIPanGestureRecognizer] = []
+
+    private var initialCenter: CGPoint = .zero
+    private var initialSize: CGSize = .zero
+    private var initialRotation: CGFloat = 0
+    private var initialTouchAngle: CGFloat = 0
+    private var initialCrop: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var lastSnappedBucket: Int?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        clipsToBounds = false
+
+        borderLayer.fillColor = nil
+        borderLayer.strokeColor = InkColor.notabilityBlue.uiColor.cgColor
+        borderLayer.lineWidth = 1.8
+        layer.addSublayer(borderLayer)
+
+        cropMaskLayer.fillColor = UIColor.black.withAlphaComponent(0.36).cgColor
+        cropMaskLayer.fillRule = .evenOdd
+        cropMaskLayer.isHidden = true
+        layer.addSublayer(cropMaskLayer)
+
+        cropBorderLayer.fillColor = nil
+        cropBorderLayer.strokeColor = UIColor.white.cgColor
+        cropBorderLayer.lineWidth = 2.0
+        cropBorderLayer.isHidden = true
+        layer.addSublayer(cropBorderLayer)
+
+        movePan.addTarget(self, action: #selector(handleMove(_:)))
+        movePan.minimumNumberOfTouches = 1
+        movePan.maximumNumberOfTouches = 1
+        movePan.delegate = self
+        addGestureRecognizer(movePan)
+
+        for idx in 0..<4 {
+            let grip = LassoCornerGripView()
+            grip.tag = idx
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handleCorner(_:)))
+            pan.minimumNumberOfTouches = 1
+            pan.maximumNumberOfTouches = 1
+            pan.delegate = self
+            movePan.require(toFail: pan)
+            grip.addGestureRecognizer(pan)
+            addSubview(grip)
+            cornerGrips.append(grip)
+            cornerPans.append(pan)
+        }
+
+        rotatePan.addTarget(self, action: #selector(handleRotate(_:)))
+        rotatePan.minimumNumberOfTouches = 1
+        rotatePan.maximumNumberOfTouches = 1
+        rotatePan.delegate = self
+        movePan.require(toFail: rotatePan)
+        rotationHandle.addGestureRecognizer(rotatePan)
+        addSubview(rotationHandle)
+
+        angleBadge.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        angleBadge.textColor = .white
+        angleBadge.backgroundColor = InkColor.notabilityBlue.uiColor.withAlphaComponent(0.92)
+        angleBadge.textAlignment = .center
+        angleBadge.layer.cornerRadius = 11
+        angleBadge.layer.masksToBounds = true
+        angleBadge.isHidden = true
+        addSubview(angleBadge)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(screenRect: CGRect, rotation: CGFloat, isLocked: Bool, isCropping: Bool, cropRect: CGRect) {
+        self.isLocked = isLocked
+        self.isCropping = isCropping
+        self.currentRotation = rotation
+        self.currentCropRect = cropRect
+        UIView.performWithoutAnimation {
+            transform = .identity
+            bounds = CGRect(origin: .zero, size: screenRect.size)
+            center = CGPoint(x: screenRect.midX, y: screenRect.midY)
+            transform = CGAffineTransform(rotationAngle: rotation)
+        }
+        rotationHandle.isHidden = isLocked || isCropping
+        for grip in cornerGrips { grip.isHidden = isLocked }
+        cropMaskLayer.isHidden = !isCropping
+        cropBorderLayer.isHidden = !isCropping
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        borderLayer.path = UIBezierPath(rect: bounds).cgPath
+        CATransaction.commit()
+
+        let size = LassoCornerGripView.hitSize
+        let inward = LassoCornerGripView.inwardReach
+        let outward = LassoCornerGripView.outwardReach
+        let activeRect: CGRect = isCropping
+            ? CGRect(
+                x: currentCropRect.minX * bounds.width,
+                y: currentCropRect.minY * bounds.height,
+                width: currentCropRect.width * bounds.width,
+                height: currentCropRect.height * bounds.height
+            )
+            : bounds
+
+        if isCropping {
+            let maskPath = UIBezierPath(rect: bounds)
+            maskPath.append(UIBezierPath(rect: activeRect))
+            cropMaskLayer.path = maskPath.cgPath
+            cropBorderLayer.path = UIBezierPath(rect: activeRect).cgPath
+        }
+
+        let specs: [(origin: CGPoint, dot: CGPoint)] = [
+            (CGPoint(x: activeRect.minX - outward, y: activeRect.minY - outward), CGPoint(x: outward, y: outward)),
+            (CGPoint(x: activeRect.maxX - inward, y: activeRect.minY - outward), CGPoint(x: inward, y: outward)),
+            (CGPoint(x: activeRect.maxX - inward, y: activeRect.maxY - inward), CGPoint(x: inward, y: inward)),
+            (CGPoint(x: activeRect.minX - outward, y: activeRect.maxY - inward), CGPoint(x: outward, y: inward))
+        ]
+        for (grip, spec) in zip(cornerGrips, specs) {
+            grip.frame = CGRect(origin: spec.origin, size: CGSize(width: size, height: size))
+            grip.visualDotCenter = spec.dot
+        }
+
+        let knobHit = LassoRotationHandleView.hitSize
+        let knobY = bounds.height + 34
+        rotationHandle.frame = CGRect(
+            x: bounds.midX - knobHit * 0.5,
+            y: knobY - knobHit * 0.5,
+            width: knobHit,
+            height: knobHit
+        )
+        angleBadge.frame = CGRect(x: bounds.midX + 24, y: knobY - 11, width: 46, height: 22)
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard !isHidden else { return false }
+        let expanded = CGRect(
+            x: -34,
+            y: -34,
+            width: bounds.width + 68,
+            height: bounds.height + (rotationHandle.isHidden ? 68 : 108)
+        )
+        return expanded.contains(point)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if isLocked { return false }
+        if gestureRecognizer === movePan {
+            if isCropping { return false }
+            if !rotationHandle.isHidden && rotationHandle.bounds.contains(touch.location(in: rotationHandle)) {
+                return false
+            }
+            for grip in cornerGrips where !grip.isHidden && grip.bounds.contains(touch.location(in: grip)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    @objc private func handleMove(_ recognizer: UIPanGestureRecognizer) {
+        guard !isLocked, let parent = superview else { return }
+        let delta = recognizer.translation(in: parent)
+        switch recognizer.state {
+        case .began:
+            isInteracting = true
+            initialCenter = center
+            onMoveDelta?(.zero, .began)
+        case .changed:
+            center = CGPoint(x: initialCenter.x + delta.x, y: initialCenter.y + delta.y)
+            onMoveDelta?(CGSize(width: delta.x, height: delta.y), .changed)
+        case .ended:
+            isInteracting = false
+            onMoveDelta?(CGSize(width: delta.x, height: delta.y), .ended)
+        case .cancelled, .failed:
+            isInteracting = false
+            center = initialCenter
+            onMoveDelta?(.zero, .cancelled)
+        default:
+            break
+        }
+    }
+
+    @objc private func handleCorner(_ recognizer: UIPanGestureRecognizer) {
+        guard !isLocked, let grip = recognizer.view, let parent = superview else { return }
+        if isCropping {
+            handleCropCorner(recognizer, cornerIndex: grip.tag)
+            return
+        }
+        let localDelta = recognizer.translation(in: self)
+        switch recognizer.state {
+        case .began:
+            isInteracting = true
+            initialCenter = center
+            initialSize = bounds.size
+            onResizeRect?(CGRect(x: center.x - initialSize.width * 0.5, y: center.y - initialSize.height * 0.5, width: initialSize.width, height: initialSize.height), .began)
+        case .changed, .ended:
+            let aspect = max(0.15, initialSize.width / max(initialSize.height, 1))
+            let sx: CGFloat = (grip.tag == 0 || grip.tag == 3) ? -1 : 1
+            let sy: CGFloat = (grip.tag == 0 || grip.tag == 1) ? -1 : 1
+            let proposedW = max(56, initialSize.width + localDelta.x * sx)
+            let proposedH = max(56, initialSize.height + localDelta.y * sy)
+            let scale = max(proposedW / max(initialSize.width, 1), proposedH / max(initialSize.height, 1))
+            let newW = min(max(56, initialSize.width * scale), max(parent.bounds.width * 1.4, 1400))
+            let newH = max(56, newW / aspect)
+            let dW = (newW - initialSize.width) * 0.5 * sx
+            let dH = (newH - initialSize.height) * 0.5 * sy
+            let cosA = cos(currentRotation), sinA = sin(currentRotation)
+            let nextCenter = CGPoint(
+                x: initialCenter.x + dW * cosA - dH * sinA,
+                y: initialCenter.y + dW * sinA + dH * cosA
+            )
+            UIView.performWithoutAnimation {
+                transform = .identity
+                bounds = CGRect(origin: .zero, size: CGSize(width: newW, height: newH))
+                center = nextCenter
+                transform = CGAffineTransform(rotationAngle: currentRotation)
+            }
+            let nextRect = CGRect(x: nextCenter.x - newW * 0.5, y: nextCenter.y - newH * 0.5, width: newW, height: newH)
+            if recognizer.state == .ended {
+                isInteracting = false
+                onResizeRect?(nextRect, .ended)
+            } else {
+                onResizeRect?(nextRect, .changed)
+            }
+        case .cancelled, .failed:
+            isInteracting = false
+            UIView.performWithoutAnimation {
+                transform = .identity
+                bounds = CGRect(origin: .zero, size: initialSize)
+                center = initialCenter
+                transform = CGAffineTransform(rotationAngle: currentRotation)
+            }
+            onResizeRect?(CGRect(x: initialCenter.x - initialSize.width * 0.5, y: initialCenter.y - initialSize.height * 0.5, width: initialSize.width, height: initialSize.height), .cancelled)
+        default:
+            break
+        }
+    }
+
+    private func handleCropCorner(_ recognizer: UIPanGestureRecognizer, cornerIndex: Int) {
+        let pt = recognizer.location(in: self)
+        let nx = min(max(pt.x / max(bounds.width, 1), 0), 1)
+        let ny = min(max(pt.y / max(bounds.height, 1), 0), 1)
+        let minSpan: CGFloat = 0.12
+        switch recognizer.state {
+        case .began:
+            isInteracting = true
+            initialCrop = currentCropRect
+        case .changed, .ended:
+            var minX = currentCropRect.minX
+            var minY = currentCropRect.minY
+            var maxX = currentCropRect.maxX
+            var maxY = currentCropRect.maxY
+            switch cornerIndex {
+            case 0: minX = min(nx, maxX - minSpan); minY = min(ny, maxY - minSpan)
+            case 1: maxX = max(nx, minX + minSpan); minY = min(ny, maxY - minSpan)
+            case 2: maxX = max(nx, minX + minSpan); maxY = max(ny, minY + minSpan)
+            case 3: minX = min(nx, maxX - minSpan); maxY = max(ny, minY + minSpan)
+            default: break
+            }
+            currentCropRect = CGRect(x: minX, y: minY, width: max(minSpan, maxX - minX), height: max(minSpan, maxY - minY))
+            setNeedsLayout()
+            if recognizer.state == .ended {
+                isInteracting = false
+                onCropRectChanged?(currentCropRect)
+            }
+        case .cancelled, .failed:
+            isInteracting = false
+            currentCropRect = initialCrop
+            setNeedsLayout()
+        default:
+            break
+        }
+    }
+
+    @objc private func handleRotate(_ recognizer: UIPanGestureRecognizer) {
+        guard !isLocked, let parent = superview else { return }
+        let pt = recognizer.location(in: parent)
+        let angle = atan2(pt.y - center.y, pt.x - center.x)
+        switch recognizer.state {
+        case .began:
+            isInteracting = true
+            initialRotation = currentRotation
+            initialTouchAngle = angle
+            lastSnappedBucket = nil
+            onRotateAngle?(initialRotation, .began)
+        case .changed, .ended:
+            var nextAngle = initialRotation + (angle - initialTouchAngle)
+            let step = CGFloat.pi / 4.0
+            let bucket = Int((nextAngle / step).rounded())
+            let snapped = CGFloat(bucket) * step
+            if abs(nextAngle - snapped) <= 2.5 * .pi / 180.0 {
+                nextAngle = snapped
+                if lastSnappedBucket != bucket {
+                    lastSnappedBucket = bucket
+                    onAngleAlignedHaptic?(center)
+                }
+            } else {
+                lastSnappedBucket = nil
+            }
+            currentRotation = nextAngle
+            transform = CGAffineTransform(rotationAngle: nextAngle)
+            let deg = Int((nextAngle * 180.0 / .pi).rounded()) % 360
+            angleBadge.text = "\(deg)°"
+            angleBadge.isHidden = recognizer.state == .ended
+            if recognizer.state == .ended {
+                isInteracting = false
+                onRotateAngle?(nextAngle, .ended)
+            } else {
+                onRotateAngle?(nextAngle, .changed)
+            }
+        case .cancelled, .failed:
+            isInteracting = false
+            currentRotation = initialRotation
+            transform = CGAffineTransform(rotationAngle: initialRotation)
+            angleBadge.isHidden = true
+            onRotateAngle?(initialRotation, .cancelled)
+        default:
+            break
+        }
     }
 }
 
@@ -9125,6 +9979,12 @@ final class NotabilityOverlayView: UIView {
     var onLaserTrajectoryForLiveAI: ((_ points: [CGPoint], _ viewportBounds: CGRect, _ isEnded: Bool) -> Void)?
     var onRulerAngleChanged: ((Double) -> Void)?
     var onRulerExactAngleInputRequested: ((Double) -> Void)?
+    var onImageMoveDelta: ((UUID, CGSize, HTMLCanvasImageTransformPhase) -> Void)?
+    var onImageResizeRect: ((UUID, CGRect, HTMLCanvasImageTransformPhase) -> Void)?
+    var onImageRotateAngle: ((UUID, CGFloat, HTMLCanvasImageTransformPhase) -> Void)?
+    var onImageCropRectChanged: ((UUID, CGRect) -> Void)?
+    var onImageSelectionHitTest: ((CGPoint) -> UUID?)?
+    var onImageTapped: ((UUID?) -> Void)?
 
     private var liveLaserStrokePoints: [CGPoint] = []
     private var lastLiveLaserNotifyTime: CFTimeInterval = 0
@@ -9267,8 +10127,12 @@ final class NotabilityOverlayView: UIView {
     private let hoverPreviewView = PencilHoverPreviewView()
     private let guideOverlayView = ProjectionAndAIGuideView()
     private let lassoSelectionBoxView = LassoSelectionBoxView()
+    private let imageSelectionOverlayView = HTMLCanvasImageSelectionOverlayView()
     let shapeControls = DirectShapeControls()
     let rulerView = InteractiveRulerView()
+    private var selectedImageItemID: UUID?
+    var isEditingSelectedImage: Bool { imageSelectionOverlayView.isInteracting }
+    var isPencilTouchingScreen: Bool { isPencilCurrentlyTouching }
 
     private var tapeViews: [UUID: TapeStripView] = [:]
     private var textViews: [UUID: TextAnnotationItemView] = [:]
@@ -9327,6 +10191,27 @@ final class NotabilityOverlayView: UIView {
         addSubview(livePreviewView)
         layer.addSublayer(eraserCursorLayer)
         addSubview(lassoSelectionBoxView)
+        imageSelectionOverlayView.isHidden = true
+        imageSelectionOverlayView.onMoveDelta = { [weak self] delta, phase in
+            guard let self, let id = self.selectedImageItemID else { return }
+            self.onImageMoveDelta?(id, delta, phase)
+        }
+        imageSelectionOverlayView.onResizeRect = { [weak self] rect, phase in
+            guard let self, let id = self.selectedImageItemID else { return }
+            self.onImageResizeRect?(id, rect, phase)
+        }
+        imageSelectionOverlayView.onRotateAngle = { [weak self] angle, phase in
+            guard let self, let id = self.selectedImageItemID else { return }
+            self.onImageRotateAngle?(id, angle, phase)
+        }
+        imageSelectionOverlayView.onCropRectChanged = { [weak self] cropRect in
+            guard let self, let id = self.selectedImageItemID else { return }
+            self.onImageCropRectChanged?(id, cropRect)
+        }
+        imageSelectionOverlayView.onAngleAlignedHaptic = { [weak self] pt in
+            self?.onAngleAlignedHaptic?(pt)
+        }
+        addSubview(imageSelectionOverlayView)
         addSubview(shapeControls)
         shapeControls.onPreview = { [weak self] drawing, dirty in
             guard let self else { return }
@@ -9452,6 +10337,13 @@ final class NotabilityOverlayView: UIView {
                 return hit
             }
         }
+        // 2b. 已选贴图控制框与四角缩放/底部旋转手柄
+        if !imageSelectionOverlayView.isHidden {
+            let local = convert(point, to: imageSelectionOverlayView)
+            if let hit = imageSelectionOverlayView.hitTest(local, with: event) {
+                return hit
+            }
+        }
         // 3. 文本框、记忆胶带条与可揭开便签（倒序优先命中上层）
         for subview in anchoredContentContainer.subviews.reversed() where !subview.isHidden && subview.alpha > 0.01 {
             let local = convert(point, to: subview)
@@ -9493,6 +10385,12 @@ final class NotabilityOverlayView: UIView {
                 handleSide: lassoSelectionBoxView.rotationHandleSide,
                 mode: lassoSelectionBoxView.selectionMode
             ).contains(local) {
+                return true
+            }
+        }
+        if !imageSelectionOverlayView.isHidden {
+            let local = convert(point, to: imageSelectionOverlayView)
+            if imageSelectionOverlayView.point(inside: local, with: nil) {
                 return true
             }
         }
@@ -9577,8 +10475,35 @@ final class NotabilityOverlayView: UIView {
         updateLassoSelectionBoxFrame()
     }
 
+    func syncSelectedImageOverlay(
+        id: UUID?,
+        screenRect: CGRect?,
+        rotation: CGFloat = 0,
+        isLocked: Bool = false,
+        isCropping: Bool = false,
+        cropRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    ) {
+        selectedImageItemID = id
+        guard let id, let screenRect, !screenRect.isNull, !screenRect.isEmpty else {
+            imageSelectionOverlayView.isHidden = true
+            return
+        }
+        guard !imageSelectionOverlayView.isInteracting else { return }
+        _ = id
+        imageSelectionOverlayView.isHidden = false
+        imageSelectionOverlayView.configure(
+            screenRect: screenRect,
+            rotation: rotation,
+            isLocked: isLocked,
+            isCropping: isCropping,
+            cropRect: cropRect
+        )
+    }
+
     func updateAnchorTransform(_ transform: InkAnchorTransform) {
         self.anchorTransform = transform
+        let zoomScale = max(hypot(transform.contentToScreen.a, transform.contentToScreen.b), 0.1)
+        rulerView.pageZoomScale = zoomScale
         shapeControls.update(toView: transform.contentToScreen, clip: shapeClip(for: shapeControls.selection?.index))
         applyAnchorClipMask()
         if !currentTapes.isEmpty || !currentTextBoxes.isEmpty || !currentStickyNotes.isEmpty {
@@ -9829,6 +10754,19 @@ final class NotabilityOverlayView: UIView {
                 livePreviewView.projection?.commitWriting(completed)
                 livePreviewView.clearAll()
                 CATransaction.commit()
+                // 若刚落笔的是「三点光滑曲线」，立即可视化展示前端/中间/末端 3 个拖拽控制点方便直接微调
+                if case .curve = completed.snappedShape, newStrokes.count == 1 {
+                    let committedIndex = updatedDrawing.strokes.count - 1
+                    if let editable = ShapeGeometry.shape(of: updatedDrawing.strokes[committedIndex]) {
+                        shapeControls.show(
+                            index: committedIndex,
+                            shape: editable,
+                            drawing: updatedDrawing,
+                            toView: anchorTransform.contentToScreen,
+                            clip: shapeClip(for: committedIndex)
+                        )
+                    }
+                }
                 let committedInkColor = newStrokes.first?.ink.color ?? brush.color.uiColor
                 onStrokeCompletedForAI?(screenPointsForAI, bounds, committedInkColor)
             } else {

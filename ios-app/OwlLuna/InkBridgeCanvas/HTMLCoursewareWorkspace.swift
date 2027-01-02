@@ -177,6 +177,10 @@ final class HTMLCoursewareWorkspaceController {
     private(set) var isArchivingOffline: Bool = false
 
     private(set) var lassoSelection: CanvasLassoSelectionSnapshot?
+    /// 当前选中 HTML 贴图快照（供 `HTMLCoursewareEditorView` 展示操作栏与 `•••` 更多菜单）。
+    private(set) var selectedImageSelection: HTMLCanvasImageSelectionSnapshot?
+    /// 长按/轻捏临时橡皮期间若在笔尖仍着屏擦除中途松手，挂起退出标志直到抬笔才切回原工具。
+    private(set) var hasPendingTemporaryEraserExit: Bool = false
     /// Apple Pencil Pro 轻捏触发的 Notability 环形快捷工具盘坐标（非 nil 时由 `ios-ui` 在该坐标居中弹出环形盘）。
     var radialPalettePoint: CGPoint?
     /// 空白处笔尖长按 0.6s 触发的上下文快捷菜单请求。
@@ -328,6 +332,7 @@ final class HTMLCoursewareWorkspaceController {
     }
 
     func beginTemporaryEraser() {
+        hasPendingTemporaryEraserExit = false
         guard activeTool != .eraser else { return }
         hostViewController?.prepareForTemporaryEraser()
         isTemporaryEraserActive = true
@@ -336,7 +341,21 @@ final class HTMLCoursewareWorkspaceController {
 
     func endTemporaryEraser() {
         guard isTemporaryEraserActive else { return }
+        // 若笔尖仍在屏上擦除，中途松开长按/轻捏不得断笔，保持橡皮属性直至抬笔后再切回原工具。
+        if hostViewController?.isPencilActivelyTouching == true {
+            hasPendingTemporaryEraserExit = true
+            return
+        }
+        hasPendingTemporaryEraserExit = false
         hostViewController?.finishTemporaryEraserContact()
+        isTemporaryEraserActive = false
+        hostViewController?.syncToolStateFromController()
+    }
+
+    func completePendingTemporaryEraserExitIfNeeded() {
+        guard hasPendingTemporaryEraserExit else { return }
+        hasPendingTemporaryEraserExit = false
+        guard isTemporaryEraserActive else { return }
         isTemporaryEraserActive = false
         hostViewController?.syncToolStateFromController()
     }
@@ -505,6 +524,43 @@ final class HTMLCoursewareWorkspaceController {
         await hostViewController?.copyLassoRegionSnapshotToPasteboard()
     }
 
+    /// 截取当前套索区域的 2× 高清底图+贴图+笔迹合成图（供「连底图讲」直跳全屏 AI 答疑使用，不污染剪贴板）。
+    func captureLassoCompositeImage() async -> UIImage? {
+        await hostViewController?.captureLassoCompositeImage()
+    }
+
+    // MARK: - HTML 贴图编辑、剪贴板粘贴与跨滚动窗口归属接口
+
+    @discardableResult
+    func pasteFromClipboard(atContentPoint point: CGPoint? = nil) -> Bool {
+        hostViewController?.pasteFromClipboard(atContentPoint: point) ?? false
+    }
+
+    func insertImage(_ image: UIImage, atContentPoint point: CGPoint? = nil) {
+        hostViewController?.insertImage(image, atContentPoint: point)
+    }
+
+    func deselectImage() { hostViewController?.deselectImage() }
+    func toggleSelectedImageCropping() { hostViewController?.toggleSelectedImageCropping() }
+    func resetSelectedImageCrop() { hostViewController?.resetSelectedImageCrop() }
+    func duplicateSelectedImage() { hostViewController?.duplicateSelectedImage() }
+    func cutSelectedImage() { hostViewController?.cutSelectedImage() }
+    func copySelectedImage() { hostViewController?.copySelectedImage() }
+    func toggleSelectedImageLock() { hostViewController?.toggleSelectedImageLock() }
+    func bringSelectedImageForward() { hostViewController?.bringSelectedImageForward() }
+    func sendSelectedImageBackward() { hostViewController?.sendSelectedImageBackward() }
+    func bringSelectedImageToFront() { hostViewController?.bringSelectedImageToFront() }
+    func sendSelectedImageToBack() { hostViewController?.sendSelectedImageToBack() }
+    func deleteSelectedImage() { hostViewController?.deleteSelectedImage() }
+    func toggleSelectedImageInkStamp() { hostViewController?.toggleSelectedImageInkStamp() }
+    func flipSelectedImageHorizontal() { hostViewController?.flipSelectedImageHorizontal() }
+    func flipSelectedImageVertical() { hostViewController?.flipSelectedImageVertical() }
+    func fitSelectedImageToPage() { hostViewController?.fitSelectedImageToPage() }
+    func toggleSelectedImageTextWrap() { hostViewController?.toggleSelectedImageTextWrap() }
+    func toggleSelectedImageRoundedCorners() { hostViewController?.toggleSelectedImageRoundedCorners() }
+    func toggleSelectedImageCaption() { hostViewController?.toggleSelectedImageCaption() }
+    func updateSelectedImageCaption(_ text: String) { hostViewController?.updateSelectedImageCaption(text) }
+
     /// 将当前套索选中的手写公式原子替换为透明融合的印刷公式卡片（一步撤销可恢复全部原手写笔迹）。
     @discardableResult
     func replaceLassoSelectionWithFormulaCard(_ asset: AIStandaloneAsset) -> PinnedAICard? {
@@ -625,6 +681,8 @@ final class HTMLCoursewareWorkspaceController {
         let req = contextMenuRequest
         contextMenuRequest = nil
         switch action {
+        case .paste:
+            _ = hostViewController?.pasteFromClipboard(atContentPoint: req?.contentPoint)
         case .pickColor:
             let rect = req.map { CGRect(x: $0.screenPoint.x - 1, y: $0.screenPoint.y - 1, width: 2, height: 2) }
             presentSystemColorPicker(sourceRect: rect)
@@ -746,6 +804,7 @@ final class HTMLCoursewareWorkspaceController {
         canGoForward: Bool,
         webError: String?,
         lasso: CanvasLassoSelectionSnapshot?,
+        selectedImage: HTMLCanvasImageSelectionSnapshot?,
         projection: ProjectionLayoutResult?,
         isPresenting: Bool,
         rulerAngle: Double
@@ -764,6 +823,7 @@ final class HTMLCoursewareWorkspaceController {
         if self.canWebGoForward != canGoForward { self.canWebGoForward = canGoForward }
         if self.webErrorMessage != webError { self.webErrorMessage = webError }
         if self.lassoSelection != lasso { self.lassoSelection = lasso }
+        if self.selectedImageSelection != selectedImage { self.selectedImageSelection = selectedImage }
         if self.projectionLayout != projection { self.projectionLayout = projection }
         if self.isPresentingExternal != isPresenting { self.isPresentingExternal = isPresenting }
         if abs(self.rulerAngleDegrees - rulerAngle) > 1e-6 { self.rulerAngleDegrees = rulerAngle }
@@ -1110,7 +1170,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         window.addEventListener('pageshow', e => { if (e.persisted) register(); });
     })();
     """
+    private let underInkOverlayContainerView = UIView()
     private let pinnedCardLayerView = PinnedAICardLayerView()
+    private let imageLayerView = HTMLCanvasImageLayerView()
     private let canvasClipContainerView = UIView()
     private let inkCanvasView = UnifiedInkCanvasView()
     private let overlayView = NotabilityOverlayView()
@@ -1120,6 +1182,28 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     private let pencilCaptureRecognizer = PencilCaptureGestureRecognizer()
     private lazy var shapeHold = UILongPressGestureRecognizer(target: self, action: #selector(heldExistingShape))
     private let palmRejectionRecognizer = SmartPalmRejectionRecognizer()
+    private lazy var blankAreaFingerLongPress = UILongPressGestureRecognizer(target: self, action: #selector(handleBlankAreaFingerLongPress(_:)))
+    private lazy var imageSelectTapRecognizer = UITapGestureRecognizer(target: self, action: #selector(handleCanvasImageTap(_:)))
+
+    private struct ActiveImageTransformSession {
+        let imageID: UUID
+        let initialItem: HTMLCanvasImageItem
+        let initialDisplayedRect: CGRect
+        let initialItemAnchor: HTMLScrollAnchor?
+        let initialDrawing: PKDrawing
+        let initialStrokeAnchors: CoursewareScrollLayout.StrokeAnchorSnapshot
+        let boundStrokeIndices: [Int]
+    }
+
+    private var currentCanvasImages: [HTMLCanvasImageItem] = []
+    private var canvasImageCache: [String: UIImage] = [:]
+    private var selectedImageID: UUID?
+    private var isCroppingSelectedImage: Bool = false
+    private var activeImageTransform: ActiveImageTransformSession?
+    private var pendingRegionsDuringPencilContact: [HTMLBridgeScrollRegion]?
+    fileprivate var isPencilActivelyTouching: Bool {
+        pencilCaptureRecognizer.isPencilTouching || overlayView.isPencilTouchingScreen
+    }
 
     // MARK: 核心引擎、多窗口脏状态与撤销栈
 
@@ -1153,7 +1237,13 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
     private func persistScrollAnchors() {
         guard scrollLayout.hasAnchors || !anchorEngine.currentEditingLayer.scrollAnchors.isEmpty else { return }
-        anchorEngine.updateScrollAnchors(scrollLayout.saved(drawing: currentContentDrawing, layer: anchorEngine.currentEditingLayer))
+        anchorEngine.updateScrollAnchors(
+            scrollLayout.saved(
+                drawing: currentContentDrawing,
+                layer: anchorEngine.currentEditingLayer,
+                extraItemIDs: currentCanvasImages.map(\.id)
+            )
+        )
     }
     private let canvasUndoManager = UndoManager()
     private var dirtySceneKeys: Set<String> = []
@@ -1347,7 +1437,9 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         workspaceContainerView.frame = view.bounds
-        pinnedCardLayerView.frame = workspaceContainerView.bounds
+        underInkOverlayContainerView.frame = workspaceContainerView.bounds
+        pinnedCardLayerView.frame = underInkOverlayContainerView.bounds
+        imageLayerView.frame = underInkOverlayContainerView.bounds
         canvasClipContainerView.frame = workspaceContainerView.bounds
         overlayView.frame = workspaceContainerView.bounds
 
@@ -1641,8 +1733,17 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             }
         ]
 
-        // Layer 0.5: 固定 AI 卡片层（位于 PKCanvasView 之下，支持在卡片上方继续用 Apple Pencil 圈画批注）
-        pinnedCardLayerView.frame = workspaceContainerView.bounds
+        // Layer 0.5: 笔迹下方复合容器（承载固定 AI 卡片与 HTML 贴图，确保用户在贴图上方手写批注始终可见且被快照合成完整收录）
+        underInkOverlayContainerView.frame = workspaceContainerView.bounds
+        underInkOverlayContainerView.backgroundColor = .clear
+        underInkOverlayContainerView.isOpaque = false
+        underInkOverlayContainerView.clipsToBounds = true
+        workspaceContainerView.addSubview(underInkOverlayContainerView)
+
+        imageLayerView.frame = underInkOverlayContainerView.bounds
+        underInkOverlayContainerView.addSubview(imageLayerView)
+
+        pinnedCardLayerView.frame = underInkOverlayContainerView.bounds
         pinnedCardLayerView.onCardFrameChanged = { [weak self] id, screenRect in
             self?.updatePinnedCardFrame(id: id, screenRect: screenRect)
         }
@@ -1658,7 +1759,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         pinnedCardLayerView.onCardParamValuesChanged = { [weak self] id, values in
             self?.updatePinnedCardParameterValues(id: id, values: values)
         }
-        workspaceContainerView.addSubview(pinnedCardLayerView)
+        underInkOverlayContainerView.addSubview(pinnedCardLayerView)
 
         // Layer 1: 屏幕裁剪容器 + 单引擎同源 Retina 离屏矢量渲染层（永不抢占手指触控，保留 100% PKDrawing 持久化）
         canvasClipContainerView.frame = workspaceContainerView.bounds
@@ -1778,6 +1879,18 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             self.pushObservedStateToController()
             self.controller.requestRulerExactAngleInput()
         }
+        overlayView.onImageMoveDelta = { [weak self] id, delta, phase in
+            self?.handleSelectedImageMove(id: id, screenDelta: delta, phase: phase)
+        }
+        overlayView.onImageResizeRect = { [weak self] id, screenRect, phase in
+            self?.handleSelectedImageResize(id: id, screenRect: screenRect, phase: phase)
+        }
+        overlayView.onImageRotateAngle = { [weak self] id, angle, phase in
+            self?.handleSelectedImageRotate(id: id, rotation: angle, phase: phase)
+        }
+        overlayView.onImageCropRectChanged = { [weak self] id, cropRect in
+            self?.commitSelectedImageCrop(id: id, cropRect: cropRect)
+        }
         workspaceContainerView.addSubview(overlayView)
     }
 
@@ -1832,6 +1945,16 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                 break
             }
             self.overlayView.handlePencilEvent(event)
+            if event.phase == .ended || event.phase == .cancelled {
+                self.controller.completePendingTemporaryEraserExitIfNeeded()
+                if let deferred = self.pendingRegionsDuringPencilContact {
+                    self.pendingRegionsDuringPencilContact = nil
+                    if self.scrollLayout.update(regions: deferred) {
+                        self.syncScrollLayout()
+                        self.applyCurrentTransformToAllLayers()
+                    }
+                }
+            }
         }
         pencilCaptureRecognizer.onDrawAndHold = { [weak self] sample, samples in
             guard let self else { return }
@@ -1861,6 +1984,18 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         shapeHold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         shapeHold.delegate = self
         workspaceContainerView.addGestureRecognizer(shapeHold)
+
+        blankAreaFingerLongPress.minimumPressDuration = 0.55
+        blankAreaFingerLongPress.allowableMovement = 10
+        blankAreaFingerLongPress.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        blankAreaFingerLongPress.delegate = self
+        workspaceContainerView.addGestureRecognizer(blankAreaFingerLongPress)
+
+        imageSelectTapRecognizer.numberOfTapsRequired = 1
+        imageSelectTapRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        imageSelectTapRecognizer.cancelsTouchesInView = false
+        imageSelectTapRecognizer.delegate = self
+        workspaceContainerView.addGestureRecognizer(imageSelectTapRecognizer)
 
         // 2. 智能掌压防误触（仅在悬停或抬笔后 350ms 窗口期内拦截 majorRadius > 26 的掌压）
         palmRejectionRecognizer.delegate = self
@@ -1905,7 +2040,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         let prefs = hw.preferences
         let isRectLasso = (controller.activeTool == .lasso && controller.lassoMode == .rectangle)
         pencilCaptureRecognizer.holdToSnapEnabled = (prefs.holdToSnapMode != .off) && !isRectLasso
-        pencilCaptureRecognizer.holdToSnapDuration = max(prefs.holdToSnapDelaySeconds, 0.70)
+        pencilCaptureRecognizer.holdToSnapDuration = min(max(prefs.holdToSnapDelaySeconds, 0.25), ShapeSnap.holdDuration)
         pencilCaptureRecognizer.blankLongPressEnabled = !controller.isTemporaryEraserActive && !isRectLasso
         overlayView.pressureCurve = hw.pressureCurveMode
         overlayView.inkStabilization = CGFloat(hw.inkStabilization)
@@ -1954,7 +2089,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                     highlightPolygon: highlightPolygon,
                     tapes: layer.tapes,
                     textBoxes: layer.textBoxes,
-                    pinnedCardLayerView: self.pinnedCardLayerView,
+                    pinnedCardLayerView: self.underInkOverlayContainerView,
                     scale: 2.0
                 )
             }
@@ -2263,12 +2398,59 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         overlayView.selectShapeForEditing(at: gesture.location(in: overlayView))
     }
 
+    @objc private func handleBlankAreaFingerLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let screenPoint = gesture.location(in: overlayView)
+        guard !overlayView.isPointOnInteractiveAnnotation(screenPoint),
+              overlayView.shapeAt(screenPoint) == nil,
+              hitTestCanvasImage(atScreenPoint: screenPoint) == nil else { return }
+        let contentPoint = screenPoint.applying(effectiveAnchorTransform().screenToContent)
+        controller.contextMenuRequest = CanvasContextMenuRequest(
+            screenPoint: screenPoint,
+            contentPoint: contentPoint
+        )
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    @objc private func handleCanvasImageTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended else { return }
+        let screenPoint = gesture.location(in: overlayView)
+        if overlayView.isPointOnInteractiveAnnotation(screenPoint) { return }
+        if let hitID = hitTestCanvasImage(atScreenPoint: screenPoint) {
+            selectCanvasImage(id: hitID)
+        } else if selectedImageID != nil {
+            deselectImage()
+        }
+    }
+
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard gestureRecognizer === shapeHold else { return true }
-        return !pencilCaptureRecognizer.isPencilTouching && overlayView.shapeAt(shapeHold.location(in: overlayView)) != nil
+        if gestureRecognizer === shapeHold {
+            return !pencilCaptureRecognizer.isPencilTouching && overlayView.shapeAt(shapeHold.location(in: overlayView)) != nil
+        }
+        if gestureRecognizer === blankAreaFingerLongPress {
+            let pt = blankAreaFingerLongPress.location(in: overlayView)
+            return !pencilCaptureRecognizer.isPencilTouching
+                && !overlayView.isPointOnInteractiveAnnotation(pt)
+                && overlayView.shapeAt(pt) == nil
+                && hitTestCanvasImage(atScreenPoint: pt) == nil
+                && !pinnedCardLayerView.isPointOnCardInteractiveChrome(blankAreaFingerLongPress.location(in: pinnedCardLayerView))
+        }
+        return true
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === blankAreaFingerLongPress {
+            guard touch.type == .direct, !pencilCaptureRecognizer.isPencilTouching else { return false }
+            let pt = touch.location(in: overlayView)
+            return !overlayView.isPointOnInteractiveAnnotation(pt)
+                && !pinnedCardLayerView.isPointOnCardInteractiveChrome(touch.location(in: pinnedCardLayerView))
+        }
+        if gestureRecognizer === imageSelectTapRecognizer {
+            guard touch.type == .direct, !pencilCaptureRecognizer.isPencilTouching else { return false }
+            let pt = touch.location(in: overlayView)
+            if overlayView.isPointOnInteractiveAnnotation(pt) { return false }
+            return selectedImageID != nil || hitTestCanvasImage(atScreenPoint: pt) != nil
+        }
         if gestureRecognizer === shapeHold {
             if controller.activeTool == .lasso && controller.lassoMode == .rectangle {
                 return false
@@ -2621,7 +2803,11 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                !anchorEngine.document.activeSceneKey.hasPrefix("draft:") {
                 currentSceneTitle = bridgeMessage.sceneTitle
             }
-            if scrollLayout.regions != activeRegions {
+            let incomingRegions = activeRegions
+            if isPencilActivelyTouching && !scrollLayout.hasRealScrollDelta(comparedTo: incomingRegions) {
+                // 笔尖着屏书写期间冻结非滚动几何微抖动，抬笔后统一对齐，彻底消除双滚动卡片书写上下抖动
+                pendingRegionsDuringPencilContact = incomingRegions
+            } else if scrollLayout.update(regions: incomingRegions) {
                 controller.aiCoordinator.invalidatePendingViewport()
                 lastInnerScrollEventAt = CACurrentMediaTime()
                 if scrollLayout.hasAnchors {
@@ -2630,7 +2816,6 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                     // 静止选区跟随分栏投影。操作手柄中的临时变换不能跨分栏滚动提交。
                     if overlayView.isTransformingLasso { overlayView.clearLassoSelection() }
                 }
-                scrollLayout.regions = activeRegions
                 syncScrollLayout()
                 if scrollLayout.hasAnchors {
                     applyCurrentTransformToAllLayers()
@@ -2700,6 +2885,10 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             currentContentDrawing = PKDrawing()
         }
         controller.setDamageNotice(damaged, for: key)
+        selectedImageID = nil
+        isCroppingSelectedImage = false
+        activeImageTransform = nil
+        currentCanvasImages = loadCanvasImagesFromDisk(sceneKey: key)
         scrollLayout = CoursewareScrollLayout(regions: activeRegions, drawing: currentContentDrawing, stored: layer.scrollAnchors)
         lastPresentedHTMLSnapshot = nil
         cachedExternalWebBackdrop = nil
@@ -2828,6 +3017,8 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             pinnedCardLayerView.syncCards(layer.pinnedAICards, transform: transform)
         }
         pinnedCardLayerView.applyClipMask(transform.visibleContainerClipRect, isGlobalBlackboard: transform.isGlobalBlackboard)
+        imageLayerView.updateTransform(transform, scrollLayout: scrollLayout)
+        syncSelectedImageOverlayAndController()
 
         if target != lastRenderedTransform || inkCanvasView.layer.affineTransform() != .identity {
             let exposedTileThreshold: CGFloat = 240.0
@@ -2942,6 +3133,8 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         commitCrispVectorCanvas(drawing: displayedDrawing, transform: transform)
         pinnedCardLayerView.syncCards(layer.pinnedAICards, transform: transform)
         pinnedCardLayerView.applyClipMask(transform.visibleContainerClipRect, isGlobalBlackboard: transform.isGlobalBlackboard)
+        syncCanvasImageLayer(transform: transform)
+        syncSelectedImageOverlayAndController()
     }
 
     private func renderContentDrawingToPKCanvas(
@@ -3992,7 +4185,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                    highlightPolygon: nil,
                    tapes: layer.tapes,
                    textBoxes: layer.textBoxes,
-                   pinnedCardLayerView: self.pinnedCardLayerView,
+                   pinnedCardLayerView: self.underInkOverlayContainerView,
                    scale: 2.0
                )
            }) {
@@ -4299,7 +4492,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                 highlightPolygon: nil,
                 tapes: layer.tapes,
                 textBoxes: layer.textBoxes,
-                pinnedCardLayerView: self.pinnedCardLayerView,
+                pinnedCardLayerView: self.underInkOverlayContainerView,
                 scale: 2.0
             )
         }), let image = UIImage(data: pngData, scale: 2.0) else {
@@ -4307,6 +4500,31 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         }
         UIPasteboard.general.image = image
         return image
+    }
+
+    func captureLassoCompositeImage() async -> UIImage? {
+        guard let selection = controller.lassoSelection else { return nil }
+        let bounds = workspaceContainerView.bounds.isEmpty ? view.bounds : workspaceContainerView.bounds
+        let cropRect = selection.screenBounds.intersection(bounds)
+        guard !cropRect.isNull, cropRect.width >= 8, cropRect.height >= 8 else { return nil }
+        let layer = anchorEngine.currentEditingLayer
+        guard let pngData = await withSerializedWebSnapshot({
+            await AIInkCaptureCoordinator.compositeHTMLSnapshot(
+                webView: self.webView,
+                drawing: self.projectedDrawing,
+                scrollLayout: self.scrollLayout,
+                anchorTransform: self.effectiveAnchorTransform(),
+                captureViewportRect: cropRect,
+                highlightPolygon: nil,
+                tapes: layer.tapes,
+                textBoxes: layer.textBoxes,
+                pinnedCardLayerView: self.underInkOverlayContainerView,
+                scale: 2.0
+            )
+        }) else {
+            return nil
+        }
+        return UIImage(data: pngData, scale: 2.0)
     }
 
     @discardableResult
@@ -4411,10 +4629,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         let prefs = controller.pencilController.preferences
         let isInkTool = (controller.activeTool == .pen || controller.activeTool == .highlighter)
         let isRectLasso = (controller.activeTool == .lasso && controller.lassoMode == .rectangle)
-        pencilCaptureRecognizer.allowsFingerInput = isRectLasso
+        // 手指上下滑屏浏览页面时绝不误触画套索；仅 Apple Pencil（或 UI 测试开关）允许起画套索，选中后由 LassoSelectionBoxView 原生支持手指拖拽调大小/移动/旋转
+        let allowDirectLassoForTesting = ProcessInfo.processInfo.arguments.contains("-uiTestingAllowDirectLassoDraw")
+        pencilCaptureRecognizer.allowsFingerInput = isRectLasso && allowDirectLassoForTesting
         pencilCaptureRecognizer.usesStrictInkForceGating = isInkTool
         pencilCaptureRecognizer.holdToSnapEnabled = (prefs.holdToSnapMode != .off) && !isRectLasso
-        pencilCaptureRecognizer.holdToSnapDuration = max(prefs.holdToSnapDelaySeconds, 0.70)
+        pencilCaptureRecognizer.holdToSnapDuration = min(max(prefs.holdToSnapDelaySeconds, 0.25), ShapeSnap.holdDuration)
         pencilCaptureRecognizer.blankLongPressEnabled = !controller.isTemporaryEraserActive && !isRectLasso
         overlayView.pressureCurve = controller.pencilController.pressureCurveMode
         overlayView.inkStabilization = CGFloat(controller.pencilController.inkStabilization)
@@ -5239,9 +5459,672 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             canGoForward: webView?.canGoForward ?? false,
             webError: lastWebError,
             lasso: lassoSnapshot,
+            selectedImage: buildSelectedImageSnapshot(),
             projection: currentProjectionLayout,
             isPresenting: isPresentingExternal,
             rulerAngle: normalizedDeg
+        )
+    }
+
+    // MARK: - HTML 贴图持久化、编辑操作、笔迹绑定联动与跨滚动窗口重归属
+
+    private func canvasImagesDirectoryURL() -> URL {
+        let dir = controller.store.annotationsRootURL
+            .appending(path: controller.item.id.uuidString.lowercased(), directoryHint: .isDirectory)
+            .appending(path: "html_images", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func canvasImagesManifestURL(sceneKey: String) -> URL {
+        let safe = sceneKey.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+        let prefix = safe.isEmpty ? "default" : String(safe.prefix(64))
+        return canvasImagesDirectoryURL().appending(path: "manifest_\(prefix).json")
+    }
+
+    private func loadCanvasImagesFromDisk(sceneKey: String) -> [HTMLCanvasImageItem] {
+        let url = canvasImagesManifestURL(sceneKey: sceneKey)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([HTMLCanvasImageItem].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func persistCanvasImagesToDisk() {
+        let key = anchorEngine.activeEditingLayerKey
+        let url = canvasImagesManifestURL(sceneKey: key)
+        if currentCanvasImages.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        if let data = try? JSONEncoder().encode(currentCanvasImages) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private func resolveUIImage(for item: HTMLCanvasImageItem) -> UIImage? {
+        if let cached = canvasImageCache[item.imageFileName] {
+            return cached
+        }
+        let fileURL = canvasImagesDirectoryURL().appending(path: item.imageFileName)
+        guard let data = try? Data(contentsOf: fileURL), let image = UIImage(data: data) else {
+            return nil
+        }
+        canvasImageCache[item.imageFileName] = image
+        return image
+    }
+
+    private func saveImageFile(_ image: UIImage) -> String? {
+        let fileName = "\(UUID().uuidString.lowercased()).png"
+        let fileURL = canvasImagesDirectoryURL().appending(path: fileName)
+        guard let data = image.pngData() ?? image.jpegData(compressionQuality: 0.92) else { return nil }
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            canvasImageCache[fileName] = image
+            return fileName
+        } catch {
+            return nil
+        }
+    }
+
+    private func syncCanvasImageLayer(transform: InkAnchorTransform) {
+        imageLayerView.sync(
+            items: currentCanvasImages,
+            scrollLayout: scrollLayout,
+            transform: transform,
+            imageProvider: { [weak self] item in self?.resolveUIImage(for: item) }
+        )
+    }
+
+    private func buildSelectedImageSnapshot() -> HTMLCanvasImageSelectionSnapshot? {
+        guard let id = selectedImageID,
+              let item = currentCanvasImages.first(where: { $0.id == id }) else { return nil }
+        let transform = effectiveAnchorTransform()
+        let screenRect = scrollLayout.displayed(item.rect, id: item.id).applying(transform.contentToScreen)
+        let sorted = currentCanvasImages.sorted {
+            if $0.zIndex != $1.zIndex { return $0.zIndex < $1.zIndex }
+            return $0.updatedAt < $1.updatedAt
+        }
+        let pos = sorted.firstIndex(where: { $0.id == id }) ?? 0
+        return HTMLCanvasImageSelectionSnapshot(
+            item: item,
+            screenBounds: screenRect,
+            isCropping: isCroppingSelectedImage,
+            canBringForward: pos + 1 < sorted.count,
+            canSendBackward: pos > 0
+        )
+    }
+
+    private func syncSelectedImageOverlayAndController() {
+        if let id = selectedImageID,
+           let item = currentCanvasImages.first(where: { $0.id == id }) {
+            let transform = effectiveAnchorTransform()
+            let screenRect = scrollLayout.displayed(item.rect, id: item.id).applying(transform.contentToScreen)
+            overlayView.syncSelectedImageOverlay(
+                id: id,
+                screenRect: screenRect,
+                rotation: item.rotation,
+                isLocked: item.isLocked,
+                isCropping: isCroppingSelectedImage,
+                cropRect: item.cropRect
+            )
+        } else {
+            overlayView.syncSelectedImageOverlay(id: nil, screenRect: nil)
+        }
+    }
+
+    private func hitTestCanvasImage(atScreenPoint screenPoint: CGPoint) -> UUID? {
+        guard !currentCanvasImages.isEmpty else { return nil }
+        let transform = effectiveAnchorTransform()
+        let sorted = currentCanvasImages.sorted {
+            if $0.zIndex != $1.zIndex { return $0.zIndex > $1.zIndex }
+            return $0.updatedAt > $1.updatedAt
+        }
+        for item in sorted {
+            let displayed = scrollLayout.displayed(item.rect, id: item.id)
+            if let clip = scrollLayout.clip(for: item.id),
+               !clip.applying(transform.contentToScreen).contains(screenPoint) {
+                continue
+            }
+            let screenRect = displayed.applying(transform.contentToScreen)
+            let center = CGPoint(x: screenRect.midX, y: screenRect.midY)
+            let dx = screenPoint.x - center.x
+            let dy = screenPoint.y - center.y
+            let cosA = cos(-item.rotation), sinA = sin(-item.rotation)
+            let localX = dx * cosA - dy * sinA
+            let localY = dx * sinA + dy * cosA
+            if abs(localX) <= screenRect.width * 0.5 + 4 && abs(localY) <= screenRect.height * 0.5 + 4 {
+                return item.id
+            }
+        }
+        return nil
+    }
+
+    private func selectCanvasImage(id: UUID) {
+        overlayView.clearLassoSelection()
+        overlayView.shapeControls.dismiss()
+        selectedImageID = id
+        isCroppingSelectedImage = false
+        syncSelectedImageOverlayAndController()
+        pushObservedStateToController()
+    }
+
+    func deselectImage() {
+        guard selectedImageID != nil || isCroppingSelectedImage else { return }
+        selectedImageID = nil
+        isCroppingSelectedImage = false
+        syncSelectedImageOverlayAndController()
+        pushObservedStateToController()
+    }
+
+    @discardableResult
+    func pasteFromClipboard(atContentPoint point: CGPoint? = nil) -> Bool {
+        let pb = UIPasteboard.general
+        if let image = pb.image {
+            insertImage(image, atContentPoint: point)
+            return true
+        }
+        if let text = pb.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            let target = point ?? CGPoint(
+                x: workspaceContainerView.bounds.midX,
+                y: workspaceContainerView.bounds.midY
+            ).applying(effectiveAnchorTransform().screenToContent)
+            let rect = CGRect(x: max(12, target.x - 120), y: max(12, target.y - 44), width: 240, height: 92)
+            let box = TextAnnotation(rect: rect, text: text, fontSize: 16, textColor: controller.brush.color)
+            addTextBox(box, focusImmediately: false)
+            return true
+        }
+        return false
+    }
+
+    func insertImage(_ image: UIImage, atContentPoint point: CGPoint? = nil) {
+        guard let fileName = saveImageFile(image) else { return }
+        let transform = effectiveAnchorTransform()
+        let viewport = workspaceContainerView.bounds.isEmpty ? view.bounds : workspaceContainerView.bounds
+        let anchorContentPoint = point ?? CGPoint(x: viewport.midX, y: viewport.midY).applying(transform.screenToContent)
+
+        let aspect = max(0.2, min(5.0, image.size.width / max(image.size.height, 1)))
+        let maxW: CGFloat
+        if let pane = scrollLayout.region(at: anchorContentPoint, tolerance: 6) {
+            maxW = min(320, max(140, pane.containerRect.width * 0.82))
+        } else {
+            maxW = min(360, max(180, viewport.width * 0.42 / max(hypot(transform.contentToScreen.a, transform.contentToScreen.b), 0.1)))
+        }
+        let targetW = maxW
+        let targetH = min(maxW / aspect, 420)
+        let displayedRect = CGRect(
+            x: anchorContentPoint.x - targetW * 0.5,
+            y: anchorContentPoint.y - targetH * 0.5,
+            width: targetW,
+            height: targetH
+        )
+        let nextZ = (currentCanvasImages.map(\.zIndex).max() ?? 0) + 1
+        let itemID = UUID()
+        let anchor = scrollLayout.registerItem(itemID, atAnchorPoint: anchorContentPoint)
+        let storedRect = scrollLayout.stored(displayedRect, id: itemID)
+        let item = HTMLCanvasImageItem(id: itemID, imageFileName: fileName, rect: storedRect, zIndex: nextZ)
+
+        applyCanvasImageMutation(
+            nextImages: currentCanvasImages + [item],
+            anchorOverrides: [itemID: anchor],
+            actionName: "粘贴图片",
+            selectAfter: itemID
+        )
+        InkBridgeDiagnosticLogger.shared.log(
+            .canvas,
+            action: "html_image_insert",
+            detail: "container=\(anchor?.containerId ?? "root") size=\(Int(targetW))x\(Int(targetH))"
+        )
+    }
+
+    private func applyCanvasImageMutation(
+        nextImages: [HTMLCanvasImageItem],
+        anchorOverrides: [UUID: HTMLScrollAnchor?] = [:],
+        nextDrawing: PKDrawing? = nil,
+        nextStrokeAnchors: CoursewareScrollLayout.StrokeAnchorSnapshot? = nil,
+        actionName: String,
+        selectAfter: UUID? = nil
+    ) {
+        let prevImages = currentCanvasImages
+        var prevAnchorOverrides: [UUID: HTMLScrollAnchor?] = [:]
+        for key in anchorOverrides.keys {
+            prevAnchorOverrides[key] = scrollLayout.itemAnchor(for: key)
+        }
+        let prevDrawing = currentContentDrawing
+        let prevStrokeAnchors = scrollLayout.strokeAnchorSnapshot
+
+        performAtomicHTMLUndoStep {
+            currentCanvasImages = nextImages
+            for (id, anchor) in anchorOverrides {
+                scrollLayout.setItemAnchor(anchor, for: id)
+            }
+            if let nextStrokeAnchors {
+                scrollLayout.restoreStrokeAnchors(nextStrokeAnchors)
+            }
+            if let nextDrawing {
+                currentContentDrawing = nextDrawing
+                isDrawingDataDirty = true
+            }
+            syncScrollLayout()
+            persistScrollAnchors()
+            persistCanvasImagesToDisk()
+
+            if let selectAfter, currentCanvasImages.contains(where: { $0.id == selectAfter }) {
+                selectedImageID = selectAfter
+            } else if let cur = selectedImageID, !currentCanvasImages.contains(where: { $0.id == cur }) {
+                selectedImageID = nil
+                isCroppingSelectedImage = false
+            }
+
+            canvasUndoManager.registerUndo(withTarget: self) { target in
+                target.applyCanvasImageMutation(
+                    nextImages: prevImages,
+                    anchorOverrides: prevAnchorOverrides,
+                    nextDrawing: nextDrawing == nil ? nil : prevDrawing,
+                    nextStrokeAnchors: nextStrokeAnchors == nil ? nil : prevStrokeAnchors,
+                    actionName: actionName,
+                    selectAfter: prevImages.contains(where: { $0.id == target.selectedImageID }) ? target.selectedImageID : nil
+                )
+            }
+            canvasUndoManager.setActionName(actionName)
+        }
+
+        applyCurrentTransformToAllLayers()
+        markActiveLayerDirty()
+        persistActiveLayerIfDirty()
+        triggerExternalMirrorRefresh(needsWebCapture: true, needsFullInkRedraw: true)
+        pushObservedStateToController()
+    }
+
+    private func mutateSelectedImage(actionName: String, _ transform: (inout HTMLCanvasImageItem) -> Void) {
+        guard let id = selectedImageID,
+              let idx = currentCanvasImages.firstIndex(where: { $0.id == id }) else { return }
+        var updated = currentCanvasImages
+        transform(&updated[idx])
+        updated[idx].updatedAt = Date()
+        applyCanvasImageMutation(nextImages: updated, actionName: actionName, selectAfter: id)
+    }
+
+    func toggleSelectedImageCropping() {
+        guard selectedImageID != nil else { return }
+        isCroppingSelectedImage.toggle()
+        syncSelectedImageOverlayAndController()
+        pushObservedStateToController()
+    }
+
+    func resetSelectedImageCrop() {
+        mutateSelectedImage(actionName: "重置图片裁剪") { item in
+            item.cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+    }
+
+    private func commitSelectedImageCrop(id: UUID, cropRect: CGRect) {
+        guard let idx = currentCanvasImages.firstIndex(where: { $0.id == id }) else { return }
+        var updated = currentCanvasImages
+        updated[idx].cropRect = cropRect
+        updated[idx].updatedAt = Date()
+        applyCanvasImageMutation(nextImages: updated, actionName: "裁剪图片", selectAfter: id)
+    }
+
+    func duplicateSelectedImage() {
+        guard let id = selectedImageID,
+              let source = currentCanvasImages.first(where: { $0.id == id }) else { return }
+        var copy = source
+        copy.id = UUID()
+        copy.rect = source.rect.offsetBy(dx: 24, dy: 24)
+        copy.zIndex = (currentCanvasImages.map(\.zIndex).max() ?? 0) + 1
+        copy.isLocked = false
+        copy.updatedAt = Date()
+        let inheritedAnchor = scrollLayout.itemAnchor(for: source.id)
+        applyCanvasImageMutation(
+            nextImages: currentCanvasImages + [copy],
+            anchorOverrides: [copy.id: inheritedAnchor],
+            actionName: "复制图片副本",
+            selectAfter: copy.id
+        )
+    }
+
+    func copySelectedImage() {
+        guard let id = selectedImageID,
+              let item = currentCanvasImages.first(where: { $0.id == id }),
+              let raw = resolveUIImage(for: item) else { return }
+        UIPasteboard.general.image = raw
+    }
+
+    func cutSelectedImage() {
+        copySelectedImage()
+        deleteSelectedImage()
+    }
+
+    func toggleSelectedImageLock() {
+        isCroppingSelectedImage = false
+        mutateSelectedImage(actionName: "锁定或解锁图片") { item in
+            item.isLocked.toggle()
+        }
+    }
+
+    func bringSelectedImageForward() {
+        reorderSelectedImage(step: 1, actionName: "图片上移一层")
+    }
+
+    func sendSelectedImageBackward() {
+        reorderSelectedImage(step: -1, actionName: "图片下移一层")
+    }
+
+    func bringSelectedImageToFront() {
+        guard let id = selectedImageID else { return }
+        let maxZ = currentCanvasImages.map(\.zIndex).max() ?? 0
+        mutateSelectedImage(actionName: "图片置于顶层") { item in
+            if item.id == id { item.zIndex = maxZ + 1 }
+        }
+    }
+
+    func sendSelectedImageToBack() {
+        guard let id = selectedImageID else { return }
+        let minZ = currentCanvasImages.map(\.zIndex).min() ?? 0
+        mutateSelectedImage(actionName: "图片置于底层") { item in
+            if item.id == id { item.zIndex = minZ - 1 }
+        }
+    }
+
+    private func reorderSelectedImage(step: Int, actionName: String) {
+        guard let id = selectedImageID else { return }
+        var sorted = currentCanvasImages.sorted {
+            if $0.zIndex != $1.zIndex { return $0.zIndex < $1.zIndex }
+            return $0.updatedAt < $1.updatedAt
+        }
+        guard let idx = sorted.firstIndex(where: { $0.id == id }) else { return }
+        let targetIdx = min(max(idx + step, 0), sorted.count - 1)
+        guard targetIdx != idx else { return }
+        sorted.swapAt(idx, targetIdx)
+        for i in sorted.indices { sorted[i].zIndex = i + 1 }
+        applyCanvasImageMutation(nextImages: sorted, actionName: actionName, selectAfter: id)
+    }
+
+    func deleteSelectedImage() {
+        guard let id = selectedImageID else { return }
+        let nextImages = currentCanvasImages.filter { $0.id != id }
+        isCroppingSelectedImage = false
+        selectedImageID = nil
+        applyCanvasImageMutation(
+            nextImages: nextImages,
+            anchorOverrides: [id: nil],
+            actionName: "删除图片",
+            selectAfter: nil
+        )
+    }
+
+    func toggleSelectedImageInkStamp() {
+        mutateSelectedImage(actionName: "转换图片墨印") { $0.isInkStamp.toggle() }
+    }
+
+    func flipSelectedImageHorizontal() {
+        mutateSelectedImage(actionName: "水平翻转图片") { $0.flipHorizontal.toggle() }
+    }
+
+    func flipSelectedImageVertical() {
+        mutateSelectedImage(actionName: "垂直翻转图片") { $0.flipVertical.toggle() }
+    }
+
+    func fitSelectedImageToPage() {
+        guard let id = selectedImageID,
+              let item = currentCanvasImages.first(where: { $0.id == id }) else { return }
+        let transform = effectiveAnchorTransform()
+        let viewport = workspaceContainerView.bounds.isEmpty ? view.bounds : workspaceContainerView.bounds
+        let displayed = scrollLayout.displayed(item.rect, id: id)
+        let center = CGPoint(x: displayed.midX, y: displayed.midY)
+        let targetArea: CGRect
+        if let pane = scrollLayout.region(at: center, tolerance: 6) {
+            targetArea = pane.containerRect.insetBy(dx: 14, dy: 14)
+        } else {
+            let contentViewport = viewport.applying(transform.screenToContent)
+            targetArea = contentViewport.insetBy(dx: 28, dy: 44)
+        }
+        let aspect = max(0.15, displayed.width / max(displayed.height, 1))
+        var nextW = max(80, targetArea.width)
+        var nextH = nextW / aspect
+        if nextH > targetArea.height && targetArea.height > 80 {
+            nextH = targetArea.height
+            nextW = nextH * aspect
+        }
+        let fittedDisplayed = CGRect(
+            x: targetArea.midX - nextW * 0.5,
+            y: targetArea.midY - nextH * 0.5,
+            width: nextW,
+            height: nextH
+        )
+        let fittedStored = scrollLayout.stored(fittedDisplayed, id: id)
+        mutateSelectedImage(actionName: "图片适合页面") { target in
+            target.rect = fittedStored
+            target.rotation = 0
+        }
+    }
+
+    func toggleSelectedImageTextWrap() {
+        mutateSelectedImage(actionName: "切换文本绕排") { $0.textWrapEnabled.toggle() }
+    }
+
+    func toggleSelectedImageRoundedCorners() {
+        mutateSelectedImage(actionName: "切换图片圆角") { $0.isRoundedCorners.toggle() }
+    }
+
+    func toggleSelectedImageCaption() {
+        mutateSelectedImage(actionName: "切换说明文字") { $0.captionEnabled.toggle() }
+    }
+
+    func updateSelectedImageCaption(_ text: String) {
+        mutateSelectedImage(actionName: "编辑图片说明") { item in
+            item.captionEnabled = true
+            item.captionText = text
+        }
+    }
+
+    /// 查找附着在图片区域上方（≥60% 采样点落入图片旋转包围盒内）的手写笔迹索引，用于拖动/缩放/旋转联动与跨滚动窗口同步迁移。
+    private func boundStrokeIndices(for item: HTMLCanvasImageItem, displayedRect: CGRect, in drawing: PKDrawing) -> [Int] {
+        let center = CGPoint(x: displayedRect.midX, y: displayedRect.midY)
+        let halfW = displayedRect.width * 0.5 + 4
+        let halfH = displayedRect.height * 0.5 + 4
+        let cosA = cos(-item.rotation), sinA = sin(-item.rotation)
+        let itemAnchorId = scrollLayout.itemAnchor(for: item.id)?.containerId
+
+        var matched: [Int] = []
+        for (idx, stroke) in drawing.strokes.enumerated() {
+            if let strokeAnchorId = scrollLayout.scrollAnchor(for: stroke)?.containerId,
+               let itemAnchorId, strokeAnchorId != itemAnchorId {
+                continue
+            }
+            var total = 0
+            var inside = 0
+            for sample in stroke.path.interpolatedPoints(by: .distance(8)) {
+                total += 1
+                let pt = sample.location.applying(stroke.transform)
+                let dx = pt.x - center.x
+                let dy = pt.y - center.y
+                let lx = dx * cosA - dy * sinA
+                let ly = dx * sinA + dy * cosA
+                if abs(lx) <= halfW && abs(ly) <= halfH {
+                    inside += 1
+                }
+            }
+            if total > 0 && Double(inside) >= 0.6 * Double(total) {
+                matched.append(idx)
+            }
+        }
+        return matched
+    }
+
+    private func beginImageTransformSessionIfNeeded(id: UUID) -> ActiveImageTransformSession? {
+        if let existing = activeImageTransform, existing.imageID == id {
+            return existing
+        }
+        guard let item = currentCanvasImages.first(where: { $0.id == id }) else { return nil }
+        let displayedRect = scrollLayout.displayed(item.rect, id: id)
+        let visible = projectedDrawing
+        let boundIndices = boundStrokeIndices(for: item, displayedRect: displayedRect, in: visible)
+        let session = ActiveImageTransformSession(
+            imageID: id,
+            initialItem: item,
+            initialDisplayedRect: displayedRect,
+            initialItemAnchor: scrollLayout.itemAnchor(for: id),
+            initialDrawing: currentContentDrawing,
+            initialStrokeAnchors: scrollLayout.strokeAnchorSnapshot,
+            boundStrokeIndices: boundIndices
+        )
+        activeImageTransform = session
+        scrollLayout.setPreviewUnclippedItem(id)
+        let boundStrokes = boundIndices.compactMap { visible.strokes.indices.contains($0) ? visible.strokes[$0] : nil }
+        if !boundStrokes.isEmpty {
+            scrollLayout.setPreviewUnclipped(boundStrokes)
+        }
+        return session
+    }
+
+    private func imageAffineDelta(
+        from initialRect: CGRect,
+        initialRotation: CGFloat,
+        to nextRect: CGRect,
+        nextRotation: CGFloat
+    ) -> CGAffineTransform {
+        let sx = nextRect.width / max(initialRect.width, 1)
+        let sy = nextRect.height / max(initialRect.height, 1)
+        let scale = (sx + sy) * 0.5
+        let dRot = nextRotation - initialRotation
+        return CGAffineTransform(translationX: -initialRect.midX, y: -initialRect.midY)
+            .concatenating(CGAffineTransform(rotationAngle: -initialRotation))
+            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+            .concatenating(CGAffineTransform(rotationAngle: initialRotation + dRot))
+            .concatenating(CGAffineTransform(translationX: nextRect.midX, y: nextRect.midY))
+    }
+
+    private func applyImageTransformFrame(
+        session: ActiveImageTransformSession,
+        nextDisplayedRect: CGRect,
+        nextRotation: CGFloat,
+        phase: HTMLCanvasImageTransformPhase,
+        actionName: String
+    ) {
+        let id = session.imageID
+        let transform = effectiveAnchorTransform()
+        let delta = imageAffineDelta(
+            from: session.initialDisplayedRect,
+            initialRotation: session.initialItem.rotation,
+            to: nextDisplayedRect,
+            nextRotation: nextRotation
+        )
+
+        switch phase {
+        case .began:
+            break
+        case .changed:
+            var previewItem = session.initialItem
+            previewItem.rect = scrollLayout.stored(nextDisplayedRect, id: id)
+            previewItem.rotation = nextRotation
+            imageLayerView.previewItem(previewItem, scrollLayout: scrollLayout)
+
+            if !session.boundStrokeIndices.isEmpty {
+                var strokes = scrollLayout.projected(session.initialDrawing).strokes
+                for idx in session.boundStrokeIndices where strokes.indices.contains(idx) {
+                    strokes[idx] = InkLasso.changed(strokes[idx], by: delta)
+                }
+                renderContentDrawingToPKCanvas(PKDrawing(strokes: strokes), transform: transform)
+            }
+
+        case .cancelled:
+            activeImageTransform = nil
+            scrollLayout.setPreviewUnclippedItem(nil)
+            scrollLayout.clearPreviewUnclipped()
+            applyCurrentTransformToAllLayers()
+
+        case .ended:
+            activeImageTransform = nil
+            scrollLayout.setPreviewUnclippedItem(nil)
+            scrollLayout.clearPreviewUnclipped()
+
+            let dropCenter = CGPoint(x: nextDisplayedRect.midX, y: nextDisplayedRect.midY)
+            let prevVisibleStrokes = scrollLayout.projected(session.initialDrawing).strokes
+            var nextProjectedStrokes = prevVisibleStrokes
+            var movedStrokes: [PKStroke] = []
+            for idx in session.boundStrokeIndices where nextProjectedStrokes.indices.contains(idx) {
+                let moved = InkLasso.changed(nextProjectedStrokes[idx], by: delta)
+                nextProjectedStrokes[idx] = moved
+                movedStrokes.append(moved)
+            }
+
+            // 跨滚动窗口拖拽自动切换图片与附着笔迹的归属窗口锚点
+            let newAnchor = scrollLayout.reanchorItem(id, toDropPoint: dropCenter)
+            if !movedStrokes.isEmpty {
+                scrollLayout.assignStrokes(movedStrokes, to: newAnchor)
+            }
+            if session.initialItemAnchor?.containerId != newAnchor?.containerId {
+                InkBridgeDiagnosticLogger.shared.log(
+                    .canvas,
+                    action: "html_image_reanchor",
+                    detail: "from=\(session.initialItemAnchor?.containerId ?? "root") to=\(newAnchor?.containerId ?? "root") boundStrokes=\(movedStrokes.count)"
+                )
+            }
+            let storedRect = scrollLayout.stored(nextDisplayedRect, id: id)
+            let storedDrawing: PKDrawing? = movedStrokes.isEmpty
+                ? nil
+                : scrollLayout.stored(PKDrawing(strokes: nextProjectedStrokes))
+            let nextStrokeAnchors: CoursewareScrollLayout.StrokeAnchorSnapshot? = movedStrokes.isEmpty
+                ? nil
+                : scrollLayout.strokeAnchorSnapshot
+
+            var nextImages = currentCanvasImages
+            if let idx = nextImages.firstIndex(where: { $0.id == id }) {
+                nextImages[idx].rect = storedRect
+                nextImages[idx].rotation = nextRotation
+                nextImages[idx].updatedAt = Date()
+            }
+
+            scrollLayout.setItemAnchor(session.initialItemAnchor, for: id)
+            scrollLayout.restoreStrokeAnchors(session.initialStrokeAnchors)
+
+            applyCanvasImageMutation(
+                nextImages: nextImages,
+                anchorOverrides: [id: newAnchor],
+                nextDrawing: storedDrawing,
+                nextStrokeAnchors: nextStrokeAnchors,
+                actionName: actionName,
+                selectAfter: id
+            )
+        }
+    }
+
+    private func handleSelectedImageMove(id: UUID, screenDelta: CGSize, phase: HTMLCanvasImageTransformPhase) {
+        guard let session = beginImageTransformSessionIfNeeded(id: id) else { return }
+        let zoom = max(hypot(effectiveAnchorTransform().contentToScreen.a, effectiveAnchorTransform().contentToScreen.b), 0.1)
+        let nextDisplayed = session.initialDisplayedRect.offsetBy(dx: screenDelta.width / zoom, dy: screenDelta.height / zoom)
+        applyImageTransformFrame(
+            session: session,
+            nextDisplayedRect: nextDisplayed,
+            nextRotation: session.initialItem.rotation,
+            phase: phase,
+            actionName: "移动图片"
+        )
+    }
+
+    private func handleSelectedImageResize(id: UUID, screenRect: CGRect, phase: HTMLCanvasImageTransformPhase) {
+        guard let session = beginImageTransformSessionIfNeeded(id: id) else { return }
+        let nextDisplayed = screenRect.applying(effectiveAnchorTransform().screenToContent)
+        applyImageTransformFrame(
+            session: session,
+            nextDisplayedRect: nextDisplayed,
+            nextRotation: session.initialItem.rotation,
+            phase: phase,
+            actionName: "缩放图片"
+        )
+    }
+
+    private func handleSelectedImageRotate(id: UUID, rotation: CGFloat, phase: HTMLCanvasImageTransformPhase) {
+        guard let session = beginImageTransformSessionIfNeeded(id: id) else { return }
+        applyImageTransformFrame(
+            session: session,
+            nextDisplayedRect: session.initialDisplayedRect,
+            nextRotation: rotation,
+            phase: phase,
+            actionName: "旋转图片"
         )
     }
 }

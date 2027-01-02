@@ -105,7 +105,7 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
                 "prefix_padding_ms": 280,
                 "silence_duration_ms": 480,
                 "create_response": true,
-                "interrupt_response": config.enableBargeIn
+                "interrupt_response": false
             ],
             "tools": tools,
             "tool_choice": "auto"
@@ -205,17 +205,19 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
             return [.stateChanged(.listening)]
 
         case "input_audio_buffer.speech_started":
-            partialNames.removeAll()
-            partialBuffers.removeAll()
-            return [.interrupted, .stateChanged(.listening)]
+            // 延迟打断策略：声学起音（可能为走动声或环境噪音）绝不立即打断当前响应与工具流
+            return []
 
         case "input_audio_buffer.speech_stopped":
-            return [.stateChanged(.thinking)]
+            return []
 
         case "conversation.item.input_audio_transcription.completed":
-            if let text = (root["transcript"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !text.isEmpty {
-                return [.userTranscript(text: text, isFinal: true)]
+            if let raw = root["transcript"] as? String,
+               let valid = SkydiveTranscriptBargeInFilter.normalizedValidUtterance(
+                raw,
+                isOperationOrPlaybackActive: false
+               ) {
+                return [.userTranscript(text: valid, isFinal: true)]
             }
             return []
 
@@ -630,7 +632,7 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
                         if let callID = Self.extractAddedFunctionCallID(from: rawText) {
                             self.inFlightOutputToolCallIDs.insert(callID)
                         }
-                    case "input_audio_buffer.speech_started", "response.cancelled", "response.failed":
+                    case "response.cancelled", "response.failed":
                         self.resetResponseAndToolTrackingLocked()
                     default:
                         break

@@ -49,11 +49,47 @@ public enum IBRadialSectorAction: Int, CaseIterable, Hashable, Sendable, Identif
     }
 }
 
+// MARK: - Apple 备忘录深色烟熏磨砂视觉常量
+
+enum IBRadialSmokedPalette {
+    static let shellFill = Color(red: 0.115, green: 0.118, blue: 0.132)
+    static let innerHubFill = Color(red: 0.082, green: 0.085, blue: 0.098)
+    static let capsuleFill = Color(red: 0.225, green: 0.230, blue: 0.252)
+    static let capsuleActiveFill = Color(red: 0.30, green: 0.32, blue: 0.36)
+    static let outerSpecular = LinearGradient(
+        colors: [
+            Color.white.opacity(0.36),
+            Color.white.opacity(0.11),
+            Color.white.opacity(0.22)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+    static let innerRingStroke = Color.white.opacity(0.16)
+    static let dividerStroke = Color.white.opacity(0.085)
+    static let primaryGlyph = Color.white.opacity(0.92)
+    static let secondaryGlyph = Color.white.opacity(0.58)
+    static let spectrumGradient = AngularGradient(
+        colors: [
+            Color(red: 1.00, green: 0.28, blue: 0.34),
+            Color(red: 1.00, green: 0.62, blue: 0.18),
+            Color(red: 0.98, green: 0.88, blue: 0.22),
+            Color(red: 0.30, green: 0.85, blue: 0.48),
+            Color(red: 0.18, green: 0.78, blue: 0.96),
+            Color(red: 0.34, green: 0.48, blue: 1.00),
+            Color(red: 0.72, green: 0.36, blue: 0.98),
+            Color(red: 1.00, green: 0.28, blue: 0.34)
+        ],
+        center: .center
+    )
+}
+
 // MARK: - SqueezeRadialPaletteView（210pt Apple Pencil Pro 轻捏环形快捷工具盘）
 
-/// 锚定笔尖的 210pt 快捷工具盘，按住中央上下调笔宽，长按撤销后沿刻度滑动。
-/// - 外圈 8 个 45° 扇区（钢笔 / 铅笔 / 荧光 / 橡皮 / 6 色快捷圆点 / 套索 / 激光 / 撤销）
-/// - 支持点选与连贯滑动选中，带微触觉反馈与 `spring(response: 0.36, dampingFraction: 0.72)` 弹性动效
+/// 锚定笔尖的 210pt Apple 备忘录风格深色烟熏磨砂玻璃环形工具盘：
+/// - 完整保留外圈 8 个 45° 扇区（钢笔 / 铅笔 / 荧光 / 橡皮 / 6 色光谱快选 / 套索 / 激光 / 撤销）
+/// - 按住中央 72pt 圆盘上下拖动实时调笔宽，长按撤销进入双圈放射刻度历史转盘
+/// - 支持点选与连贯滑动选中，带微触觉反馈与弹性动效
 public struct SqueezeRadialPaletteView: View {
     public var anchorPoint: CGPoint
     public var currentTool: IBEditorTool
@@ -139,27 +175,58 @@ public struct SqueezeRadialPaletteView: View {
         }
     }
 
-    // MARK: 环形主体（直径 210pt）
+    // MARK: 环形主体（直径 210pt，深色烟熏磨砂双层高光玻璃）
 
     private var radialWheel: some View {
         ZStack {
+            // 深色烟熏磨砂基底 + 柔和径向顶部微光
+            Circle()
+                .fill(IBRadialSmokedPalette.shellFill.opacity(0.90))
+                .overlay(
+                    Circle()
+                        .fill(
+                            RadialGradient(
+                                colors: [Color.white.opacity(0.08), Color.clear],
+                                center: .init(x: 0.35, y: 0.22),
+                                startRadius: 6,
+                                endRadius: IBLayout.radialDiameter * 0.56
+                            )
+                        )
+                )
+                .allowsHitTesting(false)
+
             sectors
                 .opacity(readout == nil ? 1 : 0)
                 .allowsHitTesting(readout == nil)
+
             switch readout {
             case .width(let width):
                 IBRadialWidthMeter(width: width, color: currentColor).allowsHitTesting(false)
             case .history(let dial):
                 IBRadialHistoryMeter(dial: dial).allowsHitTesting(false)
-            case nil: EmptyView()
+            case nil:
+                EmptyView()
             }
+
+            // 精致双层微高光描边（外圈液态高光 + 次内圈微折射描边）
+            if readout == nil {
+                Circle()
+                    .strokeBorder(IBRadialSmokedPalette.outerSpecular, lineWidth: 1.15)
+                    .allowsHitTesting(false)
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.65)
+                    .padding(2.5)
+                    .allowsHitTesting(false)
+            }
+
             // Keep both touch surfaces mounted until release, including drags outside the wheel.
             pad(.width)
             pad(.history)
         }
         .frame(width: IBLayout.radialDiameter, height: IBLayout.radialDiameter)
-        .background(Circle().fill(IBColor.glassStrong.opacity(0.72)))
-        .ibLiquidGlass(in: Circle(), style: .regular, tint: nil, interactive: false)
+        .ibLiquidGlass(in: Circle(), style: .regular, tint: Color.black.opacity(0.32), interactive: false)
+        .shadow(color: Color.black.opacity(0.42), radius: 22, x: 0, y: 10)
+        .shadow(color: Color.black.opacity(0.24), radius: 4, x: 0, y: 2)
         .allowsHitTesting(appeared)
     }
 
@@ -195,7 +262,6 @@ public struct SqueezeRadialPaletteView: View {
     }
 
     private func stepHistory(_ direction: IBHistoryDirection) -> Bool {
-        // Recheck on every tick. One coalesced Pencil sample may cover several steps.
         switch direction {
         case .undo:
             guard canUndo() else { return false }
@@ -217,21 +283,41 @@ public struct SqueezeRadialPaletteView: View {
         let orbit = IBLayout.radialOrbit
 
         return ZStack {
-            // 悬停/高亮扇区柔和蓝底
+            // 悬停/高亮扇区柔和烟熏亮面
             if let highlighted = hoveredSector ?? currentMatchingSector {
-                RadialSectorWedgeShape(
+                let wedge = RadialSectorWedgeShape(
                     centerAngleDegrees: highlighted.angleDegrees,
                     sectorSpanDegrees: 45,
-                    innerRadius: 43,
-                    outerRadius: radius - 4
+                    innerRadius: 40,
+                    outerRadius: radius - 3
                 )
-                .fill(IBColor.accentSoft)
-                .animation(IBMotion.easeFast, value: highlighted)
+                wedge
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color.white.opacity(hoveredSector == highlighted ? 0.17 : 0.11),
+                                Color.white.opacity(hoveredSector == highlighted ? 0.08 : 0.04)
+                            ],
+                            center: .center,
+                            startRadius: 42,
+                            endRadius: radius - 3
+                        )
+                    )
+                    .overlay(
+                        wedge.stroke(Color.white.opacity(hoveredSector == highlighted ? 0.24 : 0.12), lineWidth: 0.75)
+                    )
+                    .animation(IBMotion.easeFast, value: highlighted)
             }
 
-            // 8 条环带分隔细线（仅 r=46 ~ r=98pt 区间）
-            RadialSectorDividersShape(sectorCount: 8, innerRadius: 46, outerRadius: 98)
-                .stroke(IBColor.line.opacity(0.9), lineWidth: 0.75)
+            // 8 条极细径向分隔线（r = 44 ~ 99pt）
+            RadialSectorDividersShape(sectorCount: 8, innerRadius: 44, outerRadius: 99)
+                .stroke(IBRadialSmokedPalette.dividerStroke, lineWidth: 0.75)
+
+            // 内圈分界精细环
+            Circle()
+                .strokeBorder(IBRadialSmokedPalette.innerRingStroke, lineWidth: 0.85)
+                .frame(width: IBLayout.radialCenter + 8, height: IBLayout.radialCenter + 8)
+                .allowsHitTesting(false)
 
             // 外圈 8 扇区交互项
             ForEach(IBRadialSectorAction.allCases) { sector in
@@ -281,69 +367,82 @@ public struct SqueezeRadialPaletteView: View {
         let isHovered = hoveredSector == sector
 
         if sector == .colors6 {
-            // 6 色快捷圆点（3×2 网格，每点 8pt，间距 4pt）
-            LazyVGrid(
-                columns: Array(repeating: GridItem(.fixed(8), spacing: 4), count: 3),
-                spacing: 4
-            ) {
-                ForEach(quickColors) { swatch in
-                    let isColorActive = currentColor.matchesRGB(swatch.inkColor)
-                    Button {
-                        if enableHaptics {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        }
-                        var chosen = swatch.inkColor
-                        chosen.alpha = currentColor.alpha
-                        onSelectColor(chosen)
-                        dismissWithAnimation()
-                    } label: {
-                        Circle()
-                            .fill(swatch.color)
-                            .frame(width: 8, height: 8)
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.black.opacity(0.15), lineWidth: 0.5)
-                            )
-                            .overlay {
-                                if isColorActive {
-                                    Circle()
-                                        .stroke(IBColor.glassStrong, lineWidth: 1.5)
-                                        .padding(-1.5)
-                                        .overlay(
-                                            Circle()
-                                                .stroke(swatch.color, lineWidth: 1.25)
-                                                .padding(-2.75)
-                                        )
-                                }
+            // 光谱彩环边框 + 6 色快捷珠点（完整保留 6 色一键切换）
+            ZStack {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(IBRadialSmokedPalette.capsuleFill.opacity(0.92))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(IBRadialSmokedPalette.spectrumGradient, lineWidth: 1.75)
+                    )
+                    .frame(width: 48, height: 34)
+
+                LazyVGrid(
+                    columns: Array(repeating: GridItem(.fixed(9), spacing: 4.5), count: 3),
+                    spacing: 4.5
+                ) {
+                    ForEach(quickColors) { swatch in
+                        let isColorActive = currentColor.matchesRGB(swatch.inkColor)
+                        Button {
+                            if enableHaptics {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             }
-                            .frame(width: 12, height: 12)
-                            .contentShape(Circle())
+                            var chosen = swatch.inkColor
+                            chosen.alpha = currentColor.alpha
+                            onSelectColor(chosen)
+                            dismissWithAnimation()
+                        } label: {
+                            Circle()
+                                .fill(swatch.color)
+                                .frame(width: 9, height: 9)
+                                .overlay(
+                                    Circle()
+                                        .stroke(Color.white.opacity(isColorActive ? 0.95 : 0.22), lineWidth: isColorActive ? 1.5 : 0.5)
+                                )
+                                .shadow(color: isColorActive ? swatch.color.opacity(0.65) : .clear, radius: 2.5)
+                                .frame(width: 12, height: 12)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .ibPencilHover(shape: Circle(), prominent: true)
+                        .accessibilityLabel("切换笔色：\(swatch.name)")
                     }
-                    .buttonStyle(.plain)
-                    .ibPencilHover(shape: Circle(), prominent: true)
-                    .accessibilityLabel("切换笔色：\(swatch.name)")
                 }
+                .frame(width: 42, height: 28)
             }
-            .frame(width: 44, height: 36)
-        } else if let icon = sector.iconName {
+            .frame(width: 50, height: 38)
+        } else {
             Button {
                 triggerSector(sector)
             } label: {
                 ZStack {
-                    InkBridgeIcon(
-                        sector == .eraser ? eraserMode.iconName : icon,
-                        size: 21,
-                        color: (isHovered || isCurrent) ? IBColor.accent : IBColor.textSecondary
-                    )
+                    switch sector {
+                    case .pen, .pencil, .highlighter, .eraser:
+                        IBRadialRealisticToolGlyph(
+                            sector: sector,
+                            eraserMode: eraserMode,
+                            inkColor: currentColor.swiftUIColor,
+                            isActive: isCurrent || isHovered
+                        )
+                    case .lasso, .laser, .undo:
+                        IBRadialSmokedCapsuleButton(
+                            icon: sector.iconName ?? .undo,
+                            isHighlighted: isCurrent || isHovered,
+                            accentTint: sector == .laser ? Color(red: 1.0, green: 0.36, blue: 0.34) : IBColor.accent
+                        )
+                    case .colors6:
+                        EmptyView()
+                    }
 
                     if isCurrent {
                         Circle()
-                            .fill(IBColor.accent)
-                            .frame(width: 4, height: 4)
-                            .offset(y: 15)
+                            .fill(Color.white.opacity(0.92))
+                            .frame(width: 3.5, height: 3.5)
+                            .shadow(color: Color.white.opacity(0.55), radius: 2)
+                            .offset(y: 18.5)
                     }
                 }
-                .frame(width: 40, height: 40)
+                .frame(width: 42, height: 42)
                 .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -354,28 +453,46 @@ public struct SqueezeRadialPaletteView: View {
     }
 
     private var centerDisc: some View {
-        let previewSize = min(max(CGFloat(currentLineWidth) * 2.2 + 3.0, 4.5), 16.0)
+        let previewSize = min(max(CGFloat(currentLineWidth) * 2.1 + 3.5, 5.0), 16.5)
         return Button {
             dismissWithAnimation()
         } label: {
             VStack(spacing: 3) {
-                Image(systemName: "chevron.up")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(IBColor.textTertiary)
+                IBRadialMiniChevron(up: true)
+                    .stroke(IBRadialSmokedPalette.secondaryGlyph, style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+                    .frame(width: 8, height: 4.5)
+
                 Text(String(format: "%.1f pt", currentLineWidth))
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(IBColor.textPrimary)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(IBRadialSmokedPalette.primaryGlyph)
+
                 Circle()
                     .fill(currentColor.swiftUIColor)
                     .frame(width: previewSize, height: previewSize)
-                    .overlay(Circle().stroke(Color.black.opacity(0.10), lineWidth: 0.5))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(IBColor.textTertiary)
+                    .overlay(Circle().stroke(Color.white.opacity(0.55), lineWidth: 0.85))
+                    .shadow(color: currentColor.swiftUIColor.opacity(0.45), radius: 3)
+
+                IBRadialMiniChevron(up: false)
+                    .stroke(IBRadialSmokedPalette.secondaryGlyph, style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+                    .frame(width: 8, height: 4.5)
             }
             .frame(width: IBLayout.radialCenter, height: IBLayout.radialCenter)
-            .background(Circle().fill(IBColor.surfaceRaised))
-            .overlay(Circle().strokeBorder(IBColor.lineHairline, lineWidth: 1))
+            .background(
+                Circle()
+                    .fill(IBRadialSmokedPalette.innerHubFill.opacity(0.95))
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.28), Color.white.opacity(0.08)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.0
+                            )
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
         }
         .buttonStyle(.plain)
         .ibPencilHover(shape: Circle())
@@ -434,7 +551,6 @@ public struct SqueezeRadialPaletteView: View {
     }
 
     private func sectorForOffset(dx: CGFloat, dy: CGFloat) -> IBRadialSectorAction {
-        // 0° 指向正上方（-Y），顺时针递增
         var degrees = atan2(Double(dy), Double(dx)) * 180.0 / .pi + 90.0
         if degrees < 0 { degrees += 360.0 }
         let index = Int(((degrees + 22.5).truncatingRemainder(dividingBy: 360.0)) / 45.0) % 8
@@ -452,6 +568,234 @@ public struct SqueezeRadialPaletteView: View {
             x: min(max(point.x, minX), maxX),
             y: min(max(point.y, minY), maxY)
         )
+    }
+}
+
+// MARK: - Apple 备忘录风格圆形深灰胶囊按钮与逼真矢量笔头
+
+private struct IBRadialSmokedCapsuleButton: View {
+    let icon: InkBridgeIconName
+    let isHighlighted: Bool
+    let accentTint: Color
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(isHighlighted ? IBRadialSmokedPalette.capsuleActiveFill : IBRadialSmokedPalette.capsuleFill)
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isHighlighted ? accentTint.opacity(0.85) : Color.white.opacity(0.16),
+                            lineWidth: isHighlighted ? 1.25 : 0.85
+                        )
+                )
+                .frame(width: 34, height: 34)
+                .shadow(color: Color.black.opacity(0.28), radius: 3, y: 1)
+
+            InkBridgeIcon(
+                icon,
+                size: 17.5,
+                color: isHighlighted ? Color.white : IBRadialSmokedPalette.primaryGlyph,
+                strokeWidth: 1.95
+            )
+        }
+    }
+}
+
+/// 逼真矢量笔头轮廓（对标 Apple 备忘录风格：深灰金属笔杆 + 真实着色笔尖 / 珊瑚粉橡皮头）。
+private struct IBRadialRealisticToolGlyph: View {
+    let sector: IBRadialSectorAction
+    let eraserMode: IBEraserMode
+    let inkColor: Color
+    let isActive: Bool
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(isActive ? IBRadialSmokedPalette.capsuleActiveFill : IBRadialSmokedPalette.capsuleFill.opacity(0.76))
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            isActive ? Color.white.opacity(0.36) : Color.white.opacity(0.12),
+                            lineWidth: isActive ? 1.15 : 0.75
+                        )
+                )
+                .frame(width: 36, height: 36)
+
+            Canvas { ctx, size in
+                let w = size.width
+                let h = size.height
+                let cx = w * 0.5
+                switch sector {
+                case .pen:
+                    drawRealisticPen(ctx: &ctx, cx: cx, h: h)
+                case .pencil:
+                    drawRealisticPencil(ctx: &ctx, cx: cx, h: h)
+                case .highlighter:
+                    drawRealisticHighlighter(ctx: &ctx, cx: cx, h: h)
+                case .eraser:
+                    drawRealisticEraser(ctx: &ctx, cx: cx, h: h)
+                default:
+                    break
+                }
+            }
+            .frame(width: 30, height: 30)
+            .rotationEffect(.degrees(isActive ? -8 : -16))
+            .scaleEffect(isActive ? 1.07 : 1.0)
+        }
+    }
+
+    private func drawRealisticPen(ctx: inout GraphicsContext, cx: CGFloat, h: CGFloat) {
+        let tipTint = isActive ? inkColor : Color(red: 0.92, green: 0.28, blue: 0.28)
+        // 细笔尖针
+        var needle = Path()
+        needle.move(to: CGPoint(x: cx, y: h * 0.10))
+        needle.addLine(to: CGPoint(x: cx - 1.6, y: h * 0.24))
+        needle.addLine(to: CGPoint(x: cx + 1.6, y: h * 0.24))
+        needle.closeSubpath()
+        ctx.fill(needle, with: .color(tipTint))
+
+        // 锥形笔颈
+        var cone = Path()
+        cone.move(to: CGPoint(x: cx - 1.8, y: h * 0.24))
+        cone.addLine(to: CGPoint(x: cx + 1.8, y: h * 0.24))
+        cone.addLine(to: CGPoint(x: cx + 4.4, y: h * 0.48))
+        cone.addLine(to: CGPoint(x: cx - 4.4, y: h * 0.48))
+        cone.closeSubpath()
+        ctx.fill(cone, with: .linearGradient(
+            Gradient(colors: [Color(white: 0.34), Color(white: 0.16)]),
+            startPoint: CGPoint(x: cx - 4, y: h * 0.35),
+            endPoint: CGPoint(x: cx + 4, y: h * 0.35)
+        ))
+
+        // 色环装饰带
+        let band = CGRect(x: cx - 4.5, y: h * 0.47, width: 9.0, height: 2.3)
+        ctx.fill(Path(roundedRect: band, cornerRadius: 0.8), with: .color(tipTint))
+
+        // 圆柱深灰金属笔身
+        let barrel = CGRect(x: cx - 4.6, y: h * 0.56, width: 9.2, height: h * 0.36)
+        ctx.fill(Path(roundedRect: barrel, cornerRadius: 1.8), with: .linearGradient(
+            Gradient(colors: [Color(white: 0.28), Color(white: 0.13), Color(white: 0.22)]),
+            startPoint: CGPoint(x: barrel.minX, y: barrel.midY),
+            endPoint: CGPoint(x: barrel.maxX, y: barrel.midY)
+        ))
+        ctx.stroke(Path(roundedRect: barrel, cornerRadius: 1.8), with: .color(Color.white.opacity(0.22)), lineWidth: 0.6)
+    }
+
+    private func drawRealisticPencil(ctx: inout GraphicsContext, cx: CGFloat, h: CGFloat) {
+        // 石墨铅芯尖
+        var lead = Path()
+        lead.move(to: CGPoint(x: cx, y: h * 0.11))
+        lead.addLine(to: CGPoint(x: cx - 1.8, y: h * 0.25))
+        lead.addLine(to: CGPoint(x: cx + 1.8, y: h * 0.25))
+        lead.closeSubpath()
+        ctx.fill(lead, with: .color(Color(white: 0.82)))
+
+        // 削木锥面
+        var wood = Path()
+        wood.move(to: CGPoint(x: cx - 1.8, y: h * 0.25))
+        wood.addLine(to: CGPoint(x: cx + 1.8, y: h * 0.25))
+        wood.addLine(to: CGPoint(x: cx + 4.3, y: h * 0.48))
+        wood.addLine(to: CGPoint(x: cx - 4.3, y: h * 0.48))
+        wood.closeSubpath()
+        ctx.fill(wood, with: .linearGradient(
+            Gradient(colors: [Color(red: 0.78, green: 0.68, blue: 0.56), Color(red: 0.52, green: 0.44, blue: 0.36)]),
+            startPoint: CGPoint(x: cx - 4, y: h * 0.36),
+            endPoint: CGPoint(x: cx + 4, y: h * 0.36)
+        ))
+
+        // 六角深灰铅笔杆
+        let body = CGRect(x: cx - 4.4, y: h * 0.47, width: 8.8, height: h * 0.45)
+        ctx.fill(Path(roundedRect: body, cornerRadius: 1.5), with: .linearGradient(
+            Gradient(colors: [Color(white: 0.36), Color(white: 0.20), Color(white: 0.28)]),
+            startPoint: CGPoint(x: body.minX, y: body.midY),
+            endPoint: CGPoint(x: body.maxX, y: body.midY)
+        ))
+        // 棱线高光
+        var ridge = Path()
+        ridge.move(to: CGPoint(x: cx - 1.4, y: body.minY))
+        ridge.addLine(to: CGPoint(x: cx - 1.4, y: body.maxY))
+        ctx.stroke(ridge, with: .color(Color.white.opacity(0.24)), lineWidth: 0.6)
+    }
+
+    private func drawRealisticHighlighter(ctx: inout GraphicsContext, cx: CGFloat, h: CGFloat) {
+        let glowColor = Color(red: 0.98, green: 0.80, blue: 0.22)
+        // 斜切荧光笔头
+        var chisel = Path()
+        chisel.move(to: CGPoint(x: cx - 3.6, y: h * 0.16))
+        chisel.addLine(to: CGPoint(x: cx + 3.4, y: h * 0.26))
+        chisel.addLine(to: CGPoint(x: cx + 3.4, y: h * 0.42))
+        chisel.addLine(to: CGPoint(x: cx - 3.6, y: h * 0.42))
+        chisel.closeSubpath()
+        ctx.fill(chisel, with: .color(glowColor))
+
+        // 笔颈
+        let collar = CGRect(x: cx - 4.6, y: h * 0.41, width: 9.2, height: h * 0.10)
+        ctx.fill(Path(roundedRect: collar, cornerRadius: 1.2), with: .color(Color(white: 0.26)))
+
+        // 宽扁深灰荧光笔杆 + 荧光条
+        let body = CGRect(x: cx - 5.2, y: h * 0.50, width: 10.4, height: h * 0.42)
+        ctx.fill(Path(roundedRect: body, cornerRadius: 2.0), with: .linearGradient(
+            Gradient(colors: [Color(white: 0.30), Color(white: 0.14)]),
+            startPoint: CGPoint(x: body.minX, y: body.midY),
+            endPoint: CGPoint(x: body.maxX, y: body.midY)
+        ))
+        let stripe = CGRect(x: cx - 5.2, y: h * 0.56, width: 10.4, height: 2.6)
+        ctx.fill(Path(stripe), with: .color(glowColor.opacity(0.92)))
+        ctx.stroke(Path(roundedRect: body, cornerRadius: 2.0), with: .color(Color.white.opacity(0.20)), lineWidth: 0.6)
+    }
+
+    private func drawRealisticEraser(ctx: inout GraphicsContext, cx: CGFloat, h: CGFloat) {
+        // 珊瑚粉圆润橡皮头（对标 Apple 备忘录参考图）
+        let rubberRect = CGRect(x: cx - 4.8, y: h * 0.15, width: 9.6, height: h * 0.34)
+        let rubberPath = Path(roundedRect: rubberRect, cornerRadius: 3.4)
+        ctx.fill(rubberPath, with: .linearGradient(
+            Gradient(colors: [
+                Color(red: 0.99, green: 0.66, blue: 0.64),
+                Color(red: 0.91, green: 0.49, blue: 0.48)
+            ]),
+            startPoint: CGPoint(x: rubberRect.minX, y: rubberRect.minY),
+            endPoint: CGPoint(x: rubberRect.maxX, y: rubberRect.maxY)
+        ))
+
+        // 金属箍环
+        let band = CGRect(x: cx - 5.0, y: h * 0.46, width: 10.0, height: 2.4)
+        ctx.fill(Path(band), with: .color(Color(white: 0.55)))
+
+        // 哑光黑橡皮套筒
+        let sleeve = CGRect(x: cx - 5.0, y: h * 0.54, width: 10.0, height: h * 0.38)
+        ctx.fill(Path(roundedRect: sleeve, cornerRadius: 2.0), with: .linearGradient(
+            Gradient(colors: [Color(white: 0.28), Color(white: 0.12)]),
+            startPoint: CGPoint(x: sleeve.minX, y: sleeve.midY),
+            endPoint: CGPoint(x: sleeve.maxX, y: sleeve.midY)
+        ))
+        ctx.stroke(Path(roundedRect: sleeve, cornerRadius: 2.0), with: .color(Color.white.opacity(0.22)), lineWidth: 0.6)
+
+        // 整笔 / 局部模式微识别横纹
+        if eraserMode == .wholeStroke {
+            var mark = Path()
+            mark.move(to: CGPoint(x: cx - 2.6, y: h * 0.72))
+            mark.addLine(to: CGPoint(x: cx + 2.6, y: h * 0.72))
+            ctx.stroke(mark, with: .color(Color.white.opacity(0.55)), lineWidth: 1.1)
+        }
+    }
+}
+
+private struct IBRadialMiniChevron: Shape {
+    let up: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        if up {
+            path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.midX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        } else {
+            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        }
+        return path
     }
 }
 

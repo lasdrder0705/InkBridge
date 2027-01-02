@@ -105,6 +105,20 @@ extension EditorCanvasControlling {
     @discardableResult
     func removeAllTapesOnCurrentPageForLiveVoice() -> Int { 0 }
     func forwardLiveVoiceLaserToExternalDisplay(viewportPoint: CGPoint?) {}
+    @discardableResult
+    func pasteText(_ text: String, at stackPoint: CGPoint) -> Bool { false }
+    @discardableResult
+    func fitSelectedImageToPageWithBoundInk() -> Bool { false }
+    func setBarrelEraserActive(_ enabled: Bool, haptics: Bool) {}
+}
+
+/// 长按纸张 / PDF 空白区弹出的「粘贴」微囊请求。
+struct CanvasPasteMenuRequest: Equatable {
+    let pointInView: CGPoint
+    let stackPoint: CGPoint
+    let hasInk: Bool
+    let hasImage: Bool
+    let hasText: Bool
 }
 
 struct ItemSelection: Equatable {
@@ -154,6 +168,12 @@ final class EditorSession {
     var redoesStyle = false
     /// The picture, sticker, text box or link being arranged. The canvas owns it; it's mirrored here for the chrome.
     var selection: ItemSelection?
+    /// 选中条目在 `PageStackController.view` 视口中的实时包围盒，用于定位浮动图片操作栏与更多菜单。
+    var selectionViewportRect: CGRect?
+    /// 长按 PDF/纸张空白区触发的「粘贴」浮层请求。
+    var canvasPasteMenu: CanvasPasteMenuRequest?
+    /// 页面管理器内剪切/拷贝暂存的页面剪贴板（支持跨页粘贴）。
+    @ObservationIgnored var pageClipboard: [CopiedPageSnapshot] = []
     var isEditingText = false
     /// What is kept of the selected picture while it is being cropped. The canvas owns it; it's mirrored here for the chrome.
     var crop: CGRect?
@@ -944,10 +964,219 @@ final class EditorSession {
     /// One step forward or back in the page's stack of pictures and stickers.
     func moveSelection(forward: Bool) {
         guard let selection else { return }
-        document.updateItems(onPage: selection.pageID, actionName: forward ? String(localized: "Bring Forward") : String(localized: "Send Backward")) { items in
+        document.updateItems(onPage: selection.pageID, actionName: forward ? "上移一层" : "下移一层") { items in
             guard let index = items.firstIndex(where: { $0.id == selection.itemID }) else { return }
             let target = index + (forward ? 1 : -1)
             if items.indices.contains(target) { items.swapAt(index, target) }
+        }
+    }
+
+    /// 置于底层 / 置于顶层（在非覆盖墨迹的贴图/图片层中一步到位）。
+    func moveSelectionToEdge(front: Bool) {
+        guard let selection else { return }
+        document.updateItems(onPage: selection.pageID, actionName: front ? "置于顶层" : "置于底层") { items in
+            guard let index = items.firstIndex(where: { $0.id == selection.itemID }) else { return }
+            let item = items.remove(at: index)
+            if front {
+                if let firstOverInk = items.firstIndex(where: \.isOverInk), !item.isOverInk {
+                    items.insert(item, at: firstOverInk)
+                } else {
+                    items.append(item)
+                }
+            } else {
+                items.insert(item, at: 0)
+            }
+        }
+    }
+
+    /// 切换选中图片/条目的锁定状态（锁定后禁止拖动、缩放和旋转）。
+    func toggleSelectionLock() {
+        guard let current = selectedItem else { return }
+        let nextLocked = !current.isLocked
+        updateSelectedItem(actionName: nextLocked ? "锁定图片" : "解锁图片") { item in
+            item.isLocked = nextLocked
+        }
+    }
+
+    /// 拷贝选中图片（含裁剪与翻转结果）或文本到系统剪贴板。
+    func copySelectionToPasteboard() {
+        guard let item = selectedItem else { return }
+        if let file = item.assetFile {
+            let assets = document.package.assetsDirectory
+            if let cg = PageItemRenderer.image(file, assets: assets, crop: item.crop, cached: false) {
+                UIPasteboard.general.image = UIImage(cgImage: cg)
+            }
+        } else if let box = item.text {
+            UIPasteboard.general.string = box.string
+        }
+    }
+
+    /// 剪切选中条目（拷贝到系统剪贴板并从页面移除，一步可撤销）。
+    func cutSelectionToPasteboard() {
+        guard selectedItem != nil else { return }
+        copySelectionToPasteboard()
+        deleteSelection()
+    }
+
+    /// 适合页面：等比居中铺满页面安全区，同时通过画布联动变换图片上方的手写笔迹（同一 Undo 步骤）。
+    func fitSelectedImageToPage() {
+        guard selectedItem?.assetFile != nil, selectedItem?.isLocked != true else { return }
+        if canvas?.fitSelectedImageToPageWithBoundInk() == true {
+            refreshUndoState()
+            return
+        }
+        guard let selection, let page = document.pages.first(where: { $0.id == selection.pageID }),
+              let item = page.items.first(where: { $0.id == selection.itemID }) else { return }
+        let margin: CGFloat = 28
+        let maxW = max(60, page.size.width - margin * 2)
+        let maxH = max(60, page.size.height - margin * 2)
+        let ratio = min(maxW / max(item.size.width, 1), maxH / max(item.size.height, 1))
+        let newSize = CGSize(width: (item.size.width * ratio).rounded(), height: (item.size.height * ratio).rounded())
+        updateSelectedItem(actionName: "适合页面") { target in
+            target.size = newSize
+            target.center = CGPoint(x: page.size.width * 0.5, y: page.size.height * 0.5)
+            target.rotation = 0
+        }
+    }
+
+    /// 水平翻转 / 垂直翻转选中图片（真实生成翻转后位图资产，确保实时视图与 PDF 导出完全一致）。
+    func flipSelectedImage(horizontal: Bool) {
+        guard let selection, let item = selectedItem, let file = item.assetFile, !item.isLocked else { return }
+        let assets = document.package.assetsDirectory
+        document.perform { [self] in
+            let flipped = await Task.detached(priority: .userInitiated) { () -> (data: Data, ext: String)? in
+                guard let src = PageItemRenderer.image(file, assets: assets, crop: nil, cached: false) else { return nil }
+                let size = CGSize(width: src.width, height: src.height)
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1.0
+                format.opaque = false
+                let rendered = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                    let cg = ctx.cgContext
+                    cg.translateBy(x: horizontal ? size.width : 0, y: horizontal ? 0 : size.height)
+                    cg.scaleBy(x: horizontal ? -1 : 1, y: horizontal ? 1 : -1)
+                    UIImage(cgImage: src).draw(in: CGRect(origin: .zero, size: size))
+                }
+                guard let pic = try? PhotoImport.picture(rendered, longSide: 2400) else { return nil }
+                return (pic.data, pic.ext)
+            }.value
+            guard let flipped else { return }
+            guard let newFile = try? await document.package.writeAsset(flipped.data, ext: flipped.ext) else { return }
+            document.updateItems(onPage: selection.pageID, actionName: horizontal ? "水平翻转" : "垂直翻转") { items in
+                guard let idx = items.firstIndex(where: { $0.id == selection.itemID }) else { return }
+                items[idx].content = .image(file: newFile)
+                if horizontal {
+                    items[idx].isFlippedHorizontally.toggle()
+                    if let c = items[idx].crop {
+                        items[idx].crop = CGRect(x: max(0, 1 - c.maxX), y: c.minY, width: c.width, height: c.height)
+                    }
+                } else {
+                    items[idx].isFlippedVertically.toggle()
+                    if let c = items[idx].crop {
+                        items[idx].crop = CGRect(x: c.minX, y: max(0, 1 - c.maxY), width: c.width, height: c.height)
+                    }
+                }
+            }
+            refreshUndoState()
+        }
+    }
+
+    /// 转换为墨印：去除白色纸底并保留深色清晰线条，生成透明背景墨印 PNG 替换当前图片（一步可撤销）。
+    func convertSelectedImageToInkStamp() {
+        guard let selection, let item = selectedItem, let file = item.assetFile, !item.isLocked else { return }
+        let assets = document.package.assetsDirectory
+        document.perform { [self] in
+            let pngData = await Task.detached(priority: .userInitiated) { () -> Data? in
+                guard let src = PageItemRenderer.image(file, assets: assets, crop: item.crop, cached: false) else { return nil }
+                let width = src.width, height = src.height
+                guard width > 0, height > 0 else { return nil }
+                let bytesPerPixel = 4
+                let bytesPerRow = width * bytesPerPixel
+                var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
+                guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                      let ctx = CGContext(
+                        data: &pixels,
+                        width: width,
+                        height: height,
+                        bitsPerComponent: 8,
+                        bytesPerRow: bytesPerRow,
+                        space: space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                      ) else { return nil }
+                ctx.draw(src, in: CGRect(x: 0, y: 0, width: width, height: height))
+                for offset in stride(from: 0, to: pixels.count, by: 4) {
+                    let a = Int(pixels[offset + 3])
+                    if a == 0 { continue }
+                    let r = Float(pixels[offset]) / 255.0
+                    let g = Float(pixels[offset + 1]) / 255.0
+                    let b = Float(pixels[offset + 2]) / 255.0
+                    let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                    // 亮背景转透明，深色线条增强为纯正墨印深蓝黑
+                    let darkness = max(0, min(1, (0.86 - luma) / 0.62))
+                    let outAlpha = UInt8(max(0, min(255, Int((darkness * Float(a)).rounded()))))
+                    if outAlpha < 12 {
+                        pixels[offset] = 0
+                        pixels[offset + 1] = 0
+                        pixels[offset + 2] = 0
+                        pixels[offset + 3] = 0
+                    } else {
+                        let af = Float(outAlpha) / 255.0
+                        pixels[offset] = UInt8(22.0 * af)
+                        pixels[offset + 1] = UInt8(30.0 * af)
+                        pixels[offset + 2] = UInt8(46.0 * af)
+                        pixels[offset + 3] = outAlpha
+                    }
+                }
+                guard let outCG = ctx.makeImage() else { return nil }
+                return UIImage(cgImage: outCG).pngData()
+            }.value
+            guard let pngData else { return }
+            guard let newFile = try? await document.package.writeAsset(pngData, ext: "png") else { return }
+            document.updateItems(onPage: selection.pageID, actionName: "转换为墨印") { items in
+                guard let idx = items.firstIndex(where: { $0.id == selection.itemID }) else { return }
+                items[idx].content = .image(file: newFile)
+                items[idx].crop = nil
+                items[idx].isInkStamp = true
+            }
+            refreshUndoState()
+        }
+    }
+
+    /// 切换方角 / 圆角。
+    func toggleSelectedImageRoundedCorners() {
+        guard let current = selectedItem, current.assetFile != nil else { return }
+        let next = !current.isRoundedCorners
+        updateSelectedItem(actionName: next ? "设为圆角" : "设为方角") { item in
+            item.isRoundedCorners = next
+        }
+    }
+
+    /// 切换停用 / 启用文本绕排。
+    func toggleSelectedImageTextWrap() {
+        guard let current = selectedItem, current.assetFile != nil else { return }
+        let next = !current.textWrapEnabled
+        updateSelectedItem(actionName: next ? "启用文本绕排" : "停用文本绕排") { item in
+            item.textWrapEnabled = next
+        }
+    }
+
+    /// 切换启用 / 停用图片说明文字。
+    func toggleSelectedImageCaption() {
+        guard let current = selectedItem, current.assetFile != nil else { return }
+        let next = !current.showsCaption
+        updateSelectedItem(actionName: next ? "启用说明文字" : "停用说明文字") { item in
+            item.showsCaption = next
+            if next && item.captionText.isEmpty {
+                item.captionText = "图片说明"
+            }
+        }
+    }
+
+    /// 更新图片说明文字内容。
+    func setSelectedImageCaption(_ text: String) {
+        guard selectedItem?.assetFile != nil else { return }
+        updateSelectedItem(actionName: "编辑说明文字") { item in
+            item.showsCaption = true
+            item.captionText = text
         }
     }
 

@@ -281,10 +281,37 @@ public protocol InkAuthoringVoiceInputProvider: AnyObject {
     func voiceInputStatus() async -> InkAuthoringVoiceInputEvent
 }
 
+/// 音频/视频音轨离线语音转写结果（由主应用注入的端侧 SherpaSenseVoiceEngine / SFSpeechRecognizer 返回）。
+public struct InkAuthoringAudioTranscriptionResult: Sendable, Equatable {
+    public let transcript: String
+    public let engine: String
+    public let durationSec: Double?
+    public let error: String?
+
+    public init(
+        transcript: String,
+        engine: String,
+        durationSec: Double? = nil,
+        error: String? = nil
+    ) {
+        self.transcript = transcript
+        self.engine = engine
+        self.durationSec = durationSec
+        self.error = error
+    }
+}
+
+/// 墨页主应用向内置编程工坊注入的端侧音视频语音转写桥接协议。
+@MainActor
+public protocol InkAuthoringMediaDecoderProvider: AnyObject {
+    func transcribeAudioFile(at url: URL, locale: String) async throws -> InkAuthoringAudioTranscriptionResult
+}
+
 @MainActor
 enum AuthoringBridgeHub {
     static weak var fallbackModelProvider: (any InkAuthoringModelProvider)?
     static weak var fallbackVoiceInputProvider: (any InkAuthoringVoiceInputProvider)?
+    static weak var fallbackMediaDecoderProvider: (any InkAuthoringMediaDecoderProvider)?
     static let unifiedModelConfigDidChange = Notification.Name("InkBridgeAuthoring.UnifiedModelConfigDidChange")
 
     static var activeModelProvider: (any InkAuthoringModelProvider)? {
@@ -300,6 +327,14 @@ enum AuthoringBridgeHub {
         return InkAuthoringViewController.sharedVoiceInputProvider ?? fallbackVoiceInputProvider
         #else
         return fallbackVoiceInputProvider
+        #endif
+    }
+
+    static var activeMediaDecoderProvider: (any InkAuthoringMediaDecoderProvider)? {
+        #if os(iOS)
+        return InkAuthoringViewController.sharedMediaDecoderProvider ?? fallbackMediaDecoderProvider
+        #else
+        return fallbackMediaDecoderProvider
         #endif
     }
 }

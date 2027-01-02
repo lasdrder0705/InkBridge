@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import InkBridgeKit
 
 // MARK: - InkBridgeSettingsModalView（墨页统一经典分栏设置面板）
@@ -20,6 +21,7 @@ struct InkBridgeSettingsModalView: View {
         case projection = "投屏与演示"
         case lanTransfer = "局域网传输"
         case general = "通用与纸张"
+        case diagnostics = "运行诊断与日志"
 
         var id: String { rawValue }
 
@@ -32,6 +34,7 @@ struct InkBridgeSettingsModalView: View {
             case .projection: return .projector
             case .lanTransfer: return .lanPush
             case .general: return .settings
+            case .diagnostics: return .diagnostics
             }
         }
     }
@@ -215,6 +218,8 @@ private struct InkBridgeSettingsDetailRouter: View {
             InkBridgeLANSettingsView()
         case .general:
             InkBridgeGeneralSettingsView(onOpenLegacyAdvanced: onOpenLegacyAdvanced)
+        case .diagnostics:
+            InkBridgeDiagnosticsSettingsView()
         }
     }
 }
@@ -544,6 +549,7 @@ private struct InkBridgeGeneralAppearanceSection: View {
 }
 
 private struct InkBridgeGeneralPaperSection: View {
+    @State private var prefs = InkBridgePreferencesStore.shared
     @AppStorage(SettingsKey.drawingInput) private var drawingInput: DrawingInput = .initial
     @AppStorage(SettingsKey.leftHanded) private var leftHanded = false
     @AppStorage(SettingsKey.defaultTemplate) private var defaultTemplate: PaperTemplate = .narrowRuled
@@ -566,6 +572,29 @@ private struct InkBridgeGeneralPaperSection: View {
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 260)
+            }
+            .padding(14)
+
+            Rectangle().fill(IBColor.line).frame(height: 1)
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("直尺刻度基准")
+                        .font(IBFont.footnote)
+                        .fontWeight(.medium)
+                        .foregroundStyle(IBColor.textPrimary)
+                    Text(prefs.rulerScaleMode.chineseLabel)
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textTertiary)
+                }
+                Spacer()
+                Picker("直尺刻度基准", selection: $prefs.rulerScaleMode) {
+                    ForEach(IBRulerScaleMode.allCases) { mode in
+                        Text(mode.shortLabel).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 224)
             }
             .padding(14)
 
@@ -716,4 +745,362 @@ private struct InkBridgeGeneralToggleRow: View {
         }
         .padding(14)
     }
+}
+
+
+// MARK: - 运行诊断与日志设置页（实时 CPU/GPU/内存遥测 + 有界环形操作日志 + 导出与清空）
+
+private struct InkBridgeDiagnosticsSettingsView: View {
+    @State private var metrics: IBHardwareMetricsSnapshot = InkBridgeDiagnosticLogger.shared.currentHardwareMetrics()
+    @State private var events: [IBDiagnosticEvent] = InkBridgeDiagnosticLogger.shared.recentEvents(limit: 120)
+    @State private var diskBytesUsed: Int = InkBridgeDiagnosticLogger.shared.totalDiskBytesUsed
+    @State private var selectedCategory: IBDiagnosticCategory? = nil
+    @State private var exportedFileURL: URL?
+    @State private var showShareSheet = false
+    @State private var showClearConfirm = false
+    @State private var statusBanner: String?
+
+    private static let timeFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "HH:mm:ss.SSS"
+        return fmt
+    }()
+
+    private var filteredEvents: [IBDiagnosticEvent] {
+        guard let selectedCategory else { return events }
+        return events.filter { $0.category == selectedCategory }
+    }
+
+    private var diskUsageRatio: Double {
+        let limit = Double(max(1, InkBridgeDiagnosticLogger.maxTotalDiskBytes))
+        return min(max(Double(diskBytesUsed) / limit, 0), 1)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                hardwareMetricsSection
+                storageAndActionsSection
+                recentLogsSection
+            }
+            .padding(20)
+        }
+        .background(IBColor.surfaceSunken)
+        .task {
+            refreshSnapshot()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { break }
+                refreshSnapshot()
+            }
+        }
+        .confirmationDialog("确认清空全部本地诊断日志？", isPresented: $showClearConfirm, titleVisibility: .visible) {
+            Button("清空日志", role: .destructive) {
+                InkBridgeDiagnosticLogger.shared.clearAllLogs()
+                refreshSnapshot()
+                statusBanner = "已清空全部本地诊断日志与卡顿计数"
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("该操作仅清除诊断日志文件，不会影响任何笔记或课件内容。")
+        }
+        .sheet(isPresented: $showShareSheet) {
+            if let exportedFileURL {
+                IBDiagnosticsShareSheet(items: [exportedFileURL])
+            }
+        }
+    }
+
+    private var hardwareMetricsSection: some View {
+        InkBridgeSettingsCardSection(title: "实时硬件与渲染状态（每 2 秒采样）") {
+            HStack(spacing: 0) {
+                metricCell(
+                    label: "CPU 占用",
+                    value: String(format: "%.1f%%", metrics.cpuUsagePercent),
+                    footnote: "应用进程累计",
+                    tint: metrics.cpuUsagePercent > 80 ? IBColor.warning : IBColor.textPrimary
+                )
+                Rectangle().fill(IBColor.line).frame(width: 1)
+                metricCell(
+                    label: "内存占用",
+                    value: String(format: "%.0f MB", metrics.memoryUsedMB),
+                    footnote: String(format: "总计 %.1f GB", metrics.memoryTotalMB / 1024.0),
+                    tint: IBColor.textPrimary
+                )
+                Rectangle().fill(IBColor.line).frame(width: 1)
+                metricCell(
+                    label: "GPU 显存",
+                    value: String(format: "%.1f MB", metrics.gpuAllocatedMB),
+                    footnote: "Metal 当前分配",
+                    tint: IBColor.textPrimary
+                )
+                Rectangle().fill(IBColor.line).frame(width: 1)
+                metricCell(
+                    label: "热状态 / 卡顿",
+                    value: metrics.thermalState,
+                    footnote: "卡顿 \(metrics.hitchCount) 次",
+                    tint: thermalTint(level: metrics.thermalLevel)
+                )
+            }
+            .frame(height: 82)
+        }
+    }
+
+    private var storageAndActionsSection: some View {
+        InkBridgeSettingsCardSection(title: "本地环形日志配额与操作") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本地日志占用")
+                            .font(IBFont.footnote)
+                            .fontWeight(.medium)
+                            .foregroundStyle(IBColor.textPrimary)
+                        Text("单机本地有界循环写入，上限 6.0 MB，超出自动覆盖最早分段")
+                            .font(IBFont.caption)
+                            .foregroundStyle(IBColor.textTertiary)
+                    }
+                    Spacer()
+                    Text("\(formatBytes(diskBytesUsed)) / 6.0 MB")
+                        .font(IBFont.mono(12.5, weight: .semibold))
+                        .foregroundStyle(IBColor.textSecondary)
+                }
+
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(IBColor.surfaceSunken)
+                        Capsule()
+                            .fill(diskUsageRatio > 0.85 ? IBColor.warning : IBColor.accent)
+                            .frame(width: max(4, proxy.size.width * diskUsageRatio))
+                    }
+                }
+                .frame(height: 6)
+
+                HStack(spacing: 10) {
+                    Button {
+                        exportLogs()
+                    } label: {
+                        HStack(spacing: 6) {
+                            InkBridgeIcon(.share, size: 14, color: IBColor.onAccent)
+                            Text("导出诊断日志")
+                                .font(IBFont.caption)
+                                .foregroundStyle(IBColor.onAccent)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous).fill(IBColor.accent))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        refreshSnapshot()
+                        statusBanner = "已刷新实时硬件快照与最近操作日志"
+                    } label: {
+                        HStack(spacing: 5) {
+                            InkBridgeIcon(.rotateReset, size: 13.5, color: IBColor.textPrimary)
+                            Text("刷新")
+                                .font(IBFont.caption)
+                                .foregroundStyle(IBColor.textPrimary)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous).fill(IBColor.surfaceSunken))
+                        .overlay(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous).stroke(IBColor.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        showClearConfirm = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            InkBridgeIcon(.trash, size: 13.5, color: IBColor.danger)
+                            Text("清空日志")
+                                .font(IBFont.caption)
+                                .foregroundStyle(IBColor.danger)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous).fill(IBColor.dangerSoft))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let statusBanner {
+                    Text(statusBanner)
+                        .font(IBFont.caption2)
+                        .foregroundStyle(IBColor.accent)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private var recentLogsSection: some View {
+        InkBridgeSettingsCardSection(title: "最近运行与操作日志（共 \(filteredEvents.count) 条）") {
+            VStack(alignment: .leading, spacing: 0) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        categoryChip(title: "全部", category: nil)
+                        ForEach(IBDiagnosticCategory.allCases, id: \.rawValue) { cat in
+                            categoryChip(title: cat.displayTitle, category: cat)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+
+                Rectangle().fill(IBColor.line).frame(height: 1)
+
+                if filteredEvents.isEmpty {
+                    Text("当前筛选条件下暂无诊断日志记录")
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textTertiary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 24)
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(filteredEvents.prefix(80).enumerated()), id: \.element.id) { idx, event in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Text(Self.timeFormatter.string(from: event.timestamp))
+                                        .font(IBFont.mono(11))
+                                        .foregroundStyle(IBColor.textTertiary)
+                                    Text(event.category.displayTitle)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(categoryColor(event.category))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(categoryColor(event.category).opacity(0.12)))
+                                    Text(event.action)
+                                        .font(IBFont.footnoteSemibold)
+                                        .foregroundStyle(IBColor.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
+
+                                if !event.detail.isEmpty {
+                                    Text(event.detail)
+                                        .font(IBFont.caption)
+                                        .foregroundStyle(IBColor.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+
+                                if let hw = event.hardware {
+                                    Text(String(
+                                        format: "CPU %.1f%% · 内存 %.0f MB · GPU %.1f MB · %@",
+                                        hw.cpuUsagePercent, hw.memoryUsedMB, hw.gpuAllocatedMB, hw.thermalState
+                                    ))
+                                    .font(IBFont.mono(10.5))
+                                    .foregroundStyle(IBColor.textTertiary)
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+
+                            if idx < min(filteredEvents.count, 80) - 1 {
+                                Rectangle().fill(IBColor.line).frame(height: 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func metricCell(label: String, value: String, footnote: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(IBFont.caption2)
+                .foregroundStyle(IBColor.textTertiary)
+            Text(value)
+                .font(IBFont.mono(16, weight: .semibold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            Text(footnote)
+                .font(.system(size: 10.5))
+                .foregroundStyle(IBColor.textSecondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+    }
+
+    private func categoryChip(title: String, category: IBDiagnosticCategory?) -> some View {
+        let isSelected = selectedCategory == category
+        return Button {
+            selectedCategory = category
+        } label: {
+            Text(title)
+                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? IBColor.accent : IBColor.textSecondary)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(Capsule().fill(isSelected ? IBColor.accentSoft : IBColor.surfaceSunken))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func thermalTint(level: Int) -> Color {
+        switch level {
+        case 0: return IBColor.success
+        case 1: return IBColor.warning
+        default: return IBColor.danger
+        }
+    }
+
+    private func categoryColor(_ category: IBDiagnosticCategory) -> Color {
+        switch category {
+        case .error: return IBColor.danger
+        case .performance: return IBColor.warning
+        case .teaching, .authoring: return IBColor.aiCyan
+        case .lan, .export: return IBColor.success
+        default: return IBColor.accent
+        }
+    }
+
+    private func refreshSnapshot() {
+        metrics = InkBridgeDiagnosticLogger.shared.currentHardwareMetrics()
+        events = InkBridgeDiagnosticLogger.shared.recentEvents(limit: 120)
+        diskBytesUsed = InkBridgeDiagnosticLogger.shared.totalDiskBytesUsed
+    }
+
+    private func exportLogs() {
+        let data = InkBridgeDiagnosticLogger.shared.exportLogsArchiveData()
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd_HHmmss"
+        let filename = "inkbridge-diagnostics-\(fmt.string(from: Date())).json"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+        do {
+            try data.write(to: url, options: .atomic)
+            exportedFileURL = url
+            showShareSheet = true
+            statusBanner = "已生成诊断日志归档（\(formatBytes(data.count))）"
+        } catch {
+            statusBanner = "导出诊断日志失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func formatBytes(_ bytes: Int) -> String {
+        if bytes >= 1_048_576 {
+            return String(format: "%.2f MB", Double(bytes) / 1_048_576.0)
+        }
+        if bytes >= 1_024 {
+            return String(format: "%.1f KB", Double(bytes) / 1_024.0)
+        }
+        return "\(bytes) B"
+    }
+}
+
+private struct IBDiagnosticsShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

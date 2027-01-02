@@ -1,5 +1,6 @@
 import SwiftUI
 import PencilKit
+import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
 import WebKit
@@ -73,6 +74,23 @@ struct HTMLCoursewareEditorView: View {
     @State private var rulerAngleDraftText: String = ""
     @State private var rulerAngleInputError: String?
     @FocusState private var isRulerAngleFieldFocused: Bool
+
+    // 录音 / 计时 / 贴图编辑 / 全屏 AI 答疑直跳状态
+    @State private var showAudioRecorderPill = false
+    @State private var isAudioRecording = false
+    @State private var showStudyTimerPill = false
+    @State private var isStudyTimerActive = false
+    @State private var showImagePhotoPicker = false
+    @State private var selectedPhotoPickerItem: PhotosPickerItem?
+    @State private var showImageMoreMenu = false
+    @State private var showImageFormatSubmenu = false
+    @State private var showImageCaptionAlert = false
+    @State private var imageCaptionDraft = ""
+    private struct FullScreenQALaunch: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+    @State private var pendingFullScreenQALaunch: FullScreenQALaunch?
     private var authoring: CourseAuthoringPresenter { editorOwner.authoring }
     @State private var htmlCanvasProvider: HTMLCoursewareCanvasProvider?
     private var liveVoice: LiveVoiceSessionController { editorOwner.liveVoice }
@@ -135,6 +153,18 @@ struct HTMLCoursewareEditorView: View {
         controller.isPresentingExternal || isPreviewProjectionOn
     }
 
+    private var shouldShowExternalProjectionButton: Bool {
+        externalDisplay.isConnected || externalDisplay.isSystemScreenCaptured || isAnyProjectionOrSharingActive
+    }
+
+    private var audioStorageDirectoryURL: URL {
+        let dir = coursewareStore.annotationsRootURL
+            .appending(path: controller.item.id.uuidString.lowercased(), directoryHint: .isDirectory)
+            .appending(path: "recordings", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // 顶部 52pt 经典固定工具栏（仅在「经典顶部固定栏」模式下显示；Notability 悬浮风格与全屏模式下彻底隐藏，消除双层顶栏占位）
@@ -154,7 +184,10 @@ struct HTMLCoursewareEditorView: View {
                     canRedo: controller.canRedo,
                     isAIEnabled: aiCoordinator.isAIEnabled,
                     isProjecting: isAnyProjectionOrSharingActive,
+                    showsExternalProjectionButton: shouldShowExternalProjectionButton,
                     isPageDrawerOpen: showPageDrawer,
+                    isAudioRecording: isAudioRecording,
+                    isStudyTimerActive: isStudyTimerActive,
                     onBackToLibrary: { requestLeave(.library) },
                     onShare: { openExportSheet() },
                     onUndo: { controller.undo() },
@@ -170,6 +203,21 @@ struct HTMLCoursewareEditorView: View {
                         openStylePopoverTool = nil
                         showProjectionBubble = false
                         showInsertActionMenu = true
+                    },
+                    onAddImage: {
+                        openStylePopoverTool = nil
+                        showProjectionBubble = false
+                        showImagePhotoPicker = true
+                    },
+                    onToggleAudioRecorder: {
+                        withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                            showAudioRecorderPill.toggle()
+                        }
+                    },
+                    onToggleStudyTimer: {
+                        withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                            showStudyTimerPill.toggle()
+                        }
                     },
                     onTogglePageManager: {
                         openStylePopoverTool = nil
@@ -285,8 +333,10 @@ struct HTMLCoursewareEditorView: View {
                         .zIndex(25)
                 }
 
-                // 4. AI 手写区域青蓝扫描识别框（覆盖停顿倒计时、手动确认与分析中）
-                if let captureRect = aiCoordinator.pendingCaptureRect, showsAICaptureOverlay {
+                // 4. AI 手写区域外框（仅在非套索选中态展示，严禁在自由/方形套索选框内部叠加任何 AI 思考或遮罩）
+                if let captureRect = aiCoordinator.pendingCaptureRect,
+                   showsAICaptureOverlay,
+                   controller.lassoSelection == nil {
                     AIRecognitionCaptureOverlay(rect: captureRect)
                         .zIndex(16)
                 }
@@ -299,6 +349,50 @@ struct HTMLCoursewareEditorView: View {
                 if let lasso = controller.lassoSelection {
                     lassoFloatingBar(lasso)
                         .zIndex(22)
+                }
+
+                // 6b. 选中 HTML 贴图的操作栏与 ••• 菜单 / 格式子菜单
+                if let selectedImage = controller.selectedImageSelection {
+                    selectedImageFloatingBar(selectedImage)
+                        .zIndex(23)
+                }
+
+                // 6c. 独立悬浮录音与学习计时微囊
+                if showAudioRecorderPill {
+                    IBAudioRecorderFloatingPill(
+                        storageDirectoryURL: audioStorageDirectoryURL,
+                        onRecordingStateChanged: { active in
+                            isAudioRecording = active
+                        },
+                        onClose: {
+                            withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                                showAudioRecorderPill = false
+                            }
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.top, activeTopChromeHeight + 14)
+                    .padding(.trailing, 18)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    .zIndex(34)
+                }
+
+                if showStudyTimerPill {
+                    IBStudyTimerFloatingPill(
+                        onActiveStateChanged: { active in
+                            isStudyTimerActive = active
+                        },
+                        onClose: {
+                            withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                                showStudyTimerPill = false
+                            }
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.top, activeTopChromeHeight + 14)
+                    .padding(.leading, 64)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                    .zIndex(34)
                 }
 
                 // 7. 空白处笔尖长按 0.6s 快捷上下文气泡
@@ -552,6 +646,10 @@ struct HTMLCoursewareEditorView: View {
                     closeAICard()
                 }
             }
+            .onChange(of: controller.selectedImageSelection?.item.id) { _, _ in
+                showImageMoreMenu = false
+                showImageFormatSubmenu = false
+            }
             .onChange(of: controller.isRulerAngleInputPresented) { _, presented in
                 if presented {
                     rulerAngleDraftText = InteractiveRulerView.editableAngleString(for: controller.rulerAngleDegrees)
@@ -660,6 +758,11 @@ struct HTMLCoursewareEditorView: View {
             bindHTMLAIConversationDocument()
             attachLiveVoiceHTMLSurface()
             bindHTMLLessonCallbacks()
+            InkBridgeDiagnosticLogger.shared.log(
+                .canvas,
+                action: "html_editor_open",
+                detail: "item=\(controller.item.title) scene=\(controller.currentSceneKey)"
+            )
             controller.onWebFullscreenChange = { active in
                 setFullscreenState(active, notifyWeb: false)
             }
@@ -799,6 +902,34 @@ struct HTMLCoursewareEditorView: View {
                 ShareSheet(items: items)
             }
         }
+        .photosPicker(isPresented: $showImagePhotoPicker, selection: $selectedPhotoPickerItem, matching: .images)
+        .onChange(of: selectedPhotoPickerItem) { _, nextItem in
+            guard let nextItem else { return }
+            selectedPhotoPickerItem = nil
+            Task { @MainActor in
+                if let data = try? await nextItem.loadTransferable(type: Data.self),
+                   let image = UIImage(data: data) {
+                    controller.insertImage(image)
+                    InkBridgeDiagnosticLogger.shared.log(.canvas, action: "html_image_import", detail: "bytes=\(data.count)")
+                }
+            }
+        }
+        .alert("编辑图片说明文字", isPresented: $showImageCaptionAlert) {
+            TextField("输入说明文字", text: $imageCaptionDraft)
+            Button("取消", role: .cancel) {}
+            Button("确定") {
+                controller.updateSelectedImageCaption(imageCaptionDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+        .fullScreenCover(item: $pendingFullScreenQALaunch) { launch in
+            HomeQADeskView(
+                initialAutoSubmitImage: launch.image,
+                backButtonTitle: "返回笔记",
+                onClose: {
+                    pendingFullScreenQALaunch = nil
+                }
+            )
+        }
     }
 
     // MARK: - 双向状态映射
@@ -868,9 +999,13 @@ struct HTMLCoursewareEditorView: View {
             canRedo: controller.canRedo,
             isAIEnabled: aiCoordinator.isAIEnabled,
             isProjecting: isAnyProjectionOrSharingActive,
+            showsExternalProjectionButton: shouldShowExternalProjectionButton,
+            rendersDetachedTopLeftBackButton: true,
             isPageDrawerOpen: showPageDrawer,
             isStylePopoverOpen: openStylePopoverTool != nil,
             showsLeftFavoritesBar: prefs.showLeftFavoritesBarInHTML,
+            isAudioRecording: isAudioRecording,
+            isStudyTimerActive: isStudyTimerActive,
             onBackToLibrary: { requestLeave(.library) },
             onUndo: { controller.undo() },
             onRedo: { controller.redo() },
@@ -927,6 +1062,21 @@ struct HTMLCoursewareEditorView: View {
             },
             onAddTextBox: {
                 controller.selectTool(.text)
+            },
+            onAddImage: {
+                openStylePopoverTool = nil
+                showProjectionBubble = false
+                showImagePhotoPicker = true
+            },
+            onToggleAudioRecorder: {
+                withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                    showAudioRecorderPill.toggle()
+                }
+            },
+            onToggleStudyTimer: {
+                withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                    showStudyTimerPill.toggle()
+                }
             },
             onToggleAI: {
                 aiCoordinator.isAIEnabled.toggle()
@@ -1002,8 +1152,11 @@ struct HTMLCoursewareEditorView: View {
             canRedo: controller.canRedo,
             isAIEnabled: aiCoordinator.isAIEnabled,
             isProjecting: isAnyProjectionOrSharingActive,
+            showsExternalProjectionButton: shouldShowExternalProjectionButton,
             isPageDrawerOpen: showPageDrawer,
             isStylePopoverOpen: openStylePopoverTool != nil,
+            isAudioRecording: isAudioRecording,
+            isStudyTimerActive: isStudyTimerActive,
             favorites: $coursewareStore.favoriteToolBar,
             onUndo: { controller.undo() },
             onRedo: { controller.redo() },
@@ -1060,6 +1213,21 @@ struct HTMLCoursewareEditorView: View {
             },
             onAddTextBox: {
                 controller.selectTool(.text)
+            },
+            onAddImage: {
+                openStylePopoverTool = nil
+                showProjectionBubble = false
+                showImagePhotoPicker = true
+            },
+            onToggleAudioRecorder: {
+                withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                    showAudioRecorderPill.toggle()
+                }
+            },
+            onToggleStudyTimer: {
+                withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                    showStudyTimerPill.toggle()
+                }
             },
             onSelectFavoriteSlot: { slot in
                 openStylePopoverTool = nil
@@ -1657,29 +1825,294 @@ struct HTMLCoursewareEditorView: View {
     }
 
     private func blankAreaContextBubble(_ request: CanvasContextMenuRequest) -> some View {
-        ZStack {
+        let canPaste = UIPasteboard.general.hasImages || UIPasteboard.general.hasStrings
+        return ZStack {
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture { controller.dismissContextMenu() }
 
             HStack(spacing: 4) {
                 ForEach(CanvasQuickContextAction.allCases, id: \.self) { action in
+                    let isPaste = (action == .paste)
                     Button {
+                        if isPaste {
+                            InkBridgeDiagnosticLogger.shared.log(.canvas, action: "html_blank_paste")
+                        }
                         controller.performQuickContextAction(action)
                     } label: {
                         Text(action.displayName)
-                            .font(IBFont.caption)
-                            .foregroundStyle(action == .clearCurrentLayer ? IBColor.danger : IBColor.textPrimary)
+                            .font(isPaste ? .system(size: 12.5, weight: .semibold) : IBFont.caption)
+                            .foregroundStyle(
+                                action == .clearCurrentLayer
+                                    ? IBColor.danger
+                                    : (isPaste ? (canPaste ? IBColor.accent : IBColor.textDisabled) : IBColor.textPrimary)
+                            )
                             .padding(.horizontal, 10)
                             .frame(height: 30)
                     }
                     .buttonStyle(.plain)
+                    .disabled(isPaste && !canPaste)
+                    .accessibilityIdentifier(isPaste ? "html.blank.context.paste" : "html.blank.context.\(action.rawValue)")
                 }
             }
             .padding(.horizontal, 4)
             .ibLiquidGlass(in: Capsule())
-            .position(x: max(160, request.screenPoint.x), y: max(48, request.screenPoint.y - 34))
+            .position(x: min(max(180, request.screenPoint.x), max(180, stageWidth - 180)), y: max(54, request.screenPoint.y - 34))
         }
+    }
+
+    @ViewBuilder
+    private func selectedImageFloatingBar(_ selection: HTMLCanvasImageSelectionSnapshot) -> some View {
+        GeometryReader { geo in
+            let item = selection.item
+            let w = max(geo.size.width, 360)
+            let h = max(geo.size.height, 320)
+            let barHalfW: CGFloat = selection.isCropping ? 120 : 186
+            let centerX = min(max(selection.screenBounds.midX, barHalfW + 14), max(barHalfW + 14, w - barHalfW - 14))
+            let preferredY = selection.screenBounds.midY
+            let clampedY = min(max(preferredY, activeTopChromeHeight + 52), h - 86)
+
+            ZStack(alignment: .topLeading) {
+                if showImageMoreMenu {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                        }
+                }
+
+                // 主深色磨砂悬浮操作胶囊（1:1 对标截图）
+                HStack(spacing: 4) {
+                    if selection.isCropping {
+                        Button {
+                            controller.resetSelectedImageCrop()
+                        } label: {
+                            Text("重置裁剪")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.86))
+                                .padding(.horizontal, 10)
+                                .frame(height: 30)
+                        }
+                        .buttonStyle(.plain)
+
+                        Rectangle().fill(Color.white.opacity(0.22)).frame(width: 1, height: 16)
+
+                        Button {
+                            controller.toggleSelectedImageCropping()
+                        } label: {
+                            Text("完成裁剪")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 12)
+                                .frame(height: 30)
+                                .background(Capsule().fill(IBColor.accent))
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        imageActionIconButton(systemName: "crop", label: "裁剪") {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                            controller.toggleSelectedImageCropping()
+                        }
+                        imageActionIconButton(systemName: "plus.square.on.square", label: "复制副本") {
+                            controller.duplicateSelectedImage()
+                        }
+                        imageActionIconButton(systemName: "scissors", label: "剪切") {
+                            controller.cutSelectedImage()
+                        }
+                        imageActionIconButton(systemName: "doc.on.doc", label: "拷贝") {
+                            controller.copySelectedImage()
+                        }
+                        imageActionIconButton(systemName: item.isLocked ? "lock.fill" : "lock.open", label: item.isLocked ? "解锁" : "锁定") {
+                            controller.toggleSelectedImageLock()
+                        }
+                        imageActionIconButton(systemName: "square.3.layers.3d.top.filled", label: "上移一层", disabled: !selection.canBringForward) {
+                            controller.bringSelectedImageForward()
+                        }
+                        imageActionIconButton(systemName: "square.3.layers.3d.bottom.filled", label: "下移一层", disabled: !selection.canSendBackward) {
+                            controller.sendSelectedImageBackward()
+                        }
+                        imageActionIconButton(systemName: "trash", label: "删除", tint: Color(red: 1.0, green: 0.36, blue: 0.36)) {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                            controller.deleteSelectedImage()
+                        }
+                        imageActionIconButton(systemName: "ellipsis.circle", label: "更多操作") {
+                            withAnimation(IBMotion.easeFast) {
+                                showImageMoreMenu.toggle()
+                                if !showImageMoreMenu { showImageFormatSubmenu = false }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 40)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color(white: 0.16, opacity: 0.90))
+                        .overlay(Capsule(style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.75))
+                )
+                .shadow(color: Color.black.opacity(0.24), radius: 14, y: 6)
+                .position(x: centerX, y: clampedY)
+                .accessibilityIdentifier("html.image.actionBar")
+
+                if showImageMoreMenu && !selection.isCropping {
+                    let menuW: CGFloat = 186
+                    let menuX = min(max(centerX + 86, menuW * 0.5 + 12), max(menuW * 0.5 + 12, w - menuW * 0.5 - 12))
+                    let menuY = max(activeTopChromeHeight + 135, clampedY - 122)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        imageMoreMenuRow(icon: "paintbrush.pointed", title: item.isInkStamp ? "还原原图" : "转换为墨印") {
+                            controller.toggleSelectedImageInkStamp()
+                            showImageMoreMenu = false
+                        }
+                        imageMoreMenuRow(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right", title: "水平翻转") {
+                            controller.flipSelectedImageHorizontal()
+                            showImageMoreMenu = false
+                        }
+                        imageMoreMenuRow(icon: "arrow.up.and.down.righttriangle.up.righttriangle.down", title: "垂直翻转") {
+                            controller.flipSelectedImageVertical()
+                            showImageMoreMenu = false
+                        }
+                        imageMoreMenuRow(icon: "arrow.up.left.and.arrow.down.right", title: "适合页面") {
+                            controller.fitSelectedImageToPage()
+                            showImageMoreMenu = false
+                        }
+                        imageMoreMenuRow(icon: "square.2.layers.3d.bottom.filled", title: "置于底层") {
+                            controller.sendSelectedImageToBack()
+                            showImageMoreMenu = false
+                        }
+                        imageMoreMenuRow(icon: "square.2.layers.3d.top.filled", title: "置于顶层") {
+                            controller.bringSelectedImageToFront()
+                            showImageMoreMenu = false
+                        }
+                        Divider().background(Color.white.opacity(0.18)).padding(.vertical, 2)
+                        Button {
+                            withAnimation(IBMotion.easeFast) {
+                                showImageFormatSubmenu.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("格式")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(Color.white)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Color.white.opacity(0.72))
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(showImageFormatSubmenu ? Color.white.opacity(0.14) : Color.clear)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(8)
+                    .frame(width: menuW)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color(white: 0.24, opacity: 0.92))
+                            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.75))
+                    )
+                    .shadow(color: Color.black.opacity(0.28), radius: 18, y: 8)
+                    .position(x: menuX, y: menuY)
+
+                    if showImageFormatSubmenu {
+                        let subW: CGFloat = 172
+                        let rightCandidate = menuX + menuW * 0.5 + subW * 0.5 + 8
+                        let subX = (rightCandidate + subW * 0.5 <= w - 8)
+                            ? rightCandidate
+                            : max(subW * 0.5 + 8, menuX - menuW * 0.5 - subW * 0.5 - 8)
+                        let subY = min(h - 76, menuY + 78)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            imageMoreMenuRow(
+                                icon: "text.alignleft",
+                                title: item.textWrapEnabled ? "停用文本绕排" : "启用文本绕排"
+                            ) {
+                                controller.toggleSelectedImageTextWrap()
+                                showImageMoreMenu = false
+                                showImageFormatSubmenu = false
+                            }
+                            imageMoreMenuRow(
+                                icon: item.isRoundedCorners ? "square" : "square.dashed",
+                                title: item.isRoundedCorners ? "方角" : "圆角"
+                            ) {
+                                controller.toggleSelectedImageRoundedCorners()
+                                showImageMoreMenu = false
+                                showImageFormatSubmenu = false
+                            }
+                            imageMoreMenuRow(
+                                icon: "captions.bubble",
+                                title: item.captionEnabled ? "停用说明文字" : "启用说明文字"
+                            ) {
+                                if item.captionEnabled {
+                                    controller.toggleSelectedImageCaption()
+                                } else {
+                                    imageCaptionDraft = item.captionText
+                                    showImageCaptionAlert = true
+                                }
+                                showImageMoreMenu = false
+                                showImageFormatSubmenu = false
+                            }
+                        }
+                        .padding(8)
+                        .frame(width: subW)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(Color(white: 0.24, opacity: 0.94))
+                                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.75))
+                        )
+                        .shadow(color: Color.black.opacity(0.28), radius: 16, y: 8)
+                        .position(x: subX, y: subY)
+                    }
+                }
+            }
+        }
+    }
+
+    private func imageActionIconButton(
+        systemName: String,
+        label: String,
+        tint: Color = .white,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 14.5, weight: .medium))
+                .foregroundStyle(disabled ? Color.white.opacity(0.32) : tint)
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
+    private func imageMoreMenuRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.88))
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(Color.white)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func rectLassoStatusTitle(_ lasso: CanvasLassoSelectionSnapshot) -> String {
@@ -2310,6 +2743,28 @@ struct HTMLCoursewareEditorView: View {
         _ lasso: CanvasLassoSelectionSnapshot,
         preferredMode: LessonMaterialAttachMode
     ) {
+        if preferredMode == .composite {
+            InkBridgeDiagnosticLogger.shared.log(
+                .canvas,
+                action: "html_lasso_teach_fullscreen_qa",
+                detail: "mode=\(lasso.mode.rawValue) strokes=\(lasso.count)"
+            )
+            Task { @MainActor in
+                if let composite = await controller.captureLassoCompositeImage() {
+                    pendingFullScreenQALaunch = FullScreenQALaunch(image: composite)
+                    return
+                }
+                let draft = await captureHTMLLassoTeachingMaterial(lasso: lasso, preferredMode: .composite)
+                if let data = draft.compositeImageData, let img = UIImage(data: data) {
+                    pendingFullScreenQALaunch = FullScreenQALaunch(image: img)
+                    return
+                }
+                bindHTMLLessonCallbacks()
+                isLessonBoardExpanded = true
+                lessonController.prepare(material: draft)
+            }
+            return
+        }
         bindHTMLLessonCallbacks()
         Task { @MainActor in
             let draft = await captureHTMLLassoTeachingMaterial(lasso: lasso, preferredMode: preferredMode)

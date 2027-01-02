@@ -469,21 +469,21 @@ test('agent.js 端到端集成：注册 PDF 四大工具、Zod schema 校验、�
   assert.equal(finalDoc.getPageCount(), 3);
   assert.equal(finalDoc.getPage(1).getRotation().angle, 90);
 
-  // 2. 只读/计划模式严禁暴露写工具（create_pdf / edit_pdf / export_pdf），含 PDF 时保留 inspect_pdf
-  const roTx = mockReplies([stopMsg('已处于只读计划模式。')]);
+  // 2. 只读模式严禁暴露写工具（create_pdf / edit_pdf / export_pdf），含 PDF 时保留 inspect_pdf
+  const roTx = mockReplies([stopMsg('已处于只读模式。')]);
   await runAgent({
     project: res.project,
     prompt: '查看 PDF 结构',
-    plan: true,
+    readOnly: true,
     config: { provider: 'openai', model: 'test-model', context: 65536, output: 4096 },
     transmit: roTx.transmit,
     runTests: async (_h, o) => ({ ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [] })
   });
   const roNames = roTx.sent[0].tools.map(t => t.function.name);
   assert.ok(roNames.includes('inspect_pdf'));
-  assert.ok(!roNames.includes('create_pdf'), '计划/只读模式不可开放 create_pdf');
-  assert.ok(!roNames.includes('edit_pdf'), '计划/只读模式不可开放 edit_pdf');
-  assert.ok(!roNames.includes('export_pdf'), '计划/只读模式不可开放 export_pdf');
+  assert.ok(!roNames.includes('create_pdf'), '只读模式不可开放 create_pdf');
+  assert.ok(!roNames.includes('edit_pdf'), '只读模式不可开放 edit_pdf');
+  assert.ok(!roNames.includes('export_pdf'), '只读模式不可开放 export_pdf');
 
   // 3. 参数预检 firstToolInputProblem 能捕获非法 edit_pdf 参数
   const bad = firstToolInputProblem(

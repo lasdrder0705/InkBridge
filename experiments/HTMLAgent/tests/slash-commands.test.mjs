@@ -126,6 +126,8 @@ test('WORKFLOW_MODES 包含全部 7 大模式与 /lean-me 等别名且零 emoji'
   for (const mode of Object.values(WORKFLOW_MODES)) {
     assert.equal(emojiRe.test(mode.label + mode.description), false);
   }
+  assert.equal(WORKFLOW_MODES.plan.readOnly, false, '/plan 不再锁死只读模式');
+  assert.equal(WORKFLOW_MODES.plan.badge, 'PLAN.md');
 });
 
 test('buildSlashCatalog 按工作流模式、插件、技能与常用命令分组并支持中英文模糊筛选', () => {

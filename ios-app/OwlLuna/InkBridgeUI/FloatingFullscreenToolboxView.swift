@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import InkBridgeKit
 
 // MARK: - 智能弹窗定位计算（兼容常规顶栏与四边停靠悬浮工具箱）
@@ -94,20 +95,41 @@ public enum IBFloatingToolboxDock: String, Codable, Hashable, Sendable {
     }
 }
 
-/// 吸附依据触点位置，而非受工具栏长度限制的中心坐标。
+/// 吸附依据触点位置与未夹紧的工具栏边缘，避免宽横排工具栏中心被夹紧时无法贴左/贴右竖排。
 enum IBToolboxDocking {
     static let sideInset: CGFloat = 6
 
-    static func target(at point: CGPoint, in size: CGSize, from dock: IBFloatingToolboxDock,
-                       translation: CGSize) -> IBFloatingToolboxDock {
+    static func target(
+        at point: CGPoint,
+        in size: CGSize,
+        from dock: IBFloatingToolboxDock,
+        translation: CGSize,
+        unclampedBarFrame: CGRect? = nil,
+        horizontalClampOvershoot: CGFloat = 0
+    ) -> IBFloatingToolboxDock {
         guard size.width > 0, size.height > 0 else { return dock }
         let x = min(max(point.x, 0), size.width)
         let y = min(max(point.y, 0), size.height)
         let side = min(x, size.width - x)
         let end = min(y, size.height - y)
-        let nearSide = side <= min(88, size.width * 0.22)
+        let sideThreshold = min(88, size.width * 0.22)
+        let nearSide = side <= sideThreshold
         let nearEnd = end <= min(82, size.height * 0.22)
         if dock.isVertical && abs(translation.width) < 24 && nearSide { return dock }
+
+        // 横排工具栏向右或向左拖动时，拖柄位于最左侧且中心受宽度夹紧；
+        // 同时结合未夹紧的工具栏左右边缘（<=76pt）与越界推力判定贴左/贴右竖排。
+        if !dock.isVertical, let unclamped = unclampedBarFrame {
+            let edgeZone: CGFloat = 76
+            let stronglyVerticalToEnd = abs(translation.height) > abs(translation.width) * 1.45 && end <= 54
+            if !stronglyVerticalToEnd {
+                let hitLeftEdge = translation.width <= -28 && (unclamped.minX <= edgeZone || horizontalClampOvershoot <= -24)
+                let hitRightEdge = translation.width >= 28 && (unclamped.maxX >= size.width - edgeZone || horizontalClampOvershoot >= 24)
+                if hitLeftEdge && !hitRightEdge { return .leading }
+                if hitRightEdge && !hitLeftEdge { return .trailing }
+            }
+        }
+
         // 竖栏的拖柄位于顶端。沿边上下移动或横拖到对侧时，不能因拖柄靠上就切成横排。
         if nearSide && (!nearEnd || side <= end || abs(translation.width) >= abs(translation.height)) {
             return x <= size.width / 2 ? .leading : .trailing
@@ -136,6 +158,7 @@ private struct IBFloatingSafeBounds {
     let chromeMetrics: WindowChromeMetrics
     let baseTopInset: CGFloat
     let edgeMargin: CGFloat
+    var detachedBackButtonWidth: CGFloat = 0
 
     var baseTop: CGFloat {
         let missingTopSafe = max(0, chromeMetrics.topSafeInset - max(0, stageGlobalOrigin.y))
@@ -164,18 +187,26 @@ private struct IBFloatingSafeBounds {
         hasTopLeftTrafficLights ? max(edgeMargin, localTrafficLightsMaxX + 8) : edgeMargin
     }
 
+    var topRowLeadingClearAfterBackButtonX: CGFloat {
+        detachedBackButtonWidth > 0 ? (topRowLeadingClearX + detachedBackButtonWidth + 10) : topRowLeadingClearX
+    }
+
     var belowTrafficLightsTop: CGFloat {
-        hasTopLeftTrafficLights ? max(baseTop, localTrafficLightsMaxY + 6) : baseTop
+        let lightsBottom = hasTopLeftTrafficLights ? max(baseTop, localTrafficLightsMaxY + 6) : baseTop
+        if detachedBackButtonWidth > 0 {
+            return max(lightsBottom, baseTop + 46)
+        }
+        return lightsBottom
     }
 
     func effectiveTopInset(for dock: IBFloatingToolboxDock, horizontalWidth: CGFloat) -> CGFloat {
-        guard hasTopLeftTrafficLights else { return baseTop }
+        guard hasTopLeftTrafficLights || detachedBackButtonWidth > 0 else { return baseTop }
         switch dock {
         case .leading:
             return belowTrafficLightsTop
         case .top:
-            let fitsBesideLights = topRowLeadingClearX + horizontalWidth + edgeMargin <= container.width
-            return fitsBesideLights ? baseTop : belowTrafficLightsTop
+            let fitsBesideLights = topRowLeadingClearAfterBackButtonX + horizontalWidth + edgeMargin <= container.width
+            return fitsBesideLights ? baseTop : (hasTopLeftTrafficLights ? max(baseTop, localTrafficLightsMaxY + 6) : baseTop)
         case .trailing, .bottom, .floatingHorizontal:
             return baseTop
         }
@@ -184,11 +215,13 @@ private struct IBFloatingSafeBounds {
     func minCenterX(for dock: IBFloatingToolboxDock, horizontalWidth: CGFloat, topEdgeY: CGFloat) -> CGFloat {
         let halfW = horizontalWidth * 0.5
         let standardMinX = min(edgeMargin + halfW, container.width * 0.5)
-        guard hasTopLeftTrafficLights, !dock.isVertical else { return standardMinX }
-        guard topEdgeY < localTrafficLightsMaxY + 4 else { return standardMinX }
-        let fitsBesideLights = topRowLeadingClearX + horizontalWidth + edgeMargin <= container.width
-        guard fitsBesideLights else { return standardMinX }
-        return min(max(standardMinX, topRowLeadingClearX + halfW), max(container.width - edgeMargin - halfW, standardMinX))
+        guard !dock.isVertical else { return standardMinX }
+        let topClearY = max(localTrafficLightsMaxY + 4, detachedBackButtonWidth > 0 ? (baseTop + 44) : 0)
+        guard topClearY > 0, topEdgeY < topClearY else { return standardMinX }
+        let leadX = topRowLeadingClearAfterBackButtonX
+        let fitsBeside = leadX + horizontalWidth + edgeMargin <= container.width
+        guard fitsBeside else { return standardMinX }
+        return min(max(standardMinX, leadX + halfW), max(container.width - edgeMargin - halfW, standardMinX))
     }
 
     func verticalSpanAllowance(for dock: IBFloatingToolboxDock) -> CGFloat {
@@ -530,6 +563,540 @@ private struct IBStrokeWaveShape: Shape {
     }
 }
 
+// MARK: - 独立左上角返回主页面按钮（自动避让 iPadOS/Mac Catalyst 窗口红黄绿灯安全区）
+
+/// 独立置顶左上角的圆形液态玻璃返回按钮，彻底与可拖拽浮动工具栏分离，杜绝拖动工具栏时误触返回。
+public struct IBStandaloneTopLeftBackButton: View {
+    public var title: String
+    public var avoidsTrafficLights: Bool
+    public var action: () -> Void
+
+    @Environment(\.windowChromeMetrics) private var windowChromeMetrics
+    @State private var measuredGlobalOrigin: CGPoint?
+
+    public init(
+        title: String = "返回书架",
+        avoidsTrafficLights: Bool = true,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.avoidsTrafficLights = avoidsTrafficLights
+        self.action = action
+    }
+
+    private var extraLeading: CGFloat {
+        guard avoidsTrafficLights, windowChromeMetrics.hasLeadingTrafficLights else { return 0 }
+        let origin = measuredGlobalOrigin ?? CGPoint(x: 0, y: windowChromeMetrics.topSafeInset)
+        return windowChromeMetrics.leadingClearance(at: origin, existingLeadingPadding: 12)
+    }
+
+    private var extraTop: CGFloat {
+        guard avoidsTrafficLights, windowChromeMetrics.topSafeInset > 0, let origin = measuredGlobalOrigin else { return 0 }
+        return max(0, windowChromeMetrics.topSafeInset - max(0, origin.y))
+    }
+
+    public var body: some View {
+        let shape = Circle()
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            IBBackArrowShape()
+                .stroke(IBToolTint.glyph, style: StrokeStyle(lineWidth: 2.15, lineCap: .round, lineJoin: .round))
+                .frame(width: 19, height: 19)
+                .frame(width: 38, height: 38)
+                .contentShape(shape)
+                .modifier(IBToolGlass(shape: shape))
+        }
+        .buttonStyle(IBLiquidGlassButtonStyle())
+        .ibPencilHover(shape: shape, prominent: true, toolName: title)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("toolbar.standalone.back")
+        .padding(.leading, extraLeading)
+        .padding(.top, extraTop)
+        .onGeometryChange(for: CGPoint.self) { $0.frame(in: .global).origin } action: { origin in
+            if avoidsTrafficLights {
+                measuredGlobalOrigin = origin
+            }
+        }
+    }
+}
+
+/// 拖动工具栏进入左/右边缘区时的贴边竖排吸附反馈导轨。
+private struct IBSideDockSnapPreviewRail: View {
+    let dock: IBFloatingToolboxDock
+    let container: CGSize
+    let safeBounds: IBFloatingSafeBounds
+
+    var body: some View {
+        let railHeight = min(max(container.height * 0.44, 180), max(container.height - safeBounds.verticalSpanAllowance(for: dock) - 24, 180))
+        let topOffset = safeBounds.effectiveTopInset(for: dock, horizontalWidth: 46)
+        let centerY = min(max(container.height * 0.5, topOffset + railHeight * 0.5 + 8), max(container.height - safeBounds.bottomMargin - railHeight * 0.5 - 8, topOffset + railHeight * 0.5))
+        let centerX = dock == .leading ? (IBToolboxDocking.sideInset + 23) : (container.width - IBToolboxDocking.sideInset - 23)
+        let shape = RoundedRectangle(cornerRadius: 23, style: .continuous)
+
+        shape
+            .fill(IBColor.accent.opacity(0.14))
+            .overlay(
+                shape.strokeBorder(IBColor.accent.opacity(0.62), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+            )
+            .frame(width: 46, height: railHeight)
+            .position(x: centerX, y: centerY)
+            .allowsHitTesting(false)
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+    }
+}
+
+// MARK: - 分页工具区（第一页常用工具 + 第二页剩余工具/图片/录音/计时，滑动切换不误触工具栏拖拽）
+
+private struct IBPaginatedCoreToolsStrip: View {
+    let isVertical: Bool
+    let buttonSize: CGFloat
+    let iconSize: CGFloat
+    let spacing: CGFloat
+    let primaryTools: [IBEditorTool]
+    let secondaryTools: [IBEditorTool]
+    let activeTool: IBEditorTool
+    let penColor: Color
+    let pencilColor: Color
+    let highlighterColor: Color
+    let eraserMode: IBEraserMode
+    let lassoMode: IBLassoSelectionMode
+    let laserMode: LaserPointerMode
+    let isRulerActive: Bool
+    let isAudioRecording: Bool
+    let isStudyTimerActive: Bool
+    @Binding var toolPage: Int
+    let onTapTool: (IBEditorTool) -> Void
+    let onAddImage: (() -> Void)?
+    let onToggleAudioRecorder: (() -> Void)?
+    let onToggleStudyTimer: (() -> Void)?
+
+    private var hasSecondPage: Bool {
+        !secondaryTools.isEmpty || onAddImage != nil || onToggleAudioRecorder != nil || onToggleStudyTimer != nil
+    }
+
+    private var hasLiveUtilityOnPageTwo: Bool {
+        toolPage == 0 && (isAudioRecording || isStudyTimerActive)
+    }
+
+    var body: some View {
+        let layout = isVertical
+            ? AnyLayout(VStackLayout(spacing: spacing))
+            : AnyLayout(HStackLayout(spacing: spacing))
+
+        layout {
+            Group {
+                if toolPage == 0 || !hasSecondPage {
+                    pageOneButtons
+                } else {
+                    pageTwoButtons
+                }
+            }
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 14)
+                    .onEnded { value in
+                        guard hasSecondPage else { return }
+                        let mainDelta = isVertical ? value.translation.height : value.translation.width
+                        let crossDelta = isVertical ? value.translation.width : value.translation.height
+                        guard abs(mainDelta) > 20, abs(mainDelta) > abs(crossDelta) * 1.15 else { return }
+                        let nextPage = mainDelta < 0 ? 1 : 0
+                        guard nextPage != toolPage else { return }
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        withAnimation(IBMotion.springBase) {
+                            toolPage = nextPage
+                        }
+                    }
+            )
+
+            if hasSecondPage {
+                IBToolPageSwitcherButton(
+                    isVertical: isVertical,
+                    page: toolPage,
+                    showsLiveDot: hasLiveUtilityOnPageTwo,
+                    liveDotColor: isAudioRecording ? IBColor.danger : IBColor.accent
+                ) {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    withAnimation(IBMotion.springBase) {
+                        toolPage = toolPage == 0 ? 1 : 0
+                    }
+                }
+            }
+        }
+        .onChange(of: hasSecondPage) { _, available in
+            if !available && toolPage != 0 {
+                toolPage = 0
+            }
+        }
+    }
+
+    private var pageOneButtons: some View {
+        let layout = isVertical
+            ? AnyLayout(VStackLayout(spacing: spacing))
+            : AnyLayout(HStackLayout(spacing: spacing))
+        return layout {
+            ForEach(primaryTools) { tool in
+                toolButton(tool)
+            }
+        }
+    }
+
+    private var pageTwoButtons: some View {
+        let layout = isVertical
+            ? AnyLayout(VStackLayout(spacing: spacing))
+            : AnyLayout(HStackLayout(spacing: spacing))
+        return layout {
+            ForEach(secondaryTools) { tool in
+                toolButton(tool)
+            }
+
+            if let onAddImage {
+                IBFloatingActionButton(
+                    anchorID: "add-image",
+                    icon: .addImage,
+                    label: "添加图片",
+                    size: buttonSize,
+                    iconSize: iconSize,
+                    action: onAddImage
+                )
+            }
+
+            if let onToggleAudioRecorder {
+                IBFloatingActionButton(
+                    anchorID: "audio-recorder",
+                    icon: .audioMic,
+                    label: isAudioRecording ? "录音中" : "录音",
+                    size: buttonSize,
+                    iconSize: iconSize,
+                    isActive: isAudioRecording,
+                    inkBarColor: isAudioRecording ? IBColor.danger : nil,
+                    showsSuccessBadge: false,
+                    action: onToggleAudioRecorder
+                )
+                .overlay(alignment: .topTrailing) {
+                    if isAudioRecording {
+                        Circle()
+                            .fill(IBColor.danger)
+                            .frame(width: 6.5, height: 6.5)
+                            .overlay(Circle().stroke(IBColor.surfaceRaised, lineWidth: 1.2))
+                            .padding(.top, 3)
+                            .padding(.trailing, 3)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+
+            if let onToggleStudyTimer {
+                IBFloatingActionButton(
+                    anchorID: "study-timer",
+                    icon: .timer,
+                    label: isStudyTimerActive ? "计时中" : "计时器",
+                    size: buttonSize,
+                    iconSize: iconSize,
+                    isActive: isStudyTimerActive,
+                    action: onToggleStudyTimer
+                )
+                .overlay(alignment: .topTrailing) {
+                    if isStudyTimerActive {
+                        Circle()
+                            .fill(IBColor.accent)
+                            .frame(width: 6.5, height: 6.5)
+                            .overlay(Circle().stroke(IBColor.surfaceRaised, lineWidth: 1.2))
+                            .padding(.top, 3)
+                            .padding(.trailing, 3)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func toolButton(_ tool: IBEditorTool) -> some View {
+        IBFloatingActionButton(
+            anchorID: tool.rawValue,
+            icon: iconForTool(tool),
+            label: tool.chineseLabel,
+            size: buttonSize,
+            iconSize: iconSize,
+            isActive: tool == .ruler ? (activeTool == .ruler || isRulerActive) : (activeTool == tool),
+            inkBarColor: inkBarColor(for: tool),
+            action: { onTapTool(tool) }
+        )
+    }
+
+    private func iconForTool(_ tool: IBEditorTool) -> InkBridgeIconName {
+        switch tool {
+        case .pen: return .pen
+        case .pencil: return .pencil
+        case .highlighter: return .highlighter
+        case .eraser: return eraserMode.iconName
+        case .text: return .text
+        case .lasso: return lassoMode.iconName
+        case .tape: return .tape
+        case .stickyNote: return .stickyNote
+        case .laser: return laserMode == .trail ? .laserTrail : .laserDot
+        case .ruler: return .ruler
+        }
+    }
+
+    private func inkBarColor(for tool: IBEditorTool) -> Color? {
+        switch tool {
+        case .pen: return penColor
+        case .pencil: return pencilColor
+        case .highlighter: return highlighterColor
+        default: return nil
+        }
+    }
+}
+
+private struct IBToolPageSwitcherButton: View {
+    let isVertical: Bool
+    let page: Int
+    let showsLiveDot: Bool
+    let liveDotColor: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if isVertical {
+                    VStack(spacing: 2.5) {
+                        InkBridgeIcon(
+                            page == 0 ? .chevronDown : .chevronLeft,
+                            size: 11,
+                            color: IBToolTint.glyph.opacity(0.75),
+                            strokeWidth: 2.1
+                        )
+                        .rotationEffect(.degrees(page == 0 ? 0 : 90))
+                        VStack(spacing: 2) {
+                            Capsule()
+                                .fill(page == 0 ? IBToolTint.selected : IBToolTint.glyph.opacity(0.28))
+                                .frame(width: 3.5, height: page == 0 ? 6.5 : 3.5)
+                            Capsule()
+                                .fill(page == 1 ? IBToolTint.selected : IBToolTint.glyph.opacity(0.28))
+                                .frame(width: 3.5, height: page == 1 ? 6.5 : 3.5)
+                        }
+                    }
+                    .frame(width: 30, height: 28)
+                } else {
+                    VStack(spacing: 2.5) {
+                        InkBridgeIcon(
+                            page == 0 ? .chevronRight : .chevronLeft,
+                            size: 11.5,
+                            color: IBToolTint.glyph.opacity(0.78),
+                            strokeWidth: 2.1
+                        )
+                        HStack(spacing: 2.5) {
+                            Capsule()
+                                .fill(page == 0 ? IBToolTint.selected : IBToolTint.glyph.opacity(0.28))
+                                .frame(width: page == 0 ? 7 : 3.5, height: 3.5)
+                            Capsule()
+                                .fill(page == 1 ? IBToolTint.selected : IBToolTint.glyph.opacity(0.28))
+                                .frame(width: page == 1 ? 7 : 3.5, height: 3.5)
+                        }
+                    }
+                    .frame(width: 24, height: 30)
+                }
+
+                if showsLiveDot {
+                    Circle()
+                        .fill(liveDotColor)
+                        .frame(width: 5.5, height: 5.5)
+                        .overlay(Circle().stroke(IBColor.surfaceRaised, lineWidth: 1.0))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(.top, 2)
+                        .padding(.trailing, 2)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(IBLiquidGlassButtonStyle())
+        .ibPencilHover(shape: Capsule(), prominent: true, toolName: page == 0 ? "更多工具（第 2 页）" : "常用工具（第 1 页）")
+        .help(page == 0 ? "切换至第二页更多工具（文本、胶带、便签、激光、图片、录音、计时）" : "返回第一页常用工具")
+        .accessibilityLabel(page == 0 ? "切换到第二页更多工具" : "返回第一页常用工具")
+        .accessibilityIdentifier("toolbar.page.switch")
+    }
+}
+
+/// 「自定义常用工具第一页」弹窗（勾选增删 + 自由排序 + 实时预览）。
+private struct IBPrimaryToolbarToolsCustomizerSheet: View {
+    @Bindable var store: InkBridgePreferencesStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(store.primaryToolbarTools) { tool in
+                                HStack(spacing: 5) {
+                                    InkBridgeIcon(iconName(for: tool), size: 15, color: IBColor.accent)
+                                    Text(tool.chineseLabel)
+                                        .font(IBFont.caption)
+                                        .foregroundStyle(IBColor.textPrimary)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 30)
+                                .background(Capsule().fill(IBColor.surfaceSunken))
+                                .overlay(Capsule().stroke(IBColor.lineHairline, lineWidth: 0.8))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                } header: {
+                    Text("第一页工具栏实时预览（共 \(store.primaryToolbarTools.count) 项）")
+                }
+
+                Section {
+                    ForEach(Array(store.primaryToolbarTools.enumerated()), id: \.element.id) { index, tool in
+                        HStack(spacing: 12) {
+                            InkBridgeIcon(iconName(for: tool), size: 18, color: IBColor.textPrimary)
+                                .frame(width: 24)
+                            Text(tool.chineseLabel)
+                                .font(IBFont.subheadMedium)
+                                .foregroundStyle(IBColor.textPrimary)
+                            Spacer()
+
+                            HStack(spacing: 4) {
+                                Button {
+                                    movePrimary(from: index, to: index - 1)
+                                } label: {
+                                    InkBridgeIcon(.chevronLeft, size: 14, color: index == 0 ? IBColor.textDisabled : IBColor.textSecondary)
+                                        .rotationEffect(.degrees(90))
+                                        .frame(width: 28, height: 28)
+                                        .background(Circle().fill(IBColor.surfaceSunken))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(index == 0)
+                                .accessibilityLabel("上移\(tool.chineseLabel)")
+
+                                Button {
+                                    movePrimary(from: index, to: index + 1)
+                                } label: {
+                                    InkBridgeIcon(.chevronDown, size: 14, color: index == store.primaryToolbarTools.count - 1 ? IBColor.textDisabled : IBColor.textSecondary)
+                                        .frame(width: 28, height: 28)
+                                        .background(Circle().fill(IBColor.surfaceSunken))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(index == store.primaryToolbarTools.count - 1)
+                                .accessibilityLabel("下移\(tool.chineseLabel)")
+
+                                Button {
+                                    removePrimary(tool)
+                                } label: {
+                                    InkBridgeIcon(.close, size: 13, color: store.primaryToolbarTools.count <= 1 ? IBColor.textDisabled : IBColor.danger)
+                                        .frame(width: 28, height: 28)
+                                        .background(Circle().fill(IBColor.surfaceSunken))
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.primaryToolbarTools.count <= 1)
+                                .accessibilityLabel("移出第一页：\(tool.chineseLabel)")
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .onMove { offsets, destination in
+                        var updated = store.primaryToolbarTools
+                        updated.move(fromOffsets: offsets, toOffset: destination)
+                        store.primaryToolbarTools = updated
+                    }
+                } header: {
+                    Text("第一页常用工具（支持拖拽或点按箭头排序）")
+                }
+
+                if !store.secondaryToolbarTools.isEmpty {
+                    Section {
+                        ForEach(store.secondaryToolbarTools) { tool in
+                            Button {
+                                addPrimary(tool)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    InkBridgeIcon(iconName(for: tool), size: 18, color: IBColor.textSecondary)
+                                        .frame(width: 24)
+                                    Text(tool.chineseLabel)
+                                        .font(IBFont.subhead)
+                                        .foregroundStyle(IBColor.textPrimary)
+                                    Spacer()
+                                    HStack(spacing: 4) {
+                                        InkBridgeIcon(.plus, size: 13, color: IBColor.accent)
+                                        Text("加入第一页")
+                                            .font(IBFont.caption)
+                                            .foregroundStyle(IBColor.accent)
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 26)
+                                    .background(Capsule().fill(IBColor.accentSoft))
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } header: {
+                        Text("第二页更多工具（向右滑动工具区可见，并附带图片/录音/计时）")
+                    }
+                }
+            }
+            .navigationTitle("自定义常用工具第一页")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("恢复默认 6 项") {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        store.resetPrimaryToolbarTools()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func movePrimary(from source: Int, to destination: Int) {
+        var list = store.primaryToolbarTools
+        guard list.indices.contains(source), list.indices.contains(destination) else { return }
+        let item = list.remove(at: source)
+        list.insert(item, at: destination)
+        store.primaryToolbarTools = list
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func removePrimary(_ tool: IBEditorTool) {
+        guard store.primaryToolbarTools.count > 1 else { return }
+        store.primaryToolbarTools = store.primaryToolbarTools.filter { $0 != tool }
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func addPrimary(_ tool: IBEditorTool) {
+        var list = store.primaryToolbarTools
+        guard !list.contains(tool) else { return }
+        list.append(tool)
+        store.primaryToolbarTools = list
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func iconName(for tool: IBEditorTool) -> InkBridgeIconName {
+        switch tool {
+        case .pen: return .pen
+        case .pencil: return .pencil
+        case .highlighter: return .highlighter
+        case .eraser: return .eraserPartial
+        case .lasso: return .lasso
+        case .ruler: return .ruler
+        case .text: return .text
+        case .tape: return .tape
+        case .stickyNote: return .stickyNote
+        case .laser: return .laserDot
+        }
+    }
+}
+
 // MARK: - FloatingFullscreenToolboxView（极简全屏唯一液态玻璃悬浮工具箱 + 内置弹出属性栏）
 
 /// 极简全屏纯净画布下唯一保留的原生 `Glass.regular.interactive()` 液态玻璃悬浮工具箱：
@@ -556,8 +1123,11 @@ public struct FloatingFullscreenToolboxView: View {
     public var canRedo: Bool
     public var isAIEnabled: Bool
     public var isProjecting: Bool
+    public var showsExternalProjectionButton: Bool
     public var isPageDrawerOpen: Bool
     public var isStylePopoverOpen: Bool
+    public var isAudioRecording: Bool
+    public var isStudyTimerActive: Bool
 
     @Binding public var favorites: FavoriteToolBarCollection
 
@@ -582,6 +1152,9 @@ public struct FloatingFullscreenToolboxView: View {
     public var onLassoSendToAI: (() -> Void)?
     public var onClearCurrentLayer: (() -> Void)?
     public var onAddTextBox: (() -> Void)?
+    public var onAddImage: (() -> Void)?
+    public var onToggleAudioRecorder: (() -> Void)?
+    public var onToggleStudyTimer: (() -> Void)?
     public var onSelectFavoriteSlot: (FavoriteToolSlot) -> Void
     public var onAddCurrentToolToFavorites: () -> Void
     public var onEditFavoriteSlot: ((FavoriteToolSlot) -> Void)?
@@ -594,13 +1167,16 @@ public struct FloatingFullscreenToolboxView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.windowChromeMetrics) private var windowChromeMetrics
     @Namespace private var glassNamespace
+    @State private var prefs = InkBridgePreferencesStore.shared
     @State private var dockState: IBFloatingToolboxState = IBFloatingToolboxState.load()
+    @State private var toolPage: Int = 0
     @State private var isPropertiesExpanded = false
     @State private var isWidthScaleExpanded = false
     @State private var dragTranslation: CGSize = .zero
     @State private var isDragging = false
+    @State private var dragSnapPreviewDock: IBFloatingToolboxDock?
     @State private var showFavoritesQuickPopover = false
-    @State private var measuredStackSize: CGSize = CGSize(width: 680, height: 46)
+    @State private var measuredStackSize: CGSize = CGSize(width: 540, height: 46)
 
     func initiallyExpanded(at dock: IBFloatingToolboxDock, withWidthScale: Bool) -> Self {
         var view = self
@@ -634,8 +1210,11 @@ public struct FloatingFullscreenToolboxView: View {
         canRedo: Bool,
         isAIEnabled: Bool,
         isProjecting: Bool,
+        showsExternalProjectionButton: Bool = false,
         isPageDrawerOpen: Bool,
         isStylePopoverOpen: Bool = false,
+        isAudioRecording: Bool = false,
+        isStudyTimerActive: Bool = false,
         favorites: Binding<FavoriteToolBarCollection>,
         onUndo: @escaping () -> Void,
         onRedo: @escaping () -> Void,
@@ -658,6 +1237,9 @@ public struct FloatingFullscreenToolboxView: View {
         onLassoSendToAI: (() -> Void)? = nil,
         onClearCurrentLayer: (() -> Void)? = nil,
         onAddTextBox: (() -> Void)? = nil,
+        onAddImage: (() -> Void)? = nil,
+        onToggleAudioRecorder: (() -> Void)? = nil,
+        onToggleStudyTimer: (() -> Void)? = nil,
         onSelectFavoriteSlot: @escaping (FavoriteToolSlot) -> Void,
         onAddCurrentToolToFavorites: @escaping () -> Void,
         onEditFavoriteSlot: ((FavoriteToolSlot) -> Void)? = nil,
@@ -686,8 +1268,11 @@ public struct FloatingFullscreenToolboxView: View {
         self.canRedo = canRedo
         self.isAIEnabled = isAIEnabled
         self.isProjecting = isProjecting
+        self.showsExternalProjectionButton = showsExternalProjectionButton
         self.isPageDrawerOpen = isPageDrawerOpen
         self.isStylePopoverOpen = isStylePopoverOpen
+        self.isAudioRecording = isAudioRecording
+        self.isStudyTimerActive = isStudyTimerActive
         self._favorites = favorites
         self.onUndo = onUndo
         self.onRedo = onRedo
@@ -710,6 +1295,9 @@ public struct FloatingFullscreenToolboxView: View {
         self.onLassoSendToAI = onLassoSendToAI
         self.onClearCurrentLayer = onClearCurrentLayer
         self.onAddTextBox = onAddTextBox
+        self.onAddImage = onAddImage
+        self.onToggleAudioRecorder = onToggleAudioRecorder
+        self.onToggleStudyTimer = onToggleStudyTimer
         self.onSelectFavoriteSlot = onSelectFavoriteSlot
         self.onAddCurrentToolToFavorites = onAddCurrentToolToFavorites
         self.onEditFavoriteSlot = onEditFavoriteSlot
@@ -757,6 +1345,11 @@ public struct FloatingFullscreenToolboxView: View {
                                 isWidthScaleExpanded = false
                             }
                         }
+                }
+
+                if isDragging, let previewDock = dragSnapPreviewDock, previewDock.isVertical {
+                    IBSideDockSnapPreviewRail(dock: previewDock, container: container, safeBounds: safeBounds)
+                        .zIndex(1)
                 }
 
                 IBLiquidGlassContainer(spacing: 10) {
@@ -862,7 +1455,13 @@ public struct FloatingFullscreenToolboxView: View {
             canRedo: canRedo,
             isAIEnabled: isAIEnabled,
             isProjecting: isProjecting,
+            showsExternalProjectionButton: showsExternalProjectionButton,
             isPageDrawerOpen: isPageDrawerOpen,
+            isAudioRecording: isAudioRecording,
+            isStudyTimerActive: isStudyTimerActive,
+            primaryTools: prefs.primaryToolbarTools,
+            secondaryTools: prefs.secondaryToolbarTools,
+            toolPage: $toolPage,
             showFavoritesQuickPopover: showFavoritesQuickPopover,
             supportsInlineProperties: supportsInlineProperties,
             isPropertiesExpanded: isPropertiesExpanded,
@@ -881,6 +1480,9 @@ public struct FloatingFullscreenToolboxView: View {
             onUndo: onUndo,
             onRedo: onRedo,
             onSelectTool: handleFullscreenToolTap,
+            onAddImage: onAddImage,
+            onToggleAudioRecorder: onToggleAudioRecorder,
+            onToggleStudyTimer: onToggleStudyTimer,
             onToggleProperties: toggleFullscreenProperties,
             onToggleFavoritesPopover: {
                 isWidthScaleExpanded = false
@@ -995,7 +1597,12 @@ public struct FloatingFullscreenToolboxView: View {
         }
     }
 
-    private func resolvedCenter(in container: CGSize, isVertical: Bool, safeBounds: IBFloatingSafeBounds, translation: CGSize? = nil) -> CGPoint {
+    private func resolvedGeometry(
+        in container: CGSize,
+        isVertical: Bool,
+        safeBounds: IBFloatingSafeBounds,
+        translation: CGSize? = nil
+    ) -> (center: CGPoint, unclampedFrame: CGRect, horizontalOvershoot: CGFloat) {
         let delta = translation ?? dragTranslation
         let edgeMargin = safeBounds.edgeMargin
         let bottomMargin = safeBounds.bottomMargin
@@ -1043,10 +1650,14 @@ public struct FloatingFullscreenToolboxView: View {
 
         var liveY = min(max(baseY + delta.height, minY), maxY)
         let minX = safeBounds.minCenterX(for: dockState.dock, horizontalWidth: activeSize.width, topEdgeY: liveY - halfH)
+        let unclampedX = baseX + delta.width
+        let clampedX = min(max(unclampedX, minX), maxX)
+        let horizontalOvershoot = isVertical ? 0 : (unclampedX - clampedX)
+        let rubberX = isDragging ? (clampedX + min(max(horizontalOvershoot * 0.14, -20), 20)) : clampedX
         var liveX = isVertical
             ? IBToolboxDocking.sideCenter(in: container.width, dock: dockState.dock,
                                          mainWidth: dockState.isCollapsed ? 40 : 46, translation: delta.width)
-            : min(max(baseX + delta.width, minX), maxX)
+            : rubberX
 
         if !isVertical && safeBounds.hasTopLeftTrafficLights
             && liveY - halfH < safeBounds.localTrafficLightsMaxY + 4
@@ -1057,7 +1668,17 @@ public struct FloatingFullscreenToolboxView: View {
                 liveY = min(max(liveY, safeBounds.belowTrafficLightsTop + halfH), maxY)
             }
         }
-        return CGPoint(x: liveX, y: liveY)
+        let unclampedFrame = CGRect(
+            x: unclampedX - halfW,
+            y: liveY - halfH,
+            width: activeSize.width,
+            height: activeSize.height
+        )
+        return (CGPoint(x: liveX, y: liveY), unclampedFrame, horizontalOvershoot)
+    }
+
+    private func resolvedCenter(in container: CGSize, isVertical: Bool, safeBounds: IBFloatingSafeBounds, translation: CGSize? = nil) -> CGPoint {
+        resolvedGeometry(in: container, isVertical: isVertical, safeBounds: safeBounds, translation: translation).center
     }
 
     private func dragGesture(in container: CGSize, safeBounds: IBFloatingSafeBounds) -> _EndedGesture<_ChangedGesture<DragGesture>> {
@@ -1068,15 +1689,49 @@ public struct FloatingFullscreenToolboxView: View {
                     showFavoritesQuickPopover = false
                 }
                 dragTranslation = value.translation
+                let geom = resolvedGeometry(
+                    in: container,
+                    isVertical: dockState.dock.isVertical,
+                    safeBounds: safeBounds,
+                    translation: value.translation
+                )
+                let candidate = IBToolboxDocking.target(
+                    at: value.location,
+                    in: container,
+                    from: dockState.dock,
+                    translation: value.translation,
+                    unclampedBarFrame: geom.unclampedFrame,
+                    horizontalClampOvershoot: geom.horizontalOvershoot
+                )
+                let nextPreview: IBFloatingToolboxDock? = candidate.isVertical ? candidate : nil
+                if nextPreview != dragSnapPreviewDock {
+                    if nextPreview != nil {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
+                    withAnimation(IBMotion.easeFast) {
+                        dragSnapPreviewDock = nextPreview
+                    }
+                }
             }
             .onEnded { value in
+                let geom = resolvedGeometry(
+                    in: container,
+                    isVertical: dockState.dock.isVertical,
+                    safeBounds: safeBounds,
+                    translation: value.translation
+                )
                 isDragging = false
-                let current = resolvedCenter(in: container, isVertical: dockState.dock.isVertical,
-                                             safeBounds: safeBounds, translation: value.translation)
-                let nextDock = IBToolboxDocking.target(at: value.location, in: container,
-                                                       from: dockState.dock, translation: value.translation)
+                dragSnapPreviewDock = nil
+                let nextDock = IBToolboxDocking.target(
+                    at: value.location,
+                    in: container,
+                    from: dockState.dock,
+                    translation: value.translation,
+                    unclampedBarFrame: geom.unclampedFrame,
+                    horizontalClampOvershoot: geom.horizontalOvershoot
+                )
                 let changedAxis = nextDock.isVertical != dockState.dock.isVertical
-                let target = changedAxis ? value.location : current
+                let target = changedAxis ? value.location : geom.center
                 let nextXRatio = Double(target.x / max(1, container.width))
                 let nextYRatio = Double(target.y / max(1, container.height))
 
@@ -1164,7 +1819,13 @@ private struct IBFullscreenExpandedCapsule<DragG: Gesture>: View {
     let canRedo: Bool
     let isAIEnabled: Bool
     let isProjecting: Bool
+    let showsExternalProjectionButton: Bool
     let isPageDrawerOpen: Bool
+    let isAudioRecording: Bool
+    let isStudyTimerActive: Bool
+    let primaryTools: [IBEditorTool]
+    let secondaryTools: [IBEditorTool]
+    @Binding var toolPage: Int
     let showFavoritesQuickPopover: Bool
     let supportsInlineProperties: Bool
     let isPropertiesExpanded: Bool
@@ -1174,6 +1835,9 @@ private struct IBFullscreenExpandedCapsule<DragG: Gesture>: View {
     let onUndo: () -> Void
     let onRedo: () -> Void
     let onSelectTool: (IBEditorTool) -> Void
+    let onAddImage: (() -> Void)?
+    let onToggleAudioRecorder: (() -> Void)?
+    let onToggleStudyTimer: (() -> Void)?
     let onToggleProperties: () -> Void
     let onToggleFavoritesPopover: () -> Void
     let onToggleAI: () -> Void
@@ -1202,13 +1866,22 @@ private struct IBFullscreenExpandedCapsule<DragG: Gesture>: View {
             canRedo: canRedo,
             isAIEnabled: isAIEnabled,
             isProjecting: isProjecting,
+            showsExternalProjectionButton: showsExternalProjectionButton,
             isPageDrawerOpen: isPageDrawerOpen,
+            isAudioRecording: isAudioRecording,
+            isStudyTimerActive: isStudyTimerActive,
+            primaryTools: primaryTools,
+            secondaryTools: secondaryTools,
+            toolPage: $toolPage,
             showFavoritesQuickPopover: showFavoritesQuickPopover,
             supportsInlineProperties: supportsInlineProperties,
             isPropertiesExpanded: isPropertiesExpanded,
             onUndo: onUndo,
             onRedo: onRedo,
             onSelectTool: onSelectTool,
+            onAddImage: onAddImage,
+            onToggleAudioRecorder: onToggleAudioRecorder,
+            onToggleStudyTimer: onToggleStudyTimer,
             onToggleProperties: onToggleProperties,
             onToggleFavoritesPopover: onToggleFavoritesPopover,
             onToggleAI: onToggleAI,
@@ -1299,22 +1972,27 @@ private struct IBFullscreenCoreStrip: View {
     let canRedo: Bool
     let isAIEnabled: Bool
     let isProjecting: Bool
+    let showsExternalProjectionButton: Bool
     let isPageDrawerOpen: Bool
+    let isAudioRecording: Bool
+    let isStudyTimerActive: Bool
+    let primaryTools: [IBEditorTool]
+    let secondaryTools: [IBEditorTool]
+    @Binding var toolPage: Int
     let showFavoritesQuickPopover: Bool
     let supportsInlineProperties: Bool
     let isPropertiesExpanded: Bool
     let onUndo: () -> Void
     let onRedo: () -> Void
     let onSelectTool: (IBEditorTool) -> Void
+    let onAddImage: (() -> Void)?
+    let onToggleAudioRecorder: (() -> Void)?
+    let onToggleStudyTimer: (() -> Void)?
     let onToggleProperties: () -> Void
     let onToggleFavoritesPopover: () -> Void
     let onToggleAI: () -> Void
     let onTogglePageManager: () -> Void
     let onToggleProjection: () -> Void
-
-    private static let orderedTools: [IBEditorTool] = [
-        .pen, .pencil, .highlighter, .eraser, .lasso, .tape, .stickyNote, .laser, .ruler, .text
-    ]
 
     var body: some View {
         let layout = isVertical
@@ -1332,16 +2010,29 @@ private struct IBFullscreenCoreStrip: View {
 
             IBFloatingCapsuleDivider(isVertical: isVertical)
 
-            ForEach(Self.orderedTools) { tool in
-                IBFloatingActionButton(
-                    anchorID: tool.rawValue,
-                    icon: iconForTool(tool),
-                    label: tool.chineseLabel,
-                    isActive: tool == .ruler ? (activeTool == .ruler || isRulerActive) : (activeTool == tool),
-                    inkBarColor: inkColorForTool(tool),
-                    action: { onSelectTool(tool) }
-                )
-            }
+            IBPaginatedCoreToolsStrip(
+                isVertical: isVertical,
+                buttonSize: 34,
+                iconSize: 21,
+                spacing: 2,
+                primaryTools: primaryTools,
+                secondaryTools: secondaryTools,
+                activeTool: activeTool,
+                penColor: penColor,
+                pencilColor: pencilColor,
+                highlighterColor: highlighterColor,
+                eraserMode: eraserMode,
+                lassoMode: lassoMode,
+                laserMode: laserMode,
+                isRulerActive: isRulerActive,
+                isAudioRecording: isAudioRecording,
+                isStudyTimerActive: isStudyTimerActive,
+                toolPage: $toolPage,
+                onTapTool: onSelectTool,
+                onAddImage: onAddImage,
+                onToggleAudioRecorder: onToggleAudioRecorder,
+                onToggleStudyTimer: onToggleStudyTimer
+            )
 
             if supportsInlineProperties {
                 IBFloatingCapsuleDivider(isVertical: isVertical)
@@ -1368,35 +2059,12 @@ private struct IBFullscreenCoreStrip: View {
                 isAIEnabled: isAIEnabled,
                 isPageDrawerOpen: isPageDrawerOpen,
                 isProjecting: isProjecting,
+                showsExternalProjectionButton: showsExternalProjectionButton,
                 onToggleFavoritesPopover: onToggleFavoritesPopover,
                 onToggleAI: onToggleAI,
                 onTogglePageManager: onTogglePageManager,
                 onToggleProjection: onToggleProjection
             )
-        }
-    }
-
-    private func iconForTool(_ tool: IBEditorTool) -> InkBridgeIconName {
-        switch tool {
-        case .pen: return .pen
-        case .pencil: return .pencil
-        case .highlighter: return .highlighter
-        case .eraser: return eraserMode.iconName
-        case .lasso: return lassoMode.iconName
-        case .tape: return .tape
-        case .stickyNote: return .stickyNote
-        case .laser: return laserMode == .trail ? .laserTrail : .laserDot
-        case .ruler: return .ruler
-        case .text: return .text
-        }
-    }
-
-    private func inkColorForTool(_ tool: IBEditorTool) -> Color? {
-        switch tool {
-        case .pen: return penColor
-        case .pencil: return pencilColor
-        case .highlighter: return highlighterColor
-        default: return nil
         }
     }
 }
@@ -1426,6 +2094,7 @@ private struct IBFullscreenUtilityGroup: View {
     let isAIEnabled: Bool
     let isPageDrawerOpen: Bool
     let isProjecting: Bool
+    let showsExternalProjectionButton: Bool
     let onToggleFavoritesPopover: () -> Void
     let onToggleAI: () -> Void
     let onTogglePageManager: () -> Void
@@ -1469,14 +2138,17 @@ private struct IBFullscreenUtilityGroup: View {
                 isActive: isPageDrawerOpen,
                 action: onTogglePageManager
             )
-            IBFloatingActionButton(
-                anchorID: "fs-projection",
-                icon: .projector,
-                label: "投屏控制",
-                isActive: isProjecting,
-                showsSuccessBadge: isProjecting,
-                action: onToggleProjection
-            )
+            if showsExternalProjectionButton || isProjecting {
+                IBFloatingActionButton(
+                    anchorID: "fs-projection",
+                    icon: .projector,
+                    label: "投屏控制",
+                    isActive: isProjecting,
+                    showsSuccessBadge: isProjecting,
+                    action: onToggleProjection
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+            }
         }
     }
 }
@@ -1655,9 +2327,13 @@ public struct NotabilityFloatingChromeView: View {
     public var canRedo: Bool
     public var isAIEnabled: Bool
     public var isProjecting: Bool
+    public var showsExternalProjectionButton: Bool
+    public var rendersDetachedTopLeftBackButton: Bool
     public var isPageDrawerOpen: Bool
     public var isStylePopoverOpen: Bool
     public var showsLeftFavoritesBar: Bool
+    public var isAudioRecording: Bool
+    public var isStudyTimerActive: Bool
 
     public var onBackToLibrary: () -> Void
     public var onUndo: () -> Void
@@ -1681,6 +2357,9 @@ public struct NotabilityFloatingChromeView: View {
     public var onLassoSendToAI: () -> Void
     public var onClearCurrentLayer: (() -> Void)?
     public var onAddTextBox: () -> Void
+    public var onAddImage: (() -> Void)?
+    public var onToggleAudioRecorder: (() -> Void)?
+    public var onToggleStudyTimer: (() -> Void)?
     public var onToggleAI: () -> Void
     public var onTogglePageManager: () -> Void
     public var onToggleProjection: () -> Void
@@ -1695,12 +2374,16 @@ public struct NotabilityFloatingChromeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.windowChromeMetrics) private var windowChromeMetrics
     @Namespace private var glassNamespace
+    @State private var prefs = InkBridgePreferencesStore.shared
     @State private var barState: IBNotabilityFloatingBarState = IBNotabilityFloatingBarState.load()
+    @State private var toolPage: Int = 0
+    @State private var showCustomizePrimaryToolsSheet = false
     @State private var isPropertiesExpanded = false
     @State private var isWidthScaleExpanded = false
     @State private var dragTranslation: CGSize = .zero
     @State private var isDragging = false
-    @State private var barSize: CGSize = CGSize(width: 616, height: 46)
+    @State private var dragSnapPreviewDock: IBFloatingToolboxDock?
+    @State private var barSize: CGSize = CGSize(width: 470, height: 46)
 
     func initiallyExpanded(at dock: IBFloatingToolboxDock, withWidthScale: Bool) -> Self {
         var view = self
@@ -1728,9 +2411,13 @@ public struct NotabilityFloatingChromeView: View {
         canRedo: Bool,
         isAIEnabled: Bool,
         isProjecting: Bool,
+        showsExternalProjectionButton: Bool = false,
+        rendersDetachedTopLeftBackButton: Bool = true,
         isPageDrawerOpen: Bool,
         isStylePopoverOpen: Bool,
         showsLeftFavoritesBar: Bool,
+        isAudioRecording: Bool = false,
+        isStudyTimerActive: Bool = false,
         onBackToLibrary: @escaping () -> Void,
         onUndo: @escaping () -> Void,
         onRedo: @escaping () -> Void,
@@ -1753,6 +2440,9 @@ public struct NotabilityFloatingChromeView: View {
         onLassoSendToAI: @escaping () -> Void,
         onClearCurrentLayer: (() -> Void)? = nil,
         onAddTextBox: @escaping () -> Void,
+        onAddImage: (() -> Void)? = nil,
+        onToggleAudioRecorder: (() -> Void)? = nil,
+        onToggleStudyTimer: (() -> Void)? = nil,
         onToggleAI: @escaping () -> Void,
         onTogglePageManager: @escaping () -> Void,
         onToggleProjection: @escaping () -> Void,
@@ -1781,9 +2471,13 @@ public struct NotabilityFloatingChromeView: View {
         self.canRedo = canRedo
         self.isAIEnabled = isAIEnabled
         self.isProjecting = isProjecting
+        self.showsExternalProjectionButton = showsExternalProjectionButton
+        self.rendersDetachedTopLeftBackButton = rendersDetachedTopLeftBackButton
         self.isPageDrawerOpen = isPageDrawerOpen
         self.isStylePopoverOpen = isStylePopoverOpen
         self.showsLeftFavoritesBar = showsLeftFavoritesBar
+        self.isAudioRecording = isAudioRecording
+        self.isStudyTimerActive = isStudyTimerActive
         self.onBackToLibrary = onBackToLibrary
         self.onUndo = onUndo
         self.onRedo = onRedo
@@ -1806,6 +2500,9 @@ public struct NotabilityFloatingChromeView: View {
         self.onLassoSendToAI = onLassoSendToAI
         self.onClearCurrentLayer = onClearCurrentLayer
         self.onAddTextBox = onAddTextBox
+        self.onAddImage = onAddImage
+        self.onToggleAudioRecorder = onToggleAudioRecorder
+        self.onToggleStudyTimer = onToggleStudyTimer
         self.onToggleAI = onToggleAI
         self.onTogglePageManager = onTogglePageManager
         self.onToggleProjection = onToggleProjection
@@ -1836,7 +2533,8 @@ public struct NotabilityFloatingChromeView: View {
                 proxySafeArea: proxy.safeAreaInsets,
                 chromeMetrics: windowChromeMetrics,
                 baseTopInset: 8,
-                edgeMargin: 12
+                edgeMargin: 12,
+                detachedBackButtonWidth: rendersDetachedTopLeftBackButton ? 38 : 0
             )
             let horizontalSpan = barState.isCollapsed ? CGFloat(68) : min(max(barSize.width, 46), max(container.width - 24, 160))
             let resolvedTopInset = safeBounds.effectiveTopInset(for: barState.dock, horizontalWidth: horizontalSpan)
@@ -1844,6 +2542,17 @@ public struct NotabilityFloatingChromeView: View {
             let center = resolvedBarCenter(in: container, safeBounds: safeBounds)
 
             ZStack(alignment: .topLeading) {
+                if rendersDetachedTopLeftBackButton {
+                    IBStandaloneTopLeftBackButton(avoidsTrafficLights: false, action: onBackToLibrary)
+                        .offset(x: safeBounds.topRowLeadingClearX, y: safeBounds.baseTop + 4)
+                        .zIndex(4)
+                }
+
+                if isDragging, let previewDock = dragSnapPreviewDock, previewDock.isVertical {
+                    IBSideDockSnapPreviewRail(dock: previewDock, container: container, safeBounds: safeBounds)
+                        .zIndex(1)
+                }
+
                 floatingStackBody(container: container, safeBounds: safeBounds)
                     .fixedSize(horizontal: barState.dock.isVertical, vertical: false)
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { measured in
@@ -1859,8 +2568,12 @@ public struct NotabilityFloatingChromeView: View {
                     .animation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion), value: isWidthScaleExpanded)
                     .animation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion), value: barState.isCollapsed)
                     .animation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion), value: barState.dock)
+                    .zIndex(3)
             }
             .coordinateSpace(name: "notabilityChromeStage")
+            .sheet(isPresented: $showCustomizePrimaryToolsSheet) {
+                IBPrimaryToolbarToolsCustomizerSheet(store: prefs)
+            }
             .onChange(of: activeTool) { _, nextTool in
                 if !nextTool.isWritingTool && isWidthScaleExpanded {
                     isWidthScaleExpanded = false
@@ -1923,18 +2636,27 @@ public struct NotabilityFloatingChromeView: View {
                     canRedo: canRedo,
                     isAIEnabled: isAIEnabled,
                     isProjecting: isProjecting,
+                    showsExternalProjectionButton: showsExternalProjectionButton,
                     isPageDrawerOpen: isPageDrawerOpen,
                     isPropertiesExpanded: isPropertiesExpanded,
                     showsLeftFavoritesBar: showsLeftFavoritesBar,
-                    onBackToLibrary: onBackToLibrary,
+                    isAudioRecording: isAudioRecording,
+                    isStudyTimerActive: isStudyTimerActive,
+                    primaryTools: prefs.primaryToolbarTools,
+                    secondaryTools: prefs.secondaryToolbarTools,
+                    toolPage: $toolPage,
                     onUndo: onUndo,
                     onRedo: onRedo,
                     onTapTool: handleMainBarToolTap,
+                    onAddImage: onAddImage ?? onInsert,
+                    onToggleAudioRecorder: onToggleAudioRecorder,
+                    onToggleStudyTimer: onToggleStudyTimer,
                     onToggleAI: onToggleAI,
                     onToggleProperties: togglePropertiesExpanded,
                     onToggleProjection: onToggleProjection,
                     onTogglePageManager: onTogglePageManager,
                     onQuickDock: applyQuickDock,
+                    onOpenCustomizePrimaryTools: { showCustomizePrimaryToolsSheet = true },
                     onShare: onShare,
                     onInsert: onInsert,
                     onToggleLeftFavoritesBar: onToggleLeftFavoritesBar,
@@ -2069,8 +2791,11 @@ public struct NotabilityFloatingChromeView: View {
 
     // MARK: - 四边自适应停靠与安全区防裁切夹紧
 
-    private func resolvedBarCenter(in container: CGSize, safeBounds: IBFloatingSafeBounds,
-                                   translation: CGSize? = nil) -> CGPoint {
+    private func resolvedBarGeometry(
+        in container: CGSize,
+        safeBounds: IBFloatingSafeBounds,
+        translation: CGSize? = nil
+    ) -> (center: CGPoint, unclampedFrame: CGRect, horizontalOvershoot: CGFloat) {
         let delta = translation ?? dragTranslation
         let isVertical = barState.dock.isVertical
         let edgeMargin = safeBounds.edgeMargin
@@ -2118,21 +2843,36 @@ public struct NotabilityFloatingChromeView: View {
 
         var liveY = min(max(baseY + delta.height, minY), maxY)
         let minX = safeBounds.minCenterX(for: barState.dock, horizontalWidth: effectiveW, topEdgeY: liveY - halfH)
+        let unclampedX = baseX + delta.width
+        let clampedX = min(max(unclampedX, minX), maxX)
+        let horizontalOvershoot = isVertical ? 0 : (unclampedX - clampedX)
+        let rubberX = isDragging ? (clampedX + min(max(horizontalOvershoot * 0.14, -20), 20)) : clampedX
         var liveX = isVertical
             ? IBToolboxDocking.sideCenter(in: container.width, dock: barState.dock,
                                          mainWidth: barState.isCollapsed ? 42 : 46, translation: delta.width)
-            : min(max(baseX + delta.width, minX), maxX)
+            : rubberX
 
-        if !isVertical && safeBounds.hasTopLeftTrafficLights
-            && liveY - halfH < safeBounds.localTrafficLightsMaxY + 4
-            && liveX - halfW < safeBounds.topRowLeadingClearX - 1 {
-            if safeBounds.topRowLeadingClearX + effectiveW + edgeMargin <= container.width {
-                liveX = min(max(liveX, safeBounds.topRowLeadingClearX + halfW), maxX)
-            } else {
+        if !isVertical && (safeBounds.hasTopLeftTrafficLights || safeBounds.detachedBackButtonWidth > 0)
+            && liveY - halfH < max(safeBounds.localTrafficLightsMaxY + 4, safeBounds.baseTop + 44)
+            && liveX - halfW < safeBounds.topRowLeadingClearAfterBackButtonX - 1 {
+            if safeBounds.topRowLeadingClearAfterBackButtonX + effectiveW + edgeMargin <= container.width {
+                liveX = min(max(liveX, safeBounds.topRowLeadingClearAfterBackButtonX + halfW), maxX)
+            } else if safeBounds.hasTopLeftTrafficLights {
                 liveY = min(max(liveY, safeBounds.belowTrafficLightsTop + halfH), maxY)
             }
         }
-        return CGPoint(x: liveX, y: liveY)
+        let unclampedFrame = CGRect(
+            x: unclampedX - halfW,
+            y: liveY - halfH,
+            width: effectiveW,
+            height: effectiveH
+        )
+        return (CGPoint(x: liveX, y: liveY), unclampedFrame, horizontalOvershoot)
+    }
+
+    private func resolvedBarCenter(in container: CGSize, safeBounds: IBFloatingSafeBounds,
+                                   translation: CGSize? = nil) -> CGPoint {
+        resolvedBarGeometry(in: container, safeBounds: safeBounds, translation: translation).center
     }
 
     private func barDragGesture(in container: CGSize, safeBounds: IBFloatingSafeBounds) -> some Gesture {
@@ -2142,14 +2882,39 @@ public struct NotabilityFloatingChromeView: View {
                     isDragging = true
                 }
                 dragTranslation = value.translation
+                let geom = resolvedBarGeometry(in: container, safeBounds: safeBounds, translation: value.translation)
+                let candidate = IBToolboxDocking.target(
+                    at: value.location,
+                    in: container,
+                    from: barState.dock,
+                    translation: value.translation,
+                    unclampedBarFrame: geom.unclampedFrame,
+                    horizontalClampOvershoot: geom.horizontalOvershoot
+                )
+                let nextPreview: IBFloatingToolboxDock? = candidate.isVertical ? candidate : nil
+                if nextPreview != dragSnapPreviewDock {
+                    if nextPreview != nil {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
+                    withAnimation(IBMotion.easeFast) {
+                        dragSnapPreviewDock = nextPreview
+                    }
+                }
             }
             .onEnded { value in
                 let edgeMargin = safeBounds.edgeMargin
                 let bottomMargin = safeBounds.bottomMargin
-                let current = resolvedBarCenter(in: container, safeBounds: safeBounds,
-                                                translation: value.translation)
-                let nextDock = IBToolboxDocking.target(at: value.location, in: container,
-                                                       from: barState.dock, translation: value.translation)
+                let geom = resolvedBarGeometry(in: container, safeBounds: safeBounds,
+                                               translation: value.translation)
+                let current = geom.center
+                let nextDock = IBToolboxDocking.target(
+                    at: value.location,
+                    in: container,
+                    from: barState.dock,
+                    translation: value.translation,
+                    unclampedBarFrame: geom.unclampedFrame,
+                    horizontalClampOvershoot: geom.horizontalOvershoot
+                )
                 let changedAxis = nextDock.isVertical != barState.dock.isVertical
                 let halfW = max(barSize.width * 0.5, 28)
                 let halfH = max(barSize.height * 0.5, 22)
@@ -2177,6 +2942,7 @@ public struct NotabilityFloatingChromeView: View {
                     barState.yRatio = nextYRatio
                     dragTranslation = .zero
                     isDragging = false
+                    dragSnapPreviewDock = nil
                 }
                 barState.save()
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -2356,8 +3122,8 @@ private struct IBNotabilityCollapsedPill: View {
     }
 }
 
-/// 单一统一液态玻璃主工具栏（`46pt` 纯 `Capsule()`，横/竖排自适应）：
-/// `[拖柄] [返回←] | [撤销][重做] | [钢笔][铅笔][荧光笔][橡皮][文本][套索][胶带][激光][标尺] | [AI] | [⌄属性] | [投屏][图层][•••] | [>收起]`
+/// 单一统一液态玻璃主工具栏（`46pt` 纯 `Capsule()`，横/竖排自适应，返回按钮已独立置顶左上角）：
+/// `[拖柄] [撤销][重做] | [常用分页工具区 ••>] | [AI] | [⌄属性] | [投屏(按需)][图层][•••] | [>收起]`
 private struct IBNotabilityUnifiedMainBar<Drag: Gesture>: View {
     @State private var contentSpan: CGFloat = 0
     let drag: Drag
@@ -2376,19 +3142,28 @@ private struct IBNotabilityUnifiedMainBar<Drag: Gesture>: View {
     let canRedo: Bool
     let isAIEnabled: Bool
     let isProjecting: Bool
+    let showsExternalProjectionButton: Bool
     let isPageDrawerOpen: Bool
     let isPropertiesExpanded: Bool
     let showsLeftFavoritesBar: Bool
+    let isAudioRecording: Bool
+    let isStudyTimerActive: Bool
+    let primaryTools: [IBEditorTool]
+    let secondaryTools: [IBEditorTool]
+    @Binding var toolPage: Int
 
-    let onBackToLibrary: () -> Void
     let onUndo: () -> Void
     let onRedo: () -> Void
     let onTapTool: (IBEditorTool) -> Void
+    let onAddImage: (() -> Void)?
+    let onToggleAudioRecorder: (() -> Void)?
+    let onToggleStudyTimer: (() -> Void)?
     let onToggleAI: () -> Void
     let onToggleProperties: () -> Void
     let onToggleProjection: () -> Void
     let onTogglePageManager: () -> Void
     let onQuickDock: (IBFloatingToolboxDock) -> Void
+    let onOpenCustomizePrimaryTools: () -> Void
     let onShare: () -> Void
     let onInsert: () -> Void
     let onToggleLeftFavoritesBar: () -> Void
@@ -2418,18 +3193,27 @@ private struct IBNotabilityUnifiedMainBar<Drag: Gesture>: View {
             canRedo: canRedo,
             isAIEnabled: isAIEnabled,
             isProjecting: isProjecting,
+            showsExternalProjectionButton: showsExternalProjectionButton,
             isPageDrawerOpen: isPageDrawerOpen,
             isPropertiesExpanded: isPropertiesExpanded,
             showsLeftFavoritesBar: showsLeftFavoritesBar,
-            onBackToLibrary: onBackToLibrary,
+            isAudioRecording: isAudioRecording,
+            isStudyTimerActive: isStudyTimerActive,
+            primaryTools: primaryTools,
+            secondaryTools: secondaryTools,
+            toolPage: $toolPage,
             onUndo: onUndo,
             onRedo: onRedo,
             onTapTool: onTapTool,
+            onAddImage: onAddImage,
+            onToggleAudioRecorder: onToggleAudioRecorder,
+            onToggleStudyTimer: onToggleStudyTimer,
             onToggleAI: onToggleAI,
             onToggleProperties: onToggleProperties,
             onToggleProjection: onToggleProjection,
             onTogglePageManager: onTogglePageManager,
             onQuickDock: onQuickDock,
+            onOpenCustomizePrimaryTools: onOpenCustomizePrimaryTools,
             onShare: onShare,
             onInsert: onInsert,
             onToggleLeftFavoritesBar: onToggleLeftFavoritesBar,
@@ -2491,19 +3275,28 @@ private struct IBNotabilityMainBarContent: View {
     let canRedo: Bool
     let isAIEnabled: Bool
     let isProjecting: Bool
+    let showsExternalProjectionButton: Bool
     let isPageDrawerOpen: Bool
     let isPropertiesExpanded: Bool
     let showsLeftFavoritesBar: Bool
+    let isAudioRecording: Bool
+    let isStudyTimerActive: Bool
+    let primaryTools: [IBEditorTool]
+    let secondaryTools: [IBEditorTool]
+    @Binding var toolPage: Int
 
-    let onBackToLibrary: () -> Void
     let onUndo: () -> Void
     let onRedo: () -> Void
     let onTapTool: (IBEditorTool) -> Void
+    let onAddImage: (() -> Void)?
+    let onToggleAudioRecorder: (() -> Void)?
+    let onToggleStudyTimer: (() -> Void)?
     let onToggleAI: () -> Void
     let onToggleProperties: () -> Void
     let onToggleProjection: () -> Void
     let onTogglePageManager: () -> Void
     let onQuickDock: (IBFloatingToolboxDock) -> Void
+    let onOpenCustomizePrimaryTools: () -> Void
     let onShare: () -> Void
     let onInsert: () -> Void
     let onToggleLeftFavoritesBar: () -> Void
@@ -2511,10 +3304,6 @@ private struct IBNotabilityMainBarContent: View {
     let onSwitchToClassicBar: () -> Void
     let onOpenSettings: () -> Void
     let onCollapse: () -> Void
-
-    private static let orderedTools: [IBEditorTool] = [
-        .pen, .pencil, .highlighter, .eraser, .text, .lasso, .tape, .stickyNote, .laser, .ruler
-    ]
 
     var body: some View {
         let layout = isVertical
@@ -2526,25 +3315,35 @@ private struct IBNotabilityMainBarContent: View {
                 isVertical: isVertical,
                 canUndo: canUndo,
                 canRedo: canRedo,
-                onBackToLibrary: onBackToLibrary,
                 onUndo: onUndo,
                 onRedo: onRedo
             )
 
             IBFloatingCapsuleDivider(isVertical: isVertical)
 
-            ForEach(Self.orderedTools) { tool in
-                IBFloatingActionButton(
-                    anchorID: tool.rawValue,
-                    icon: iconForTool(tool),
-                    label: tool.chineseLabel,
-                    size: 32,
-                    iconSize: 21,
-                    isActive: tool == .ruler ? isRulerActive : (activeTool == tool),
-                    inkBarColor: inkBarColor(for: tool),
-                    action: { onTapTool(tool) }
-                )
-            }
+            IBPaginatedCoreToolsStrip(
+                isVertical: isVertical,
+                buttonSize: 32,
+                iconSize: 21,
+                spacing: 1.5,
+                primaryTools: primaryTools,
+                secondaryTools: secondaryTools,
+                activeTool: activeTool,
+                penColor: penColor,
+                pencilColor: pencilColor,
+                highlighterColor: highlighterColor,
+                eraserMode: eraserMode,
+                lassoMode: lassoMode,
+                laserMode: laserMode,
+                isRulerActive: isRulerActive,
+                isAudioRecording: isAudioRecording,
+                isStudyTimerActive: isStudyTimerActive,
+                toolPage: $toolPage,
+                onTapTool: onTapTool,
+                onAddImage: onAddImage,
+                onToggleAudioRecorder: onToggleAudioRecorder,
+                onToggleStudyTimer: onToggleStudyTimer
+            )
 
             IBFloatingCapsuleDivider(isVertical: isVertical)
 
@@ -2554,13 +3353,20 @@ private struct IBNotabilityMainBarContent: View {
                 isAIEnabled: isAIEnabled,
                 isPropertiesExpanded: isPropertiesExpanded,
                 isProjecting: isProjecting,
+                showsExternalProjectionButton: showsExternalProjectionButton,
                 isPageDrawerOpen: isPageDrawerOpen,
                 showsLeftFavoritesBar: showsLeftFavoritesBar,
+                isAudioRecording: isAudioRecording,
+                isStudyTimerActive: isStudyTimerActive,
                 onToggleAI: onToggleAI,
                 onToggleProperties: onToggleProperties,
                 onToggleProjection: onToggleProjection,
                 onTogglePageManager: onTogglePageManager,
                 onQuickDock: onQuickDock,
+                onOpenCustomizePrimaryTools: onOpenCustomizePrimaryTools,
+                onAddImage: onAddImage,
+                onToggleAudioRecorder: onToggleAudioRecorder,
+                onToggleStudyTimer: onToggleStudyTimer,
                 onShare: onShare,
                 onInsert: onInsert,
                 onToggleLeftFavoritesBar: onToggleLeftFavoritesBar,
@@ -2571,37 +3377,12 @@ private struct IBNotabilityMainBarContent: View {
             )
         }
     }
-
-    private func iconForTool(_ tool: IBEditorTool) -> InkBridgeIconName {
-        switch tool {
-        case .pen: return .pen
-        case .pencil: return .pencil
-        case .highlighter: return .highlighter
-        case .eraser: return eraserMode.iconName
-        case .text: return .text
-        case .lasso: return lassoMode.iconName
-        case .tape: return .tape
-        case .stickyNote: return .stickyNote
-        case .laser: return laserMode == .dot ? .laserDot : .laserTrail
-        case .ruler: return .ruler
-        }
-    }
-
-    private func inkBarColor(for tool: IBEditorTool) -> Color? {
-        switch tool {
-        case .pen: return penColor
-        case .pencil: return pencilColor
-        case .highlighter: return highlighterColor
-        default: return nil
-        }
-    }
 }
 
 private struct IBNotabilityLeadingControls: View {
     let isVertical: Bool
     let canUndo: Bool
     let canRedo: Bool
-    let onBackToLibrary: () -> Void
     let onUndo: () -> Void
     let onRedo: () -> Void
 
@@ -2611,23 +3392,6 @@ private struct IBNotabilityLeadingControls: View {
             : AnyLayout(HStackLayout(spacing: 1.5))
 
         layout {
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                onBackToLibrary()
-            } label: {
-                IBBackArrowShape()
-                    .stroke(IBToolTint.glyph, style: StrokeStyle(lineWidth: 2.1, lineCap: .round, lineJoin: .round))
-                    .frame(width: 20, height: 20)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(IBLiquidGlassButtonStyle())
-            .ibPencilHover(shape: Circle(), prominent: true, toolName: "返回书架")
-            .help("返回书架")
-            .accessibilityLabel("返回书架")
-
-            IBFloatingCapsuleDivider(isVertical: isVertical)
-
             IBFloatingActionButton(anchorID: nil, icon: .undo, label: "撤销", size: 30, iconSize: 20, isDisabled: !canUndo, action: onUndo)
             IBFloatingActionButton(anchorID: nil, icon: .redo, label: "重做", size: 30, iconSize: 20, isDisabled: !canRedo, action: onRedo)
         }
@@ -2640,13 +3404,20 @@ private struct IBNotabilityTrailingControls: View {
     let isAIEnabled: Bool
     let isPropertiesExpanded: Bool
     let isProjecting: Bool
+    let showsExternalProjectionButton: Bool
     let isPageDrawerOpen: Bool
     let showsLeftFavoritesBar: Bool
+    let isAudioRecording: Bool
+    let isStudyTimerActive: Bool
     let onToggleAI: () -> Void
     let onToggleProperties: () -> Void
     let onToggleProjection: () -> Void
     let onTogglePageManager: () -> Void
     let onQuickDock: (IBFloatingToolboxDock) -> Void
+    let onOpenCustomizePrimaryTools: () -> Void
+    let onAddImage: (() -> Void)?
+    let onToggleAudioRecorder: (() -> Void)?
+    let onToggleStudyTimer: (() -> Void)?
     let onShare: () -> Void
     let onInsert: () -> Void
     let onToggleLeftFavoritesBar: () -> Void
@@ -2690,16 +3461,19 @@ private struct IBNotabilityTrailingControls: View {
 
             IBFloatingCapsuleDivider(isVertical: isVertical)
 
-            IBFloatingActionButton(
-                anchorID: nil,
-                icon: .projector,
-                label: "投屏与比例对齐",
-                size: 30,
-                iconSize: 20,
-                isActive: isProjecting,
-                showsSuccessBadge: isProjecting,
-                action: onToggleProjection
-            )
+            if showsExternalProjectionButton || isProjecting {
+                IBFloatingActionButton(
+                    anchorID: nil,
+                    icon: .projector,
+                    label: "投屏与比例对齐",
+                    size: 30,
+                    iconSize: 20,
+                    isActive: isProjecting,
+                    showsSuccessBadge: isProjecting,
+                    action: onToggleProjection
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+            }
             IBFloatingActionButton(
                 anchorID: nil,
                 icon: .pages,
@@ -2711,6 +3485,7 @@ private struct IBNotabilityTrailingControls: View {
             )
 
             Menu {
+                Button("自定义常用工具第一页", action: onOpenCustomizePrimaryTools)
                 Section("工具栏停靠位置") {
                     Button("移至顶部居中") { onQuickDock(.top) }
                     Button("移至底部居中") { onQuickDock(.bottom) }
@@ -2718,6 +3493,15 @@ private struct IBNotabilityTrailingControls: View {
                     Button("贴靠左侧竖排") { onQuickDock(.leading) }
                 }
                 Divider()
+                if let onAddImage {
+                    Button("添加图片", action: onAddImage)
+                }
+                if let onToggleAudioRecorder {
+                    Button(isAudioRecording ? "录音中（打开面板）" : "开始录音", action: onToggleAudioRecorder)
+                }
+                if let onToggleStudyTimer {
+                    Button(isStudyTimerActive ? "计时中（打开面板）" : "学习计时器", action: onToggleStudyTimer)
+                }
                 Button("分享与导出", action: onShare)
                 IBCourseAuthoringButton(menu: true)
                 Button("插入与导入", action: onInsert)
@@ -3546,5 +4330,934 @@ private struct IBNotabilityStyleMoreButton: View {
         .transformAnchorPreference(key: IBToolbarButtonAnchorsKey.self, value: .bounds) { $0["style-popover-anchor"] = $1 }
         .help(label)
         .accessibilityLabel(label)
+    }
+}
+
+
+// MARK: - 独立悬浮录音微囊（AVAudioRecorder / AVAudioPlayer，支持录音/暂停/继续/回放并保存至笔记目录）
+
+@MainActor
+@Observable
+private final class IBAudioRecorderController {
+    struct RecordingItem: Identifiable, Hashable {
+        let id: URL
+        let url: URL
+        let title: String
+        let duration: TimeInterval
+        let createdAt: Date
+    }
+
+    enum RecorderState: Equatable {
+        case idle
+        case recording
+        case paused
+    }
+
+    var state: RecorderState = .idle
+    var elapsedSeconds: TimeInterval = 0
+    var meterLevels: [CGFloat] = Array(repeating: 0.14, count: 14)
+    var recordings: [RecordingItem] = []
+    var playingURL: URL?
+    var playbackElapsed: TimeInterval = 0
+    var playbackDuration: TimeInterval = 0
+    var errorMessage: String?
+
+    @ObservationIgnored private var storageDirectoryURL: URL?
+    @ObservationIgnored private var recorder: AVAudioRecorder?
+    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored private var playerDelegate: PlayerDelegateProxy?
+    @ObservationIgnored private var activeRecordingURL: URL?
+    @ObservationIgnored private var tickTimer: Timer?
+    @ObservationIgnored var onRecordingStateChanged: ((Bool) -> Void)?
+    @ObservationIgnored var onRecordingSaved: ((URL) -> Void)?
+
+    private final class PlayerDelegateProxy: NSObject, AVAudioPlayerDelegate, @unchecked Sendable {
+        let onFinish: @Sendable () -> Void
+        init(onFinish: @escaping @Sendable () -> Void) {
+            self.onFinish = onFinish
+        }
+        func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+            onFinish()
+        }
+    }
+
+    func configure(storageDirectoryURL: URL?) {
+        self.storageDirectoryURL = storageDirectoryURL
+        reloadRecordings()
+    }
+
+    private var recordingsFolderURL: URL {
+        let base: URL
+        if let dir = storageDirectoryURL {
+            base = dir.appendingPathComponent("Recordings", isDirectory: true)
+        } else {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            base = docs.appendingPathComponent("InkBridgeRecordings", isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }
+
+    func startOrResumeRecording() {
+        errorMessage = nil
+        if state == .paused, let recorder {
+            recorder.record()
+            state = .recording
+            onRecordingStateChanged?(true)
+            startTickTimer()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            return
+        }
+
+        stopPlayback()
+
+        Task {
+            let granted = await requestMicPermission()
+            guard granted else {
+                errorMessage = "未开启麦克风权限，请在系统设置中允许墨页访问麦克风"
+                return
+            }
+            beginFreshRecording()
+        }
+    }
+
+    private func requestMicPermission() async -> Bool {
+        if #available(iOS 17.0, *) {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted:
+                return true
+            case .denied:
+                return false
+            case .undetermined:
+                return await withCheckedContinuation { continuation in
+                    AVAudioApplication.requestRecordPermission { allowed in
+                        continuation.resume(returning: allowed)
+                    }
+                }
+            @unknown default:
+                return false
+            }
+        } else {
+            return true
+        }
+    }
+
+    private func beginFreshRecording() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try session.setActive(true)
+
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyyMMdd_HHmmss"
+            let filename = "录音_\(formatter.string(from: Date())).m4a"
+            let destination = recordingsFolderURL.appendingPathComponent(filename)
+
+            let settings: [String: Any] = [
+                AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                AVSampleRateKey: 44_100,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
+            ]
+
+            let newRecorder = try AVAudioRecorder(url: destination, settings: settings)
+            newRecorder.isMeteringEnabled = true
+            guard newRecorder.prepareToRecord(), newRecorder.record() else {
+                errorMessage = "无法启动录音，请检查麦克风占用情况"
+                return
+            }
+
+            recorder = newRecorder
+            activeRecordingURL = destination
+            elapsedSeconds = 0
+            meterLevels = Array(repeating: 0.16, count: 14)
+            state = .recording
+            onRecordingStateChanged?(true)
+            startTickTimer()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        } catch {
+            errorMessage = "录音启动失败：\(error.localizedDescription)"
+        }
+    }
+
+    func pauseRecording() {
+        guard state == .recording, let recorder else { return }
+        recorder.pause()
+        state = .paused
+        stopTickTimer()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func stopAndSaveRecording() {
+        guard state != .idle, let recorder else { return }
+        let savedURL = activeRecordingURL
+        recorder.stop()
+        self.recorder = nil
+        activeRecordingURL = nil
+        state = .idle
+        elapsedSeconds = 0
+        meterLevels = Array(repeating: 0.14, count: 14)
+        stopTickTimer()
+        onRecordingStateChanged?(false)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        reloadRecordings()
+        if let savedURL, FileManager.default.fileExists(atPath: savedURL.path) {
+            onRecordingSaved?(savedURL)
+        }
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    func togglePlayback(for item: RecordingItem) {
+        errorMessage = nil
+        if playingURL == item.url, let player {
+            if player.isPlaying {
+                player.pause()
+                stopTickTimer()
+            } else {
+                player.play()
+                startTickTimer()
+            }
+            return
+        }
+
+        if state != .idle {
+            stopAndSaveRecording()
+        }
+        stopPlayback()
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default)
+            try session.setActive(true)
+
+            let audioPlayer = try AVAudioPlayer(contentsOf: item.url)
+            let delegate = PlayerDelegateProxy { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.stopPlayback()
+                }
+            }
+            audioPlayer.delegate = delegate
+            audioPlayer.prepareToPlay()
+            audioPlayer.play()
+
+            player = audioPlayer
+            playerDelegate = delegate
+            playingURL = item.url
+            playbackElapsed = 0
+            playbackDuration = max(audioPlayer.duration, 0.1)
+            startTickTimer()
+            UISelectionFeedbackGenerator().selectionChanged()
+        } catch {
+            errorMessage = "无法回放录音：\(error.localizedDescription)"
+        }
+    }
+
+    func isCurrentlyPlaying(_ url: URL) -> Bool {
+        playingURL == url && (player?.isPlaying == true)
+    }
+
+    func stopPlayback() {
+        player?.stop()
+        player = nil
+        playerDelegate = nil
+        playingURL = nil
+        playbackElapsed = 0
+        playbackDuration = 0
+        if state != .recording {
+            stopTickTimer()
+        }
+    }
+
+    func deleteRecording(_ item: RecordingItem) {
+        if playingURL == item.url {
+            stopPlayback()
+        }
+        try? FileManager.default.removeItem(at: item.url)
+        reloadRecordings()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    func reloadRecordings() {
+        let folder = recordingsFolderURL
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        let m4aFiles = urls.filter { $0.pathExtension.lowercased() == "m4a" }
+        var items: [RecordingItem] = []
+        for url in m4aFiles {
+            let values = try? url.resourceValues(forKeys: [.creationDateKey])
+            let created = values?.creationDate ?? Date()
+            let duration = (try? AVAudioPlayer(contentsOf: url).duration) ?? 0
+            let title = url.deletingPathExtension().lastPathComponent
+            items.append(RecordingItem(id: url, url: url, title: title, duration: duration, createdAt: created))
+        }
+        recordings = items.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    func shutdown() {
+        if state != .idle {
+            stopAndSaveRecording()
+        }
+        stopPlayback()
+        stopTickTimer()
+    }
+
+    private func startTickTimer() {
+        stopTickTimer()
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleTick()
+            }
+        }
+        tickTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func stopTickTimer() {
+        tickTimer?.invalidate()
+        tickTimer = nil
+    }
+
+    private func handleTick() {
+        if state == .recording, let recorder {
+            elapsedSeconds = recorder.currentTime
+            recorder.updateMeters()
+            let power = recorder.averagePower(forChannel: 0)
+            let normalized = CGFloat(max(0.12, min(1.0, (power + 54.0) / 50.0)))
+            var next = meterLevels
+            if !next.isEmpty { next.removeFirst() }
+            next.append(normalized)
+            meterLevels = next
+        } else if let player, playingURL != nil {
+            playbackElapsed = player.currentTime
+            playbackDuration = max(player.duration, 0.1)
+        }
+    }
+}
+
+/// 独立可拖拽液态玻璃录音悬浮微囊，支持录音、暂停、继续、保存至当前笔记目录与列表回放。
+public struct IBAudioRecorderFloatingPill: View {
+    public var storageDirectoryURL: URL?
+    public var onRecordingStateChanged: ((Bool) -> Void)?
+    public var onRecordingSaved: ((URL) -> Void)?
+    public var onClose: () -> Void
+
+    @State private var controller = IBAudioRecorderController()
+    @State private var isExpanded = true
+    @State private var dragOffset: CGSize = .zero
+    @State private var settledOffset: CGSize = .zero
+
+    public init(
+        storageDirectoryURL: URL? = nil,
+        onRecordingStateChanged: ((Bool) -> Void)? = nil,
+        onRecordingSaved: ((URL) -> Void)? = nil,
+        onClose: @escaping () -> Void = {}
+    ) {
+        self.storageDirectoryURL = storageDirectoryURL
+        self.onRecordingStateChanged = onRecordingStateChanged
+        self.onRecordingSaved = onRecordingSaved
+        self.onClose = onClose
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: isExpanded ? 20 : 23, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 0) {
+            headerStrip
+
+            if isExpanded {
+                Rectangle()
+                    .fill(IBColor.lineHairline)
+                    .frame(height: 0.75)
+
+                expandedBody
+            }
+        }
+        .frame(width: isExpanded ? 304 : nil)
+        .clipShape(shape)
+        .modifier(IBToolGlass(shape: shape))
+        .shadow(color: Color.black.opacity(0.16), radius: 14, y: 6)
+        .offset(x: settledOffset.width + dragOffset.width, y: settledOffset.height + dragOffset.height)
+        .onAppear {
+            controller.onRecordingStateChanged = onRecordingStateChanged
+            controller.onRecordingSaved = onRecordingSaved
+            controller.configure(storageDirectoryURL: storageDirectoryURL)
+        }
+        .onChange(of: storageDirectoryURL) { _, nextURL in
+            controller.configure(storageDirectoryURL: nextURL)
+        }
+        .onDisappear {
+            controller.shutdown()
+        }
+    }
+
+    private var headerStrip: some View {
+        HStack(spacing: 8) {
+            InkBridgeIcon(.grip, size: 14, color: IBToolTint.glyph.opacity(0.55), strokeWidth: 2.0)
+                .frame(width: 20, height: 28)
+                .contentShape(Rectangle())
+                .gesture(pillDragGesture)
+
+            ZStack {
+                Circle()
+                    .fill(controller.state == .recording ? IBColor.danger.opacity(0.18) : IBColor.surfaceSunken)
+                    .frame(width: 26, height: 26)
+                Circle()
+                    .fill(controller.state == .recording ? IBColor.danger : (controller.state == .paused ? IBColor.warning : IBToolTint.glyph.opacity(0.45)))
+                    .frame(width: 8, height: 8)
+            }
+
+            Text(formatClock(controller.elapsedSeconds))
+                .font(IBFont.mono(14, weight: .semibold))
+                .foregroundStyle(IBColor.textPrimary)
+
+            if controller.state == .recording {
+                HStack(spacing: 2) {
+                    ForEach(Array(controller.meterLevels.suffix(8).enumerated()), id: \.offset) { _, level in
+                        Capsule()
+                            .fill(IBColor.danger.opacity(0.85))
+                            .frame(width: 2.4, height: max(4, level * 18))
+                    }
+                }
+                .frame(height: 18)
+                .animation(.linear(duration: 0.09), value: controller.meterLevels)
+            }
+
+            Spacer(minLength: 4)
+
+            if controller.state == .recording {
+                pillIconButton(icon: .pause, tint: IBColor.textPrimary, label: "暂停录音") {
+                    controller.pauseRecording()
+                }
+                pillIconButton(icon: .stop, tint: IBColor.danger, label: "停止并保存录音") {
+                    controller.stopAndSaveRecording()
+                }
+            } else if controller.state == .paused {
+                pillIconButton(icon: .play, tint: IBColor.danger, label: "继续录音") {
+                    controller.startOrResumeRecording()
+                }
+                pillIconButton(icon: .stop, tint: IBColor.textPrimary, label: "完成并保存录音") {
+                    controller.stopAndSaveRecording()
+                }
+            } else {
+                Button {
+                    controller.startOrResumeRecording()
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(IBColor.danger).frame(width: 7, height: 7)
+                        Text("开始录音")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(IBColor.danger)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(Capsule().fill(IBColor.dangerSoft))
+                }
+                .buttonStyle(IBLiquidGlassButtonStyle())
+            }
+
+            pillIconButton(
+                icon: .chevronDown,
+                tint: IBColor.textSecondary,
+                label: isExpanded ? "收起录音列表" : "展开录音列表"
+            ) {
+                withAnimation(IBMotion.springBase) {
+                    isExpanded.toggle()
+                }
+            }
+            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+
+            pillIconButton(icon: .close, tint: IBColor.textSecondary, label: "关闭录音浮窗") {
+                controller.shutdown()
+                onClose()
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 44)
+    }
+
+    private var expandedBody: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let error = controller.errorMessage {
+                Text(error)
+                    .font(IBFont.caption2)
+                    .foregroundStyle(IBColor.danger)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 8)
+            }
+
+            if controller.recordings.isEmpty {
+                HStack(spacing: 8) {
+                    InkBridgeIcon(.audioMic, size: 15, color: IBColor.textTertiary)
+                    Text("录音将自动保存至当前笔记目录，随时回放复习")
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textTertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(controller.recordings.prefix(8)) { item in
+                            let isPlaying = controller.isCurrentlyPlaying(item.url)
+                            HStack(spacing: 8) {
+                                Button {
+                                    controller.togglePlayback(for: item)
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(isPlaying ? IBColor.accent : IBColor.surfaceSunken)
+                                            .frame(width: 28, height: 28)
+                                        InkBridgeIcon(
+                                            isPlaying ? .pause : .play,
+                                            size: 12,
+                                            color: isPlaying ? IBColor.onAccent : IBColor.textPrimary,
+                                            strokeWidth: 2.0,
+                                            filled: true
+                                        )
+                                    }
+                                }
+                                .buttonStyle(IBLiquidGlassButtonStyle())
+                                .accessibilityLabel(isPlaying ? "暂停播放" : "播放录音")
+
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(item.title)
+                                        .font(IBFont.caption)
+                                        .foregroundStyle(IBColor.textPrimary)
+                                        .lineLimit(1)
+                                    Text(
+                                        controller.playingURL == item.url
+                                            ? "\(formatClock(controller.playbackElapsed)) / \(formatClock(controller.playbackDuration))"
+                                            : formatClock(item.duration)
+                                    )
+                                    .font(IBFont.mono(10.5))
+                                    .foregroundStyle(isPlaying ? IBColor.accent : IBColor.textTertiary)
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    controller.deleteRecording(item)
+                                } label: {
+                                    InkBridgeIcon(.trash, size: 13.5, color: IBColor.textTertiary)
+                                        .frame(width: 26, height: 26)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(IBLiquidGlassButtonStyle())
+                                .accessibilityLabel("删除录音")
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(isPlaying ? IBColor.accentSoft : IBColor.surfaceSunken.opacity(0.65))
+                            )
+                        }
+                    }
+                    .padding(10)
+                }
+                .frame(maxHeight: 168)
+            }
+        }
+    }
+
+    private func pillIconButton(icon: InkBridgeIconName, tint: Color, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            InkBridgeIcon(icon, size: 14, color: tint, strokeWidth: 2.0)
+                .frame(width: 28, height: 28)
+                .contentShape(Circle())
+        }
+        .buttonStyle(IBLiquidGlassButtonStyle())
+        .accessibilityLabel(label)
+    }
+
+    private var pillDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                dragOffset = value.translation
+            }
+            .onEnded { value in
+                settledOffset.width += value.translation.width
+                settledOffset.height += value.translation.height
+                dragOffset = .zero
+            }
+    }
+
+    private func formatClock(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+}
+
+// MARK: - 独立悬浮学习计时微囊（正计时秒表 + 5/15/25/45 分钟与自定义倒计时 + 圆环进度 + 到时触觉提示）
+
+/// 独立可拖拽液态玻璃学习计时微囊，支持正计时秒表与倒计时（含预设与自定义时长、圆环进度及到时触觉提示）。
+public struct IBStudyTimerFloatingPill: View {
+    public enum TimerMode: String, CaseIterable, Identifiable {
+        case countdown = "倒计时"
+        case stopwatch = "正计时"
+        public var id: String { rawValue }
+    }
+
+    public var onActiveStateChanged: ((Bool) -> Void)?
+    public var onClose: () -> Void
+
+    @State private var mode: TimerMode = .countdown
+    @State private var selectedMinutes: Int = 25
+    @State private var remainingSeconds: Double = 25 * 60
+    @State private var elapsedSeconds: Double = 0
+    @State private var isRunning = false
+    @State private var didFinishCountdown = false
+    @State private var isExpanded = true
+    @State private var dragOffset: CGSize = .zero
+    @State private var settledOffset: CGSize = .zero
+
+    private static let presetMinutes: [Int] = [5, 15, 25, 45]
+
+    public init(
+        onActiveStateChanged: ((Bool) -> Void)? = nil,
+        onClose: @escaping () -> Void = {}
+    ) {
+        self.onActiveStateChanged = onActiveStateChanged
+        self.onClose = onClose
+    }
+
+    private var totalCountdownSeconds: Double {
+        Double(max(1, selectedMinutes) * 60)
+    }
+
+    private var ringProgress: CGFloat {
+        switch mode {
+        case .countdown:
+            return CGFloat(min(max(remainingSeconds / totalCountdownSeconds, 0), 1))
+        case .stopwatch:
+            let cycle = elapsedSeconds.truncatingRemainder(dividingBy: 60.0)
+            return CGFloat(cycle / 60.0)
+        }
+    }
+
+    private var displayedTimeText: String {
+        let secs = mode == .countdown ? remainingSeconds : elapsedSeconds
+        let total = max(0, Int(ceil(secs)))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: isExpanded ? 20 : 23, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 0) {
+            compactHeader
+
+            if isExpanded {
+                Rectangle()
+                    .fill(IBColor.lineHairline)
+                    .frame(height: 0.75)
+
+                expandedControls
+            }
+        }
+        .frame(width: isExpanded ? 292 : nil)
+        .clipShape(shape)
+        .modifier(IBToolGlass(shape: shape))
+        .overlay {
+            if didFinishCountdown {
+                shape.strokeBorder(IBColor.success, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .shadow(color: Color.black.opacity(0.16), radius: 14, y: 6)
+        .offset(x: settledOffset.width + dragOffset.width, y: settledOffset.height + dragOffset.height)
+        .task(id: isRunning) {
+            guard isRunning else { return }
+            while !Task.isCancelled && isRunning {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled && isRunning else { break }
+                tick()
+            }
+        }
+        .onDisappear {
+            isRunning = false
+            onActiveStateChanged?(false)
+        }
+    }
+
+    private var compactHeader: some View {
+        HStack(spacing: 8) {
+            InkBridgeIcon(.grip, size: 14, color: IBToolTint.glyph.opacity(0.55), strokeWidth: 2.0)
+                .frame(width: 20, height: 28)
+                .contentShape(Rectangle())
+                .gesture(pillDragGesture)
+
+            // 精致圆环进度指示器
+            ZStack {
+                Circle()
+                    .stroke(IBColor.lineStrong.opacity(0.45), lineWidth: 2.5)
+                Circle()
+                    .trim(from: 0, to: ringProgress)
+                    .stroke(
+                        didFinishCountdown ? IBColor.success : (isRunning ? IBColor.accent : IBColor.textSecondary),
+                        style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+                    .animation(.linear(duration: 0.2), value: ringProgress)
+                InkBridgeIcon(.timer, size: 11.5, color: isRunning ? IBColor.accent : IBColor.textSecondary, strokeWidth: 1.9)
+            }
+            .frame(width: 26, height: 26)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text(displayedTimeText)
+                    .font(IBFont.mono(15, weight: .semibold))
+                    .foregroundStyle(didFinishCountdown ? IBColor.success : IBColor.textPrimary)
+                if didFinishCountdown {
+                    Text("计时结束")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(IBColor.success)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                toggleStartPause()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(isRunning ? IBColor.accentSoft : IBColor.accent)
+                        .frame(width: 28, height: 28)
+                    InkBridgeIcon(
+                        isRunning ? .pause : .play,
+                        size: 12,
+                        color: isRunning ? IBColor.accent : IBColor.onAccent,
+                        strokeWidth: 2.0,
+                        filled: true
+                    )
+                }
+            }
+            .buttonStyle(IBLiquidGlassButtonStyle())
+            .accessibilityLabel(isRunning ? "暂停计时" : "开始计时")
+
+            Button {
+                resetTimer()
+            } label: {
+                InkBridgeIcon(.rotateReset, size: 14, color: IBColor.textSecondary, strokeWidth: 2.0)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(IBLiquidGlassButtonStyle())
+            .accessibilityLabel("重置计时")
+
+            Button {
+                withAnimation(IBMotion.springBase) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                InkBridgeIcon(.chevronDown, size: 14, color: IBColor.textSecondary, strokeWidth: 2.0)
+                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    .frame(width: 26, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(IBLiquidGlassButtonStyle())
+            .accessibilityLabel(isExpanded ? "折叠计时设置" : "展开计时设置")
+
+            Button {
+                isRunning = false
+                onActiveStateChanged?(false)
+                onClose()
+            } label: {
+                InkBridgeIcon(.close, size: 14, color: IBColor.textSecondary, strokeWidth: 2.0)
+                    .frame(width: 26, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(IBLiquidGlassButtonStyle())
+            .accessibilityLabel("关闭计时器")
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 44)
+    }
+
+    private var expandedControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // 模式切换：倒计时 / 正计时
+            HStack(spacing: 3) {
+                ForEach(TimerMode.allCases) { option in
+                    let isSelected = mode == option
+                    Button {
+                        switchMode(option)
+                    } label: {
+                        Text(option.rawValue)
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? IBColor.textPrimary : IBColor.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isSelected ? IBColor.surfaceRaised : .clear)
+                                    .ibShadow(isSelected ? .sm : .xs)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2.5)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(IBColor.surfaceSunken))
+
+            if mode == .countdown {
+                // 5 / 15 / 25 / 45 分钟预设胶囊
+                HStack(spacing: 6) {
+                    ForEach(Self.presetMinutes, id: \.self) { mins in
+                        let isSelected = selectedMinutes == mins
+                        Button {
+                            applyCountdownMinutes(mins)
+                        } label: {
+                            Text("\(mins) 分")
+                                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? IBColor.accent : IBColor.textSecondary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(
+                                    Capsule()
+                                        .fill(isSelected ? IBColor.accentSoft : IBColor.surfaceSunken)
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(isSelected ? IBColor.accent.opacity(0.45) : IBColor.lineHairline, lineWidth: 0.8)
+                                )
+                        }
+                        .buttonStyle(IBLiquidGlassButtonStyle())
+                    }
+                }
+
+                // 自定义时长微调
+                HStack(spacing: 8) {
+                    Text("自定义时长")
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textSecondary)
+                    Spacer()
+                    Button {
+                        applyCountdownMinutes(max(1, selectedMinutes - 1))
+                    } label: {
+                        Text("−")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(IBColor.textPrimary)
+                            .frame(width: 28, height: 26)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(IBColor.surfaceSunken))
+                    }
+                    .buttonStyle(IBLiquidGlassButtonStyle())
+
+                    Text("\(selectedMinutes) 分钟")
+                        .font(IBFont.mono(12.5, weight: .semibold))
+                        .foregroundStyle(IBColor.textPrimary)
+                        .frame(minWidth: 58)
+
+                    Button {
+                        applyCountdownMinutes(min(180, selectedMinutes + 1))
+                    } label: {
+                        Text("+")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(IBColor.textPrimary)
+                            .frame(width: 28, height: 26)
+                            .background(RoundedRectangle(cornerRadius: 7).fill(IBColor.surfaceSunken))
+                    }
+                    .buttonStyle(IBLiquidGlassButtonStyle())
+                }
+            } else {
+                Text("记录连续做题、讲解或阅读专注时长，可随时暂停与清零")
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textTertiary)
+            }
+        }
+        .padding(12)
+    }
+
+    private func switchMode(_ next: TimerMode) {
+        guard next != mode else { return }
+        isRunning = false
+        didFinishCountdown = false
+        mode = next
+        onActiveStateChanged?(false)
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func applyCountdownMinutes(_ mins: Int) {
+        isRunning = false
+        didFinishCountdown = false
+        selectedMinutes = min(max(mins, 1), 180)
+        remainingSeconds = Double(selectedMinutes * 60)
+        onActiveStateChanged?(false)
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func toggleStartPause() {
+        if isRunning {
+            isRunning = false
+            onActiveStateChanged?(false)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } else {
+            if mode == .countdown && remainingSeconds <= 0 {
+                remainingSeconds = totalCountdownSeconds
+            }
+            didFinishCountdown = false
+            isRunning = true
+            onActiveStateChanged?(true)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        }
+    }
+
+    private func resetTimer() {
+        isRunning = false
+        didFinishCountdown = false
+        if mode == .countdown {
+            remainingSeconds = totalCountdownSeconds
+        } else {
+            elapsedSeconds = 0
+        }
+        onActiveStateChanged?(false)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func tick() {
+        guard isRunning else { return }
+        switch mode {
+        case .countdown:
+            remainingSeconds = max(0, remainingSeconds - 0.25)
+            if remainingSeconds <= 0 {
+                isRunning = false
+                didFinishCountdown = true
+                onActiveStateChanged?(false)
+                let feedback = UINotificationFeedbackGenerator()
+                feedback.prepare()
+                feedback.notificationOccurred(.success)
+            }
+        case .stopwatch:
+            elapsedSeconds += 0.25
+        }
+    }
+
+    private var pillDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                dragOffset = value.translation
+            }
+            .onEnded { value in
+                settledOffset.width += value.translation.width
+                settledOffset.height += value.translation.height
+                dragOffset = .zero
+            }
     }
 }

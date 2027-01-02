@@ -44,14 +44,19 @@ test('权限按当前对话和默认值分别存储，重启有效，复制 Git 
   update('workspace','all');assert.equal(prefs.chatAccess.length,0);
   assert.equal(accessFor(book,prefs).online,false);
 });
-test('只读权限剔除所有改稿及目标写入工具，规划不受完全权限覆盖',async()=>{
-  for(const mode of [{readOnly:true},{plan:true}]){
-    const transmit=model();
-    await runTask({...args,...mode,transmit,goalRun:true,goal:normalizeGoal({title:'分析'}),onGoal(){assert.fail()},canWrite:true});
-    const names=transmit.sent[0].tools.map(t=>t.function.name);
-    assert.ok(names.includes('run_browser'));
-    assert.equal(names.some(n=>/^(write|edit|replace|update|search_web|read_web)/.test(n)),false);
-  }
+test('只读权限剔除所有改稿及目标写入工具，规划模式开放文件写入以输出 PLAN.md 且不暴露 update_goal',async()=>{
+  const roTx=model();
+  await runTask({...args,readOnly:true,transmit:roTx,goalRun:true,goal:normalizeGoal({title:'分析'}),onGoal(){assert.fail()},canWrite:true});
+  const roNames=roTx.sent[0].tools.map(t=>t.function.name);
+  assert.ok(roNames.includes('run_browser'));
+  assert.equal(roNames.some(n=>/^(write|edit|replace|update|search_web|read_web)/.test(n)),false);
+
+  const planTx=model();
+  await runTask({...args,plan:true,transmit:planTx,goalRun:true,goal:normalizeGoal({title:'架构规划'}),onGoal(){assert.fail()},canWrite:true});
+  const planNames=planTx.sent[0].tools.map(t=>t.function.name);
+  assert.ok(planNames.includes('write_file'));
+  assert.ok(planNames.includes('edit_file'));
+  assert.equal(planNames.includes('update_goal'),false);
 });
 test('新建脚本和样式、定位已有内联文件、按版本修改、比较、跨尺寸检查和重新打开',async()=>{
   const transmit=model(['list_files',{}],['read_file',{path:'inline/style-1.css',query:'red'}],

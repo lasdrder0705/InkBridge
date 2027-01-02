@@ -4,7 +4,7 @@ import InkBridgeKit
 // MARK: - 编辑器工具枚举与橡皮模式
 
 /// 经典 Notability 顶部工具栏的核心编辑工具。
-public enum IBEditorTool: String, CaseIterable, Hashable, Sendable, Identifiable {
+public enum IBEditorTool: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case text
     case pen
     case pencil
@@ -203,7 +203,10 @@ public struct ClassicNotabilityToolbarView: View {
     public var canRedo: Bool
     public var isAIEnabled: Bool
     public var isProjecting: Bool
+    public var showsExternalProjectionButton: Bool
     public var isPageDrawerOpen: Bool
+    public var isAudioRecording: Bool
+    public var isStudyTimerActive: Bool
 
     public var onBackToLibrary: () -> Void
     public var onShare: () -> Void
@@ -212,6 +215,9 @@ public struct ClassicNotabilityToolbarView: View {
     public var onSelectTool: (IBEditorTool) -> Void
     public var onToggleAI: () -> Void
     public var onInsert: () -> Void
+    public var onAddImage: (() -> Void)?
+    public var onToggleAudioRecorder: (() -> Void)?
+    public var onToggleStudyTimer: (() -> Void)?
     public var onTogglePageManager: () -> Void
     public var onToggleProjection: () -> Void
     public var onToggleFullscreen: () -> Void
@@ -237,7 +243,10 @@ public struct ClassicNotabilityToolbarView: View {
         canRedo: Bool = false,
         isAIEnabled: Bool = false,
         isProjecting: Bool = false,
+        showsExternalProjectionButton: Bool = false,
         isPageDrawerOpen: Bool = false,
+        isAudioRecording: Bool = false,
+        isStudyTimerActive: Bool = false,
         onBackToLibrary: @escaping () -> Void = {},
         onShare: @escaping () -> Void = {},
         onUndo: @escaping () -> Void = {},
@@ -245,6 +254,9 @@ public struct ClassicNotabilityToolbarView: View {
         onSelectTool: @escaping (IBEditorTool) -> Void = { _ in },
         onToggleAI: @escaping () -> Void = {},
         onInsert: @escaping () -> Void = {},
+        onAddImage: (() -> Void)? = nil,
+        onToggleAudioRecorder: (() -> Void)? = nil,
+        onToggleStudyTimer: (() -> Void)? = nil,
         onTogglePageManager: @escaping () -> Void = {},
         onToggleProjection: @escaping () -> Void = {},
         onToggleFullscreen: @escaping () -> Void = {},
@@ -264,7 +276,10 @@ public struct ClassicNotabilityToolbarView: View {
         self.canRedo = canRedo
         self.isAIEnabled = isAIEnabled
         self.isProjecting = isProjecting
+        self.showsExternalProjectionButton = showsExternalProjectionButton
         self.isPageDrawerOpen = isPageDrawerOpen
+        self.isAudioRecording = isAudioRecording
+        self.isStudyTimerActive = isStudyTimerActive
         self.onBackToLibrary = onBackToLibrary
         self.onShare = onShare
         self.onUndo = onUndo
@@ -272,6 +287,9 @@ public struct ClassicNotabilityToolbarView: View {
         self.onSelectTool = onSelectTool
         self.onToggleAI = onToggleAI
         self.onInsert = onInsert
+        self.onAddImage = onAddImage
+        self.onToggleAudioRecorder = onToggleAudioRecorder
+        self.onToggleStudyTimer = onToggleStudyTimer
         self.onTogglePageManager = onTogglePageManager
         self.onToggleProjection = onToggleProjection
         self.onToggleFullscreen = onToggleFullscreen
@@ -377,9 +395,20 @@ public struct ClassicNotabilityToolbarView: View {
                 Button("撤销", action: onUndo).disabled(!canUndo)
                 Button("重做", action: onRedo).disabled(!canRedo)
                 Button("页面与图层", action: onTogglePageManager)
+                if let onAddImage {
+                    Button("添加图片", action: onAddImage)
+                }
+                if let onToggleAudioRecorder {
+                    Button(isAudioRecording ? "录音中（打开面板）" : "录音", action: onToggleAudioRecorder)
+                }
+                if let onToggleStudyTimer {
+                    Button(isStudyTimerActive ? "计时中（打开面板）" : "计时器", action: onToggleStudyTimer)
+                }
                 Button("插入与导入", action: onInsert)
                 Button("分享与导出", action: onShare)
-                Button("投屏状态", action: onToggleProjection)
+                if showsExternalProjectionButton || isProjecting {
+                    Button("投屏状态", action: onToggleProjection)
+                }
                 Button("进入全屏模式", action: onToggleFullscreen)
             } label: {
                 InkBridgeIcon(.more, size: 18, color: IBColor.textPrimary)
@@ -531,6 +560,33 @@ public struct ClassicNotabilityToolbarView: View {
                 label: "插入与导入",
                 action: onInsert
             )
+            if let onAddImage {
+                toolbarButton(
+                    id: "add-image",
+                    icon: .addImage,
+                    label: "添加图片",
+                    action: onAddImage
+                )
+            }
+            if let onToggleAudioRecorder {
+                toolbarButton(
+                    id: "audio-recorder",
+                    icon: .audioMic,
+                    label: isAudioRecording ? "录音中" : "录音",
+                    isActive: isAudioRecording,
+                    inkBarColor: isAudioRecording ? IBColor.danger : nil,
+                    action: onToggleAudioRecorder
+                )
+            }
+            if let onToggleStudyTimer {
+                toolbarButton(
+                    id: "study-timer",
+                    icon: .timer,
+                    label: isStudyTimerActive ? "计时中" : "计时器",
+                    isActive: isStudyTimerActive,
+                    action: onToggleStudyTimer
+                )
+            }
             toolbarButton(
                 id: "pages",
                 icon: .pages,
@@ -538,14 +594,17 @@ public struct ClassicNotabilityToolbarView: View {
                 isActive: isPageDrawerOpen,
                 action: onTogglePageManager
             )
-            toolbarButton(
-                id: "projection",
-                icon: .projector,
-                label: "投屏状态",
-                isActive: isProjecting,
-                showsSuccessBadge: isProjecting,
-                action: onToggleProjection
-            )
+            if showsExternalProjectionButton || isProjecting {
+                toolbarButton(
+                    id: "projection",
+                    icon: .projector,
+                    label: "投屏状态",
+                    isActive: isProjecting,
+                    showsSuccessBadge: isProjecting,
+                    action: onToggleProjection
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.85)))
+            }
             toolbarButton(
                 id: "fullscreen",
                 icon: .fullscreen,
@@ -559,6 +618,7 @@ public struct ClassicNotabilityToolbarView: View {
                 action: onOpenSettings
             )
         }
+        .animation(IBMotion.adaptive(IBMotion.easeBase, reduceMotion: reduceMotion), value: showsExternalProjectionButton || isProjecting)
     }
 
     // MARK: 按钮与装饰子视图

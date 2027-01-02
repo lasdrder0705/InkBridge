@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
+import UIKit
 import InkBridgeKit
 
 struct OpenNotebook: Identifiable, Hashable {
@@ -61,8 +62,15 @@ struct LibraryRootView: View {
     @State private var authoringTasks = CourseAuthoringTasks()
     private struct ShelfExportRequest: Identifiable {
         let id = UUID()
-        let document: UnifiedShelfDocument
+        let documents: [UnifiedShelfDocument]
         let format: DocumentExportSheet.Format
+
+        var displayTitle: String {
+            if documents.count == 1, let first = documents.first {
+                return first.title
+            }
+            return "批量导出 \(documents.count) 份文档"
+        }
     }
 
     @State private var shelfExportRequest: ShelfExportRequest?
@@ -73,6 +81,9 @@ struct LibraryRootView: View {
     @State private var pendingLANOpenCourseware: HTMLCoursewareItem?
     @State private var pendingLANOpenNotebookID: UUID?
     @State private var importingCoursewareFiles = false
+    @State private var pendingImportSubjectID: UUID?
+    @State private var showingDocumentScanner = false
+    @State private var pendingScanSubjectID: UUID?
     /// A window reopening its notebook builds the library behind it only once something needs it, so the page isn't held up.
     @State private var libraryWaits = LibraryRootView.launchReopens
 
@@ -112,18 +123,43 @@ struct LibraryRootView: View {
             onCreatePaperNote: { pattern, subjectID in
                 createPaperNote(pattern: pattern, subjectID: subjectID)
             },
+            onCreateNotebookWithSpec: { spec in
+                createNotebookFromSpec(spec)
+            },
             onCreateWhiteboard: { subjectID in
                 createWhiteboardInSubject(subjectID: subjectID)
             },
-            onImportFiles: { importingCoursewareFiles = true },
+            onImportFiles: {
+                pendingImportSubjectID = nil
+                importingCoursewareFiles = true
+            },
+            onImportLocalFiles: { subjectID in
+                pendingImportSubjectID = subjectID
+                importingCoursewareFiles = true
+            },
+            onImportPhotos: { images, subjectID in
+                importPhotosAsNotebook(images, subjectID: subjectID)
+            },
+            onScanDocument: { subjectID in
+                if DocumentScan.isAvailable {
+                    pendingScanSubjectID = subjectID
+                    showingDocumentScanner = true
+                } else {
+                    quickNoteError = "当前设备不支持相机文档扫描，请改用「相册图片」或「本地文件」导入。"
+                }
+            },
             onOpenLANImport: { showingLANImport = true },
             onOpenHomeQA: { showingHomeQA = true },
             onOpenSettings: { showingSettings = true },
             onExportDocumentPDF: { doc in
-                shelfExportRequest = ShelfExportRequest(document: doc, format: .pdf)
+                shelfExportRequest = ShelfExportRequest(documents: [doc], format: .pdf)
             },
             onExportDocumentHTML: { doc in
-                shelfExportRequest = ShelfExportRequest(document: doc, format: .html)
+                shelfExportRequest = ShelfExportRequest(documents: [doc], format: .html)
+            },
+            onBatchExportDocuments: { docs, format in
+                guard !docs.isEmpty else { return }
+                shelfExportRequest = ShelfExportRequest(documents: docs, format: format)
             }
         )
     }
@@ -272,14 +308,24 @@ struct LibraryRootView: View {
         }
         .sheet(item: $shelfExportRequest) { request in
             DocumentExportSheet(
-                documentTitle: request.document.title,
+                documentTitle: request.displayTitle,
                 availableFormats: [.pdf, .html],
                 initialFormat: request.format,
                 performExport: { format, progress in
-                    try await performShelfExport(document: request.document, format: format, progress: progress)
+                    try await performShelfBatchExport(documents: request.documents, format: format, progress: progress)
                 }
             )
             .appModels(app)
+        }
+        .sheet(isPresented: $showingDocumentScanner) {
+            DocumentScanner { images in
+                showingDocumentScanner = false
+                let targetSubject = pendingScanSubjectID
+                pendingScanSubjectID = nil
+                guard !images.isEmpty else { return }
+                importPhotosAsNotebook(images, subjectID: targetSubject)
+            }
+            .ignoresSafeArea()
         }
         .sheet(isPresented: $showingSettings) {
             InkBridgeSettingsModalView()
@@ -288,14 +334,16 @@ struct LibraryRootView: View {
                 .presentationSizing(.page)
         }
         .background {
-            // 统一文件导入器：支持 HTML / ZIP 互动课件与 PDF 讲义
+            // 统一文件导入器：支持 HTML / ZIP 互动课件、PDF 讲义与 OwlLuna 笔记包
             Color.clear.fileImporter(
                 isPresented: $importingCoursewareFiles,
-                allowedContentTypes: [.html, .zip, .pdf],
+                allowedContentTypes: [.html, .zip, .pdf] + NotebookFile.importContentTypes,
                 allowsMultipleSelection: true
             ) { result in
+                let targetSubject = pendingImportSubjectID
+                pendingImportSubjectID = nil
                 guard case .success(let urls) = result else { return }
-                importExternalCoursewareURLs(urls)
+                importExternalCoursewareURLs(urls, subjectID: targetSubject)
             }
         }
         .background {
@@ -430,6 +478,32 @@ struct LibraryRootView: View {
         }
     }
 
+    private func performShelfBatchExport(
+        documents: [UnifiedShelfDocument],
+        format: DocumentExportSheet.Format,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> [URL] {
+        InkBridgeDiagnosticLogger.shared.log(.export, action: "shelf.export.start", detail: "count=\(documents.count) format=\(format.rawValue)")
+        if documents.count == 1, let single = documents.first {
+            let urls = try await performShelfExport(document: single, format: format, progress: progress)
+            InkBridgeDiagnosticLogger.shared.log(.export, action: "shelf.export.done", detail: "files=\(urls.count)")
+            return urls
+        }
+        var collected: [URL] = []
+        let total = Double(max(documents.count, 1))
+        for (idx, doc) in documents.enumerated() {
+            try Task.checkCancellation()
+            let base = Double(idx) / total
+            let urls = try await performShelfExport(document: doc, format: format) { local in
+                await progress(min(0.99, base + local / total))
+            }
+            collected.append(contentsOf: urls)
+        }
+        await progress(1.0)
+        InkBridgeDiagnosticLogger.shared.log(.export, action: "shelf.batchExport.done", detail: "files=\(collected.count)")
+        return collected
+    }
+
     private func performShelfExport(
         document doc: UnifiedShelfDocument,
         format: DocumentExportSheet.Format,
@@ -470,16 +544,31 @@ struct LibraryRootView: View {
         }
     }
 
-    private func importExternalCoursewareURLs(_ urls: [URL]) {
-        let pdfs = urls.filter(IncomingPDFs.isPDF)
+    private func importExternalCoursewareURLs(_ urls: [URL], subjectID: UUID? = nil) {
+        let targetFolder = folderForSubject(subjectID)
+        let notebookFiles = urls.filter(NotebookFile.isOne)
+        if !notebookFiles.isEmpty {
+            libraryWaits = false
+            incoming.bringIn(notebookFiles, shelf: targetFolder?.id, store: store)
+            InkBridgeDiagnosticLogger.shared.log(.shelf, action: "import.notebookFiles", detail: "count=\(notebookFiles.count)")
+        }
+        let pdfs = urls.filter { IncomingPDFs.isPDF($0) && !NotebookFile.isOne($0) }
         if !pdfs.isEmpty {
             libraryWaits = false
-            incoming.importAsNotebooks(pdfs, store: store, folder: folder, openSingle: urls.count == 1)
+            incoming.importAsNotebooks(pdfs, store: store, folder: targetFolder, openSingle: urls.count == 1)
+            InkBridgeDiagnosticLogger.shared.log(.shelf, action: "import.pdf", detail: "count=\(pdfs.count)")
         }
+        let coursewareURLs = urls.filter { !IncomingPDFs.isPDF($0) && !NotebookFile.isOne($0) }
+        guard !coursewareURLs.isEmpty else { return }
         Task {
-            for url in urls where !IncomingPDFs.isPDF(url) {
+            for url in coursewareURLs {
                 do {
-                    let outcome = try await coursewareStore.importLocalFile(at: url, library: store)
+                    let outcome = try await coursewareStore.importLocalFile(
+                        at: url,
+                        subjectId: subjectID,
+                        library: store
+                    )
+                    InkBridgeDiagnosticLogger.shared.log(.shelf, action: "import.localCourseware", detail: url.lastPathComponent)
                     switch outcome {
                     case .htmlCourseware(let item):
                         if urls.count == 1 { openHTMLCourseware = item }
@@ -490,8 +579,30 @@ struct LibraryRootView: View {
                     }
                 } catch {
                     quickNoteError = error.localizedDescription
+                    InkBridgeDiagnosticLogger.shared.log(.error, action: "import.localCourseware.failed", detail: error.localizedDescription)
                 }
             }
+        }
+    }
+
+    private func createNotebookFromSpec(_ spec: IBNotebookCreationSpec) {
+        let targetFolder = folderForSubject(spec.subjectID)
+        createAndOpen {
+            try await IBCustomPaperPDFGenerator.createNotebook(
+                spec: spec,
+                store: store,
+                folder: targetFolder
+            )
+        }
+    }
+
+    private func importPhotosAsNotebook(_ images: [UIImage], subjectID: UUID?) {
+        guard !images.isEmpty else { return }
+        let targetFolder = folderForSubject(subjectID)
+        createAndOpen {
+            let id = try await store.importScan(images, folder: targetFolder)
+            InkBridgeDiagnosticLogger.shared.log(.shelf, action: "import.images", detail: "pages=\(images.count)")
+            return id
         }
     }
 

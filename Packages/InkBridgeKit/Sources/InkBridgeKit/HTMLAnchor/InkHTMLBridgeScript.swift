@@ -9,16 +9,25 @@ public struct HTMLBridgeScrollRegion: Codable, Hashable, Sendable {
     public var containerRect: CGRect
     public var scrollX: Double
     public var scrollY: Double
+    /// 容器在 DOM 中明确处于隐藏状态（如切换页签/折叠收起导致 `display:none` 或尺寸归零）。
+    public var isHidden: Bool
 
-    public init(containerId: String, containerRect: CGRect, scrollX: Double = 0, scrollY: Double = 0) {
+    public init(
+        containerId: String,
+        containerRect: CGRect,
+        scrollX: Double = 0,
+        scrollY: Double = 0,
+        isHidden: Bool = false
+    ) {
         self.containerId = containerId
         self.containerRect = containerRect
         self.scrollX = scrollX
         self.scrollY = scrollY
+        self.isHidden = isHidden
     }
 
     private enum CodingKeys: String, CodingKey {
-        case containerId, containerRect, scrollX, scrollY
+        case containerId, containerRect, scrollX, scrollY, isHidden
     }
 
     public init(from decoder: Decoder) throws {
@@ -28,6 +37,7 @@ public struct HTMLBridgeScrollRegion: Codable, Hashable, Sendable {
         containerRect = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
         scrollX = try c.decodeIfPresent(Double.self, forKey: .scrollX) ?? 0
         scrollY = try c.decodeIfPresent(Double.self, forKey: .scrollY) ?? 0
+        isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -39,6 +49,9 @@ public struct HTMLBridgeScrollRegion: Codable, Hashable, Sendable {
         ), forKey: .containerRect)
         try c.encode(scrollX, forKey: .scrollX)
         try c.encode(scrollY, forKey: .scrollY)
+        if isHidden {
+            try c.encode(isHidden, forKey: .isHidden)
+        }
     }
 }
 
@@ -779,10 +792,20 @@ public enum InkHTMLBridgeScript: Sendable {
     return /\b(sidebar|sidenav|side-nav|left-nav|toc|drawer|nav-list)\b/.test(idAndClass);
   }
 
+  function isNonScrollableMediaOrCanvas(el) {
+    if (!el || el.nodeType !== 1) return true;
+    var tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (tag === 'CANVAS' || tag === 'SVG' || tag === 'VIDEO' || tag === 'AUDIO' || tag === 'IFRAME' || tag === 'IMG') {
+      return true;
+    }
+    return false;
+  }
+
   function isScrollableElement(el) {
     if (!el || el.nodeType !== 1 || el === document.documentElement || el === document.body) {
       return false;
     }
+    if (isNonScrollableMediaOrCanvas(el)) return false;
     if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
     var style = window.getComputedStyle(el);
     if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
@@ -793,8 +816,8 @@ public enum InkHTMLBridgeScript: Sendable {
     var allowsY = oy === 'auto' || oy === 'scroll' || oy === 'overlay';
     var allowsX = ox === 'auto' || ox === 'scroll' || ox === 'overlay';
     if (!allowsY && !allowsX) return false;
-    var canScrollY = allowsY && (el.scrollHeight - el.clientHeight > 2);
-    var canScrollX = allowsX && (el.scrollWidth - el.clientWidth > 2);
+    var canScrollY = allowsY && (el.scrollHeight > el.clientHeight + 4);
+    var canScrollX = allowsX && (el.scrollWidth > el.clientWidth + 4);
     if (!canScrollY && !canScrollX) return false;
     var rect = el.getBoundingClientRect();
     return rect.width > 1 && rect.height > 1;
@@ -839,7 +862,13 @@ public enum InkHTMLBridgeScript: Sendable {
       }
       var cls = typeof cur.className === 'string' ? safeTrim(cur.className) : '';
       if (cls) {
-        seg += '.' + cls.split(' ').slice(0, 2).join('.');
+        var stableClasses = cls.split(' ').filter(function (token) {
+          if (!token) return false;
+          return !/^(active|is-active|open|is-open|hover|is-hover|focus|is-focused|selected|is-selected|dragging|is-dragging|scrolling|is-scrolling|hidden|is-hidden|collapsed|expanded|animating)$/.test(token);
+        }).sort().slice(0, 2);
+        if (stableClasses.length) {
+          seg += '.' + stableClasses.join('.');
+        }
       }
       var parent = cur.parentElement;
       if (parent) {
@@ -1454,6 +1483,7 @@ public enum InkHTMLBridgeScript: Sendable {
   // 分栏课件中固定图、题干、粘性面板和嵌套推演区同时可见。即使当前还没有溢出，也要在落笔时
   // 识别这些独立区域，并在侧栏折叠或分栏滚动时实时同步几何，绝不退化为全局单一滚动容器。
   var scrollRegionElements = Object.create(null);
+  var knownScrollRegionElements = Object.create(null);
 
   function roundCoord(v) {
     return Math.round(Number(v || 0) * 100) / 100;
@@ -1645,19 +1675,21 @@ public enum InkHTMLBridgeScript: Sendable {
     var primaryPool = [];
     for (var i = 0; i < candidates.length; i++) {
       var el = candidates[i];
-      if (isRegionExcludedChrome(el, root) || !isElementVisible(el)) continue;
+      if (isNonScrollableMediaOrCanvas(el) || isRegionExcludedChrome(el, root) || !isElementVisible(el)) continue;
       var css = window.getComputedStyle(el);
       if (!css) continue;
       var isExplicit = Boolean(el.matches && el.matches('[data-ink-scroll-region], .problem-sticky-zone'));
       var allowsY = /^(auto|scroll|overlay)$/.test(css.overflowY);
       var allowsX = /^(auto|scroll|overlay)$/.test(css.overflowX);
-      var canScrollY = allowsY && (el.scrollHeight - el.clientHeight > 2);
-      var canScrollX = allowsX && (el.scrollWidth - el.clientWidth > 2);
+      var canScrollY = allowsY && (el.scrollHeight > el.clientHeight + 4);
+      var canScrollX = allowsX && (el.scrollWidth > el.clientWidth + 4);
       var isSticky = css.position === 'sticky' || css.position === '-webkit-sticky';
+      // 保留显式声明区、真实可滚动容器（> 4px 溢出）及水平分栏/粘性潜在候选；
+      // 非分栏的孤立不可滚动卡片会在下方筛选阶段被剔除，动态 <canvas>/媒体节点已在入口过滤。
       if (!isExplicit && !allowsY && !canScrollX && !isSticky) continue;
       var r = el.getBoundingClientRect();
       if (!computeVisibleRectWithinClippingAncestors(el, r, vw, vh)) continue;
-      if (!isExplicit && !allowsY && !isSticky && r.height < 40) continue;
+      if (!isExplicit && r.height < 40) continue;
       primaryPool.push({
         el: el,
         rect: r,
@@ -1678,7 +1710,7 @@ public enum InkHTMLBridgeScript: Sendable {
     for (var p = 0; p < primaryPool.length; p++) {
       var cand = primaryPool[p];
       cand.splitMatch = findHorizontalSplitMatch(cand.el, cand.rect, root, vw, vh);
-      if (cand.allowsY || cand.isExplicit) {
+      if (cand.canScrollY || cand.isExplicit) {
         verticalScrollers.push(cand);
       }
       var candArea = Math.max(1, cand.rect.width * cand.rect.height);
@@ -1751,11 +1783,11 @@ public enum InkHTMLBridgeScript: Sendable {
         include = true;
       } else if (item.splitMatch) {
         include = true;
-      } else if (slide && (item.allowsY || item.canScrollX) && !item.isStandaloneFullScreen) {
+      } else if (slide && (item.canScrollY || item.canScrollX) && !item.isStandaloneFullScreen) {
         include = true;
-      } else if (item.scrollableAncestor && (item.canScrollY || item.allowsY) && !item.isStandaloneFullScreen) {
+      } else if (item.scrollableAncestor && (item.canScrollY || item.canScrollX) && !item.isStandaloneFullScreen) {
         include = true;
-      } else if (hasMultiDisjointScrollers && (item.allowsY || item.isExplicit)) {
+      } else if (hasMultiDisjointScrollers && (item.canScrollY || item.isExplicit)) {
         include = true;
       }
       if (!include) continue;
@@ -1770,17 +1802,36 @@ public enum InkHTMLBridgeScript: Sendable {
       }
     }
 
-    // 补采所有并排分栏的可见非滚动/粘性兄弟栏（例如左栏滚动 + 右栏固定/粘性动态图像）
+    // 补采并排分栏中的兄弟栏：保留真实可滚动栏及与可滚栏并列的固定视觉/结构面板（如 .visual-panel / <aside> / <section> / sticky 栏），
+    // 同时严格过滤裸 <canvas>/<svg>/媒体节点与孤立小卡片，避免书写期微抖动与误裁切。
+    function isEligibleSplitSiblingPane(el, rect) {
+      if (!el || el.nodeType !== 1 || isNonScrollableMediaOrCanvas(el)) return false;
+      if (isScrollableElement(el)) return true;
+      if (!rect || rect.width < 100 || rect.height < 80) return false;
+      var tag = String(el.tagName || '').toUpperCase();
+      if (!/^(ASIDE|SECTION|MAIN|ARTICLE|DIV)$/.test(tag)) return false;
+      var st = window.getComputedStyle(el);
+      if (!st) return false;
+      var isSticky = st.position === 'sticky' || st.position === '-webkit-sticky';
+      var isClippedPane = /^(hidden|clip)$/.test(st.overflowY) || /^(hidden|clip)$/.test(st.overflowX);
+      var isSemanticPanel = tag === 'ASIDE' || tag === 'SECTION' || tag === 'MAIN' || tag === 'ARTICLE' ||
+        Boolean(el.matches && el.matches('.visual-panel, [role="region"], [data-ink-scroll-region]'));
+      var isMajorColumn = rect.width >= Math.max(120, vw * 0.2) && rect.height >= Math.min(vh * 0.4, 200);
+      return isSticky || isSemanticPanel || isMajorColumn || (isClippedPane && rect.height >= Math.min(vh * 0.4, 200));
+    }
+
     for (var sIdx = 0; sIdx < splitSources.length; sIdx++) {
       var src = splitSources[sIdx];
       var match = src.splitMatch;
       for (var sibIdx = 0; sibIdx < match.siblings.length; sibIdx++) {
         var sib = match.siblings[sibIdx];
+        if (!isEligibleSplitSiblingPane(sib.el, sib.rect)) continue;
         if (!hasCoveringSelectedDescendant(sib.el, sib.rect, selectedEntries)) {
           addRegionElement(sib.el, sib.rect);
         }
       }
       if (match.selfBranch && match.selfBranch !== src.el &&
+          isEligibleSplitSiblingPane(match.selfBranch, match.selfRect) &&
           !hasCoveringSelectedDescendant(match.selfBranch, match.selfRect, selectedEntries)) {
         addRegionElement(match.selfBranch, match.selfRect);
       }
@@ -1804,6 +1855,7 @@ public enum InkHTMLBridgeScript: Sendable {
 
     var regions = [];
     var regionNodes = [];
+    var visibleIds = Object.create(null);
     var winScrollX = Number(window.scrollX || window.pageXOffset || 0);
     var winScrollY = Number(window.scrollY || window.pageYOffset || 0);
     for (var k = 0; k < selectedEntries.length; k++) {
@@ -1811,6 +1863,8 @@ public enum InkHTMLBridgeScript: Sendable {
       var vis = entry.vis;
       var cid = getStableContainerId(entry.el);
       scrollRegionElements[cid] = entry.el;
+      knownScrollRegionElements[cid] = entry.el;
+      visibleIds[cid] = true;
       regionNodes.push(entry.el);
       var effectiveScrollX = (entry.el.scrollLeft || 0) + (vis.left - entry.rect.left);
       var effectiveScrollY = (entry.el.scrollTop || 0) + (vis.top - entry.rect.top);
@@ -1823,8 +1877,30 @@ public enum InkHTMLBridgeScript: Sendable {
           height: roundCoord(vis.bottom - vis.top)
         },
         scrollX: roundCoord(effectiveScrollX),
-        scrollY: roundCoord(effectiveScrollY)
+        scrollY: roundCoord(effectiveScrollY),
+        isHidden: false
       });
+    }
+
+    // 对曾经注册过但当前明确被隐藏（display:none / visibility:hidden / hidden / 零尺寸）的容器附带 isHidden: true
+    var knownKeys = Object.keys(knownScrollRegionElements);
+    for (var h = 0; h < knownKeys.length; h++) {
+      var knownId = knownKeys[h];
+      if (visibleIds[knownId]) continue;
+      var prevEl = knownScrollRegionElements[knownId];
+      if (!prevEl || !document.contains(prevEl)) {
+        delete knownScrollRegionElements[knownId];
+        continue;
+      }
+      if (!isElementVisible(prevEl)) {
+        regions.push({
+          containerId: knownId,
+          containerRect: { x: 0, y: 0, width: 0, height: 0 },
+          scrollX: 0,
+          scrollY: 0,
+          isHidden: true
+        });
+      }
     }
 
     syncObservedResizeTargets(root, regionNodes);

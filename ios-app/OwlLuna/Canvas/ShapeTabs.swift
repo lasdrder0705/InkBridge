@@ -65,6 +65,7 @@ enum ShapeReadout {
         case .corner: String(localized: "Corner \(handle.index + 1)")
         case .radius: String(localized: "Radius")
         case .axis: handle.index == 0 ? String(localized: "shape.width", defaultValue: "Width") : String(localized: "shape.height", defaultValue: "Height")
+        case .control: String(localized: "shape.curveMid", defaultValue: "曲线中点")
         }
     }
 }
@@ -99,6 +100,7 @@ final class ShapeGrip: UIView {
         case .corner: "corner"
         case .radius: "radius"
         case .axis: "axis"
+        case .control: "control"
         }
         accessibilityIdentifier = "page.shape.\(kind).\(shown.handle.index)"
         accessibilityLabel = shown.label

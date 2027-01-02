@@ -124,6 +124,42 @@ final class LiveVoiceSessionController {
     @ObservationIgnored private var lastDispatchedUtteranceAt: Date = .distantPast
     /// Barge-In / 手动打断后至收到传输层 `.interrupted`（或开启新一轮）前抑制在途尾随音频块，防止已入流的残余 PCM/TTS 倒灌重新静音麦。
     @ObservationIgnored private var suppressOutputAudioUntilInterrupted: Bool = false
+    /// 记录最近 AI 播报正文与播音结束时间，供延迟打断过滤器识别非 VPIO 扬声器自听回声。
+    @ObservationIgnored private var recentAssistantSpokenText: String = ""
+    @ObservationIgnored private var lastAssistantPlaybackEndedAt: CFTimeInterval?
+    /// 延迟打断显式调用 `activeTransport.interrupt()` 产生的自发 `.interrupted` 回执计数，避免误杀刚启动的新轮次。
+    @ObservationIgnored private var expectedDeferredInterruptEventsToIgnore: Int = 0
+    /// 原生全双工通道本轮是否已收到通过有效校验的用户转写文字，防止环境噪音触发的空 `.interrupted` 误中止在途流水线。
+    @ObservationIgnored private var hasValidUserTranscriptForActiveNativeTurn: Bool = false
+
+    /// 当前是否有正在执行的操作、思维/工具/落墨/流水线或在途扬声器播报。
+    var isOperationCurrentlyExecuting: Bool {
+        isTurnRequestInFlight
+            || pipelineEngine.state.isRunning
+            || state == .thinking
+            || state == .speaking
+            || isWritingInk
+            || audioEngine.isPlayingAnyOutput
+    }
+
+    private var isWithinSpeakerEchoWindow: Bool {
+        guard !audioEngine.isHardwareVPIOActive else { return false }
+        if audioEngine.isPlayingAnyOutput { return true }
+        if let endedAt = lastAssistantPlaybackEndedAt {
+            return (CACurrentMediaTime() - endedAt) <= 0.45
+        }
+        return false
+    }
+
+    private func recordAssistantSpokenText(_ text: String, reset: Bool = false) {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        if reset || recentAssistantSpokenText.isEmpty {
+            recentAssistantSpokenText = String(cleaned.suffix(360))
+        } else {
+            recentAssistantSpokenText = String((recentAssistantSpokenText + " " + cleaned).suffix(360))
+        }
+    }
     private struct PaperAIFigurePageMemory {
         var pageID: UUID
         var pageBounds: CGRect
@@ -449,6 +485,10 @@ final class LiveVoiceSessionController {
         deepSeekCloudASRDisabled = false
         latestLocalSpeechPreview = ""
         suppressOutputAudioUntilInterrupted = false
+        recentAssistantSpokenText = ""
+        lastAssistantPlaybackEndedAt = nil
+        expectedDeferredInterruptEventsToIgnore = 0
+        hasValidUserTranscriptForActiveNativeTurn = false
         resetTurnTracking()
 
         let store = UnifiedAIServiceStore.shared
@@ -627,6 +667,10 @@ final class LiveVoiceSessionController {
         isMuted = false
         isTextOnlySession = false
         suppressOutputAudioUntilInterrupted = false
+        recentAssistantSpokenText = ""
+        lastAssistantPlaybackEndedAt = nil
+        expectedDeferredInterruptEventsToIgnore = 0
+        hasValidUserTranscriptForActiveNativeTurn = false
         activeActionHint = nil
         liveSubtitle = ""
         userLiveTranscript = ""
@@ -684,6 +728,8 @@ final class LiveVoiceSessionController {
 
     /// 立即打断 AI 当前播报并清空待播音缓冲（同时立即取消在途视觉排版导演任务、中止流水线并递增轮次序号防串轮）。
     func interruptNow() {
+        expectedDeferredInterruptEventsToIgnore = 0
+        hasValidUserTranscriptForActiveNativeTurn = false
         cancelLayoutDirectorAndResetTurn()
         pipelineEngine.abortExternally(reason: "已打断当前任务")
         pipelineState = pipelineEngine.state
@@ -1048,17 +1094,22 @@ final class LiveVoiceSessionController {
             guard let self else { return }
             self.isSpeechDetected = true
             self.lastError = nil
-            if self.isActive {
-                self.state = .listening
-            }
-            if overPlayback {
-                self.showTransientActionHint("已打断播报，继续聆听", duration: 1.4)
-            }
             if !self.isSpeakerMuted && !self.isTextOnlySession {
                 self.audioEngine.prewarmLocalTTSEngineIfReady(force: false)
             }
+            // 延迟打断护盾：只要当前存在在途操作/思考/落墨/流水线或播报，绝不因声学起音切回 .listening、
+            // 绝不弹“已打断播报”，也绝不清空本轮追踪状态，静待 STT 识别出有效文字并准备发送时再打断！
+            let operationActive = self.isOperationCurrentlyExecuting
+            if self.audioEngine.deferBargeInUntilTranscriptDispatched && operationActive {
+                return
+            }
+            if self.isActive {
+                self.state = .listening
+            }
+            if overPlayback && !self.audioEngine.deferBargeInUntilTranscriptDispatched {
+                self.showTransientActionHint("已打断播报，继续聆听", duration: 1.4)
+            }
             if let activeTransport, activeTransport.consumesRawAudioStream, self.isActive {
-                // 原生全双工通道不会经过 dispatchFinalUtteranceIfUnique，不能把上一轮工具计数带入本轮。
                 self.resetTurnTracking()
                 self.constructedThisTurn.removeAll()
                 self.captionedThisTurn.removeAll()
@@ -1074,13 +1125,17 @@ final class LiveVoiceSessionController {
         }
 
         audioEngine.onBargeInDetected = { [weak self, weak activeTransport] in
-            self?.cancelLayoutDirectorAndResetTurn()
-            self?.pendingContinuationUtterances.removeAll()
-            self?.isTurnRequestInFlight = false
-            self?.turnInFlightSafetyTask?.cancel()
-            self?.turnInFlightSafetyTask = nil
+            guard let self else { return }
+            // 延迟打断开启时，声学起音绝不中止在途操作或发送 transport.interrupt()；
+            // 手动点击的 interruptNow() 走独立入口仍保持即时打断。
+            guard !self.audioEngine.deferBargeInUntilTranscriptDispatched else { return }
+            self.cancelLayoutDirectorAndResetTurn()
+            self.pendingContinuationUtterances.removeAll()
+            self.isTurnRequestInFlight = false
+            self.turnInFlightSafetyTask?.cancel()
+            self.turnInFlightSafetyTask = nil
             if activeTransport != nil {
-                self?.suppressOutputAudioUntilInterrupted = true
+                self.suppressOutputAudioUntilInterrupted = true
             }
             guard let activeTransport else { return }
             Task {
@@ -1092,8 +1147,11 @@ final class LiveVoiceSessionController {
             guard let self, self.isActive else { return }
             if isPlaying {
                 self.state = .speaking
-            } else if self.state == .speaking {
-                self.state = .listening
+            } else {
+                self.lastAssistantPlaybackEndedAt = CACurrentMediaTime()
+                if self.state == .speaking {
+                    self.state = .listening
+                }
             }
         }
 
@@ -1106,20 +1164,30 @@ final class LiveVoiceSessionController {
             guard let self, let activeTransport, !activeTransport.consumesRawAudioStream else { return }
             self.lastError = nil
             self.latestLocalSpeechPreview = text
-            self.showUserTranscript(text, autoClearAfter: isFinal ? 3.8 : nil)
-            if isFinal {
-                self.isSpeechDetected = false
-                if self.audioEngine.captureUtteranceWAVForCloudASR && !self.deepSeekCloudASRDisabled {
-                    // DeepSeek 双轨识别：稍候云端 WAV 转写结果（900ms 兜底），避免端侧与云端双触发
-                    self.pendingLocalFallbackTask?.cancel()
-                    self.pendingLocalFallbackTask = Task { @MainActor [weak self, weak activeTransport] in
-                        try? await Task.sleep(for: .milliseconds(900))
-                        guard !Task.isCancelled, let self, let activeTransport, self.isActive else { return }
-                        self.dispatchFinalUtteranceIfUnique(text, to: activeTransport)
-                    }
-                } else {
+            let operationActive = self.isOperationCurrentlyExecuting
+            if !isFinal {
+                // 增量 partial 阶段严禁触发任何打断；在途操作期间仅展示通过过滤的有效预览
+                if let validPreview = SkydiveTranscriptBargeInFilter.normalizedValidUtterance(
+                    text,
+                    isOperationOrPlaybackActive: operationActive,
+                    recentAssistantSpokenText: self.recentAssistantSpokenText,
+                    isWithinEchoWindow: self.isWithinSpeakerEchoWindow
+                ) {
+                    self.showUserTranscript(validPreview, autoClearAfter: nil)
+                }
+                return
+            }
+            self.isSpeechDetected = false
+            if self.audioEngine.captureUtteranceWAVForCloudASR && !self.deepSeekCloudASRDisabled {
+                // DeepSeek 双轨识别：稍候云端 WAV 转写结果（900ms 兜底），避免端侧与云端双触发
+                self.pendingLocalFallbackTask?.cancel()
+                self.pendingLocalFallbackTask = Task { @MainActor [weak self, weak activeTransport] in
+                    try? await Task.sleep(for: .milliseconds(900))
+                    guard !Task.isCancelled, let self, let activeTransport, self.isActive else { return }
                     self.dispatchFinalUtteranceIfUnique(text, to: activeTransport)
                 }
+            } else {
+                self.dispatchFinalUtteranceIfUnique(text, to: activeTransport)
             }
         }
 
@@ -1143,7 +1211,6 @@ final class LiveVoiceSessionController {
                     self.pendingLocalFallbackTask?.cancel()
                     self.pendingLocalFallbackTask = nil
                     self.latestLocalSpeechPreview = ""
-                    self.showUserTranscript(transcript, autoClearAfter: 3.8)
                     self.dispatchFinalUtteranceIfUnique(transcript, to: activeTransport)
                 } catch is CancellationError {
                     return
@@ -1184,9 +1251,17 @@ final class LiveVoiceSessionController {
         bypassDuplicateWindow: Bool = false,
         preserveQueuedContinuations: Bool = false
     ) {
-        guard !isSuspendedForTeaching else { return }
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, isActive else { return }
+        guard !isSuspendedForTeaching, isActive else { return }
+        let operationActive = isOperationCurrentlyExecuting
+        // 严格门控：走动声、空串、纯标点、在途单字拟声词与扬声器自听回声一律返回 nil，0 打断！
+        guard let trimmed = SkydiveTranscriptBargeInFilter.normalizedValidUtterance(
+            rawText,
+            isOperationOrPlaybackActive: operationActive,
+            recentAssistantSpokenText: recentAssistantSpokenText,
+            isWithinEchoWindow: isWithinSpeakerEchoWindow
+        ) else {
+            return
+        }
         if handoffToTeachingModeIfRequested(trimmed) { return }
         let now = Date()
         if !bypassDuplicateWindow && trimmed == lastDispatchedUtteranceText && now.timeIntervalSince(lastDispatchedUtteranceAt) < 1.5 {
@@ -1201,9 +1276,26 @@ final class LiveVoiceSessionController {
         lastDispatchedUtteranceText = trimmed
         lastDispatchedUtteranceAt = now
         latestLocalSpeechPreview = ""
+        showUserTranscript(trimmed, autoClearAfter: 3.8)
         if !preserveQueuedContinuations {
             pendingContinuationUtterances.removeAll()
         }
+
+        // 仅在有效文字确认并即将发送的这一刻，才干净打断旧轮次播报与在途操作！
+        let shouldInterruptActive = operationActive
+        if shouldInterruptActive {
+            audioEngine.flushPlaybackImmediately()
+            cancelLayoutDirectorAndResetTurn()
+            if pipelineEngine.state.isRunning {
+                pipelineEngine.abortExternally(reason: "新语音指令接管")
+                pipelineState = pipelineEngine.state
+            }
+            isExecutingPipelineContinuationTurn = false
+            constructedThisTurn.removeAll()
+            captionedThisTurn.removeAll()
+            expectedDeferredInterruptEventsToIgnore += 1
+        }
+
         pipelineEngine.beginRun(utterance: trimmed)
         pipelineState = pipelineEngine.state
         isExecutingPipelineContinuationTurn = false
@@ -1225,6 +1317,15 @@ final class LiveVoiceSessionController {
         state = .thinking
         Task { @MainActor [weak self, weak activeTransport] in
             guard let self, let activeTransport, self.isActive else { return }
+            if shouldInterruptActive {
+                await activeTransport.interrupt()
+                guard self.isActive,
+                      self.transport === activeTransport,
+                      self.layoutDirectorTurnSerial == expectedSerial,
+                      !Task.isCancelled else {
+                    return
+                }
+            }
             if case .html(let controllerBox) = self.surface,
                let controller = controllerBox.value,
                controller.arePageLandmarksStale {
@@ -1327,6 +1428,8 @@ final class LiveVoiceSessionController {
                 }
                 if pipelineEngine.state.runID == expectedRunID {
                     isExecutingPipelineContinuationTurn = false
+                    expectedDeferredInterruptEventsToIgnore = 0
+                    hasValidUserTranscriptForActiveNativeTurn = false
                     // 本轮结束后立即清除旧页锁定与导航标记，防止跨轮残留导致新轮次强行画回旧页
                     resetTurnTracking()
                     finishInFlightTurnAndDrainContinuations()
@@ -1354,22 +1457,45 @@ final class LiveVoiceSessionController {
             }
 
         case .userTranscript(let text, let isFinal):
-            if isFinal && activeTransport.consumesRawAudioStream && (state == .listening || turnCommittedActionCount == 0) {
-                // 原生全双工通道开始新一句最终转写前重置上一轮翻页锁定与导航计数（若本轮已在执行工具则不误清空）
-                resetTurnTracking()
+            let operationActive = isOperationCurrentlyExecuting
+            guard let validText = SkydiveTranscriptBargeInFilter.normalizedValidUtterance(
+                text,
+                isOperationOrPlaybackActive: operationActive,
+                recentAssistantSpokenText: recentAssistantSpokenText,
+                isWithinEchoWindow: isWithinSpeakerEchoWindow
+            ) else {
+                return
             }
-            turnUserUtterance = text
+            if activeTransport.consumesRawAudioStream {
+                hasValidUserTranscriptForActiveNativeTurn = true
+            }
+            if isFinal && activeTransport.consumesRawAudioStream {
+                if operationActive && pipelineEngine.state.utterance != validText {
+                    audioEngine.flushPlaybackImmediately()
+                    cancelLayoutDirectorAndResetTurn()
+                    if pipelineEngine.state.isRunning {
+                        pipelineEngine.abortExternally(reason: "新语音指令接管")
+                        pipelineState = pipelineEngine.state
+                    }
+                    isExecutingPipelineContinuationTurn = false
+                    constructedThisTurn.removeAll()
+                    captionedThisTurn.removeAll()
+                }
+                if state == .listening || turnCommittedActionCount == 0 {
+                    resetTurnTracking()
+                }
+            }
+            turnUserUtterance = validText
             if isFinal {
-                if handoffToTeachingModeIfRequested(text) {
+                if handoffToTeachingModeIfRequested(validText) {
                     return
                 }
                 suppressOutputAudioUntilInterrupted = false
                 // 原生全双工音频通道（Gemini Live / OpenAI Realtime）不经过 dispatchFinalUtteranceIfUnique，
                 // 必须在此正式启动 Agentic 流水线并同步看门狗，避免原生通道上多步计划/inspect_canvas/落墨自检全部失效。
-                let trimmedFinal = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if activeTransport.consumesRawAudioStream, !trimmedFinal.isEmpty,
-                   (!pipelineEngine.state.isRunning || pipelineEngine.state.utterance != trimmedFinal) {
-                    pipelineEngine.beginRun(utterance: trimmedFinal)
+                if activeTransport.consumesRawAudioStream,
+                   (!pipelineEngine.state.isRunning || pipelineEngine.state.utterance != validText) {
+                    pipelineEngine.beginRun(utterance: validText)
                     pipelineState = pipelineEngine.state
                     isExecutingPipelineContinuationTurn = false
                     beginInFlightTurnTracking()
@@ -1377,11 +1503,11 @@ final class LiveVoiceSessionController {
                 // 仅在原生全双工音频通道（Gemini Live / OpenAI Realtime，未经过 dispatchFinalUtteranceIfUnique）
                 // 或尚未为本轮拉起视觉排版导演线程时，启动新一轮并并发拉起线程 2
                 if activeTransport.consumesRawAudioStream || (activeLayoutDirectorTask == nil && !hasResolvedTurnLayoutDirective) {
-                    fusionCoordinator.reEvaluateLatestAnchor(withUtterance: text)
+                    fusionCoordinator.reEvaluateLatestAnchor(withUtterance: validText)
                     let activeLaserBox = (fusionCoordinator.latestLaserAnchor?.isFresh == true)
                         ? fusionCoordinator.latestLaserAnchor?.laserBoxInViewport
                         : nil
-                    beginTurnLayoutTracking(utterance: text, activeLaserBox: activeLaserBox)
+                    beginTurnLayoutTracking(utterance: validText, activeLaserBox: activeLaserBox)
                     beginDualAITurn()
                     let expectedSerial = layoutDirectorTurnSerial
                     let frame = await fusionCoordinator.fastVisualFrameForUtterance()
@@ -1391,21 +1517,24 @@ final class LiveVoiceSessionController {
                           !Task.isCancelled else {
                         return
                     }
-                    launchLayoutDirectorConcurrently(utterance: text, visualFrame: frame)
+                    launchLayoutDirectorConcurrently(utterance: validText, visualFrame: frame)
                 }
             }
-            showUserTranscript(text, autoClearAfter: isFinal ? 3.5 : nil)
+            showUserTranscript(validText, autoClearAfter: isFinal ? 3.5 : nil)
 
         case .assistantTranscript(let text, let isFinal):
             if isFinal {
                 turnAssistantText = text
+                recordAssistantSpokenText(text, reset: true)
             } else {
                 turnAssistantText += text
+                recordAssistantSpokenText(text, reset: false)
             }
             showAssistantSubtitle(isFinal ? text : turnAssistantText, autoClearAfter: isFinal ? 4.5 : nil)
 
         case .speakFallbackText(let text):
             guard !suppressOutputAudioUntilInterrupted else { return }
+            recordAssistantSpokenText(text, reset: false)
             if !isSpeakerMuted && !isTextOnlySession {
                 audioEngine.speakFallback(text)
             }
@@ -1423,6 +1552,20 @@ final class LiveVoiceSessionController {
             await executeCommittedAction(callID: callID, action: action, transport: activeTransport)
 
         case .interrupted:
+            if expectedDeferredInterruptEventsToIgnore > 0 {
+                expectedDeferredInterruptEventsToIgnore -= 1
+                return
+            }
+            // 原生全双工通道保护：本轮尚未收到有效用户转写文字却收到环境噪音触发的空 .interrupted 时，
+            // 绝不误中止正在运行的流水线或当前操作！
+            if audioEngine.deferBargeInUntilTranscriptDispatched,
+               activeTransport.consumesRawAudioStream,
+               !suppressOutputAudioUntilInterrupted,
+               !hasValidUserTranscriptForActiveNativeTurn,
+               isOperationCurrentlyExecuting {
+                return
+            }
+            hasValidUserTranscriptForActiveNativeTurn = false
             cancelLayoutDirectorAndResetTurn()
             pipelineEngine.abortExternally(reason: "已打断")
             pipelineState = pipelineEngine.state

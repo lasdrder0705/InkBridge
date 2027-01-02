@@ -1,6 +1,16 @@
 import { z } from 'zod';
-import { sourceFiles, materializeOffline, validFileName, updateProjectFiles } from './project.js';
-import { normalizeVirtualPath, fileExt } from './compiler.js';
+import {
+  sourceFiles,
+  materializeOffline,
+  validFileName,
+  updateProjectFiles,
+  normalizeProjectTextPath,
+  listAllProjectFiles,
+  findProjectFile,
+  decodeDataURLBytes
+} from './project.js';
+import { fileExt } from './compiler.js';
+import { decodeProjectFile } from './file-decoders.js';
 import {
   applyEdits,
   applyLineEdits,
@@ -101,10 +111,10 @@ function sliceLines(text, startLine, endLine) {
 function isMultiFilePath(path) {
   if (path.includes('/')) return true;
   const ext = fileExt(path);
-  return ['ts', 'tsx', 'jsx', 'vue', 'json', 'svg', 'mjs', 'cjs'].includes(ext);
+  return ['ts', 'tsx', 'jsx', 'vue', 'json', 'svg', 'mjs', 'cjs', 'md', 'markdown', 'txt', 'csv', 'tsv', 'py', 'xml', 'yaml', 'yml'].includes(ext);
 }
 
-// 同时支持单文件内联段与虚拟多文件工程（HTML/CSS/JS/TS/TSX/JSX/Vue/JSON/SVG）。
+// 同时支持单文件内联段、虚拟多文件工程（含 PLAN.md / Markdown / CSV / 代码）以及工程全格式解码读取。
 // 解决同轮多文件 edit_file/write_file 的 revision 顺序基线冲突，支持跨文件搜索/批量替换、按行编辑与大文件分段写入。
 export function codeTools({
   draft,
@@ -117,7 +127,9 @@ export function codeTools({
   changeFiles,
   readOnly,
   extended = false,
-  extendedReadOnly = false
+  extendedReadOnly = false,
+  decodeFileBridge = null,
+  includeDecodedTools = false
 }) {
   const pathSchema = z.string().min(1).max(160);
   const offset = z.number().int().min(0);
@@ -182,7 +194,7 @@ export function codeTools({
   function readContents(filePath) {
     if (hasVirtualFiles()) {
       const files = draft().files;
-      const clean = normalizeVirtualPath(filePath);
+      const clean = normalizeProjectTextPath(filePath);
       if (!clean || !Object.hasOwn(files, clean)) {
         throw new Error('没有这个文件，请先调用 list_files 查看。');
       }
@@ -356,6 +368,82 @@ export function codeTools({
     );
   }
 
+  const hasExtraProjectFiles = Boolean(
+    includeDecodedTools ||
+    decodeFileBridge ||
+    hasVirtualFiles() ||
+    (Array.isArray(draft()?.assets) && draft().assets.length > 0)
+  );
+  if (hasExtraProjectFiles) {
+    tools.list_project_files = define(
+      'list_project_files',
+      '列工程全部文件。',
+      {
+        category: z.string().max(24).optional()
+      },
+      ({ category = '' }) => {
+        const cleanCat = String(category || '').trim().toLowerCase();
+        const all = listAllProjectFiles(draft()).filter(f => !cleanCat || f.category === cleanCat);
+        return {
+          revision: revision(),
+          total: all.length,
+          files: all.slice(0, 160)
+        };
+      }
+    );
+
+    tools.read_decoded_file = define(
+      'read_decoded_file',
+      '解码读表格/文档/PPT/PDF/音视频/图片。',
+      {
+        ref: z.string().min(1).max(160),
+        sheet: z.string().max(64).optional(),
+        maxChars: z.number().int().min(200).max(24000).optional()
+      },
+      async ({ ref, sheet = '', maxChars = 14000 }) => {
+        const found = findProjectFile(draft(), ref);
+        if (!found) throw new Error('找不到工程文件，请先调用 list_project_files 查看。');
+        const decoded = await decodeProjectFile({
+          name: found.name,
+          mime: found.mime,
+          text: found.source === 'asset' ? null : found.content,
+          bytes: found.source === 'asset' ? decodeDataURLBytes(found.url) : null,
+          url: found.url || '',
+          nativeBridge: decodeFileBridge
+        });
+        if (sheet && Array.isArray(decoded.sheets)) {
+          const picked = decoded.sheets.find(s => s.name === sheet || s.name.toLowerCase() === sheet.toLowerCase());
+          if (picked) {
+            return {
+              ok: true,
+              ref: found.path,
+              category: found.category,
+              format: decoded.format,
+              sheet: picked.name,
+              rowCount: picked.rowCount,
+              colCount: picked.colCount,
+              rows: picked.rows.slice(0, 120),
+              text: limit(picked.rows.slice(0, 120).map(r => r.join('\t')).join('\n'), maxChars)
+            };
+          }
+        }
+        return {
+          ok: decoded.ok !== false,
+          ref: found.path,
+          category: found.category,
+          format: decoded.format,
+          summary: decoded.summary || '',
+          ...(decoded.sheets ? { sheets: decoded.sheets.map(s => ({ name: s.name, rowCount: s.rowCount, colCount: s.colCount })) } : {}),
+          ...(decoded.slides ? { slideCount: decoded.slides.length } : {}),
+          ...(decoded.metadata ? { metadata: decoded.metadata } : {}),
+          ...(decoded.frames?.length ? { frames: decoded.frames.map(f => ({ label: f.label, timestampSec: f.timestampSec })) } : {}),
+          ...(decoded.error ? { error: decoded.error } : {}),
+          text: limit(decoded.text || '', maxChars)
+        };
+      }
+    );
+  }
+
   if (readOnly) return tools;
 
   tools.edit_file = define(
@@ -410,14 +498,14 @@ export function codeTools({
       const requestedPath = String(args.path || '').trim();
       // list_files 中的 inline/script-1.js 是 index.html 的可编辑切片。
       // 先匹配已有切片，否则路径中的斜杠会让覆盖操作另建一个未被引用的文件。
-      const file = hasVirtualFiles() ? null : lookupSingle(normalizeVirtualPath(requestedPath), false);
+      const file = hasVirtualFiles() ? null : lookupSingle(normalizeProjectTextPath(requestedPath), false);
       const rawPath = file?.path || requestedPath;
       const mode = args.mode || 'write';
       const useVirtual = hasVirtualFiles() || (!file && isMultiFilePath(rawPath));
 
       if (useVirtual) {
-        const clean = normalizeVirtualPath(rawPath);
-        if (!clean) throw new Error('文件路径非法或后缀不受支持（支持 html/css/js/mjs/ts/tsx/jsx/vue/json/svg）。');
+        const clean = normalizeProjectTextPath(rawPath);
+        if (!clean) throw new Error('文件路径非法或后缀不受支持（支持 html/css/js/mjs/ts/tsx/jsx/vue/json/svg/md/txt/csv/tsv/py/xml/yaml）。');
         verifyRevision(args.revision, clean);
         const currentFiles = hasVirtualFiles()
           ? { ...draft().files }
@@ -491,7 +579,7 @@ export function codeTools({
     { path: pathSchema, revision: offset },
     args => {
       if (!hasVirtualFiles()) throw new Error('当前为单文件 HTML 模式，没有可删除的独立虚拟文件。');
-      const clean = normalizeVirtualPath(args.path);
+      const clean = normalizeProjectTextPath(args.path);
       if (!clean || clean === 'index.html') throw new Error('不能删除入口文件 index.html。');
       if (!Object.hasOwn(draft().files, clean)) throw new Error('找不到要删除的文件：' + clean);
       verifyRevision(args.revision, clean);
@@ -507,8 +595,8 @@ export function codeTools({
     { from: pathSchema, to: pathSchema, revision: offset },
     args => {
       if (!hasVirtualFiles()) throw new Error('当前为单文件 HTML 模式，请先创建多文件工程。');
-      const src = normalizeVirtualPath(args.from);
-      const dst = normalizeVirtualPath(args.to);
+      const src = normalizeProjectTextPath(args.from);
+      const dst = normalizeProjectTextPath(args.to);
       if (!src || !dst) throw new Error('源路径或目标路径无效。');
       if (src === 'index.html' || dst === 'index.html') throw new Error('不能重命名或覆盖入口 index.html。');
       if (!Object.hasOwn(draft().files, src)) throw new Error('找不到源文件：' + src);

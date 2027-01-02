@@ -20,13 +20,19 @@ struct CoursewareScrollLayout {
 
     private static let boundaryTolerance: CGFloat = 6.0
     private static let maxStrokeVoteSamples = 32
-    private static let maxAnchorOverflowDistance: CGFloat = 18.0
-    private static let maxAnchorOverflowRatio: CGFloat = 0.25
+    private static let maxAnchorOverflowDistance: CGFloat = 10.0
+    private static let maxAnchorOverflowRatio: CGFloat = 0.12
     private static let cohesiveGroupRegionThreshold: CGFloat = 0.75
+    /// 无真实滚动且 `containerRect` 亚像素/微抖动漂移 `< 1.5pt` 时保持原 `contentOrigin` 不变，消除双滚动卡片书写上下抖动。
+    private static let layoutJitterDeadzone: CGFloat = 1.5
+    private static let scrollDeltaDeadzone: Double = 0.25
 
     private var strokes: [StrokeKey: HTMLScrollAnchor] = [:]
     private var items: [UUID: HTMLScrollAnchor] = [:]
     private var previewUnclippedStrokeKeys: Set<StrokeKey> = []
+    private var previewUnclippedItemIDs: Set<UUID> = []
+    private var lastKnownOrigins: [String: CGPoint] = [:]
+    private var hiddenContainerIds: Set<String> = []
     var regions: [HTMLBridgeScrollRegion]
     var hasInkAnchors: Bool { !strokes.isEmpty }
     var hasAnchors: Bool { hasInkAnchors || !items.isEmpty }
@@ -35,6 +41,9 @@ struct CoursewareScrollLayout {
     init(regions: [HTMLBridgeScrollRegion] = [], drawing: PKDrawing = PKDrawing(),
          stored: [String: HTMLScrollAnchor] = [:]) {
         self.regions = regions
+        for pane in regions where pane.containerRect.width >= 1 && pane.containerRect.height >= 1 {
+            lastKnownOrigins[pane.containerId] = pane.contentOrigin
+        }
         guard !stored.isEmpty else { return }
         let ink = drawing.strokes
         for (key, anchor) in stored {
@@ -44,6 +53,62 @@ struct CoursewareScrollLayout {
                 items[id] = anchor
             }
         }
+    }
+
+    /// 含亚像素防抖死区的滚动区域增量更新：无真实滚动且 `containerRect` 漂移 `< 1.5pt` 时沿用旧几何，避免书写期上下抖动；
+    /// 同时追踪显式隐藏容器，避免临时未上报容器的已落盘笔迹被误裁消失。
+    @discardableResult
+    mutating func update(regions nextRegions: [HTMLBridgeScrollRegion], explicitlyHiddenIds: Set<String> = []) -> Bool {
+        let prevById = Dictionary(uniqueKeysWithValues: regions.map { ($0.containerId, $0) })
+        var stabilized: [HTMLBridgeScrollRegion] = []
+        stabilized.reserveCapacity(nextRegions.count)
+        var nextHidden = explicitlyHiddenIds
+
+        for incoming in nextRegions {
+            let isEffectivelyHidden = incoming.isHidden || incoming.containerRect.width < 1 || incoming.containerRect.height < 1
+            if isEffectivelyHidden {
+                nextHidden.insert(incoming.containerId)
+            } else {
+                nextHidden.remove(incoming.containerId)
+            }
+            if let prev = prevById[incoming.containerId], !isEffectivelyHidden, !prev.isHidden, prev.containerRect.width >= 1, prev.containerRect.height >= 1 {
+                let noRealScroll = abs(incoming.scrollX - prev.scrollX) < Self.scrollDeltaDeadzone
+                    && abs(incoming.scrollY - prev.scrollY) < Self.scrollDeltaDeadzone
+                let withinJitter = abs(incoming.containerRect.minX - prev.containerRect.minX) < Self.layoutJitterDeadzone
+                    && abs(incoming.containerRect.minY - prev.containerRect.minY) < Self.layoutJitterDeadzone
+                    && abs(incoming.containerRect.width - prev.containerRect.width) < Self.layoutJitterDeadzone
+                    && abs(incoming.containerRect.height - prev.containerRect.height) < Self.layoutJitterDeadzone
+                if noRealScroll && withinJitter {
+                    stabilized.append(prev)
+                    lastKnownOrigins[prev.containerId] = prev.contentOrigin
+                    continue
+                }
+            }
+            stabilized.append(incoming)
+            if !isEffectivelyHidden {
+                lastKnownOrigins[incoming.containerId] = incoming.contentOrigin
+            }
+        }
+
+        let hiddenChanged = hiddenContainerIds != nextHidden
+        hiddenContainerIds = nextHidden
+        if stabilized == regions && !hiddenChanged {
+            return false
+        }
+        regions = stabilized
+        return true
+    }
+
+    /// 检查新上报区域相对当前区域是否存在真实滚动量变化（用于书写期冻结非滚动几何微抖动）。
+    func hasRealScrollDelta(comparedTo nextRegions: [HTMLBridgeScrollRegion]) -> Bool {
+        let prevById = Dictionary(uniqueKeysWithValues: regions.map { ($0.containerId, $0) })
+        for incoming in nextRegions {
+            guard let prev = prevById[incoming.containerId] else { continue }
+            if abs(incoming.scrollX - prev.scrollX) >= 0.5 || abs(incoming.scrollY - prev.scrollY) >= 0.5 {
+                return true
+            }
+        }
+        return false
     }
 
     private static func area(of rect: CGRect) -> CGFloat {
@@ -178,13 +243,28 @@ struct CoursewareScrollLayout {
         return samples
     }
 
-    /// 校验笔迹是否整体落在目标分栏内（允许轻微贴边 `boundaryTolerance` 6pt，拒绝明显伸出 `> 18pt` 或超界采样占比 `> 25%` 的跨界笔画被分栏裁切）。
-    private static func strokeFitsWithinRegion(_ stroke: PKStroke, pane: HTMLBridgeScrollRegion) -> Bool {
+    /// 校验笔迹是否严格落在目标分栏内：允许轻微贴边 `boundaryTolerance` 6pt，
+    /// 拒绝明显伸出 `> 10pt`、超界占比 `> 12%` 或横跨另一兄弟滚动卡片的笔迹被单卡裁切/吞没，跨界笔迹自动归属页面根坐标（`nil`）。
+    private static func strokeFitsWithinRegion(
+        _ stroke: PKStroke,
+        pane: HTMLBridgeScrollRegion,
+        allRegions: [HTMLBridgeScrollRegion]
+    ) -> Bool {
         let points = samplePoints(of: stroke)
         guard !points.isEmpty else { return pane.containerRect.intersects(stroke.renderBounds) }
+        let siblingPanes = allRegions.filter { other in
+            other.containerId != pane.containerId
+                && other.containerRect.width >= 1 && other.containerRect.height >= 1
+                && !other.containerRect.insetBy(dx: -1, dy: -1).contains(pane.containerRect)
+                && !pane.containerRect.insetBy(dx: -1, dy: -1).contains(other.containerRect)
+        }
         var overflowCount = 0
         for pt in points {
             let d = distance(from: pt, to: pane.containerRect)
+            // 允许 <= boundaryTolerance（6pt）内的轻微边缘起笔/落笔贴边，仅拒绝深入跨入另一兄弟滚动卡片的笔迹
+            if d > boundaryTolerance && siblingPanes.contains(where: { $0.containerRect.contains(pt) }) {
+                return false
+            }
             if d > maxAnchorOverflowDistance {
                 return false
             }
@@ -198,7 +278,7 @@ struct CoursewareScrollLayout {
     private func anchor(for stroke: PKStroke) -> HTMLScrollAnchor? {
         let points = Self.samplePoints(of: stroke)
         guard let pane = region(forPoints: points, tieBreakerPoint: points.first),
-              Self.strokeFitsWithinRegion(stroke, pane: pane) else {
+              Self.strokeFitsWithinRegion(stroke, pane: pane, allRegions: regions) else {
             return nil
         }
         return HTMLScrollAnchor(containerId: pane.containerId, origin: pane.contentOrigin)
@@ -251,7 +331,7 @@ struct CoursewareScrollLayout {
         guard distinctRegionIds.count == 1,
               let targetId = distinctRegionIds.first,
               let pane = regions.first(where: { $0.containerId == targetId }),
-              candidates.allSatisfy({ Self.strokeFitsWithinRegion($0.stroke, pane: pane) }) else {
+              candidates.allSatisfy({ Self.strokeFitsWithinRegion($0.stroke, pane: pane, allRegions: regions) }) else {
             return
         }
         let targetAnchor = HTMLScrollAnchor(containerId: pane.containerId, origin: pane.contentOrigin)
@@ -352,7 +432,7 @@ struct CoursewareScrollLayout {
                totalPoints > 0 {
                 let pointRatio = CGFloat(regionPointCounts[bestRegionId, default: 0]) / CGFloat(totalPoints)
                 let strokeRatio = CGFloat(regionStrokeCounts[bestRegionId, default: 0]) / CGFloat(candidates.count)
-                let allFit = candidates.allSatisfy { Self.strokeFitsWithinRegion($0.stroke, pane: pane) }
+                let allFit = candidates.allSatisfy { Self.strokeFitsWithinRegion($0.stroke, pane: pane, allRegions: regions) }
                 if pointRatio >= Self.cohesiveGroupRegionThreshold
                     && strokeRatio >= Self.cohesiveGroupRegionThreshold
                     && allFit {
@@ -383,6 +463,62 @@ struct CoursewareScrollLayout {
         if items[id] == nil { items[id] = anchor(for: rect) }
     }
 
+    /// 按长按/落点坐标将贴图归属到所在滚动卡片窗口（支持贴图边缘略超出卡片时仍准确归属该卡片）。
+    @discardableResult
+    mutating func registerItem(_ id: UUID, atAnchorPoint point: CGPoint) -> HTMLScrollAnchor? {
+        if let pane = region(at: point, tolerance: Self.boundaryTolerance) {
+            let anchor = HTMLScrollAnchor(containerId: pane.containerId, origin: pane.contentOrigin)
+            items[id] = anchor
+            return anchor
+        }
+        items.removeValue(forKey: id)
+        return nil
+    }
+
+    /// 跨滚动窗口拖拽贴图落手后重算贴图与附着笔迹的滚动窗口归属。
+    @discardableResult
+    mutating func reanchorItem(_ id: UUID, toDropPoint point: CGPoint) -> HTMLScrollAnchor? {
+        if let pane = region(at: point, tolerance: Self.boundaryTolerance) {
+            let anchor = HTMLScrollAnchor(containerId: pane.containerId, origin: pane.contentOrigin)
+            items[id] = anchor
+            return anchor
+        }
+        items.removeValue(forKey: id)
+        return nil
+    }
+
+    /// 将附着在贴图上的笔迹同步迁移至目标滚动窗口（`anchor == nil` 时迁回页面根坐标）。
+    mutating func assignStrokes(_ targetStrokes: [PKStroke], to anchor: HTMLScrollAnchor?) {
+        for stroke in targetStrokes {
+            let key = StrokeKey(stroke)
+            if let anchor {
+                strokes[key] = anchor
+            } else {
+                strokes.removeValue(forKey: key)
+            }
+        }
+    }
+
+    mutating func setPreviewUnclippedItem(_ id: UUID?) {
+        if let id {
+            previewUnclippedItemIDs = [id]
+        } else {
+            previewUnclippedItemIDs.removeAll(keepingCapacity: false)
+        }
+    }
+
+    func itemAnchor(for id: UUID) -> HTMLScrollAnchor? {
+        items[id]
+    }
+
+    mutating func setItemAnchor(_ anchor: HTMLScrollAnchor?, for id: UUID) {
+        if let anchor {
+            items[id] = anchor
+        } else {
+            items.removeValue(forKey: id)
+        }
+    }
+
     /// 便签/文本框拖动、缩放或自动增高后重算分栏锚点：若越出旧分栏边界则解除绑定归回文档空间，彻底杜绝残留分栏裁切。
     mutating func reanchorItem(_ id: UUID, rect: CGRect) {
         if let next = anchor(for: rect) {
@@ -394,9 +530,10 @@ struct CoursewareScrollLayout {
 
     mutating func unregisterItem(_ id: UUID) {
         items.removeValue(forKey: id)
+        previewUnclippedItemIDs.remove(id)
     }
 
-    func saved(drawing: PKDrawing, layer: HTMLSceneLayerState) -> [String: HTMLScrollAnchor] {
+    func saved(drawing: PKDrawing, layer: HTMLSceneLayerState, extraItemIDs: [UUID] = []) -> [String: HTMLScrollAnchor] {
         guard hasAnchors else { return [:] }
         var saved: [String: HTMLScrollAnchor] = [:]
         if hasInkAnchors {
@@ -404,23 +541,39 @@ struct CoursewareScrollLayout {
                 if let a = strokes[StrokeKey(stroke)] { saved[String(i)] = a }
             }
         }
-        for id in layer.tapes.map(\.id) + layer.textBoxes.map(\.id) + layer.pinnedAICards.map(\.id) + layer.stickyNotes.map(\.id) {
+        for id in layer.tapes.map(\.id) + layer.textBoxes.map(\.id) + layer.pinnedAICards.map(\.id) + layer.stickyNotes.map(\.id) + extraItemIDs {
             if let a = items[id] { saved[id.uuidString] = a }
         }
         return saved
     }
 
     private func offset(_ a: HTMLScrollAnchor) -> CGPoint {
-        guard let pane = regions.first(where: { $0.containerId == a.containerId }) else { return .zero }
-        return CGPoint(x: pane.contentOrigin.x - a.origin.x, y: pane.contentOrigin.y - a.origin.y)
+        if let pane = regions.first(where: { $0.containerId == a.containerId }),
+           !pane.isHidden, pane.containerRect.width >= 1, pane.containerRect.height >= 1 {
+            return CGPoint(x: pane.contentOrigin.x - a.origin.x, y: pane.contentOrigin.y - a.origin.y)
+        }
+        if let lastOrigin = lastKnownOrigins[a.containerId] {
+            return CGPoint(x: lastOrigin.x - a.origin.x, y: lastOrigin.y - a.origin.y)
+        }
+        return .zero
     }
 
     private func clip(_ a: HTMLScrollAnchor?) -> CGRect? {
         guard let a else { return nil }
-        return regions.first(where: { $0.containerId == a.containerId })?.containerRect ?? .null
+        if let pane = regions.first(where: { $0.containerId == a.containerId }) {
+            if pane.isHidden || pane.containerRect.width < 1 || pane.containerRect.height < 1 {
+                return .null
+            }
+            return pane.containerRect
+        }
+        // 仅当容器明确处于隐藏页签态时才裁为空矩形；容器临时缺失/未上报时回退返回 nil（不裁切），杜绝已落盘笔迹凭空消失。
+        if hiddenContainerIds.contains(a.containerId) {
+            return .null
+        }
+        return nil
     }
 
-    /// nil means a document-level annotation. A missing pane produces a null clip and no hit target.
+    /// nil 表示文档根坐标或不裁切；仅显式隐藏的容器返回 `.null`。
     func clip(for stroke: PKStroke) -> CGRect? {
         guard hasInkAnchors else { return nil }
         let key = StrokeKey(stroke)
@@ -430,7 +583,12 @@ struct CoursewareScrollLayout {
         return clip(strokes[key])
     }
 
-    func clip(for id: UUID) -> CGRect? { clip(items[id]) }
+    func clip(for id: UUID) -> CGRect? {
+        if previewUnclippedItemIDs.contains(id) {
+            return nil
+        }
+        return clip(items[id])
+    }
 
     func projected(_ drawing: PKDrawing) -> PKDrawing { translated(drawing, direction: 1) }
     func stored(_ drawing: PKDrawing) -> PKDrawing { translated(drawing, direction: -1) }

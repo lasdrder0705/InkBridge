@@ -485,13 +485,21 @@ extension InkBridgeToolTests {
             let anchors = layout.saved(drawing: edited, layer: stored)
             XCTAssertEqual(anchors.count, edited.strokes.count, "Only the left stroke is unbound, the box is bound")
         }
-        layout.regions = []
+        // 显式隐藏容器时应裁切隐藏其锚定笔迹；恢复可见后完整重现
+        let hiddenPane = HTMLBridgeScrollRegion(
+            containerId: pane.containerId,
+            containerRect: pane.containerRect,
+            scrollX: pane.scrollX,
+            scrollY: pane.scrollY,
+            isHidden: true
+        )
+        _ = layout.update(regions: [hiddenPane])
         tiles.scrollLayout = layout
         tiles.renderFullDrawing(layout.projected(loaded), transform: .identity)
         XCTAssertGreaterThan(try pixelAlpha(tiles.layer, x: 50, y: 55), 120)
         XCTAssertEqual(try pixelAlpha(tiles.layer, x: 410, y: 55), 0)
         XCTAssertNil(ShapeGeometry.hit(at: CGPoint(x: 410, y: 55), in: loaded, tolerance: 12, scrollLayout: layout))
-        layout.regions = [pane]
+        _ = layout.update(regions: [pane])
         tiles.scrollLayout = layout
         tiles.renderFullDrawing(layout.projected(loaded), transform: .identity)
         XCTAssertGreaterThan(try pixelAlpha(tiles.layer, x: 410, y: 165), 120)

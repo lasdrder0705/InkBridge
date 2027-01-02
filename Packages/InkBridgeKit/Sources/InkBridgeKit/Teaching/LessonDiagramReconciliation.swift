@@ -216,7 +216,298 @@ enum LessonDiagramReconciliation {
             step.assignedVertices = []
             changed = true
         }
+        if !preparing && augmentExtensionSegments(in: &step, with: scene) {
+            changed = true
+        }
         return changed ? step : input
+    }
+
+    // MARK: - 延长线虚线自动补齐（foot / along / cross 与 line/focus 二字母线段双重兜底）
+
+    /// 当步骤通过 `.foot` / `.along(t<0 || t>1)` / `.cross` 构造落在已有实线段延长线上的新点（如 `G` 落在 `BC` 延长线上），
+    /// 或 `step.line` / `step.focus` 提及与已有实线段共线但尚未连接的线段（如 `FG⊥BG`、`CG`）时，
+    /// 自动定位较近实线段端点（如 `C`），在同一步补画虚线延长段 `C -> G`（`dashed: true`），避免辅助点悬空。
+    @discardableResult
+    static func augmentExtensionSegments(in step: inout LessonStep, with scene: LessonState) -> Bool {
+        guard !step.ops.isEmpty || !step.line.isEmpty || !step.focus.isEmpty else { return false }
+        guard !step.ops.contains(where: {
+            [.clearAI, .erase, .eraseGroup, .eraseRegion, .translate, .rotate, .scale].contains($0.op.kind)
+        }), !step.syncActions.contains(where: { $0.op.isCanvasManipulationTool }) else { return false }
+
+        let canon = LessonSafetyValidator.canonicalPointName
+        var workingPoints: [String: Point] = [:]
+        for (name, pt) in scene.originalPoints where pt.isFinite {
+            workingPoints[name] = pt
+            workingPoints[canon(name)] = pt
+        }
+        for (name, pt) in scene.visiblePoints where pt.isFinite {
+            workingPoints[name] = pt
+            workingPoints[canon(name)] = pt
+        }
+        for anchor in step.anchors where anchor.point.isFinite {
+            let key = canon(anchor.name)
+            if workingPoints[anchor.name] == nil { workingPoints[anchor.name] = anchor.point }
+            if workingPoints[key] == nil { workingPoints[key] = anchor.point }
+        }
+
+        func evaluate(_ expr: LessonPointExpr) -> Point? {
+            if case .success(let pt) = LessonPointEvaluator.evaluate(expr, points: workingPoints), pt.isFinite {
+                return pt
+            }
+            return nil
+        }
+
+        struct Segment {
+            let a: Point
+            let b: Point
+            let isSolid: Bool
+        }
+
+        var solidSegments: [(a: Point, b: Point)] = []
+        var allSegments: [Segment] = []
+
+        func recordSegment(_ a: Point, _ b: Point, isSolid: Bool) {
+            guard a.isFinite, b.isFinite, a.distance(to: b) >= 4.0 else { return }
+            allSegments.append(Segment(a: a, b: b, isSolid: isSolid))
+            if isSolid {
+                solidSegments.append((a, b))
+            }
+        }
+
+        for obj in scene.objects.values where obj.status == .completed || obj.status == .retained {
+            let pts = obj.geometry.points
+            let isSolid = !obj.style.dashed
+            switch obj.kind {
+            case .line where pts.count >= 2, .arrow where pts.count >= 2:
+                recordSegment(pts[0], pts[1], isSolid: isSolid)
+            case .poly where pts.count >= 3, .rect where pts.count >= 3:
+                for i in pts.indices {
+                    recordSegment(pts[i], pts[(i + 1) % pts.count], isSolid: isSolid)
+                }
+            case .chain where pts.count >= 2:
+                for i in 0..<(pts.count - 1) {
+                    recordSegment(pts[i], pts[i + 1], isSolid: isSolid)
+                }
+            default:
+                break
+            }
+        }
+
+        // 先按序推演本步点定义与已有画线，收集所有候选延长构造与已覆盖线段
+        var extensionColor: LessonColor = LessonColor(token: .orange)
+        struct ConstructionCandidate {
+            let name: String
+            let point: Point
+            let carriers: [(Point, Point)]
+        }
+        var candidates: [ConstructionCandidate] = []
+
+        for item in step.ops {
+            switch item.op {
+            case .define(let name, let expr):
+                if let pt = evaluate(expr) {
+                    workingPoints[name] = pt
+                    workingPoints[canon(name)] = pt
+                    let carriers = carrierLines(for: expr, evaluate: evaluate)
+                    if !carriers.isEmpty {
+                        candidates.append(ConstructionCandidate(name: name, point: pt, carriers: carriers))
+                    }
+                }
+            case .point(let name, let expr, let color, _, _):
+                if let color { extensionColor = color }
+                if let pt = evaluate(expr) {
+                    workingPoints[name] = pt
+                    workingPoints[canon(name)] = pt
+                    let carriers = carrierLines(for: expr, evaluate: evaluate)
+                    if !carriers.isEmpty {
+                        candidates.append(ConstructionCandidate(name: name, point: pt, carriers: carriers))
+                    }
+                }
+            case .line(let from, let to, let color, let dashed):
+                if let color, dashed { extensionColor = color }
+                if let a = evaluate(from), let b = evaluate(to) {
+                    recordSegment(a, b, isSolid: !dashed)
+                }
+            case .arrow(let from, let to, _, let dashed):
+                if let a = evaluate(from), let b = evaluate(to) {
+                    recordSegment(a, b, isSolid: !dashed)
+                }
+            case .poly(let exprs, _, let dashed):
+                let pts = exprs.compactMap(evaluate)
+                if pts.count >= 3 {
+                    for i in pts.indices {
+                        recordSegment(pts[i], pts[(i + 1) % pts.count], isSolid: !dashed)
+                    }
+                }
+            case .chain(let exprs, _, let dashed):
+                let pts = exprs.compactMap(evaluate)
+                if pts.count >= 2 {
+                    for i in 0..<(pts.count - 1) {
+                        recordSegment(pts[i], pts[i + 1], isSolid: !dashed)
+                    }
+                }
+            default:
+                break
+            }
+        }
+
+        guard !solidSegments.isEmpty else { return false }
+
+        func pointToLineDistance(_ p: Point, _ a: Point, _ b: Point) -> Double {
+            let len = a.distance(to: b)
+            guard len > 1e-6 else { return .infinity }
+            return abs((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) / len
+        }
+
+        func alreadyConnected(_ p1: Point, _ p2: Point) -> Bool {
+            let len = p1.distance(to: p2)
+            guard len >= 2.0 else { return true }
+            let ux = (p2.x - p1.x) / len
+            let uy = (p2.y - p1.y) / len
+            // 收集所有与 p1-p2 共线的已有线段投影区间，合并后判断 [0, len] 是否已被完全覆盖
+            var intervals: [(Double, Double)] = []
+            for seg in allSegments {
+                guard pointToLineDistance(seg.a, p1, p2) <= 2.0,
+                      pointToLineDistance(seg.b, p1, p2) <= 2.0 else { continue }
+                let ta = (seg.a.x - p1.x) * ux + (seg.a.y - p1.y) * uy
+                let tb = (seg.b.x - p1.x) * ux + (seg.b.y - p1.y) * uy
+                intervals.append((min(ta, tb), max(ta, tb)))
+            }
+            guard !intervals.isEmpty else { return false }
+            intervals.sort { $0.0 < $1.0 }
+            var coverStart = -Double.infinity
+            var coverEnd = -Double.infinity
+            for (lo, hi) in intervals {
+                if hi < -2.0 { continue }
+                if lo > len + 2.0 { break }
+                if coverStart == -Double.infinity {
+                    coverStart = lo
+                    coverEnd = hi
+                } else if lo <= coverEnd + 2.5 {
+                    coverEnd = max(coverEnd, hi)
+                }
+            }
+            return coverStart <= 2.0 && coverEnd >= len - 2.0
+        }
+
+        func nearestCollinearSolidEndpoint(for newPoint: Point, along carrierA: Point, _ carrierB: Point) -> Point? {
+            let len = carrierA.distance(to: carrierB)
+            guard len >= 4.0, pointToLineDistance(newPoint, carrierA, carrierB) <= 2.0 else { return nil }
+            let ux = (carrierB.x - carrierA.x) / len
+            let uy = (carrierB.y - carrierA.y) / len
+            let tNew = (newPoint.x - carrierA.x) * ux + (newPoint.y - carrierA.y) * uy
+
+            var collinearSolidEndpoints: [Point] = []
+            for seg in solidSegments {
+                guard pointToLineDistance(seg.a, carrierA, carrierB) <= 2.0,
+                      pointToLineDistance(seg.b, carrierA, carrierB) <= 2.0 else { continue }
+                let ta = (seg.a.x - carrierA.x) * ux + (seg.a.y - carrierA.y) * uy
+                let tb = (seg.b.x - carrierA.x) * ux + (seg.b.y - carrierA.y) * uy
+                let lo = min(ta, tb), hi = max(ta, tb)
+                // 若新点落在该实线段内部（非延长线），则无需补画延长线
+                if tNew >= lo - 1.5 && tNew <= hi + 1.5 {
+                    return nil
+                }
+                collinearSolidEndpoints.append(seg.a)
+                collinearSolidEndpoints.append(seg.b)
+            }
+            guard !collinearSolidEndpoints.isEmpty else { return nil }
+            let nearest = collinearSolidEndpoints.min { $0.distance(to: newPoint) < $1.distance(to: newPoint) }
+            guard let endpoint = nearest, endpoint.distance(to: newPoint) >= 4.0 else { return nil }
+            return endpoint
+        }
+
+        let sortedKnownNames = workingPoints.keys.sorted()
+        func exprForPoint(_ pt: Point, preferredName: String? = nil) -> LessonPointExpr {
+            if let preferredName, let existing = workingPoints[preferredName], existing.distance(to: pt) < 1.0 {
+                return .named(preferredName)
+            }
+            if let hit = sortedKnownNames.first(where: { (workingPoints[$0]?.distance(to: pt) ?? .infinity) < 1.0 }) {
+                return .named(hit)
+            }
+            return .coordinate(pt)
+        }
+
+        var addedOps: [LessonStepOperation] = []
+
+        func appendExtensionIfNeeded(from nearEndpoint: Point, to targetPoint: Point, targetName: String?) {
+            guard step.ops.count + addedOps.count < LessonProtocolLimits.maxExternalOpsPerStep else { return }
+            guard !alreadyConnected(nearEndpoint, targetPoint) else { return }
+            let fromExpr = exprForPoint(nearEndpoint)
+            let toExpr = exprForPoint(targetPoint, preferredName: targetName)
+            addedOps.append(
+                LessonStepOperation(
+                    op: .line(from: fromExpr, to: toExpr, color: extensionColor, dashed: true)
+                )
+            )
+            recordSegment(nearEndpoint, targetPoint, isSolid: false)
+        }
+
+        // 1. 构造式自动补齐（.foot / .along(t<0 || t>1) / .cross）
+        for candidate in candidates {
+            for (carrierA, carrierB) in candidate.carriers {
+                if let nearEnd = nearestCollinearSolidEndpoint(for: candidate.point, along: carrierA, carrierB) {
+                    appendExtensionIfNeeded(from: nearEnd, to: candidate.point, targetName: candidate.name)
+                }
+            }
+        }
+
+        // 2. 双重兜底：解析 step.line 与 step.focus 中的二字母线段引用（如 FG⊥BG、CG、BG）
+        var referenceSources: [String] = []
+        if !step.line.isEmpty { referenceSources.append(step.line) }
+        for focus in step.focus {
+            if let t = focus.target, !t.isEmpty { referenceSources.append(t) }
+        }
+        let scope = LessonFigureScope(state: scene, step: step, points: workingPoints)
+        for text in referenceSources {
+            for ref in LessonReferenceResolver.scanReferences(in: text)
+            where ref.kind == .segment && ref.pointNames.count == 2 {
+                let n1 = scope.resolve(canon(ref.pointNames[0]))
+                let n2 = scope.resolve(canon(ref.pointNames[1]))
+                guard n1 != n2, let p1 = workingPoints[n1], let p2 = workingPoints[n2],
+                      p1.distance(to: p2) >= 4.0, !alreadyConnected(p1, p2) else { continue }
+                if let nearEnd = nearestCollinearSolidEndpoint(for: p2, along: p1, p2) {
+                    appendExtensionIfNeeded(from: nearEnd, to: p2, targetName: n2)
+                }
+                if let nearEnd = nearestCollinearSolidEndpoint(for: p1, along: p1, p2) {
+                    appendExtensionIfNeeded(from: nearEnd, to: p1, targetName: n1)
+                }
+            }
+        }
+
+        guard !addedOps.isEmpty else { return false }
+        step.ops.append(contentsOf: addedOps)
+        step.assignedVertices = []
+        return true
+    }
+
+    private static func carrierLines(
+        for expr: LessonPointExpr,
+        evaluate: (LessonPointExpr) -> Point?
+    ) -> [(Point, Point)] {
+        switch expr {
+        case .foot(_, let lineA, let lineB):
+            if let a = evaluate(lineA), let b = evaluate(lineB), a.distance(to: b) >= 4.0 {
+                return [(a, b)]
+            }
+            return []
+        case .along(let from, let to, let t) where t < -0.02 || t > 1.02:
+            if let a = evaluate(from), let b = evaluate(to), a.distance(to: b) >= 4.0 {
+                return [(a, b)]
+            }
+            return []
+        case .cross(let p1, let p2, let p3, let p4):
+            var result: [(Point, Point)] = []
+            if let a = evaluate(p1), let b = evaluate(p2), a.distance(to: b) >= 4.0 {
+                result.append((a, b))
+            }
+            if let c = evaluate(p3), let d = evaluate(p4), c.distance(to: d) >= 4.0 {
+                result.append((c, d))
+            }
+            return result
+        default:
+            return []
+        }
     }
 
     // MARK: - 中点仿射不变性确定性纠偏（平面与立体几何均严格成立）

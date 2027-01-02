@@ -22,6 +22,7 @@ public struct PencilSettingsView: View {
             VStack(alignment: .leading, spacing: 18) {
                 PencilPressureCurveSectionView(store: store)
                 PencilProKeymapSectionView(store: store)
+                PencilRulerScaleSectionView(store: store)
                 PencilHoldToSnapAndFeedbackSectionView(store: store)
             }
             .padding(.horizontal, 20)
@@ -233,6 +234,62 @@ private struct PencilProKeymapSectionView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+    }
+}
+
+// MARK: - 2.5 直尺刻度基准（独立子视图）
+
+private struct PencilRulerScaleSectionView: View {
+    @Bindable var store: InkBridgePreferencesStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("直尺刻度基准")
+                .font(IBFont.caption)
+                .foregroundStyle(IBColor.textTertiary)
+                .padding(.leading, 4)
+
+            VStack(spacing: 0) {
+                ForEach(Array(IBRulerScaleMode.allCases.enumerated()), id: \.element.id) { idx, mode in
+                    let isSelected = store.rulerScaleMode == mode
+                    Button {
+                        store.rulerScaleMode = mode
+                    } label: {
+                        HStack(spacing: 10) {
+                            PencilKeymapIconBadge(icon: .ruler)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(mode.chineseLabel)
+                                    .font(IBFont.footnote)
+                                    .fontWeight(.medium)
+                                    .foregroundStyle(IBColor.textPrimary)
+                                Text(mode.descriptionText)
+                                    .font(IBFont.caption)
+                                    .foregroundStyle(IBColor.textTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if isSelected {
+                                InkBridgeIcon(.check, size: 16, color: IBColor.accent)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if idx < IBRulerScaleMode.allCases.count - 1 {
+                        Rectangle().fill(IBColor.line).frame(height: 1)
+                    }
+                }
+            }
+            .background(IBColor.surface)
+            .clipShape(RoundedRectangle(cornerRadius: IBRadius.lg, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: IBRadius.lg, style: .continuous)
+                    .stroke(IBColor.lineHairline, lineWidth: 1)
+            )
+        }
     }
 }
 

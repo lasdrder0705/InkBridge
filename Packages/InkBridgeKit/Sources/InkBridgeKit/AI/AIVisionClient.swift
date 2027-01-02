@@ -12,6 +12,8 @@ public struct AIVisionRequestPayload: Hashable, Sendable {
     public var previousResultSummary: String?
     /// 双向统一识别抽取的结构化上下文（DOM/LaTeX/交互态/手写 OCR 与几何锚定），构造请求时显式隔离防提示词注入。
     public var structuredContext: String?
+    /// 可选显式学段覆盖（默认 `.auto`，自动从上下文识别小学/初中/高中并注入防超纲硬约束）。
+    public var gradeLevel: LessonGradeLevel
 
     public init(
         imagePNGData: Data,
@@ -20,7 +22,8 @@ public struct AIVisionRequestPayload: Hashable, Sendable {
         surroundingContext: String? = nil,
         taskMode: AITaskMode = .concise,
         previousResultSummary: String? = nil,
-        structuredContext: String? = nil
+        structuredContext: String? = nil,
+        gradeLevel: LessonGradeLevel = .auto
     ) {
         self.imagePNGData = imagePNGData
         self.userInstruction = userInstruction
@@ -29,6 +32,7 @@ public struct AIVisionRequestPayload: Hashable, Sendable {
         self.taskMode = taskMode
         self.previousResultSummary = previousResultSummary
         self.structuredContext = structuredContext
+        self.gradeLevel = gradeLevel
     }
 }
 
@@ -1049,6 +1053,17 @@ public final class AIVisionClient: Sendable {
                 """
             )
         }
+        let combinedProblemText = [payload.surroundingContext, payload.structuredContext]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        lines.append(
+            LessonGradeBoundaryPolicy.buildBoundaryDirective(
+                explicit: payload.gradeLevel,
+                problemText: combinedProblemText,
+                question: customInstruction.isEmpty ? nil : customInstruction
+            )
+        )
         lines.append("请严格仅输出一个符合约定 Schema 的合法 JSON 对象。")
         return lines.joined(separator: "\n")
     }

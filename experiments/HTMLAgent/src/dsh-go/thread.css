@@ -131,22 +131,104 @@
 #thread .thinking-content summary .stream-note{flex:1;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 #thread .thinking-content[open]>summary .stream-note{display:none}
 #thread .preamble{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0 9px}
-/* 流式思考固定 3 行滚动窗：锁死高度绝不撑跳列表，结束后自动收起为单行摘要胶囊 */
-#thread .thinking-content.streaming:not([open]) summary{flex-wrap:wrap;row-gap:4px;background:none;padding:4px 0}
-#thread .thinking-content.streaming:not([open]) .stream-note{
-  order:1;flex:0 0 calc(100% - 32px);margin-left:32px;padding:6px 10px;
-  border-radius:10px;background:var(--thread-chip);border:1px solid var(--thread-line);
-  font-size:max(12px,calc(var(--dsh-font-size,16px) - 3px));
-  line-height:1.45;height:calc(1.45em * 3 + 14px);max-height:calc(1.45em * 3 + 14px);
-  white-space:pre-wrap;overflow-wrap:anywhere;text-overflow:clip;
-  overflow-y:auto;overflow-x:hidden;scrollbar-width:none;box-sizing:border-box;contain:layout style;
+/* 思考步骤融入 AI 操作流：默认始终收起为紧凑单行步骤，点击展开时由 StreamPacer 逐帧高帧率流式呈现 */
+#thread .thinking-content.streaming:not([open]) summary{background:var(--thread-chip);padding:4px 8px 4px 4px;border-radius:12px}
+#thread .thinking-content.streaming:not([open]) .thread-badge{animation:thoughtPulse 1.5s ease-in-out infinite}
+@keyframes thoughtPulse{0%,100%{opacity:1}50%{opacity:.52}}
+#thread .thinking-content .thought-stream-text{
+  white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;
+  color:var(--thread-muted);will-change:contents;
 }
-#thread .thinking-content.streaming:not([open]) .stream-note::-webkit-scrollbar{display:none}
-#thread .thinking-content.streaming .stream-note::before{content:none}
 #thread .body-text.streaming,#thread .thinking-content.streaming>.body-text{overflow-wrap:anywhere;white-space:pre-wrap}
 #thread .step.busy>.icon{margin-left:auto}
 #thread .step.error{align-items:flex-start}
 #thread .step.error .stream-note{align-self:center;flex:1}
+/* /grill-me 交互式选择题与自定义填空卡片 */
+#thread .grill-card{
+  margin-top:12px;padding:14px 16px;border-radius:18px;
+  background:var(--glass);border:1px solid var(--thread-line);
+  display:grid;gap:14px;
+}
+#thread .grill-card-head{display:flex;align-items:center;gap:8px}
+#thread .grill-card-head strong{font-size:14.5px;font-weight:600;color:var(--ink)}
+#thread .grill-card-head .grill-status{
+  margin-left:auto;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:500;
+  background:var(--thread-chip);color:var(--thread-muted);
+}
+#thread .grill-card.submitted .grill-status{
+  background:color-mix(in srgb,var(--thread-green) 14%,transparent);color:var(--thread-green);
+}
+#thread .grill-question{display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--thread-line)}
+#thread .grill-question:first-of-type{padding-top:0;border-top:0}
+#thread .grill-q-title{display:flex;align-items:baseline;gap:6px;font-size:14px;font-weight:600;color:var(--ink);line-height:1.5}
+#thread .grill-q-mode{
+  flex:none;padding:1px 6px;border-radius:6px;font-size:11px;font-weight:500;
+  background:var(--thread-chip);color:var(--thread-muted);
+}
+#thread .grill-options{display:grid;gap:6px}
+#thread .grill-opt{
+  display:flex;align-items:flex-start;gap:9px;width:100%;height:auto;min-height:40px;
+  padding:9px 12px;border-radius:12px;border:1px solid var(--thread-line);
+  background:var(--thread-chip);color:var(--ink);text-align:left;white-space:normal;
+  font-size:13.5px;font-weight:400;line-height:1.5;justify-content:flex-start;
+  transition:border-color .14s ease,background-color .14s ease;
+}
+#thread .grill-opt[aria-pressed=true]{
+  border-color:var(--dsh-accent,var(--blue));
+  background:color-mix(in srgb,var(--dsh-accent,var(--blue)) 11%,transparent);
+}
+#thread .grill-opt-check{
+  flex:none;display:inline-flex;align-items:center;justify-content:center;
+  width:18px;height:18px;margin-top:1px;border-radius:50%;
+  border:1.5px solid color-mix(in srgb,var(--ink) 28%,transparent);
+  color:#fff;transition:background-color .12s ease,border-color .12s ease;
+}
+#thread .grill-opt.multi .grill-opt-check{border-radius:5px}
+#thread .grill-opt[aria-pressed=true] .grill-opt-check{
+  background:var(--dsh-accent,var(--blue));border-color:var(--dsh-accent,var(--blue));
+}
+#thread .grill-opt-check .icon{width:12px;height:12px;stroke-width:2.4}
+#thread .grill-opt-body{display:grid;gap:2px;min-width:0;flex:1}
+#thread .grill-opt-top{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+#thread .grill-opt-label{font-weight:500;color:var(--ink)}
+#thread .grill-rec-tag{
+  padding:1px 6px;border-radius:6px;font-size:11px;font-weight:600;
+  background:color-mix(in srgb,var(--dsh-accent,var(--blue)) 14%,transparent);
+  color:var(--dsh-accent,var(--blue));
+}
+#thread .grill-opt-desc{font-size:12.5px;color:var(--thread-muted);line-height:1.48}
+#thread .grill-custom-input{
+  width:100%;height:36px;padding:0 11px;border-radius:10px;
+  border:1px solid var(--thread-line);background:transparent;color:var(--ink);
+  font-size:13px;transition:border-color .14s ease,background-color .14s ease;
+}
+#thread .grill-custom-input:focus{
+  border-color:var(--dsh-accent,var(--blue));background:var(--thread-chip);
+}
+#thread .grill-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-top:4px}
+#thread .grill-actions button{height:36px;min-height:36px;padding:0 14px;border-radius:12px;font-size:13.5px}
+#thread .grill-actions .primary{margin-left:auto;background:var(--dsh-accent,var(--blue));color:var(--dsh-on-accent,#fff)}
+#thread .grill-card.submitted .grill-options,#thread .grill-card.submitted .grill-custom-input,#thread .grill-card.submitted .grill-actions{display:none}
+#thread .grill-submitted-note{font-size:13px;color:var(--thread-muted);line-height:1.55;white-space:pre-wrap}
+/* /plan PLAN.md 文件预览卡与一键「执行计划」按钮 */
+#thread .plan-card{
+  margin-top:12px;padding:12px 14px;border-radius:16px;
+  background:var(--glass);border:1px solid var(--thread-line);
+  display:flex;align-items:center;flex-wrap:wrap;gap:10px;
+}
+#thread .plan-file-btn{
+  flex:1 1 200px;min-width:0;height:auto;min-height:40px;padding:6px 10px;border-radius:12px;
+  justify-content:flex-start;text-align:left;background:var(--thread-chip);color:var(--ink);gap:9px;
+}
+#thread .plan-file-meta{display:grid;min-width:0;line-height:1.35}
+#thread .plan-file-meta strong{font-size:13.5px;font-weight:600;color:var(--ink)}
+#thread .plan-file-meta span{font-size:12px;color:var(--thread-muted)}
+#thread .plan-execute-btn{
+  flex:none;height:38px;min-height:38px;padding:0 16px;border-radius:12px;
+  background:var(--dsh-accent,var(--blue));color:var(--dsh-on-accent,#fff);
+  font-size:13.5px;font-weight:600;
+}
+#thread .plan-execute-btn:active{opacity:.86}
 /* 工具步骤内联图片缩略图条（AI 看过的画布/页面截图） */
 #thread .step-images{
   flex:0 0 100%;display:flex;align-items:center;gap:8px;

@@ -243,6 +243,27 @@ enum UnifiedShelfSortOrder: String, Codable, Hashable, Sendable, CaseIterable {
     case titleAscending
 }
 
+/// 顶栏局域网图标右下角指示圆点的视觉状态语义。
+enum LANServiceVisualStatus: String, Hashable, Sendable {
+    /// 服务正常运行且存在可用局域网 IP（翠绿色）
+    case running
+    /// 正在接收或向同伴批量发送文件（蓝色脉冲）
+    case transferring
+    /// 服务出错或开启但无可用局域网连接（红色）
+    case error
+    /// 服务已关闭（浅灰色）
+    case stopped
+
+    var accessibilityDescription: String {
+        switch self {
+        case .running: return "局域网服务运行正常"
+        case .transferring: return "正在进行局域网传输"
+        case .error: return "局域网连接异常"
+        case .stopped: return "局域网服务已关闭"
+        }
+    }
+}
+
 /// 统一导入返回值（自动区分 HTML 课件与导入 OwlLuna 书库的 PDF 讲义）。
 enum CoursewareImportOutcome: Sendable {
     case htmlCourseware(HTMLCoursewareItem)
@@ -391,14 +412,30 @@ final class CoursewareStore {
         }
     }
 
-    // MARK: 局域网接收服务状态（FlyingFox）
+    // MARK: 局域网接收服务状态（FlyingFox + Bonjour 同伴发现）
 
     private(set) var isLANServerRunning: Bool = false
+    private(set) var isLANTransferring: Bool = false
     private(set) var lanServerPort: UInt16 = 8421
     private(set) var lanAccessURLs: [String] = []
     private(set) var lanLastError: String?
     private(set) var lanReceivedCount: Int = 0
     private(set) var lastReceivedCourseware: HTMLCoursewareItem?
+    /// 同局域网 Bonjour 设备发现与点对点批量互传服务。
+    let lanDiscoveryService = LANPeerDiscoveryService()
+    /// 最近一次批量转移到「AI 制作课件」的上下文摘要（供跨界面衔接）。
+    private(set) var pendingBatchAuthoringSummary: String?
+
+    /// 供顶栏局域网图标右下角圆点直接绑定的四态语义状态。
+    var lanVisualStatus: LANServiceVisualStatus {
+        if isLANTransferring { return .transferring }
+        if lanLastError != nil { return .error }
+        if isLANServerRunning {
+            let hasRealLAN = LANNetworkHelper.preferredLANIPv4Address() != nil
+            return hasRealLAN ? .running : .error
+        }
+        return .stopped
+    }
 
     /// 供扫码与电脑端浏览器输入的首选局域网地址（例如 `http://192.168.1.24:8421`）。
     var primaryLANURL: String? {
@@ -432,6 +469,7 @@ final class CoursewareStore {
     @ObservationIgnored private var sceneRevisions: [String: Int] = [:]
     @ObservationIgnored private var unreadableDrawingKeys: Set<String> = []
     @ObservationIgnored private var openEditors: [UUID: EditorRegistration] = [:]
+    @ObservationIgnored private var htmlVisibleTextCache: [UUID: (modifiedAt: Date, text: String)] = [:]
 
     private struct EditorRegistration {
         weak var owner: AnyObject?
@@ -539,6 +577,8 @@ final class CoursewareStore {
             self.lanAccessURLs = urls
             self.isLANServerRunning = true
             self.lanLastError = nil
+            self.lanDiscoveryService.startAdvertising(deviceName: resolvedDevice, port: boundPort)
+            InkBridgeDiagnosticLogger.shared.log(.lan, action: "server.start", detail: "port=\(boundPort) urls=\(urls.count)")
             return true
         } catch {
             // 若默认端口被占用，自动回退一次随机空闲端口（port = 0）确保开箱可用
@@ -564,12 +604,15 @@ final class CoursewareStore {
                     self.lanAccessURLs = urls
                     self.isLANServerRunning = true
                     self.lanLastError = nil
+                    self.lanDiscoveryService.startAdvertising(deviceName: resolvedDevice, port: fallbackPort)
+                    InkBridgeDiagnosticLogger.shared.log(.lan, action: "server.start.fallback", detail: "port=\(fallbackPort)")
                     return true
                 }
             }
             self.lanLastError = "启动局域网接收服务失败：\(error.localizedDescription)"
             self.isLANServerRunning = false
             self.lanAccessURLs = []
+            InkBridgeDiagnosticLogger.shared.log(.error, action: "server.start.failed", detail: error.localizedDescription)
             return false
         }
     }
@@ -577,7 +620,9 @@ final class CoursewareStore {
     /// 主动停止局域网接收服务（用户关闭开关时调用）。
     func stopLANServer() async {
         lanServerDesiredRunning = false
+        lanDiscoveryService.stopAdvertising()
         await suspendLANServerForLifecycle()
+        InkBridgeDiagnosticLogger.shared.log(.lan, action: "server.stop")
     }
 
     /// 刷新当前局域网 IP 与可用 URL 列表（例如切换 Wi-Fi 后调用）。
@@ -617,6 +662,7 @@ final class CoursewareStore {
         lanServer = nil
         isLANServerRunning = false
         lanAccessURLs = []
+        lanDiscoveryService.stopAdvertising()
         if let server {
             await server.stop()
         }
@@ -670,6 +716,9 @@ final class CoursewareStore {
     }
 
     private func handleReceivedLANPackage(_ package: ImportedCoursewarePackage) async throws {
+        isLANTransferring = true
+        defer { isLANTransferring = false }
+
         if package.documentType == .pdf {
             defer {
                 try? FileManager.default.removeItem(at: package.bundleDirectoryURL)
@@ -686,11 +735,13 @@ final class CoursewareStore {
                 let notebookID = try await library.importPDF(from: package.entryFileURL, folder: targetFolder)
                 lanReceivedCount += 1
                 lanLastError = nil
+                InkBridgeDiagnosticLogger.shared.log(.lan, action: "receive.pdf", detail: "title=\(package.title) bytes=\(package.totalBytes)")
                 onPDFNotebookImported?(notebookID, package.title)
                 return
             } catch {
                 let err = CoursewareLANImportError.invalidPDF(error.localizedDescription)
                 lanLastError = err.localizedDescription
+                InkBridgeDiagnosticLogger.shared.log(.error, action: "receive.pdf.failed", detail: error.localizedDescription)
                 throw err
             }
         }
@@ -703,12 +754,265 @@ final class CoursewareStore {
             throw err
         }
 
+        // 检查是否包含同局域网墨页设备发送的可编辑手写批注数据包；若有则剥离静态叠层写回干净原 HTML 并在入库后还原全部图层
+        var embeddedAnnotations: HTMLCoursewareExporter.TransferAnnotationBundle?
+        if let rawData = try? Data(contentsOf: package.entryFileURL),
+           let rawHTML = String(data: rawData, encoding: .utf8),
+           let extracted = HTMLCoursewareExporter.extractEmbeddedTransferPayload(fromHTML: rawHTML) {
+            try? Data(extracted.cleanedHTML.utf8).write(to: package.entryFileURL, options: .atomic)
+            embeddedAnnotations = extracted.bundle
+        }
+
         let subject = resolveOrCreateSubject(named: package.subject)
         let item = registerImportedPackage(package, subjectId: subject?.id, dividerId: subject?.dividerId)
+
+        if let bundle = embeddedAnnotations {
+            restoreTransferredAnnotations(bundle, for: item.id)
+        }
+
         lanReceivedCount += 1
         lanLastError = nil
-        lastReceivedCourseware = item
-        onCoursewareImported?(item)
+        lastReceivedCourseware = self.item(id: item.id) ?? item
+        InkBridgeDiagnosticLogger.shared.log(
+            .lan,
+            action: "receive.html",
+            detail: "title=\(item.title) bytes=\(package.totalBytes) restoredAnnotations=\(embeddedAnnotations != nil)"
+        )
+        onCoursewareImported?(self.item(id: item.id) ?? item)
+    }
+
+    /// 将局域网点对点互传接收到的可编辑手写与标注数据包完整还原至新入库课件的批注目录。
+    private func restoreTransferredAnnotations(_ bundle: HTMLCoursewareExporter.TransferAnnotationBundle, for itemID: UUID) {
+        if let idx = items.firstIndex(where: { $0.id == itemID }) {
+            items[idx].activeSceneKey = bundle.activeSceneKey
+            items[idx].isGlobalBlackboardActive = bundle.isGlobalBlackboardActive
+            if let refW = bundle.referenceViewportWidth {
+                items[idx].referenceViewportWidth = refW
+            }
+        }
+        for layer in bundle.layers {
+            saveSceneLayer(layer, for: itemID, immediately: true)
+        }
+        if !bundle.globalBlackboardLayer.isEmpty {
+            saveSceneLayer(bundle.globalBlackboardLayer, for: itemID, immediately: true)
+        }
+        if let idx = items.firstIndex(where: { $0.id == itemID }) {
+            items[idx].activeSceneKey = bundle.activeSceneKey
+        }
+        scheduleCatalogSave()
+    }
+
+    /// 向同局域网同伴批量发送书架中的 PDF/纸张笔记与 HTML 课件（支持 PDF 页码子集与是否包含手写笔记、HTML 包含可编辑手写批注）。
+    func sendDocumentsToLANPeer(
+        documents: [UnifiedShelfDocument],
+        library: LibraryStore? = nil,
+        targetBaseURL: String,
+        options: LANPeerTransferOptions,
+        onProgress: (@MainActor (Int, Int, String) -> Void)? = nil
+    ) async -> LANPeerBatchTransferResult {
+        isLANTransferring = true
+        defer { isLANTransferring = false }
+
+        InkBridgeDiagnosticLogger.shared.log(
+            .lan,
+            action: "peer.batchSend.start",
+            detail: "count=\(documents.count) target=\(targetBaseURL) pdfInk=\(options.includePDFHandwriting) htmlInk=\(options.includeHTMLHandwriting) pages=\(options.pdfPageRangeExpression ?? "all")"
+        )
+
+        let effectiveLibrary = library ?? attachedLibraryStore
+        var transferItems: [LANPeerTransferItem] = []
+        var prepFailures: [LANPeerBatchItemResult] = []
+        let totalCount = max(documents.count, 1)
+
+        for (index, doc) in documents.enumerated() {
+            onProgress?(index, totalCount, "正在打包「\(doc.title)」…")
+            let subjectName = doc.subjectId.flatMap { sid in subjects.first(where: { $0.id == sid })?.name }
+
+            do {
+                switch doc.source {
+                case .nativeNotebook(let notebookID):
+                    guard let lib = effectiveLibrary else {
+                        throw CoursewareLANImportError.pdfLibraryUnavailable
+                    }
+                    var input = try await NotebookExporter.input(for: notebookID, root: lib.root)
+                    if let indices = LANPeerTransferOptions.parsePageIndices(
+                        options.pdfPageRangeExpression,
+                        totalPages: input.pages.count
+                    ), !indices.isEmpty {
+                        input = input.narrowed(toIndices: indices)
+                    }
+                    var exportOpts = NotebookExporter.Options()
+                    exportOpts.evenHighlights = EvenHighlights.isOn
+                    exportOpts.includeInk = options.includePDFHandwriting
+                    let pdfURL = try await NotebookExporter.export(input, options: exportOpts) { _ in }
+                    defer { ExportFolder.discard([pdfURL]) }
+                    let data = try Data(contentsOf: pdfURL)
+                    let filename = NotebookExporter.fileName(doc.title, extension: "pdf")
+                    transferItems.append(LANPeerTransferItem(
+                        data: data,
+                        filename: filename,
+                        title: doc.title,
+                        subject: subjectName,
+                        options: options
+                    ))
+
+                case .htmlCourseware(let item):
+                    let htmlData = try await HTMLCoursewareExporter.buildSelfContainedHTMLData(
+                        item: item,
+                        store: self,
+                        includeAnnotations: options.includeHTMLHandwriting,
+                        embedEditableAnnotationPayload: options.includeHTMLHandwriting
+                    )
+                    let filename = NotebookExporter.fileName(item.title, extension: "html")
+                    transferItems.append(LANPeerTransferItem(
+                        data: htmlData,
+                        filename: filename,
+                        title: item.title,
+                        subject: subjectName,
+                        options: options
+                    ))
+                }
+            } catch {
+                prepFailures.append(LANPeerBatchItemResult(
+                    filename: doc.title,
+                    title: doc.title,
+                    response: nil,
+                    errorMessage: "打包失败：\(error.localizedDescription)"
+                ))
+            }
+        }
+
+        if transferItems.isEmpty {
+            let result = LANPeerBatchTransferResult(targetBaseURL: targetBaseURL, items: prepFailures)
+            InkBridgeDiagnosticLogger.shared.log(.error, action: "peer.batchSend.prepFailed", detail: "failed=\(prepFailures.count)")
+            return result
+        }
+
+        let sentResult = await lanDiscoveryService.sendBatch(
+            items: transferItems,
+            toBaseURL: targetBaseURL,
+            onProgress: { done, total, currentName in
+                onProgress?(done, total, "正在发送「\(currentName)」…")
+            }
+        )
+
+        let mergedItems = prepFailures + sentResult.items
+        let finalResult = LANPeerBatchTransferResult(targetBaseURL: targetBaseURL, items: mergedItems)
+        InkBridgeDiagnosticLogger.shared.log(
+            .lan,
+            action: "peer.batchSend.finish",
+            detail: "ok=\(finalResult.succeededCount) failed=\(finalResult.failedCount)"
+        )
+        return finalResult
+    }
+
+    // MARK: - 按页面可见正文搜索（HTML 使用 HTMLVisibleTextExtractor，绝不匹配代码关键字）
+
+    /// 读取并缓存单个 HTML 课件的页面可见文本（异步离主线程解析，按修改时间自动失效）。
+    func visibleText(for item: HTMLCoursewareItem) async -> String {
+        if let cached = htmlVisibleTextCache[item.id], cached.modifiedAt == item.modifiedAt {
+            return cached.text
+        }
+        guard let entryURL = item.resolvedEntryFileURL(packagesRoot: packagesRootURL) else {
+            return ""
+        }
+        let extracted = await Task.detached(priority: .utility) { () -> String in
+            guard let data = try? Data(contentsOf: entryURL),
+                  let html = String(data: data, encoding: .utf8) ?? Optional(String(decoding: data, as: UTF8.self)) else {
+                return ""
+            }
+            return HTMLVisibleTextExtractor.extractVisibleText(fromHTML: html)
+        }.value
+        htmlVisibleTextCache[item.id] = (modifiedAt: item.modifiedAt, text: extracted)
+        return extracted
+    }
+
+    func invalidateVisibleTextCache(for itemID: UUID) {
+        htmlVisibleTextCache.removeValue(forKey: itemID)
+    }
+
+    // MARK: - 批量转移至「AI 制作课件」估算体积与上下文整理
+
+    /// 估算多选文档总字节数（用于触发文件较多/体积过大友好提醒）。
+    func estimatedTotalBytes(for documents: [UnifiedShelfDocument], library: LibraryStore? = nil) -> Int64 {
+        let effectiveLibrary = library ?? attachedLibraryStore
+        let fm = FileManager.default
+        var total: Int64 = 0
+        for doc in documents {
+            switch doc.source {
+            case .htmlCourseware(let item):
+                total += max(item.totalBytes, 4096)
+            case .nativeNotebook(let notebookID):
+                if let root = effectiveLibrary?.root {
+                    let pkgURL = root.package(notebookID)
+                    if let enumerator = fm.enumerator(at: pkgURL, includingPropertiesForKeys: [.fileSizeKey]) {
+                        for case let fileURL as URL in enumerator {
+                            if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                                total += Int64(size)
+                            }
+                        }
+                    } else {
+                        total += Int64(max(doc.pageCount, 1)) * 250_000
+                    }
+                } else {
+                    total += Int64(max(doc.pageCount, 1)) * 250_000
+                }
+            }
+        }
+        return total
+    }
+
+    /// 将多选文档打包整理为批量改编上下文（写入本地暂存目录并同步摘要到剪贴板，便于进入「AI 制作课件」后直接批量改编）。
+    func prepareBatchAuthoringTransfer(
+        documents: [UnifiedShelfDocument],
+        library: LibraryStore? = nil
+    ) async throws -> (summary: String, directoryURL: URL, primaryHTMLItem: HTMLCoursewareItem?) {
+        let effectiveLibrary = library ?? attachedLibraryStore
+        let transferDir = rootURL
+            .appending(path: "BatchAuthoringTransfers", directoryHint: .isDirectory)
+            .appending(path: UUID().uuidString.lowercased(), directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: transferDir, withIntermediateDirectories: true)
+
+        var lines: [String] = ["以下为从书架批量转入「AI 制作课件」的 \(documents.count) 份笔记与课件，请按需统一改编或整合："]
+        var primaryHTML: HTMLCoursewareItem?
+
+        for (idx, doc) in documents.enumerated() {
+            let ordinal = idx + 1
+            switch doc.source {
+            case .htmlCourseware(let item):
+                if primaryHTML == nil { primaryHTML = item }
+                let visible = await visibleText(for: item)
+                let preview = String(visible.prefix(400)).replacingOccurrences(of: "\n", with: " ")
+                if let entryURL = item.resolvedEntryFileURL(packagesRoot: packagesRootURL),
+                   let data = try? Data(contentsOf: entryURL) {
+                    let outFile = transferDir.appending(path: "\(ordinal)-\(NotebookExporter.fileName(item.title, extension: "html"))")
+                    try? data.write(to: outFile, options: .atomic)
+                }
+                lines.append("\(ordinal). [HTML课件] \(item.title)（摘要：\(preview.isEmpty ? "互动页面" : preview)）")
+
+            case .nativeNotebook(let notebookID):
+                let searchText = effectiveLibrary?.searchText(for: notebookID) ?? ""
+                let preview = String(searchText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+                    .replacingOccurrences(of: "\n", with: " ")
+                if let lib = effectiveLibrary,
+                   let input = try? await NotebookExporter.input(for: notebookID, root: lib.root) {
+                    if let pdfURL = try? await NotebookExporter.export(input, options: NotebookExporter.Options(), progress: { _ in }) {
+                        let dest = transferDir.appending(path: "\(ordinal)-\(NotebookExporter.fileName(doc.title, extension: "pdf"))")
+                        try? FileManager.default.copyItem(at: pdfURL, to: dest)
+                        ExportFolder.discard([pdfURL])
+                    }
+                }
+                let kindLabel = doc.documentType == .pdf ? "PDF笔记" : "纸张笔记"
+                lines.append("\(ordinal). [\(kindLabel)] \(doc.title)（共 \(doc.pageCount) 页\(preview.isEmpty ? "" : "，内容摘录：\(preview)")）")
+            }
+        }
+
+        let summary = lines.joined(separator: "\n")
+        try? Data(summary.utf8).write(to: transferDir.appending(path: "batch-manifest.txt"), options: .atomic)
+        pendingBatchAuthoringSummary = summary
+        UIPasteboard.general.string = summary
+        InkBridgeDiagnosticLogger.shared.log(.authoring, action: "shelf.batchTransfer", detail: "count=\(documents.count)")
+        return (summary, transferDir, primaryHTML)
     }
 
     /// 使用 CoreGraphics 严格校验 PDF 文件是否可打开、未加密锁定且至少包含 1 个有效页面。
@@ -1005,6 +1309,7 @@ final class CoursewareStore {
             }
         }
         authoringOrigins[id] = try? authoringLocation(id)
+        htmlVisibleTextCache.removeValue(forKey: id)
         try? FileManager.default.removeItem(at: thumbnailFileURL(for: id))
         authoringUpdateRevision &+= 1
         var userInfo: [AnyHashable: Any] = ["itemID": id, "item": latest]

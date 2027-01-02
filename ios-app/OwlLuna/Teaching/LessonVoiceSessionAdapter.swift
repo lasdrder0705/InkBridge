@@ -274,6 +274,7 @@ final class LessonVoiceSessionAdapter: NSObject, AudioSessionUser {
     init(realtimeEngine: RealtimeAudioEngine = RealtimeAudioEngine()) {
         self.sharedRealtimeEngine = realtimeEngine
         super.init()
+        self.sharedRealtimeEngine.deferBargeInUntilTranscriptDispatched = true
         wireSharedRealtimeEngineCallbacks()
         installBackgroundObserver()
     }
@@ -382,6 +383,7 @@ final class LessonVoiceSessionAdapter: NSObject, AudioSessionUser {
         }
 
         sharedRealtimeEngine.captureUtteranceWAVForCloudASR = false
+        sharedRealtimeEngine.deferBargeInUntilTranscriptDispatched = true
         sharedRealtimeEngine.strictOnDeviceRecognitionOnly = newOptions.onDeviceSpeechRecognitionOnly
         sharedRealtimeEngine.preferredSpeechLocale = newOptions.localeIdentifier
         sharedRealtimeEngine.extraContextualStrings = LessonVoiceEndpointPolicy.teachingContextualStrings
@@ -596,22 +598,43 @@ final class LessonVoiceSessionAdapter: NSObject, AudioSessionUser {
 
     private func emitFinalUtterance(_ text: String, wasManual: Bool) {
         latestPartialText = ""
-        let wasBargeIn = pendingUtteranceWasBargeIn
+        var wasBargeIn = pendingUtteranceWasBargeIn
         pendingUtteranceWasBargeIn = false
 
-        guard !text.isEmpty else {
-            if isListeningActive {
-                phase = .listening
+        let withinEchoWindow: Bool = {
+            if isTeacherSpeaking { return true }
+            if let endedAt = teacherPlaybackEndedAt {
+                return (CACurrentMediaTime() - endedAt) <= 0.45
             }
-            return
+            return false
+        }()
+
+        let validText: String
+        if wasManual {
+            validText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !validText.isEmpty else {
+                if isListeningActive { phase = .listening }
+                return
+            }
+        } else {
+            guard let filtered = SkydiveTranscriptBargeInFilter.normalizedValidUtterance(
+                text,
+                isOperationOrPlaybackActive: isTeacherSpeaking,
+                recentAssistantSpokenText: currentTeacherSpokenText,
+                isWithinEchoWindow: withinEchoWindow
+            ) else {
+                if isListeningActive { phase = .listening }
+                return
+            }
+            validText = filtered
         }
 
-        // 残余回声兜底保护：仅在紧邻播音结束且未检测到近场起音、且文本与刚读讲稿高度重合时忽略
-        if !wasManual && !hadConfirmedNearFieldSpeechSincePlayback && isLikelyTeacherResidualEcho(text) {
-            if isListeningActive {
-                phase = .listening
-            }
-            return
+        // 延迟打断：仅在识别出有效提问文本准备发送那一刻才打断老师当前播报，走动声/小噪音 0 打断
+        if isTeacherSpeaking && (wasManual || options.handsFreeBargeInEnabled) {
+            wasBargeIn = true
+            isTeacherSpeaking = false
+            sharedRealtimeEngine.flushPlaybackImmediately()
+            onBargeInDetected?(validText)
         }
 
         let utteranceID = UUID()
@@ -623,7 +646,7 @@ final class LessonVoiceSessionAdapter: NSObject, AudioSessionUser {
 
         let utterance = LessonVoiceUtterance(
             utteranceID: utteranceID,
-            text: text,
+            text: validText,
             wasManualCommit: wasManual,
             wasBargeIn: wasBargeIn,
             usedOnDeviceRecognition: sharedRealtimeEngine.isUsingOnDeviceSpeechRecognition

@@ -28,10 +28,10 @@ export const WORKFLOW_MODES = Object.freeze({
     id: 'goal',
     command: '/goal',
     aliases: Object.freeze(['目标', '长期目标']),
-    label: '长期目标',
+    label: '目标执行',
     shortLabel: '目标闭环',
-    description: '设定多轮目标闭环，持续追踪里程碑与验收状态',
-    hint: '描述你的最终交付目标',
+    description: '免弹窗直接把输入框内容或工程 PLAN.md 作为目标持续执行',
+    hint: '输入目标，留空则直接读取 PLAN.md 执行',
     icon: 'target',
     readOnly: false,
     immediate: false,
@@ -41,14 +41,14 @@ export const WORKFLOW_MODES = Object.freeze({
     id: 'plan',
     command: '/plan',
     aliases: Object.freeze(['计划', '规划']),
-    label: '只读规划',
+    label: '架构规划',
     shortLabel: '规划模式',
-    description: '先调研结构并输出实施清单，确认后再修改源码',
+    description: '调研工程并输出完整 PLAN.md 架构计划，完成后一键执行（不锁只读）',
     hint: '输入要规划的功能或改动',
     icon: 'plan',
-    readOnly: true,
+    readOnly: false,
     immediate: false,
-    badge: '只读'
+    badge: 'PLAN.md'
   }),
   'grill-me': Object.freeze({
     id: 'grill-me',
@@ -56,12 +56,12 @@ export const WORKFLOW_MODES = Object.freeze({
     aliases: Object.freeze(['grill', '追问', '深度追问', '需求对齐']),
     label: '深度追问',
     shortLabel: '追问对齐',
-    description: '只读深度追问：先提出 2~4 个带推荐选项的关键问题对齐设计',
-    hint: '描述初步想法，让助手反向深挖边界',
+    description: '以交互选择题卡片提出 2~4 个带推荐选项的关键问题，勾选后即刻实施',
+    hint: '描述初步想法，让助手生成设计决策选择题',
     icon: 'grill',
     readOnly: true,
     immediate: false,
-    badge: '追问'
+    badge: '选择题'
   }),
   'browser-use': Object.freeze({
     id: 'browser-use',

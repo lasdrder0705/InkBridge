@@ -106,7 +106,11 @@ final class ShapeSnapTests: XCTestCase {
         XCTAssertEqual(points.count, 3)
 
         let arc = (0...40).map { CGPoint(x: 200 + 150 * cos(CGFloat($0) / 40 * .pi), y: 300 - 150 * sin(CGFloat($0) / 40 * .pi)) }
-        XCTAssertNil(ShapeRecognizer.recognize(arc), "a curve stays as it was drawn")
+        if case .curve? = ShapeRecognizer.recognize(arc) {
+            // 新特性：光滑开放圆弧拟合为三点光滑曲线 .curve(start:mid:end:)
+        } else {
+            XCTFail("a smooth open arc should be recognized as .curve")
+        }
         let scribble = (0...120).map { step -> CGPoint in
             let t = CGFloat(step)
             let x: CGFloat = 100 + t * 2 + 40 * sin(t * 0.9)
@@ -230,7 +234,12 @@ final class ShapeSnapTests: XCTestCase {
         for point in circle.stroke.path.interpolatedPoints(by: .distance(6)).map(\.location) {
             XCTAssertEqual(ShapeRecognizer.distance(point, CGPoint(x: 300, y: 300)), 100, accuracy: 6)
         }
-        XCTAssertNil(ShapeSnap.snapped(pencilStroke((0...40).map { CGPoint(x: 200 + 150 * cos(CGFloat($0) / 40 * .pi), y: 300 - 150 * sin(CGFloat($0) / 40 * .pi)) })))
+        let smoothArcStroke = pencilStroke((0...40).map { CGPoint(x: 200 + 150 * cos(CGFloat($0) / 40 * .pi), y: 300 - 150 * sin(CGFloat($0) / 40 * .pi)) })
+        if case .curve? = ShapeSnap.snapped(smoothArcStroke)?.shape {
+            // 新特性：开放光滑圆弧拟合为三点光滑曲线
+        } else {
+            XCTFail("smooth open arc stroke should snap to .curve")
+        }
     }
 
     /// Begun at any corner and drawn either way round, a figure is redrawn starting at the corner nearest where the hand began.

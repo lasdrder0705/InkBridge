@@ -31,6 +31,22 @@ enum HTMLCoursewareExporter {
         var scrollLayout: CoursewareScrollLayout
     }
 
+    /// 局域网点对点互传内嵌的可编辑批注数据包（随离线 HTML 一起传输，接收端自动剥离并完整还原到书架）。
+    struct TransferAnnotationBundle: Codable, Sendable {
+        static let currentVersion = 1
+        static let startMarker = "<!-- INKBRIDGE_TRANSFER_BUNDLE_START -->"
+        static let endMarker = "<!-- INKBRIDGE_TRANSFER_BUNDLE_END -->"
+        static let overlayStartMarker = "<!-- INKBRIDGE_EXPORT_OVERLAY_START -->"
+        static let overlayEndMarker = "<!-- INKBRIDGE_EXPORT_OVERLAY_END -->"
+
+        var version: Int = currentVersion
+        var activeSceneKey: String
+        var isGlobalBlackboardActive: Bool
+        var referenceViewportWidth: Double?
+        var layers: [HTMLSceneLayerState]
+        var globalBlackboardLayer: HTMLSceneLayerState
+    }
+
     // MARK: - 1. 导出离线自包含单文件 HTML
 
     @MainActor
@@ -41,6 +57,8 @@ enum HTMLCoursewareExporter {
         liveDocument: HTMLCoursewareDocument? = nil,
         activeDrawingOverride: PKDrawing? = nil,
         activeSceneKeyOverride: String? = nil,
+        includeAnnotations: Bool = true,
+        embedEditableAnnotationPayload: Bool = false,
         progress: @escaping @Sendable (Double) async -> Void = { _ in }
     ) async throws -> URL {
         let directory = try ExportFolder.make(.export)
@@ -55,6 +73,8 @@ enum HTMLCoursewareExporter {
                 liveDocument: liveDocument,
                 activeDrawingOverride: activeDrawingOverride,
                 activeSceneKeyOverride: activeSceneKeyOverride,
+                includeAnnotations: includeAnnotations,
+                embedEditableAnnotationPayload: embedEditableAnnotationPayload,
                 progress: progress
             )
             try Task.checkCancellation()
@@ -77,6 +97,8 @@ enum HTMLCoursewareExporter {
         liveDocument: HTMLCoursewareDocument? = nil,
         activeDrawingOverride: PKDrawing? = nil,
         activeSceneKeyOverride: String? = nil,
+        includeAnnotations: Bool = true,
+        embedEditableAnnotationPayload: Bool = false,
         progress: (@Sendable (Double) async -> Void)? = nil
     ) async throws -> Data {
         let bundleDir = item.resolvedBundleDirectoryURL(packagesRoot: store.packagesRootURL)
@@ -108,25 +130,99 @@ enum HTMLCoursewareExporter {
         html = OfflineKaTeXAssetInliner.injectOfflineKaTeX(into: html)
         if let progress { await progress(0.66) }
 
-        // 3. 构建用户手写笔迹（纯矢量 SVG）、便签、胶带、文本框与固定 AI 卡片叠层
-        let document = liveDocument ?? store.loadDocument(for: item.id)
-        let activeSceneKey = activeSceneKeyOverride ?? (
-            document.isGlobalBlackboardActive
-                ? HTMLCoursewareDocument.globalBlackboardSceneKey
-                : document.activeSceneKey
-        )
-        let overlayFragment = buildAnnotationOverlayHTML(
-            document: document,
-            activeSceneKey: activeSceneKey,
-            activeDrawingOverride: activeDrawingOverride,
-            referenceWidth: CGFloat(item.referenceViewportWidth ?? document.referenceViewportWidth ?? 1024)
-        )
-        if !overlayFragment.isEmpty {
-            html = injectBeforeClosingBody(overlayFragment, into: html)
+        // 3. 按需构建用户手写笔迹（纯矢量 SVG）、便签、胶带、文本框与固定 AI 卡片叠层
+        if includeAnnotations {
+            var document = liveDocument ?? store.loadDocument(for: item.id)
+            let activeSceneKey = activeSceneKeyOverride ?? (
+                document.isGlobalBlackboardActive
+                    ? HTMLCoursewareDocument.globalBlackboardSceneKey
+                    : document.activeSceneKey
+            )
+            if let activeDrawingOverride {
+                let encodedDrawing = activeDrawingOverride.dataRepresentation()
+                if activeSceneKey == HTMLCoursewareDocument.globalBlackboardSceneKey {
+                    document.globalBlackboardLayer.drawingData = encodedDrawing
+                } else {
+                    var layer = document.layers[activeSceneKey] ?? HTMLSceneLayerState(sceneKey: activeSceneKey)
+                    layer.drawingData = encodedDrawing
+                    document.layers[activeSceneKey] = layer
+                }
+            }
+            let overlayFragment = buildAnnotationOverlayHTML(
+                document: document,
+                activeSceneKey: activeSceneKey,
+                activeDrawingOverride: activeDrawingOverride,
+                referenceWidth: CGFloat(item.referenceViewportWidth ?? document.referenceViewportWidth ?? 1024)
+            )
+            if !overlayFragment.isEmpty {
+                let wrappedOverlay = "\(TransferAnnotationBundle.overlayStartMarker)\n\(overlayFragment)\n\(TransferAnnotationBundle.overlayEndMarker)"
+                html = injectBeforeClosingBody(wrappedOverlay, into: html)
+            }
+            if embedEditableAnnotationPayload,
+               let transferFragment = buildTransferAnnotationScript(from: document, item: item) {
+                html = injectBeforeClosingBody(transferFragment, into: html)
+            }
         }
 
         if let progress { await progress(0.92) }
         return Data(html.utf8)
+    }
+
+    /// 构造供局域网接收端完整还原可编辑手写/标注图层的 Base64 JSON 块。
+    private static func buildTransferAnnotationScript(
+        from document: HTMLCoursewareDocument,
+        item: HTMLCoursewareItem
+    ) -> String? {
+        let nonEmptyLayers = document.layers.values
+            .filter { !$0.isEmpty }
+            .sorted { $0.sceneKey < $1.sceneKey }
+        let hasBlackboard = !document.globalBlackboardLayer.isEmpty
+        guard !nonEmptyLayers.isEmpty || hasBlackboard else { return nil }
+        let bundle = TransferAnnotationBundle(
+            activeSceneKey: document.activeSceneKey,
+            isGlobalBlackboardActive: document.isGlobalBlackboardActive,
+            referenceViewportWidth: item.referenceViewportWidth ?? document.referenceViewportWidth,
+            layers: nonEmptyLayers,
+            globalBlackboardLayer: document.globalBlackboardLayer
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let jsonData = try? encoder.encode(bundle) else { return nil }
+        let base64 = jsonData.base64EncodedString()
+        return """
+        \(TransferAnnotationBundle.startMarker)
+        <script type="application/x-inkbridge-annotations" id="inkbridge-transfer-annotations">\(base64)</script>
+        \(TransferAnnotationBundle.endMarker)
+        """
+    }
+
+    /// 接收端解析并剥离局域网互传 HTML 中内嵌的可编辑批注数据包及静态导出叠层，返回「干净原 HTML + 可还原批注包」。
+    static func extractEmbeddedTransferPayload(fromHTML html: String) -> (cleanedHTML: String, bundle: TransferAnnotationBundle)? {
+        guard let startRange = html.range(of: TransferAnnotationBundle.startMarker),
+              let endRange = html.range(of: TransferAnnotationBundle.endMarker, range: startRange.upperBound..<html.endIndex) else {
+            return nil
+        }
+        let block = String(html[startRange.upperBound..<endRange.lowerBound])
+        guard let tagStart = block.range(of: ">"),
+              let tagEnd = block.range(of: "</script>", options: [.caseInsensitive], range: tagStart.upperBound..<block.endIndex) else {
+            return nil
+        }
+        let base64 = block[tagStart.upperBound..<tagEnd.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawJSON = Data(base64Encoded: base64) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let bundle = try? decoder.decode(TransferAnnotationBundle.self, from: rawJSON) else {
+            return nil
+        }
+
+        var cleaned = html
+        cleaned.removeSubrange(startRange.lowerBound..<endRange.upperBound)
+        if let oStart = cleaned.range(of: TransferAnnotationBundle.overlayStartMarker),
+           let oEnd = cleaned.range(of: TransferAnnotationBundle.overlayEndMarker, range: oStart.upperBound..<cleaned.endIndex) {
+            cleaned.removeSubrange(oStart.lowerBound..<oEnd.upperBound)
+        }
+        return (cleaned, bundle)
     }
 
     // MARK: - 2. 导出高清晰度矢量 PDF（HTML + 手写笔迹/荧光笔/便签/胶带/文本框）
@@ -140,6 +236,8 @@ enum HTMLCoursewareExporter {
         activeDrawingOverride: PKDrawing? = nil,
         activeSceneKeyOverride: String? = nil,
         scrollLayout: CoursewareScrollLayout? = nil,
+        includeAnnotations: Bool = true,
+        pageIndices: [Int]? = nil,
         progress: @escaping @Sendable (Double) async -> Void = { _ in }
     ) async throws -> URL {
         let directory = try ExportFolder.make(.export)
@@ -153,9 +251,9 @@ enum HTMLCoursewareExporter {
                     ? HTMLCoursewareDocument.globalBlackboardSceneKey
                     : document.activeSceneKey
             )
-            let activeLayer = resolveLayer(in: document, sceneKey: activeSceneKey)
-            let activeDrawing = activeDrawingOverride ?? decodeDrawing(activeLayer.drawingData)
-            let blackboardDrawing: PKDrawing = (activeSceneKey == HTMLCoursewareDocument.globalBlackboardSceneKey)
+            let activeLayer = includeAnnotations ? resolveLayer(in: document, sceneKey: activeSceneKey) : HTMLSceneLayerState(sceneKey: activeSceneKey)
+            let activeDrawing = includeAnnotations ? (activeDrawingOverride ?? decodeDrawing(activeLayer.drawingData)) : PKDrawing()
+            let blackboardDrawing: PKDrawing = (!includeAnnotations || activeSceneKey == HTMLCoursewareDocument.globalBlackboardSceneKey)
                 ? PKDrawing()
                 : decodeDrawing(document.globalBlackboardLayer.drawingData)
             let resolvedScrollLayout = scrollLayout ?? CoursewareScrollLayout(
@@ -181,7 +279,8 @@ enum HTMLCoursewareExporter {
                         item: item,
                         store: store,
                         liveDocument: document,
-                        activeDrawingOverride: PKDrawing()
+                        activeDrawingOverride: PKDrawing(),
+                        includeAnnotations: false
                     )
                     let htmlString = String(decoding: htmlData, as: UTF8.self)
                     try await host.loadHTML(htmlString, baseURL: Bundle.main.resourceURL)
@@ -195,17 +294,19 @@ enum HTMLCoursewareExporter {
 
             // 2. 测量完整文档尺寸并外扩包含全部笔迹与标注，杜绝任何裁切
             let webMetrics = await measureDocumentSize(in: webView, fallbackWidth: referenceWidth)
-            let annotationExtent = computeLayerExtent(
-                layer: activeLayer,
-                drawing: activeDrawing,
-                scrollLayout: resolvedScrollLayout
-            ).union(
-                computeLayerExtent(
-                    layer: document.globalBlackboardLayer,
-                    drawing: blackboardDrawing,
-                    scrollLayout: CoursewareScrollLayout()
+            let annotationExtent: CGRect = includeAnnotations
+                ? computeLayerExtent(
+                    layer: activeLayer,
+                    drawing: activeDrawing,
+                    scrollLayout: resolvedScrollLayout
+                ).union(
+                    computeLayerExtent(
+                        layer: document.globalBlackboardLayer,
+                        drawing: blackboardDrawing,
+                        scrollLayout: CoursewareScrollLayout()
+                    )
                 )
-            )
+                : .null
             let docWidth = max(webMetrics.width, annotationExtent.isNull ? 0 : (annotationExtent.maxX + 24), 320)
             let docHeight = max(webMetrics.height, annotationExtent.isNull ? 0 : (annotationExtent.maxY + 24), 320)
             let captureRect = CGRect(x: 0, y: 0, width: ceil(docWidth), height: ceil(docHeight))
@@ -237,8 +338,10 @@ enum HTMLCoursewareExporter {
                 activeLayer: activeLayer,
                 activeDrawing: activeDrawing,
                 scrollLayout: resolvedScrollLayout,
-                blackboardLayer: (activeSceneKey == HTMLCoursewareDocument.globalBlackboardSceneKey) ? nil : document.globalBlackboardLayer,
+                blackboardLayer: (!includeAnnotations || activeSceneKey == HTMLCoursewareDocument.globalBlackboardSceneKey) ? nil : document.globalBlackboardLayer,
                 blackboardDrawing: blackboardDrawing,
+                includeAnnotations: includeAnnotations,
+                pageIndices: pageIndices,
                 outputURL: finalURL
             )
 
@@ -264,6 +367,8 @@ enum HTMLCoursewareExporter {
         scrollLayout: CoursewareScrollLayout,
         blackboardLayer: HTMLSceneLayerState?,
         blackboardDrawing: PKDrawing,
+        includeAnnotations: Bool = true,
+        pageIndices: [Int]? = nil,
         outputURL: URL
     ) throws {
         guard let provider = CGDataProvider(data: webPDFData as CFData),
@@ -282,6 +387,13 @@ enum HTMLCoursewareExporter {
             ? totalHeight
             : min(1450, max(900, (totalWidth * 1.4142).rounded()))
         let pageCount = max(1, Int(ceil(totalHeight / pageHeight)))
+        let targetIndices: [Int]
+        if let requested = pageIndices, !requested.isEmpty {
+            let valid = requested.filter { $0 >= 0 && $0 < pageCount }
+            targetIndices = valid.isEmpty ? Array(0..<pageCount) : valid
+        } else {
+            targetIndices = Array(0..<pageCount)
+        }
 
         let format = UIGraphicsPDFRendererFormat()
         format.documentInfo = [
@@ -294,7 +406,7 @@ enum HTMLCoursewareExporter {
         )
 
         try renderer.writePDF(to: outputURL) { context in
-            for pageIndex in 0..<pageCount {
+            for pageIndex in targetIndices {
                 autoreleasepool {
                     let topY = CGFloat(pageIndex) * pageHeight
                     let sliceHeight = min(pageHeight, max(120, totalHeight - topY))
@@ -314,27 +426,29 @@ enum HTMLCoursewareExporter {
                     cg.drawPDFPage(firstPage)
                     cg.restoreGState()
 
-                    // 2. 矢量叠绘活动图层全部批注（笔迹、荧光笔、胶带、便签、文本框、固定 AI 卡片）
-                    let shiftTransform = CGAffineTransform(translationX: 0, y: -topY)
-                    drawLayerAnnotations(
-                        layer: activeLayer,
-                        drawing: activeDrawing,
-                        scrollLayout: scrollLayout,
-                        transform: shiftTransform,
-                        pageBounds: pageBounds,
-                        in: cg
-                    )
-
-                    // 3. 若存在非空全局黑板层，同步叠加绘制
-                    if let blackboardLayer, !blackboardLayer.isEmpty || !blackboardDrawing.strokes.isEmpty {
+                    if includeAnnotations {
+                        // 2. 矢量叠绘活动图层全部批注（笔迹、荧光笔、胶带、便签、文本框、固定 AI 卡片）
+                        let shiftTransform = CGAffineTransform(translationX: 0, y: -topY)
                         drawLayerAnnotations(
-                            layer: blackboardLayer,
-                            drawing: blackboardDrawing,
-                            scrollLayout: CoursewareScrollLayout(),
+                            layer: activeLayer,
+                            drawing: activeDrawing,
+                            scrollLayout: scrollLayout,
                             transform: shiftTransform,
                             pageBounds: pageBounds,
                             in: cg
                         )
+
+                        // 3. 若存在非空全局黑板层，同步叠加绘制
+                        if let blackboardLayer, !blackboardLayer.isEmpty || !blackboardDrawing.strokes.isEmpty {
+                            drawLayerAnnotations(
+                                layer: blackboardLayer,
+                                drawing: blackboardDrawing,
+                                scrollLayout: CoursewareScrollLayout(),
+                                transform: shiftTransform,
+                                pageBounds: pageBounds,
+                                in: cg
+                            )
+                        }
                     }
                 }
             }

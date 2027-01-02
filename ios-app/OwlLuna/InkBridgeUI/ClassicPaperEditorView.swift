@@ -55,6 +55,22 @@ struct ClassicPaperEditorView: View {
     @State private var isFullscreen = false
     @State private var showFavoritesInFloatingPaper = false
     @State private var showPageDrawer = false
+    @State private var showPDFMorePopover = false
+    @State private var showTemplateSettingsSheet = false
+    @State private var showVersionHistorySheet = false
+    @State private var showRenameDocumentAlert = false
+    @State private var renameDocumentDraft = ""
+    @State private var showCaptionEditAlert = false
+    @State private var captionEditDraft = ""
+    @State private var showImageMoreMenu = false
+    @State private var showImageFormatSubmenu = false
+    @State private var showAudioRecorderPill = false
+    @State private var isAudioRecordingActive = false
+    @State private var showStudyTimerPill = false
+    @State private var isStudyTimerRunning = false
+    @State private var fullScreenQADeskPayload: PaperFullScreenQADeskPayload?
+    @State private var pageClipboardCount = 0
+    @AppStorage("inkbridge.pdf.showStatusBar") private var showPDFStatusBar = false
     @State private var showProjectionBubble = false
     @State private var showSettingsSheet = false
     @State private var settingsInitialTab: InkBridgeSettingsModalView.SectionTab = .aiAssistant
@@ -66,6 +82,15 @@ struct ClassicPaperEditorView: View {
     @State private var exportJob: ExportJob?
     @State private var showingFormatExportSheet = false
     @State private var errorMessage: String?
+
+    private struct PaperFullScreenQADeskPayload: Identifiable {
+        let id = UUID()
+        let image: UIImage
+    }
+
+    private var shouldShowExternalProjectionButton: Bool {
+        externalDisplay.isConnected || externalDisplay.isSystemScreenCaptured || isAnyProjectionOrSharingActive
+    }
 
     // 投屏与系统屏幕镜像自动共享状态（与激光笔工具解耦：边投屏边书写，切笔不断开外接屏）
     @State private var previewPreset: IBProjectorAspectPreset = IBProjectorAspectPreset.allPresets[0]
@@ -199,6 +224,69 @@ struct ClassicPaperEditorView: View {
                     .appModels()
                     .presentationSizing(.page)
             }
+            .sheet(isPresented: $showTemplateSettingsSheet) {
+                PDFTemplateSettingsSheetView(
+                    document: document,
+                    currentPageIndex: session.currentPage,
+                    onApply: { template, color, applyAll in
+                        guard let page = session.shownPage else { return }
+                        document.applyTemplateSettings(
+                            template: template,
+                            color: color,
+                            pageID: page.id,
+                            applyToAllTemplatePages: applyAll
+                        )
+                        InkBridgeDiagnosticLogger.shared.log(
+                            .canvas,
+                            action: "pdf.template.apply",
+                            detail: "template=\(template.rawValue) color=\(color.rawValue) all=\(applyAll)"
+                        )
+                        showSplitSavedNotice("已应用「\(template.displayName)」模板")
+                    }
+                )
+                .presentationSizing(.page)
+            }
+            .sheet(isPresented: $showVersionHistorySheet) {
+                PDFVersionHistorySheetView(
+                    document: document,
+                    currentPageThumbnailProvider: {
+                        guard let page = session.shownPage else { return nil }
+                        return await document.thumbnail(for: page, night: false)
+                    },
+                    onRestored: {
+                        session.refreshUndoState()
+                        showSplitSavedNotice("已恢复至选定历史版本")
+                    },
+                    onClose: {
+                        showVersionHistorySheet = false
+                    }
+                )
+                .presentationSizing(.page)
+            }
+            .fullScreenCover(item: $fullScreenQADeskPayload) { payload in
+                HomeQADeskView(
+                    initialAutoSubmitImage: payload.image,
+                    backButtonTitle: "返回笔记",
+                    onClose: {
+                        fullScreenQADeskPayload = nil
+                    }
+                )
+                .appModels()
+            }
+            .alert("重命名笔记", isPresented: $showRenameDocumentAlert) {
+                TextField("笔记标题", text: $renameDocumentDraft)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    document.rename(renameDocumentDraft)
+                }
+            }
+            .alert("编辑图片说明文字", isPresented: $showCaptionEditAlert) {
+                TextField("输入说明文字", text: $captionEditDraft)
+                Button("取消", role: .cancel) {}
+                Button("保存") {
+                    session.setSelectedImageCaption(captionEditDraft)
+                }
+            }
             .alert("操作提示", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
                 Button("确定", role: .cancel) {}
             } message: {
@@ -327,7 +415,7 @@ struct ClassicPaperEditorView: View {
         .overlay(alignment: .bottomLeading) {
             liveVoicePillLayer
         }
-        .statusBarHidden(Device.isPad || isFullscreen)
+        .statusBarHidden((!showPDFStatusBar && Device.isPad) || isFullscreen)
         .ibToolNameOverlay()
         .overlayPreferenceValue(IBToolbarButtonAnchorsKey.self) { anchors in
             stylePopoverOverlay(anchors: anchors)
@@ -510,7 +598,10 @@ struct ClassicPaperEditorView: View {
             canRedo: session.canRedoFromBar,
             isAIEnabled: aiCoordinator.isAIEnabled,
             isProjecting: isAnyProjectionOrSharingActive,
+            showsExternalProjectionButton: shouldShowExternalProjectionButton,
             isPageDrawerOpen: showPageDrawer,
+            isAudioRecording: isAudioRecordingActive,
+            isStudyTimerActive: isStudyTimerRunning || showStudyTimerPill,
             onBackToLibrary: leaveEditor,
             onShare: {
                 openStylePopoverTool = nil
@@ -534,9 +625,27 @@ struct ClassicPaperEditorView: View {
                 showProjectionBubble = false
                 showInsertDialog = true
             },
+            onAddImage: {
+                openStylePopoverTool = nil
+                showProjectionBubble = false
+                showingPhotoPicker = true
+            },
+            onToggleAudioRecorder: {
+                openStylePopoverTool = nil
+                withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                    showAudioRecorderPill.toggle()
+                }
+            },
+            onToggleStudyTimer: {
+                openStylePopoverTool = nil
+                withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                    showStudyTimerPill.toggle()
+                }
+            },
             onTogglePageManager: {
                 openStylePopoverTool = nil
                 showProjectionBubble = false
+                showPDFMorePopover = false
                 withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
                     showPageDrawer.toggle()
                     if showPageDrawer && stageWidth < 740 && currentAICardState != .hidden {
@@ -556,7 +665,9 @@ struct ClassicPaperEditorView: View {
             onOpenSettings: {
                 openStylePopoverTool = nil
                 showProjectionBubble = false
-                showSettingsSheet = true
+                withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                    showPDFMorePopover.toggle()
+                }
             }
         )
         .zIndex(20)
@@ -617,6 +728,12 @@ struct ClassicPaperEditorView: View {
                     .zIndex(35)
             }
             paperLassoActionBarLayer
+            imageSelectionActionBarLayer
+            imageCropBarLayer
+            canvasPasteOverlayLayer
+            pdfTopRightQuickCapsuleLayer
+            pdfMoreMenuOverlayLayer
+            floatingUtilityPillsLayer
             pageDrawerLayer
             projectionBubbleLayer
             radialPaletteLayer
@@ -707,9 +824,13 @@ struct ClassicPaperEditorView: View {
                 canRedo: session.canRedoFromBar,
                 isAIEnabled: aiCoordinator.isAIEnabled,
                 isProjecting: isAnyProjectionOrSharingActive,
+                showsExternalProjectionButton: shouldShowExternalProjectionButton,
+                rendersDetachedTopLeftBackButton: true,
                 isPageDrawerOpen: showPageDrawer,
                 isStylePopoverOpen: openStylePopoverTool != nil,
                 showsLeftFavoritesBar: showFavoritesInFloatingPaper,
+                isAudioRecording: isAudioRecordingActive,
+                isStudyTimerActive: isStudyTimerRunning || showStudyTimerPill,
                 onBackToLibrary: leaveEditor,
                 onUndo: { document.undoManager.undo() },
                 onRedo: { document.undoManager.redo() },
@@ -776,6 +897,23 @@ struct ClassicPaperEditorView: View {
                 onAddTextBox: {
                     session.addText()
                 },
+                onAddImage: {
+                    openStylePopoverTool = nil
+                    showProjectionBubble = false
+                    showingPhotoPicker = true
+                },
+                onToggleAudioRecorder: {
+                    openStylePopoverTool = nil
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showAudioRecorderPill.toggle()
+                    }
+                },
+                onToggleStudyTimer: {
+                    openStylePopoverTool = nil
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showStudyTimerPill.toggle()
+                    }
+                },
                 onToggleAI: {
                     mathRecognitionGuard.noteManualUserToggle()
                     aiCoordinator.isAIEnabled.toggle()
@@ -826,7 +964,9 @@ struct ClassicPaperEditorView: View {
                 onOpenSettings: {
                     openStylePopoverTool = nil
                     showProjectionBubble = false
-                    showSettingsSheet = true
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showPDFMorePopover.toggle()
+                    }
                 },
                 onTopOccupiedHeightChanged: { height in
                     notabilityTopOccupiedHeight = height
@@ -860,8 +1000,11 @@ struct ClassicPaperEditorView: View {
                 canRedo: session.canRedoFromBar,
                 isAIEnabled: aiCoordinator.isAIEnabled,
                 isProjecting: isAnyProjectionOrSharingActive,
+                showsExternalProjectionButton: shouldShowExternalProjectionButton,
                 isPageDrawerOpen: showPageDrawer,
                 isStylePopoverOpen: openStylePopoverTool != nil,
+                isAudioRecording: isAudioRecordingActive,
+                isStudyTimerActive: isStudyTimerRunning || showStudyTimerPill,
                 favorites: $coursewareStore.favoriteToolBar,
                 onUndo: { document.undoManager.undo() },
                 onRedo: { document.undoManager.redo() },
@@ -927,6 +1070,22 @@ struct ClassicPaperEditorView: View {
                 onAddTextBox: {
                     session.addText()
                 },
+                onAddImage: {
+                    openStylePopoverTool = nil
+                    showingPhotoPicker = true
+                },
+                onToggleAudioRecorder: {
+                    openStylePopoverTool = nil
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showAudioRecorderPill.toggle()
+                    }
+                },
+                onToggleStudyTimer: {
+                    openStylePopoverTool = nil
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showStudyTimerPill.toggle()
+                    }
+                },
                 onSelectFavoriteSlot: { slot in
                     openStylePopoverTool = nil
                     applyFavoriteSlot(slot)
@@ -990,6 +1149,10 @@ struct ClassicPaperEditorView: View {
     }
 
     private var showsAICaptureOverlay: Bool {
+        // 严禁在自由套索或方形套索选框内部中央渲染 AI 思考内容/扫描覆盖层
+        if displayedTool == .lasso || activeVisiblePaperRectSelection != nil || session.inkSelectionCount > 0 {
+            return false
+        }
         switch aiCoordinator.state {
         case .countingDown, .awaitingManualTrigger, .capturing, .analyzing:
             return true
@@ -1458,32 +1621,93 @@ struct ClassicPaperEditorView: View {
     @ViewBuilder
     private var pageDrawerLayer: some View {
         if showPageDrawer {
-            HStack {
-                Spacer()
-                PageManagerDrawerView(
-                    mode: .paperPages(
-                        pages: buildPageSummaries(),
-                        currentIndex: session.currentPage,
-                        onSelectPage: { idx in
-                            session.go(to: idx)
-                        },
-                        onAddBlankPage: {
-                            session.addPage(after: session.currentPage)
-                        },
-                        onAddWhiteboard: {
-                            session.addBoard(after: session.currentPage)
-                        },
-                        onDuplicatePage: { idx in
-                            Task { await session.duplicatePage(at: idx) }
-                        },
-                        onDeletePage: { idx in
-                            if document.pages.indices.contains(idx), document.pages.count > 1 {
-                                document.removePages([document.pages[idx].id])
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                PDFPagePreviewSidebarView(
+                    document: document,
+                    currentIndex: session.currentPage,
+                    hasClipboardPages: pageClipboardCount > 0 && !session.pageClipboard.isEmpty,
+                    onSelectPage: { idx in
+                        session.go(to: idx)
+                    },
+                    onToggleBookmark: { pageID in
+                        if let page = document.pages.first(where: { $0.id == pageID }) {
+                            document.setBookmark(page.bookmark == nil ? "" : nil, forPage: pageID)
+                        }
+                    },
+                    onAddPageAfter: { idx in
+                        session.addPage(after: idx)
+                        InkBridgeDiagnosticLogger.shared.log(.canvas, action: "pdf.page.add", detail: "after=\(idx)")
+                    },
+                    onAddCoverPage: {
+                        document.insertCoverPage(before: 0)
+                        session.go(to: 0)
+                        InkBridgeDiagnosticLogger.shared.log(.canvas, action: "pdf.page.addCover")
+                    },
+                    onCutPages: { pageIDs in
+                        Task { @MainActor in
+                            let snaps = await document.snapshotPagesForClipboard(pageIDs)
+                            guard !snaps.isEmpty else { return }
+                            session.pageClipboard = snaps
+                            pageClipboardCount = snaps.count
+                            if document.pages.count > pageIDs.count {
+                                document.removePages(pageIDs, actionName: "剪切页面")
+                            } else {
+                                document.removePages(pageIDs, actionName: "剪切页面")
+                            }
+                            showSplitSavedNotice("已剪切 \(snaps.count) 页")
+                        }
+                    },
+                    onCopyPages: { pageIDs in
+                        Task { @MainActor in
+                            let snaps = await document.snapshotPagesForClipboard(pageIDs)
+                            guard !snaps.isEmpty else { return }
+                            session.pageClipboard = snaps
+                            pageClipboardCount = snaps.count
+                            showSplitSavedNotice("已拷贝 \(snaps.count) 页，可在任意页点「粘贴」")
+                        }
+                    },
+                    onPastePagesAfter: { idx in
+                        guard !session.pageClipboard.isEmpty else { return }
+                        if let pos = document.pasteCopiedPages(session.pageClipboard, at: idx + 1) {
+                            session.go(to: pos)
+                            showSplitSavedNotice("已粘贴 \(session.pageClipboard.count) 页")
+                        }
+                    },
+                    onRotatePages: { pageIDs in
+                        Task { @MainActor in
+                            await document.rotatePagesClockwise(pageIDs)
+                            session.refreshUndoState()
+                            InkBridgeDiagnosticLogger.shared.log(.canvas, action: "pdf.page.rotate", detail: "count=\(pageIDs.count)")
+                        }
+                    },
+                    onDuplicateBackgrounds: { pageIDs in
+                        if let pos = document.duplicatePageBackgrounds(pageIDs) {
+                            session.go(to: pos)
+                            showSplitSavedNotice("已复制干净背景页")
+                        }
+                    },
+                    onDuplicatePages: { pageIDs in
+                        Task { @MainActor in
+                            if let pos = await document.duplicatePages(pageIDs) {
+                                session.go(to: pos)
                             }
                         }
-                    ),
-                    onRevealAllTapes: { revealAllTapesOnCurrentPage() },
-                    onCoverAllTapes: { session.coverAllTapes() },
+                    },
+                    onCreateTemplateFromPage: { pageID in
+                        createReusableTemplate(fromPageID: pageID)
+                    },
+                    onClearPages: { pageIDs in
+                        Task { @MainActor in
+                            await document.clearPages(pageIDs)
+                            session.refreshUndoState()
+                            showSplitSavedNotice("已清除所选页面手写与贴图，保留原底图")
+                        }
+                    },
+                    onDeletePages: { pageIDs in
+                        document.removePages(pageIDs, actionName: "删除页面")
+                        session.refreshUndoState()
+                    },
                     onClose: {
                         withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
                             showPageDrawer = false
@@ -1493,6 +1717,389 @@ struct ClassicPaperEditorView: View {
             }
             .transition(.move(edge: .trailing))
             .zIndex(29)
+        }
+    }
+
+    @ViewBuilder
+    private var pdfTopRightQuickCapsuleLayer: some View {
+        if isNotabilityFloating && !isCovered && !isFullscreen {
+            HStack(spacing: 4) {
+                Button {
+                    openStylePopoverTool = nil
+                    showProjectionBubble = false
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showPDFMorePopover.toggle()
+                    }
+                } label: {
+                    InkBridgeIcon(.more, size: 17, color: showPDFMorePopover ? IBColor.accent : IBColor.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("PDF 文档设置与版本历史")
+                .accessibilityIdentifier("pdf.topRight.more")
+
+                Button {
+                    openStylePopoverTool = nil
+                    showProjectionBubble = false
+                    showPDFMorePopover = false
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showPageDrawer.toggle()
+                    }
+                } label: {
+                    InkBridgeIcon(.pages, size: 17, color: showPageDrawer ? IBColor.accent : IBColor.textPrimary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开页面预览栏")
+                .accessibilityIdentifier("pdf.topRight.pages")
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 40)
+            .ibLiquidGlass(in: Capsule())
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding(.top, 12)
+            .padding(.trailing, showPageDrawer ? 248 : 14)
+            .zIndex(26)
+        }
+    }
+
+    @ViewBuilder
+    private var pdfMoreMenuOverlayLayer: some View {
+        if showPDFMorePopover && !isCovered {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation(IBMotion.easeFast) {
+                        showPDFMorePopover = false
+                    }
+                }
+                .zIndex(32)
+
+            PDFMoreMenuPopoverCard(
+                document: document,
+                pageFlow: session.pageFlow,
+                showStatusBar: $showPDFStatusBar,
+                onQuickExportPDF: {
+                    showPDFMorePopover = false
+                    exportJob = ExportJob(document: document, choosing: false, current: session.currentPage)
+                    InkBridgeDiagnosticLogger.shared.log(.export, action: "pdf.quickExport", detail: "pages=\(document.pages.count)")
+                },
+                onExportAs: {
+                    showPDFMorePopover = false
+                    showingFormatExportSheet = true
+                },
+                onStartStudySession: {
+                    showPDFMorePopover = false
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showStudyTimerPill = true
+                    }
+                },
+                onOpenTemplateSettings: {
+                    showPDFMorePopover = false
+                    showTemplateSettingsSheet = true
+                },
+                onFitWidth: {
+                    showPDFMorePopover = false
+                    session.canvas?.fit(.width)
+                },
+                onSelectPageFlow: { flow in
+                    session.pageFlow = flow
+                    InkBridgeDiagnosticLogger.shared.log(.settings, action: "pdf.pageFlow", detail: flow.rawValue)
+                },
+                onRenameDocument: {
+                    showPDFMorePopover = false
+                    renameDocumentDraft = document.title
+                    showRenameDocumentAlert = true
+                },
+                onOpenVersionHistory: {
+                    showPDFMorePopover = false
+                    document.loadVersionSnapshots()
+                    showVersionHistorySheet = true
+                },
+                onOpenGeneralSettings: {
+                    showPDFMorePopover = false
+                    settingsInitialTab = .general
+                    showSettingsSheet = true
+                },
+                onOpenPencilSettings: {
+                    showPDFMorePopover = false
+                    settingsInitialTab = .applePencil
+                    showSettingsSheet = true
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding(.top, isNotabilityFloating ? 58 : 10)
+            .padding(.trailing, showPageDrawer ? 250 : 16)
+            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
+            .zIndex(33)
+        }
+    }
+
+    @ViewBuilder
+    private var canvasPasteOverlayLayer: some View {
+        if let req = session.canvasPasteMenu, !isCovered, !document.isReadOnly {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { session.canvasPasteMenu = nil }
+                .zIndex(31)
+
+            let clampedX = min(max(req.pointInView.x, 60), max(60, stageWidth - 60))
+            let clampedY = min(max(req.pointInView.y - 38, max(activeTopChromeHeight + 28, 56)), max(80, stageHeight - 56))
+
+            Button {
+                let targetPoint = req.stackPoint
+                session.canvasPasteMenu = nil
+                session.inkMenu = nil
+                if req.hasInk {
+                    _ = session.canvas?.pasteInk(at: targetPoint)
+                } else if req.hasImage {
+                    _ = session.canvas?.pastePicture(at: targetPoint, placing: .here)
+                } else if req.hasText, let text = UIPasteboard.general.string {
+                    _ = session.canvas?.pasteText(text, at: targetPoint)
+                }
+                InkBridgeDiagnosticLogger.shared.log(.canvas, action: "pdf.blankLongPress.paste")
+            } label: {
+                HStack(spacing: 6) {
+                    InkBridgeIcon(.pasteCanvas, size: 14, color: .white)
+                    Text("粘贴")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 36)
+                .background(Capsule().fill(Color(red: 0.14, green: 0.145, blue: 0.17).opacity(0.95)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+                .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+            .position(x: clampedX, y: clampedY)
+            .accessibilityIdentifier("pdf.blank.pasteButton")
+            .zIndex(32)
+        }
+    }
+
+    @ViewBuilder
+    private var imageCropBarLayer: some View {
+        if session.crop != nil, !isCovered {
+            HStack(spacing: 10) {
+                Text("裁剪图片")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                Rectangle().fill(Color.white.opacity(0.18)).frame(width: 1, height: 14)
+                Button("重置") {
+                    session.canvas?.resetCrop()
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.85))
+                .buttonStyle(.plain)
+
+                Button("取消") {
+                    session.canvas?.endCrop(keeping: false)
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.75))
+                .buttonStyle(.plain)
+
+                Button("完成") {
+                    session.canvas?.endCrop(keeping: true)
+                }
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(Capsule().fill(Color(red: 0.22, green: 0.51, blue: 0.98)))
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            .background(Capsule().fill(Color(red: 0.14, green: 0.145, blue: 0.17).opacity(0.95)))
+            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 1))
+            .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .padding(.top, max(activeTopChromeHeight + 12, 62))
+            .zIndex(34)
+        }
+    }
+
+    @ViewBuilder
+    private var imageSelectionActionBarLayer: some View {
+        if let item = session.selectedItem,
+           item.assetFile != nil,
+           session.crop == nil,
+           !isCovered,
+           !document.isReadOnly,
+           let rect = session.selectionViewportRect {
+            let safeW = max(stageWidth, 360)
+            let safeH = max(stageHeight, 360)
+            let barCenterX = min(max(rect.midX, 176), max(176, safeW - 176))
+            let barCenterY = min(max(rect.midY, max(activeTopChromeHeight + 48, 86)), max(100, safeH - 84))
+
+            PDFImageSelectionActionBar(
+                item: item,
+                showMoreMenu: $showImageMoreMenu,
+                showFormatSubmenu: $showImageFormatSubmenu,
+                onCrop: {
+                    showImageMoreMenu = false
+                    session.canvas?.beginCrop()
+                },
+                onDuplicate: {
+                    showImageMoreMenu = false
+                    session.duplicateSelection()
+                },
+                onCut: {
+                    showImageMoreMenu = false
+                    session.cutSelectionToPasteboard()
+                },
+                onCopy: {
+                    showImageMoreMenu = false
+                    session.copySelectionToPasteboard()
+                    showSplitSavedNotice("已拷贝图片")
+                },
+                onToggleLock: {
+                    session.toggleSelectionLock()
+                },
+                onMoveForward: {
+                    session.moveSelection(forward: true)
+                },
+                onMoveBackward: {
+                    session.moveSelection(forward: false)
+                },
+                onDelete: {
+                    showImageMoreMenu = false
+                    session.deleteSelection()
+                },
+                onConvertToInkStamp: {
+                    showImageMoreMenu = false
+                    session.convertSelectedImageToInkStamp()
+                    showSplitSavedNotice("已转换为透明墨印")
+                },
+                onFlipHorizontal: {
+                    showImageMoreMenu = false
+                    session.flipSelectedImage(horizontal: true)
+                },
+                onFlipVertical: {
+                    showImageMoreMenu = false
+                    session.flipSelectedImage(horizontal: false)
+                },
+                onFitPage: {
+                    showImageMoreMenu = false
+                    session.fitSelectedImageToPage()
+                },
+                onSendToBack: {
+                    showImageMoreMenu = false
+                    session.moveSelectionToEdge(front: false)
+                },
+                onBringToFront: {
+                    showImageMoreMenu = false
+                    session.moveSelectionToEdge(front: true)
+                },
+                onToggleTextWrap: {
+                    session.toggleSelectedImageTextWrap()
+                },
+                onToggleRoundedCorners: {
+                    session.toggleSelectedImageRoundedCorners()
+                },
+                onToggleCaption: {
+                    let willEnable = !item.showsCaption
+                    session.toggleSelectedImageCaption()
+                    if willEnable {
+                        captionEditDraft = item.captionText.isEmpty ? "" : item.captionText
+                        showCaptionEditAlert = true
+                    }
+                }
+            )
+            .position(x: barCenterX, y: barCenterY)
+            .onChange(of: session.selection) { _, _ in
+                showImageMoreMenu = false
+                showImageFormatSubmenu = false
+            }
+            .zIndex(27)
+        }
+    }
+
+    @ViewBuilder
+    private var floatingUtilityPillsLayer: some View {
+        if isFullscreen && !isCovered {
+            IBStandaloneTopLeftBackButton(title: "返回书架", action: leaveEditor)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(.leading, 12)
+                .padding(.top, 10)
+                .zIndex(26)
+        }
+
+        if showAudioRecorderPill && !isCovered {
+            IBAudioRecorderFloatingPill(
+                storageDirectoryURL: document.package.url.appending(path: "recordings", directoryHint: .isDirectory),
+                onRecordingStateChanged: { recording in
+                    isAudioRecordingActive = recording
+                },
+                onRecordingSaved: { url in
+                    showSplitSavedNotice("已保存录音：\(url.lastPathComponent)")
+                    InkBridgeDiagnosticLogger.shared.log(.canvas, action: "pdf.audio.saved", detail: url.lastPathComponent)
+                },
+                onClose: {
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showAudioRecorderPill = false
+                    }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.leading, 16)
+            .padding(.top, max(activeTopChromeHeight + 16, 68))
+            .zIndex(28)
+        }
+
+        if showStudyTimerPill && !isCovered {
+            IBStudyTimerFloatingPill(
+                onActiveStateChanged: { active in
+                    isStudyTimerRunning = active
+                },
+                onClose: {
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showStudyTimerPill = false
+                    }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .padding(.trailing, showPageDrawer ? 252 : 18)
+            .padding(.top, max(activeTopChromeHeight + 16, 68))
+            .zIndex(28)
+        }
+    }
+
+    private func createReusableTemplate(fromPageID pageID: UUID) {
+        guard let idx = document.index(of: pageID), document.pages.indices.contains(idx) else { return }
+        let page = document.pages[idx]
+        let assets = document.package.assetsDirectory
+        let root = document.package.root
+        let title = "\(document.title.isEmpty ? "笔记" : document.title) 第\(idx + 1)页模板"
+        Task { @MainActor in
+            let pngData = await Task.detached(priority: .userInitiated) { () -> Data? in
+                let img = PageRenderer.image(
+                    of: page,
+                    ink: PKDrawing(),
+                    assets: assets,
+                    width: min(max(page.size.width * 2, 1000), 1800),
+                    scale: 1.0,
+                    links: LinkTitles(),
+                    lifted: [],
+                    night: false
+                )
+                return img.pngData()
+            }.value
+            guard let pngData else {
+                errorMessage = "无法渲染页面模板，请重试。"
+                return
+            }
+            do {
+                _ = try PaperShelf.add(image: pngData, name: title, to: root)
+                showSplitSavedNotice("已创建可复用模板「\(title)」")
+                InkBridgeDiagnosticLogger.shared.log(.canvas, action: "pdf.page.createTemplate", detail: title)
+            } catch {
+                errorMessage = "创建模板失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -1559,18 +2166,26 @@ struct ClassicPaperEditorView: View {
 
     @ViewBuilder
     private var pageIndicatorLayer: some View {
-        if !showPageDrawer && !isFullscreen {
-            Text("\(min(session.currentPage + 1, max(document.pages.count, 1))) / \(max(document.pages.count, 1))")
-                .font(IBFont.caption.monospacedDigit())
-                .foregroundStyle(IBColor.textSecondary)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .ibLiquidGlass(in: Capsule(), interactive: false)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                .padding(.trailing, 18)
-                .padding(.bottom, 16)
-                .allowsHitTesting(false)
-                .zIndex(10)
+        if !isFullscreen && !isCovered {
+            IBFloatingPageQuickPager(
+                currentPageIndex: session.currentPage,
+                totalPages: document.pages.count,
+                onPrevious: {
+                    session.step(-1)
+                },
+                onNext: {
+                    session.step(1)
+                },
+                onTapPageBadge: {
+                    withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
+                        showPageDrawer.toggle()
+                    }
+                }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .padding(.trailing, showPageDrawer ? 248 : 16)
+            .padding(.bottom, 18)
+            .zIndex(22)
         }
     }
 
@@ -1724,6 +2339,11 @@ struct ClassicPaperEditorView: View {
         bindPaperLessonCallbacks()
         document.noteCurrentPage(session.currentPage)
         session.refreshUndoState()
+        InkBridgeDiagnosticLogger.shared.log(
+            .canvas,
+            action: "pdf.editor.open",
+            detail: "title=\(document.title) pages=\(document.pages.count) flow=\(session.pageFlow.rawValue)"
+        )
     }
 
     private func attachLiveVoicePaperSurface() {
@@ -2320,31 +2940,52 @@ struct ClassicPaperEditorView: View {
     }
 
     private func startTeachingFromPaperRect(_ anchored: PaperAnchoredRectSelection) {
+        let activeAnchored = activeVisiblePaperRectSelection ?? anchored
+        let pageStack = session.canvas as? PageStackController
+        let canvasBounds = pageStack?.canvasViewportBounds ?? CGRect(x: 0, y: 0, width: max(stageWidth, 360), height: max(stageHeight, 480))
+        let clipped = activeAnchored.viewportRect.intersection(canvasBounds)
+        let targetRect = (!clipped.isNull && clipped.width >= 12 && clipped.height >= 12) ? clipped : canvasBounds
+        if let pngData = pageStack?.capturePureCanvasSnapshot(viewportRect: targetRect, highlightPolygon: nil),
+           let image = UIImage(data: pngData) {
+            paperAnchoredRectSelection = nil
+            InkBridgeDiagnosticLogger.shared.log(.teaching, action: "pdf.lasso.openFullScreenQADesk", detail: "mode=rect")
+            fullScreenQADeskPayload = PaperFullScreenQADeskPayload(image: image)
+            return
+        }
+        // 兜底：若截图不可用再回退讲题板
         bindPaperLessonCallbacks()
-        let activeAnchored = activeVisiblePaperRectSelection
         Task { @MainActor in
-            let draft: LessonMaterialDraft
-            if let valid = activeAnchored {
-                draft = await capturePaperTeachingMaterial(
-                    preferredMode: .composite,
-                    overrideViewportRect: valid.viewportRect,
-                    initialQuestion: nil,
-                    exactViewportCrop: true,
-                    explicitPageIndex: valid.pageIndex
-                )
-            } else {
-                draft = await capturePaperTeachingMaterial(
-                    preferredMode: .fullViewport,
-                    overrideViewportRect: nil,
-                    initialQuestion: nil
-                )
-            }
+            let draft = await capturePaperTeachingMaterial(
+                preferredMode: .composite,
+                overrideViewportRect: activeAnchored.viewportRect,
+                initialQuestion: nil,
+                exactViewportCrop: true,
+                explicitPageIndex: activeAnchored.pageIndex
+            )
             isLessonBoardExpanded = true
             lessonController.prepare(material: draft)
         }
     }
 
     private func startTeachingFromPaperLasso(preferredMode: LessonMaterialAttachMode) {
+        if preferredMode == .composite {
+            let pageStack = session.canvas as? PageStackController
+            let canvasBounds = pageStack?.canvasViewportBounds ?? CGRect(x: 0, y: 0, width: max(stageWidth, 360), height: max(stageHeight, 480))
+            let targetRect: CGRect = {
+                if let selRect = session.inkSelectionViewportRect, !selRect.isEmpty {
+                    let expanded = selRect.insetBy(dx: -36, dy: -28).intersection(canvasBounds)
+                    if !expanded.isNull && expanded.width >= 32 && expanded.height >= 32 { return expanded }
+                }
+                return canvasBounds
+            }()
+            if let pngData = pageStack?.capturePureCanvasSnapshot(viewportRect: targetRect, highlightPolygon: nil),
+               let image = UIImage(data: pngData) {
+                session.canvas?.clearInkSelection()
+                InkBridgeDiagnosticLogger.shared.log(.teaching, action: "pdf.lasso.openFullScreenQADesk", detail: "mode=freeform")
+                fullScreenQADeskPayload = PaperFullScreenQADeskPayload(image: image)
+                return
+            }
+        }
         bindPaperLessonCallbacks()
         Task { @MainActor in
             let draft = await capturePaperTeachingMaterial(preferredMode: preferredMode, overrideViewportRect: nil, initialQuestion: nil)
@@ -3485,6 +4126,10 @@ struct ClassicPaperEditorView: View {
 
     private func leaveEditor() {
         isLeavingEditor = true
+        if document.hasEditsSinceOpen && !document.isReadOnly {
+            document.recordVersionSnapshot(summary: "退出自动保存", respectCooldown: false)
+        }
+        InkBridgeDiagnosticLogger.shared.log(.canvas, action: "pdf.editor.close", detail: "pages=\(document.pages.count)")
         paperAnchoredRectSelection = nil
         lessonController.endSession()
         liveVoice.stop()
@@ -3595,6 +4240,7 @@ final class PaperRectMarqueeCanvasView: UIView, UIGestureRecognizerDelegate {
     nonisolated(unsafe) private var scrollObservations: [NSKeyValueObservation] = []
 
     let rectCaptureRecognizer = PencilCaptureGestureRecognizer()
+    private let allowDirectLassoDraw = ProcessInfo.processInfo.arguments.contains("-uiTestingAllowDirectLassoDraw")
     private var activeTouch: UITouch?
     private var dragMode: DragMode = .none
     private var liveCreateRect: CGRect?
@@ -3606,7 +4252,8 @@ final class PaperRectMarqueeCanvasView: UIView, UIGestureRecognizerDelegate {
         isMultipleTouchEnabled = true
         contentMode = .redraw
 
-        rectCaptureRecognizer.allowsFingerInput = true
+        // 画方形套索默认仅响应 Apple Pencil，手指上下滑动顺畅滚屏不误触套索（保留 -uiTestingAllowDirectLassoDraw 测试开关）
+        rectCaptureRecognizer.allowsFingerInput = allowDirectLassoDraw
         rectCaptureRecognizer.usesStrictInkForceGating = false
         rectCaptureRecognizer.holdToSnapEnabled = false
         rectCaptureRecognizer.blankLongPressEnabled = false
@@ -3738,11 +4385,12 @@ final class PaperRectMarqueeCanvasView: UIView, UIGestureRecognizerDelegate {
         return bestIdx
     }
 
-    // MARK: - UIGestureRecognizerDelegate（单指/Pencil 框选优先，双指滚屏与捏合 100% 放行）
+    // MARK: - UIGestureRecognizerDelegate（画套索仅响应 Apple Pencil，手指滑屏 100% 放行，已有选框允许手指调整）
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard gestureRecognizer === rectCaptureRecognizer else { return true }
-        guard touch.type == .pencil || (touch.type == .direct && touch.majorRadius <= 26.0) else {
+        let allowed = (touch.type == .pencil) || (allowDirectLassoDraw && touch.type == .direct && touch.majorRadius <= 26.0)
+        guard allowed else {
             return false
         }
         // 若落点命中已激活选框本体或四角手柄，礼让给本视图直接调整选框
@@ -4086,5 +4734,929 @@ final class PaperRectMarqueeCanvasView: UIView, UIGestureRecognizerDelegate {
             }
         }
         ctx.restoreGState()
+    }
+}
+
+// MARK: - PDF 右上角 ••• 深色磨砂设置弹窗（1:1 对标 ebb8ada3.png & 3aec5054.png）
+
+private struct PDFMoreMenuPopoverCard: View {
+    let document: NotebookDocument
+    let pageFlow: PageFlow
+    @Binding var showStatusBar: Bool
+    var onQuickExportPDF: () -> Void
+    var onExportAs: () -> Void
+    var onStartStudySession: () -> Void
+    var onOpenTemplateSettings: () -> Void
+    var onFitWidth: () -> Void
+    var onSelectPageFlow: (PageFlow) -> Void
+    var onRenameDocument: () -> Void
+    var onOpenVersionHistory: () -> Void
+    var onOpenGeneralSettings: () -> Void
+    var onOpenPencilSettings: () -> Void
+
+    @State private var isViewSettingsExpanded = false
+    @AppStorage(SettingsKey.darkPaper) private var matchContentTheme = true
+
+    private static let createdFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = "yyyy年M月d日 · HH:mm"
+        return df
+    }()
+
+    var body: some View {
+        VStack(spacing: 8) {
+            // 第一组：快速导出 + 导出为……
+            groupedCard {
+                menuRow(
+                    title: "快速导出",
+                    subtitle: "PDF，所有页面",
+                    action: onQuickExportPDF
+                ) {
+                    InkBridgeIcon(.share, size: 17, color: .white.opacity(0.86))
+                }
+                cardDivider
+                menuRow(title: "导出为……", action: onExportAs) {
+                    exportSquareVectorIcon
+                }
+            }
+
+            // 第二组：开启学习时段
+            groupedCard {
+                menuRow(title: "开启学习时段", action: onStartStudySession) {
+                    InkBridgeIcon(.clock, size: 17, color: .white.opacity(0.86))
+                }
+            }
+
+            // 第三组：模板设置 + 可内联展开的查看设置（1:1 对标 3aec5054.png）
+            groupedCard {
+                menuRow(title: "模板设置", action: onOpenTemplateSettings) {
+                    InkBridgeIcon(.gridView, size: 16.5, color: .white.opacity(0.86))
+                }
+                cardDivider
+                Button {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        isViewSettingsExpanded.toggle()
+                    }
+                } label: {
+                    HStack {
+                        Text("查看设置")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        InkBridgeIcon(
+                            isViewSettingsExpanded ? .chevronDown : .chevronRight,
+                            size: 13,
+                            color: .white.opacity(0.75)
+                        )
+                        .rotationEffect(isViewSettingsExpanded ? .degrees(180) : .zero)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("pdf.more.viewSettings")
+
+                if isViewSettingsExpanded {
+                    viewSettingsExpandedCard
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+
+            // 第四组：文档标题与创建时间
+            groupedCard {
+                menuRow(
+                    title: document.title.isEmpty ? "未命名笔记" : document.title,
+                    subtitle: "创建于：\(Self.createdFormatter.string(from: document.manifest.createdAt))",
+                    action: onRenameDocument
+                ) {
+                    InkBridgeIcon(.chevronRight, size: 13, color: .white.opacity(0.65))
+                }
+            }
+
+            // 第五组：版本历史
+            groupedCard {
+                menuRow(title: "版本历史", action: onOpenVersionHistory) {
+                    versionHistoryVectorIcon
+                }
+            }
+
+            // 第六组：底部设置 & 手写偏好双格按钮
+            HStack(spacing: 0) {
+                Button(action: onOpenGeneralSettings) {
+                    InkBridgeIcon(.settings, size: 18, color: .white.opacity(0.9))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("全局设置")
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(width: 1, height: 22)
+
+                Button(action: onOpenPencilSettings) {
+                    InkBridgeIcon(.pen, size: 17.5, color: .white.opacity(0.9))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("手写偏好设置")
+            }
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.10)))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.8))
+        }
+        .padding(12)
+        .frame(width: 278)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color(red: 0.24, green: 0.25, blue: 0.27).opacity(0.92))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 22, y: 10)
+    }
+
+    private var viewSettingsExpandedCard: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.8)
+
+            Button(action: onFitWidth) {
+                HStack(spacing: 10) {
+                    fitWidthVectorIcon
+                    Text("适合宽度")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 42)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.8).padding(.leading, 14)
+
+            Button {
+                onSelectPageFlow(.continuous)
+            } label: {
+                HStack(spacing: 10) {
+                    seamlessScrollVectorIcon
+                    Text("无缝")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    if pageFlow == .continuous {
+                        InkBridgeIcon(.check, size: 14, color: .white)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 42)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("pdf.viewSettings.seamless")
+
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.8).padding(.leading, 14)
+
+            Button {
+                onSelectPageFlow(.single)
+            } label: {
+                HStack(spacing: 10) {
+                    singlePageVectorIcon
+                    Text("单页")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    if pageFlow == .single {
+                        InkBridgeIcon(.check, size: 14, color: .white)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 42)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("pdf.viewSettings.singlePage")
+
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.8).padding(.leading, 14)
+
+            HStack(spacing: 10) {
+                moonThemeVectorIcon
+                Text("内容匹配主题")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white)
+                Spacer()
+                Toggle("", isOn: $matchContentTheme)
+                    .labelsHidden()
+                    .tint(Color(red: 0.24, green: 0.54, blue: 0.99))
+                    .scaleEffect(0.84)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 0.8).padding(.leading, 14)
+
+            HStack(spacing: 10) {
+                statusBarVectorIcon
+                Text("状态栏")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white)
+                Spacer()
+                Toggle("", isOn: $showStatusBar)
+                    .labelsHidden()
+                    .tint(Color(red: 0.24, green: 0.54, blue: 0.99))
+                    .scaleEffect(0.84)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+        }
+        .background(Color(red: 0.14, green: 0.15, blue: 0.17).opacity(0.95))
+    }
+
+    private func groupedCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            content()
+        }
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.10)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.white.opacity(0.09), lineWidth: 0.8))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private var cardDivider: some View {
+        Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.8).padding(.horizontal, 12)
+    }
+
+    private func menuRow<Trailing: View>(
+        title: String,
+        subtitle: String? = nil,
+        action: @escaping () -> Void,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.white.opacity(0.58))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 6)
+                trailing()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, subtitle == nil ? 0 : 8)
+            .frame(minHeight: subtitle == nil ? 44 : 52)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var exportSquareVectorIcon: some View {
+        Canvas { ctx, sz in
+            let box = Path(roundedRect: CGRect(x: 2.5, y: 4.5, width: 11, height: 11), cornerRadius: 2.2)
+            ctx.stroke(box, with: .color(.white.opacity(0.86)), style: StrokeStyle(lineWidth: 1.4, dash: [2.5, 2]))
+            var arr = Path()
+            arr.move(to: CGPoint(x: 9, y: 9))
+            arr.addLine(to: CGPoint(x: 15.5, y: 2.5))
+            arr.move(to: CGPoint(x: 11.5, y: 2.5))
+            arr.addLine(to: CGPoint(x: 15.5, y: 2.5))
+            arr.addLine(to: CGPoint(x: 15.5, y: 6.5))
+            ctx.stroke(arr, with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var versionHistoryVectorIcon: some View {
+        Canvas { ctx, sz in
+            let c = CGPoint(x: 9, y: 9)
+            var arc = Path()
+            arc.addArc(center: c, radius: 6.5, startAngle: .degrees(-140), endAngle: .degrees(165), clockwise: false)
+            ctx.stroke(arc, with: .color(.white.opacity(0.88)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            var hands = Path()
+            hands.move(to: CGPoint(x: 9, y: 5.5))
+            hands.addLine(to: c)
+            hands.addLine(to: CGPoint(x: 11.8, y: 10.6))
+            ctx.stroke(hands, with: .color(.white.opacity(0.88)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var fitWidthVectorIcon: some View {
+        Canvas { ctx, _ in
+            var p = Path()
+            p.move(to: CGPoint(x: 3, y: 9))
+            p.addLine(to: CGPoint(x: 15, y: 9))
+            p.move(to: CGPoint(x: 6, y: 6))
+            p.addLine(to: CGPoint(x: 3, y: 9))
+            p.addLine(to: CGPoint(x: 6, y: 12))
+            p.move(to: CGPoint(x: 12, y: 6))
+            p.addLine(to: CGPoint(x: 15, y: 9))
+            p.addLine(to: CGPoint(x: 12, y: 12))
+            ctx.stroke(p, with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var seamlessScrollVectorIcon: some View {
+        Canvas { ctx, _ in
+            let rect = Path(roundedRect: CGRect(x: 3.5, y: 2.5, width: 11, height: 13), cornerRadius: 2)
+            ctx.stroke(rect, with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 1.35))
+            var dash = Path()
+            dash.move(to: CGPoint(x: 3.5, y: 9))
+            dash.addLine(to: CGPoint(x: 14.5, y: 9))
+            ctx.stroke(dash, with: .color(.white.opacity(0.65)), style: StrokeStyle(lineWidth: 1.2, dash: [2, 2]))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var singlePageVectorIcon: some View {
+        Canvas { ctx, _ in
+            let rect = Path(roundedRect: CGRect(x: 2.5, y: 3.5, width: 13, height: 11), cornerRadius: 2)
+            ctx.stroke(rect, with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 1.35))
+            var sep = Path()
+            sep.move(to: CGPoint(x: 9, y: 3.5))
+            sep.addLine(to: CGPoint(x: 9, y: 14.5))
+            ctx.stroke(sep, with: .color(.white.opacity(0.75)), style: StrokeStyle(lineWidth: 1.2))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var moonThemeVectorIcon: some View {
+        Canvas { ctx, _ in
+            var p = Path()
+            p.addArc(center: CGPoint(x: 9, y: 9), radius: 5.8, startAngle: .degrees(35), endAngle: .degrees(290), clockwise: false)
+            p.addArc(center: CGPoint(x: 11.4, y: 7.4), radius: 4.5, startAngle: .degrees(260), endAngle: .degrees(65), clockwise: true)
+            ctx.stroke(p, with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var statusBarVectorIcon: some View {
+        Canvas { ctx, _ in
+            var p = Path()
+            p.addArc(center: CGPoint(x: 9, y: 13), radius: 6.5, startAngle: .degrees(-140), endAngle: .degrees(-40), clockwise: false)
+            p.addArc(center: CGPoint(x: 9, y: 13), radius: 3.6, startAngle: .degrees(-140), endAngle: .degrees(-40), clockwise: false)
+            ctx.stroke(p, with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+            ctx.fill(Path(ellipseIn: CGRect(x: 7.8, y: 12.2, width: 2.4, height: 2.4)), with: .color(.white.opacity(0.9)))
+        }
+        .frame(width: 18, height: 18)
+    }
+}
+
+// MARK: - 模板设置弹窗（支持空白 PDF / 已设模板页随时再次更换模板与纸色）
+
+private struct PDFTemplateSettingsSheetView: View {
+    let document: NotebookDocument
+    let currentPageIndex: Int
+    var onApply: (PaperTemplate, PaperColor, Bool) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedTemplate: PaperTemplate
+    @State private var selectedColor: PaperColor
+    @State private var applyToAllTemplatePages = false
+
+    private static let featuredTemplates: [PaperTemplate] = [
+        .blank, .standardRuled, .narrowRuled, .wideRuled,
+        .grid, .dotted, .coordinate, .cornell,
+        .mistakeLog, .engineering, .checklist, .dayPlanner
+    ]
+
+    init(document: NotebookDocument, currentPageIndex: Int, onApply: @escaping (PaperTemplate, PaperColor, Bool) -> Void) {
+        self.document = document
+        self.currentPageIndex = currentPageIndex
+        self.onApply = onApply
+        let page = document.pages.indices.contains(currentPageIndex) ? document.pages[currentPageIndex] : nil
+        _selectedTemplate = State(initialValue: page?.template ?? .blank)
+        _selectedColor = State(initialValue: page?.paperColor ?? .white)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("模板设置")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button("取消") { dismiss() }
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 12)
+                Button("应用") {
+                    onApply(selectedTemplate, selectedColor, applyToAllTemplatePages)
+                    dismiss()
+                }
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .frame(height: 32)
+                .background(Capsule().fill(Color(red: 0.22, green: 0.51, blue: 0.98)))
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 58)
+
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // 纸张底色
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("纸张底色")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 12) {
+                                ForEach(PaperColor.allCases) { color in
+                                    let rgb = color.rgb
+                                    let isSelected = selectedColor == color
+                                    Button {
+                                        selectedColor = color
+                                    } label: {
+                                        VStack(spacing: 6) {
+                                            Circle()
+                                                .fill(Color(red: rgb.0, green: rgb.1, blue: rgb.2))
+                                                .frame(width: 34, height: 34)
+                                                .overlay(
+                                                    Circle().stroke(
+                                                        isSelected ? Color(red: 0.26, green: 0.56, blue: 1.0) : Color.white.opacity(0.25),
+                                                        lineWidth: isSelected ? 2.6 : 1
+                                                    )
+                                                )
+                                            Text(color.displayName)
+                                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                                .foregroundStyle(isSelected ? .white : .white.opacity(0.65))
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    // 纸张样式
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("纸张样式")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+
+                        let columns = Array(repeating: GridItem(.flexible(), spacing: 14), count: 4)
+                        LazyVGrid(columns: columns, spacing: 14) {
+                            ForEach(Self.featuredTemplates) { template in
+                                let isSelected = selectedTemplate == template
+                                Button {
+                                    selectedTemplate = template
+                                } label: {
+                                    VStack(spacing: 7) {
+                                        TemplateMiniPreview(template: template, color: selectedColor)
+                                            .aspectRatio(595.0 / 842.0, contentMode: .fit)
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                    .stroke(
+                                                        isSelected ? Color(red: 0.26, green: 0.56, blue: 1.0) : Color.white.opacity(0.18),
+                                                        lineWidth: isSelected ? 2.5 : 1
+                                                    )
+                                            )
+                                        Text(template.displayName)
+                                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                                            .foregroundStyle(isSelected ? Color(red: 0.45, green: 0.72, blue: 1.0) : .white.opacity(0.78))
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Toggle(isOn: $applyToAllTemplatePages) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("同步应用到全部空白与模板页")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.white)
+                            Text("保留已导入的 PDF 内容页，仅统一更新当前页及所有空白/模板页样式")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                    }
+                    .tint(Color(red: 0.24, green: 0.54, blue: 0.99))
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.06)))
+                }
+                .padding(20)
+            }
+        }
+        .background(Color(red: 0.10, green: 0.105, blue: 0.12))
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct TemplateMiniPreview: View {
+    let template: PaperTemplate
+    let color: PaperColor
+    @State private var rendered: UIImage?
+
+    var body: some View {
+        Group {
+            if let rendered {
+                Image(uiImage: rendered)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                let rgb = color.rgb
+                Rectangle().fill(Color(red: rgb.0, green: rgb.1, blue: rgb.2))
+            }
+        }
+        .task(id: "\(template.rawValue)-\(color.rawValue)") {
+            let t = template
+            let c = color
+            rendered = await Task.detached(priority: .userInitiated) {
+                let size = CGSize(width: 140, height: 198)
+                let fmt = UIGraphicsImageRendererFormat()
+                fmt.scale = 2.0
+                fmt.opaque = true
+                return UIGraphicsImageRenderer(size: size, format: fmt).image { ctx in
+                    PageRenderer.paperColor(c, night: false).setFill()
+                    ctx.fill(CGRect(origin: .zero, size: size))
+                    PageRenderer.drawTemplate(t, color: c, in: ctx.cgContext, size: size, night: false)
+                }
+            }.value
+        }
+    }
+}
+
+// MARK: - 图片选中浮动操作栏 + ••• 更多菜单（1:1 对标 2e379463.jpg & fa352d8b.jpg，零 Emoji 全矢量图标）
+
+private struct PDFImageSelectionActionBar: View {
+    let item: PageItem
+    @Binding var showMoreMenu: Bool
+    @Binding var showFormatSubmenu: Bool
+    var onCrop: () -> Void
+    var onDuplicate: () -> Void
+    var onCut: () -> Void
+    var onCopy: () -> Void
+    var onToggleLock: () -> Void
+    var onMoveForward: () -> Void
+    var onMoveBackward: () -> Void
+    var onDelete: () -> Void
+    var onConvertToInkStamp: () -> Void
+    var onFlipHorizontal: () -> Void
+    var onFlipVertical: () -> Void
+    var onFitPage: () -> Void
+    var onSendToBack: () -> Void
+    var onBringToFront: () -> Void
+    var onToggleTextWrap: () -> Void
+    var onToggleRoundedCorners: () -> Void
+    var onToggleCaption: () -> Void
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            // 主操作条（1:1 匹配 2e379463.jpg 9 枚矢量按钮）
+            HStack(spacing: 4) {
+                actionIconButton(label: "裁剪", disabled: item.isLocked, action: onCrop) {
+                    cropVectorIcon
+                }
+                actionIconButton(label: "复制副本", action: onDuplicate) {
+                    duplicatePlusVectorIcon
+                }
+                actionIconButton(label: "剪切", disabled: item.isLocked, action: onCut) {
+                    scissorsVectorIcon
+                }
+                actionIconButton(label: "拷贝", action: onCopy) {
+                    InkBridgeIcon(.copy, size: 15.5, color: .white)
+                }
+                actionIconButton(label: item.isLocked ? "解锁" : "锁定", highlighted: item.isLocked, action: onToggleLock) {
+                    lockVectorIcon(locked: item.isLocked)
+                }
+                actionIconButton(label: "上移一层", action: onMoveForward) {
+                    layerVectorIcon(up: true)
+                }
+                actionIconButton(label: "下移一层", action: onMoveBackward) {
+                    layerVectorIcon(up: false)
+                }
+                actionIconButton(label: "删除", tint: Color(red: 0.96, green: 0.36, blue: 0.36), disabled: item.isLocked, action: onDelete) {
+                    InkBridgeIcon(.trash, size: 15.5, color: Color(red: 0.96, green: 0.36, blue: 0.36))
+                }
+                actionIconButton(label: "更多", highlighted: showMoreMenu, action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showMoreMenu.toggle()
+                        if !showMoreMenu { showFormatSubmenu = false }
+                    }
+                }) {
+                    moreCircleOutlineVectorIcon
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 42)
+            .background(Capsule().fill(Color(red: 0.14, green: 0.145, blue: 0.165).opacity(0.92)))
+            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.9))
+            .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
+
+            if showMoreMenu {
+                HStack(alignment: .bottom, spacing: 8) {
+                    // 左侧更多菜单（1:1 对标 fa352d8b.jpg）
+                    VStack(spacing: 0) {
+                        moreMenuRow(title: "转换为墨印", disabled: item.isLocked, action: onConvertToInkStamp) {
+                            stampVectorIcon
+                        }
+                        moreMenuRow(title: "水平翻转", disabled: item.isLocked, action: onFlipHorizontal) {
+                            flipVectorIcon(horizontal: true)
+                        }
+                        moreMenuRow(title: "垂直翻转", disabled: item.isLocked, action: onFlipVertical) {
+                            flipVectorIcon(horizontal: false)
+                        }
+                        moreMenuRow(title: "适合页面", disabled: item.isLocked, action: onFitPage) {
+                            fitPageVectorIcon
+                        }
+                        moreMenuRow(title: "置于底层", action: onSendToBack) {
+                            edgeLayerVectorIcon(front: false)
+                        }
+                        moreMenuRow(title: "置于顶层", action: onBringToFront) {
+                            edgeLayerVectorIcon(front: true)
+                        }
+                        Rectangle().fill(Color.white.opacity(0.14)).frame(height: 0.8).padding(.horizontal, 10)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showFormatSubmenu.toggle()
+                            }
+                        } label: {
+                            HStack {
+                                Text("格式")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                InkBridgeIcon(.chevronRight, size: 12, color: .white.opacity(0.75))
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(height: 38)
+                            .background(showFormatSubmenu ? Color.white.opacity(0.14) : Color.clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(width: 176)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(red: 0.27, green: 0.28, blue: 0.30).opacity(0.95)))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.9))
+                    .shadow(color: .black.opacity(0.32), radius: 18, y: 8)
+
+                    if showFormatSubmenu {
+                        // 右侧「格式」二级子菜单（1:1 对标 fa352d8b.jpg）
+                        VStack(spacing: 0) {
+                            moreMenuRow(
+                                title: item.textWrapEnabled ? "停用文本绕排" : "启用文本绕排",
+                                action: onToggleTextWrap
+                            ) {
+                                textWrapVectorIcon
+                            }
+                            moreMenuRow(
+                                title: item.isRoundedCorners ? "方角" : "圆角",
+                                action: onToggleRoundedCorners
+                            ) {
+                                cornerStyleVectorIcon(rounded: !item.isRoundedCorners)
+                            }
+                            moreMenuRow(
+                                title: item.showsCaption ? "停用说明文字" : "启用说明文字",
+                                action: onToggleCaption
+                            ) {
+                                captionVectorIcon
+                            }
+                        }
+                        .frame(width: 166)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(red: 0.27, green: 0.28, blue: 0.30).opacity(0.95)))
+                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.9))
+                        .shadow(color: .black.opacity(0.32), radius: 18, y: 8)
+                        .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .leading)))
+                    }
+                }
+                .offset(x: showFormatSubmenu ? 162 : 0, y: -50)
+                .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .bottom)))
+            }
+        }
+    }
+
+    private func actionIconButton<Icon: View>(
+        label: String,
+        tint: Color = .white,
+        highlighted: Bool = false,
+        disabled: Bool = false,
+        action: @escaping () -> Void,
+        @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        Button(action: action) {
+            icon()
+                .frame(width: 32, height: 32)
+                .background(Circle().fill(highlighted ? Color(red: 0.24, green: 0.54, blue: 0.99).opacity(0.35) : Color.clear))
+                .opacity(disabled ? 0.38 : 1.0)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel(label)
+    }
+
+    private func moreMenuRow<Icon: View>(
+        title: String,
+        disabled: Bool = false,
+        action: @escaping () -> Void,
+        @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                icon().frame(width: 18, height: 18)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .opacity(disabled ? 0.38 : 1.0)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+
+    // 定制矢量图标（零 Emoji）
+    private var cropVectorIcon: some View {
+        Canvas { ctx, _ in
+            var p = Path()
+            p.move(to: CGPoint(x: 5, y: 2.5))
+            p.addLine(to: CGPoint(x: 5, y: 12.5))
+            p.addLine(to: CGPoint(x: 15, y: 12.5))
+            p.move(to: CGPoint(x: 2.5, y: 5))
+            p.addLine(to: CGPoint(x: 12.5, y: 5))
+            p.addLine(to: CGPoint(x: 12.5, y: 15))
+            ctx.stroke(p, with: .color(.white), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 17, height: 17)
+    }
+
+    private var duplicatePlusVectorIcon: some View {
+        Canvas { ctx, _ in
+            let back = Path(roundedRect: CGRect(x: 2.5, y: 2.5, width: 9, height: 9), cornerRadius: 2)
+            let front = Path(roundedRect: CGRect(x: 6, y: 6, width: 9, height: 9), cornerRadius: 2)
+            ctx.stroke(back, with: .color(.white.opacity(0.65)), style: StrokeStyle(lineWidth: 1.3))
+            ctx.stroke(front, with: .color(.white), style: StrokeStyle(lineWidth: 1.4))
+            var plus = Path()
+            plus.move(to: CGPoint(x: 10.5, y: 8.5)); plus.addLine(to: CGPoint(x: 10.5, y: 12.5))
+            plus.move(to: CGPoint(x: 8.5, y: 10.5)); plus.addLine(to: CGPoint(x: 12.5, y: 10.5))
+            ctx.stroke(plus, with: .color(.white), style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
+        }
+        .frame(width: 17, height: 17)
+    }
+
+    private var scissorsVectorIcon: some View {
+        Canvas { ctx, _ in
+            ctx.stroke(Path(ellipseIn: CGRect(x: 2.5, y: 3, width: 4.5, height: 4.5)), with: .color(.white), style: StrokeStyle(lineWidth: 1.35))
+            ctx.stroke(Path(ellipseIn: CGRect(x: 2.5, y: 10, width: 4.5, height: 4.5)), with: .color(.white), style: StrokeStyle(lineWidth: 1.35))
+            var blades = Path()
+            blades.move(to: CGPoint(x: 6.5, y: 6.5)); blades.addLine(to: CGPoint(x: 14.5, y: 13))
+            blades.move(to: CGPoint(x: 6.5, y: 11)); blades.addLine(to: CGPoint(x: 14.5, y: 4.5))
+            ctx.stroke(blades, with: .color(.white), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+        }
+        .frame(width: 17, height: 17)
+    }
+
+    private func lockVectorIcon(locked: Bool) -> some View {
+        Canvas { ctx, _ in
+            let body = Path(roundedRect: CGRect(x: 4, y: 8, width: 9, height: 7), cornerRadius: 2)
+            ctx.stroke(body, with: .color(.white), style: StrokeStyle(lineWidth: 1.4))
+            var shackle = Path()
+            if locked {
+                shackle.addArc(center: CGPoint(x: 8.5, y: 6.5), radius: 2.8, startAngle: .degrees(180), endAngle: .degrees(0), clockwise: false)
+                shackle.addLine(to: CGPoint(x: 11.3, y: 8))
+            } else {
+                shackle.addArc(center: CGPoint(x: 8.5, y: 5.8), radius: 2.8, startAngle: .degrees(180), endAngle: .degrees(-25), clockwise: false)
+            }
+            ctx.stroke(shackle, with: .color(.white), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+        }
+        .frame(width: 17, height: 17)
+    }
+
+    private func layerVectorIcon(up: Bool) -> some View {
+        Canvas { ctx, _ in
+            var p = Path()
+            p.move(to: CGPoint(x: 8.5, y: 3.5))
+            p.addLine(to: CGPoint(x: 14.5, y: 7))
+            p.addLine(to: CGPoint(x: 8.5, y: 10.5))
+            p.addLine(to: CGPoint(x: 2.5, y: 7))
+            p.closeSubpath()
+            p.move(to: CGPoint(x: 3.5, y: 10.5))
+            p.addLine(to: CGPoint(x: 8.5, y: 13.5))
+            p.addLine(to: CGPoint(x: 13.5, y: 10.5))
+            ctx.stroke(p, with: .color(.white.opacity(up ? 1.0 : 0.72)), style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 17, height: 17)
+    }
+
+    private var moreCircleOutlineVectorIcon: some View {
+        Canvas { ctx, _ in
+            ctx.stroke(Path(ellipseIn: CGRect(x: 2, y: 2, width: 13, height: 13)), with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 1.35))
+            for dx in [-3.2, 0.0, 3.2] {
+                ctx.fill(Path(ellipseIn: CGRect(x: 8.5 + dx - 0.9, y: 7.6, width: 1.8, height: 1.8)), with: .color(.white))
+            }
+        }
+        .frame(width: 17, height: 17)
+    }
+
+    private var stampVectorIcon: some View {
+        Canvas { ctx, _ in
+            let rect = Path(roundedRect: CGRect(x: 2.5, y: 2.5, width: 13, height: 13), cornerRadius: 3)
+            ctx.stroke(rect, with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 1.35))
+            var wave = Path()
+            wave.move(to: CGPoint(x: 5, y: 11.5))
+            wave.addCurve(to: CGPoint(x: 13, y: 6.5), control1: CGPoint(x: 7, y: 5), control2: CGPoint(x: 11, y: 13))
+            ctx.stroke(wave, with: .color(.white), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private func flipVectorIcon(horizontal: Bool) -> some View {
+        Canvas { ctx, _ in
+            var p = Path()
+            if horizontal {
+                p.move(to: CGPoint(x: 9, y: 2.5)); p.addLine(to: CGPoint(x: 9, y: 15.5))
+                p.move(to: CGPoint(x: 7, y: 5)); p.addLine(to: CGPoint(x: 3, y: 13)); p.addLine(to: CGPoint(x: 7, y: 13)); p.closeSubpath()
+                p.move(to: CGPoint(x: 11, y: 5)); p.addLine(to: CGPoint(x: 15, y: 13)); p.addLine(to: CGPoint(x: 11, y: 13)); p.closeSubpath()
+            } else {
+                p.move(to: CGPoint(x: 2.5, y: 9)); p.addLine(to: CGPoint(x: 15.5, y: 9))
+                p.move(to: CGPoint(x: 5, y: 7)); p.addLine(to: CGPoint(x: 13, y: 3)); p.addLine(to: CGPoint(x: 13, y: 7)); p.closeSubpath()
+                p.move(to: CGPoint(x: 5, y: 11)); p.addLine(to: CGPoint(x: 13, y: 15)); p.addLine(to: CGPoint(x: 13, y: 11)); p.closeSubpath()
+            }
+            ctx.stroke(p, with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var fitPageVectorIcon: some View {
+        Canvas { ctx, _ in
+            var p = Path()
+            p.move(to: CGPoint(x: 3, y: 6.5)); p.addLine(to: CGPoint(x: 3, y: 3)); p.addLine(to: CGPoint(x: 6.5, y: 3))
+            p.move(to: CGPoint(x: 11.5, y: 3)); p.addLine(to: CGPoint(x: 15, y: 3)); p.addLine(to: CGPoint(x: 15, y: 6.5))
+            p.move(to: CGPoint(x: 15, y: 11.5)); p.addLine(to: CGPoint(x: 15, y: 15)); p.addLine(to: CGPoint(x: 11.5, y: 15))
+            p.move(to: CGPoint(x: 6.5, y: 15)); p.addLine(to: CGPoint(x: 3, y: 15)); p.addLine(to: CGPoint(x: 3, y: 11.5))
+            ctx.stroke(p, with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private func edgeLayerVectorIcon(front: Bool) -> some View {
+        Canvas { ctx, _ in
+            let r1 = Path(roundedRect: CGRect(x: 2.5, y: 2.5, width: 8.5, height: 8.5), cornerRadius: 1.8)
+            let r2 = Path(roundedRect: CGRect(x: 7, y: 7, width: 8.5, height: 8.5), cornerRadius: 1.8)
+            ctx.stroke(r1, with: .color(.white.opacity(front ? 0.5 : 0.95)), style: StrokeStyle(lineWidth: 1.35))
+            ctx.stroke(r2, with: .color(.white.opacity(front ? 0.95 : 0.5)), style: StrokeStyle(lineWidth: 1.35))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var textWrapVectorIcon: some View {
+        Canvas { ctx, _ in
+            var p = Path()
+            for y in [4.0, 7.5, 11.0, 14.5] {
+                p.move(to: CGPoint(x: 2.5, y: y))
+                p.addLine(to: CGPoint(x: y > 5 && y < 13 ? 10.5 : 15.5, y: y))
+            }
+            ctx.stroke(p, with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private func cornerStyleVectorIcon(rounded: Bool) -> some View {
+        Canvas { ctx, _ in
+            let rect = Path(roundedRect: CGRect(x: 3, y: 3, width: 12, height: 12), cornerRadius: rounded ? 4.5 : 1.0)
+            ctx.stroke(rect, with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 1.4))
+        }
+        .frame(width: 18, height: 18)
+    }
+
+    private var captionVectorIcon: some View {
+        Canvas { ctx, _ in
+            let box = Path(roundedRect: CGRect(x: 2.5, y: 3.5, width: 13, height: 11), cornerRadius: 2.2)
+            ctx.stroke(box, with: .color(.white.opacity(0.9)), style: StrokeStyle(lineWidth: 1.35))
+            var lines = Path()
+            lines.move(to: CGPoint(x: 5, y: 10.5)); lines.addLine(to: CGPoint(x: 13, y: 10.5))
+            lines.move(to: CGPoint(x: 5, y: 7.5)); lines.addLine(to: CGPoint(x: 10, y: 7.5))
+            ctx.stroke(lines, with: .color(.white.opacity(0.85)), style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
+        }
+        .frame(width: 18, height: 18)
     }
 }

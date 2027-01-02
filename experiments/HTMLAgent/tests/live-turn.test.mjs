@@ -203,3 +203,31 @@ test('流式 delta.thought 未触发最终 onReasoning 时仍落入 answer.reaso
   assert.equal(answerOpaque.reasoning[0].opaque,true);
   assert.match(answerOpaque.reasoning[0].text,/未返回明文/);
 });
+
+test('StreamPacer.reveal 支持点击展开思考时逐帧丝滑流式呈现并在结束时回调 onDone',async()=>{
+  const {StreamPacer}=await import('../src/dsh-go/stream-pacer.js');
+  let nowSec=0;
+  let queued=null;
+  const snapshots=[];
+  let doneText=null;
+  const pacer=new StreamPacer((shown)=>{snapshots.push(shown)},{
+    maxLag:0.3,
+    minRate:60,
+    now:()=>nowSec,
+    scheduleFrame:cb=>{queued=cb;return 1},
+    cancelFrame:()=>{queued=null},
+    onDone:text=>{doneText=text}
+  });
+  const full='先分析当前页面布局层级，再核对数学公式在横竖屏下的溢出与对齐情况。';
+  pacer.reveal(full);
+  assert.ok(queued,'应调度第一帧 requestAnimationFrame');
+  for(let i=0;i<30&&queued;i++){
+    nowSec+=0.016;
+    const cb=queued;queued=null;
+    cb(nowSec*1000);
+  }
+  assert.ok(snapshots.length>=2,'应分多帧渐进呈现而非一次性整块弹出');
+  assert.equal(snapshots.at(-1),full);
+  assert.equal(doneText,full);
+  pacer.dispose();
+});

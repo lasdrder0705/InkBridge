@@ -2158,6 +2158,8 @@ public enum LessonReducer {
                     scope.bindDrawing(&step)
                 }
                 step = LessonDiagramReconciliation.align(step, with: projected)
+            } else if !step.say.isEmpty || !step.line.isEmpty || !step.ops.isEmpty {
+                LessonDiagramReconciliation.augmentExtensionSegments(in: &step, with: projected)
             }
             let supplied = step
             if diagram { step = LessonDiagramContinuation.augment(step, in: projected) }

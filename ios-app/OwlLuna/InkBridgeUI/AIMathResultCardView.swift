@@ -550,27 +550,8 @@ public struct AIRecognitionCaptureOverlay: View {
     }
 
     public var body: some View {
+        // 仅绘制外框与四角定位点，框内中央保持 100% 透明通透，严禁叠加任何思考文字或遮罩。
         ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(IBColor.aiSoft)
-
-            if !reduceMotion {
-                LinearGradient(
-                    colors: [.clear, IBColor.aiCyan.opacity(0.16), IBColor.aiLine],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: max(rect.height * 0.36, 18))
-                .offset(y: scanProgress * rect.height)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .onAppear {
-                    scanProgress = -0.68
-                    withAnimation(.easeInOut(duration: 1.8).repeatForever(autoreverses: false)) {
-                        scanProgress = 0.68
-                    }
-                }
-            }
-
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(IBColor.aiLine, style: StrokeStyle(lineWidth: 1.25, dash: [6, 4]))
 

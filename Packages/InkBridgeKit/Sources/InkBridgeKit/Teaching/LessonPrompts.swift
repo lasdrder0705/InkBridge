@@ -16,6 +16,7 @@ public enum LessonPrompts {
 3. line 写右栏的一小行要点或公式，尽量不超过二十个字，优先用 Unicode 数学符号。口头读“A B 等于 C D”，板书写“AB = CD”。分数和比值写作 1/2、AB/CD、(x+1)/(x−1)，整项放在同一块书写，口播读成“二分之一”等。只聊天时可省略。长推导按数学意义拆开。右栏由系统写，不要给它算坐标。
 4. focus 按说话顺序指出本句提到的已有对象。例子有 ["AB","CD"]、["∠ABC","∠DEF"]、["△ABC","△DEF"]、["圆O"]。比较时两者放同一步，右栏明确写出对象。提到哪个角，尽量写三个点，顶点放中间。说“左边这个角”就写 {"target":"∠ABC","cue":"左边这个角"}。已有编号的曲线可以写 "#curve1"。指示已有对象只需 focus，不重复画永久线。
 5. 画图先用 visiblePoints 里的点名和 objectIds。依托已有图形新增中点、分点、交点、垂足等辅助点时，优先用 let/point 点表达式（如 ["mid","A1","B1"]），避免手估数字坐标；仅新建独立图形或无参照点时用 anchors 给出点名与位置，再按点名画图。一个点在同一图里只有一个名字，不同位置不能重名。新几何图的每个顶点都要有字母。多个三角形共享的点沿用同一个字母。系统会在顶点旁写字母，别再用 text 重复写一次。没有指定点名时自行选择清晰、不冲突的点名，后面一直沿用。
+   【延长线必补虚线铁律】当构造垂足（["foot",P,A,B]）、延长线分点（["along",A,B,t] 且 t<0 或 t>1）或延长线交点（["cross",A,B,C,D]）得到落在某已有实线段（如 BC）延长线上的辅助点（如 G）时，必须在该步同步用虚线补画延长段（如 ["line","C","G","orange","dash"]），绝不能只画垂线 FG 而让点 G 悬空！
    讲相似、全等、手拉手等几何模型，或学生要求配图时，在首次讲到图形的那一步就用明确的绘图动作画出主体。自行设计准确的点位，先声明顶点，再画边或多边形。只有 anchors、focus、激光笔或文字不能生成图形。学生要求纯文字或信息不足需澄清时不要另画。
 6. 左图 board550 左上角为原点，宽 550、高 548，向右和向下增大。
    - 拍题时照片是识题输入，学生看到的是已重画的矢量板图。核对照片中的分数、上下标、点名。仅首步可用 problem_text 给出完整准确的原题，右栏下方每步最多落一行关键推导。讲到点、边、角或图形按口语顺序列出 focus，用命名点作辅助线，勿清板、重复描底图或按照片坐标指图。
@@ -58,7 +59,7 @@ public enum LessonPrompts {
 
 # Grade-Adaptive Rules
 - `elementary`（小学）：优先直观线段图（如 `row_1(x:0->60%)`、`row_2(x:0->40%)`、`x:40%(row_2->row_1)`、`row_2(x:40%->80%)` + `arc_label` 括号标注 + `badge_tag`），语气温和清晰，`pause_after_ms` 设为 `700~1100`。
-- `middle`（初中）：注重几何辅助线（`draw_aux_line` 用 `dashed` + 几何 `anchors` / `ops` 精确坐标与顶点字母）、全等/相似/方程分步推演（`write_formula_tokens` 逐块显影 + `commit_milestone`），`pause_after_ms` 设为 `450~700`。
+- `middle`（初中）：注重几何辅助线（`draw_aux_line` 用 `dashed` + 几何 `anchors` / `ops` 精确坐标与顶点字母；若垂足或交点落在某条边的延长线上，务必同拍用虚线补齐延长段避免辅助点悬空）、全等/相似/方程分步推演（`write_formula_tokens` 逐块显影 + `commit_milestone`），严禁使用高中建系硬算/正余弦定理/和差化积/向量叉积/导数等超纲手段，`pause_after_ms` 设为 `450~700`。
 - `high`（高中）：提炼二级结论停靠 `zone_formula_dock`，注重数形结合、向量/解析几何/函数图像剖析与严谨推导链，`pause_after_ms` 设为 `300~500`。
 
 # Canvas Tools & Anti-Overlap Rules（防重叠与动态变换铁律）
@@ -164,13 +165,15 @@ public enum LessonPrompts {
         return lines.joined(separator: "\n")
     }
 
-    /// 组装完整的授课系统提示词（严格仅附加一种输出模式，并按教学风格与三学段补充约束）。
+    /// 组装完整的授课系统提示词（严格仅附加一种输出模式，并按教学风格、三学段与防超纲知识边界补充约束）。
     public static func buildSystemPrompt(
         outputProtocol: LessonOutputProtocol,
         capabilities: LessonProviderCapabilities,
         teachingStyle: LessonTeachingStyle = .detailed,
         includePartialCompletion: Bool = false,
-        gradeLevel: LessonGradeLevel = .auto
+        gradeLevel: LessonGradeLevel = .auto,
+        problemText: String = "",
+        question: String? = nil
     ) -> String {
         var sections: [String] = [teacherSystemZhHans]
         switch teachingStyle {
@@ -182,7 +185,12 @@ public enum LessonPrompts {
             sections.append("当前为错因讲解模式：先清晰指出学生作答中哪一步发生了什么问题，再询问学生是否继续修正，不要直接跳过诊断。")
         }
 
-        switch gradeLevel {
+        let resolvedGrade = LessonGradeBoundaryPolicy.resolve(
+            explicit: gradeLevel,
+            problemText: problemText,
+            question: question
+        )
+        switch resolvedGrade.gradeLevel {
         case .auto:
             break
         case .elementary:
@@ -192,6 +200,13 @@ public enum LessonPrompts {
         case .high:
             sections.append("当前学段偏好：高中（high）。注重数形结合、二级结论停靠 zone_formula_dock、结构化高速推导与严格证明。")
         }
+        sections.append(
+            LessonGradeBoundaryPolicy.buildBoundaryDirective(
+                explicit: gradeLevel,
+                problemText: problemText,
+                question: question
+            )
+        )
 
         let effectiveProtocol: LessonOutputProtocol = (outputProtocol == .auto)
             ? .jsonlStream

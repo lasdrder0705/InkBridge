@@ -16,10 +16,11 @@ extension ShapeGeometry {
         }
         let bounds = ShapeRecognizer.bounds(of: points)
         let diagonal = hypot(bounds.width, bounds.height)
-        if diagonal >= 72, length > max(16, diagonal * 0.2) {
+        if diagonal >= 36, length > max(16, diagonal * 0.2) {
             switch ShapeRecognizer.recognize(points) {
             case .arrow(let a, let b, let head): return .arrow(a, b, head: head)
             case .polyline(let corners) where corners.count <= 6: return .polyline(corners)
+            case .curve(let start, let mid, let end): return .curve(start: start, mid: mid, end: end)
             default: return nil
             }
         }

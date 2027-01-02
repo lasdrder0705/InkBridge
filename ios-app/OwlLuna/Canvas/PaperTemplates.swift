@@ -42,9 +42,10 @@ extension PaperTemplate {
     /// The gap between the lines written on, in units of an 800-wide page; 0 for paper without an even ruling.
     var lineGap: CGFloat {
         switch self {
-        case .grid, .dotted: 26
+        case .grid, .dotted, .coordinate: 26
         case .narrowRuled: 28
-        case .cornell: 30
+        case .cornell, .mistakeLog: 30
+        case .standardRuled: 33
         case .wideRuled, .checklist: 38
         default: 0
         }
@@ -55,7 +56,7 @@ private extension PaperTemplate {
     /// The gap a whiteboard rules this paper at; 0 for the papers a board doesn't rule.
     var boardGap: CGFloat {
         switch self {
-        case .grid, .dotted, .narrowRuled, .wideRuled: lineGap
+        case .grid, .dotted, .standardRuled, .narrowRuled, .wideRuled: lineGap
         default: 0
         }
     }
@@ -116,11 +117,15 @@ extension PageRenderer {
         switch template {
         case .blank:
             break
-        case .narrowRuled, .wideRuled:
+        case .standardRuled, .narrowRuled, .wideRuled:
             rules.hLines(rules.steps(from: 120 * unit, by: template.lineGap * unit) { $0 < height - 20 * unit }, from: 0, to: width)
             rules.stroke(ink.line)
             rules.vLines([104 * unit], from: 0, to: height)
             rules.stroke(ink.accent)
+        case .mistakeLog:
+            drawMistakeLog(rules, ink: ink, unit: unit)
+        case .coordinate:
+            drawCoordinatePaper(rules, ink: ink, unit: unit)
         case .grid:
             let spacing = 26 * unit
             rules.vLines(rules.steps(from: spacing, by: spacing) { $0 < width }, from: 0, to: height)
@@ -299,6 +304,101 @@ extension PageRenderer {
         ctx.setLineWidth(max(0.75, 1.5 * unit))
         rules.boxes(frames, corner: 0)
         rules.stroke(ink.strong)
+    }
+
+    /// 错题本模板：顶部元信息栏（日期 / 科目 / 掌握度）+ 左栏「原题与错因」/ 右栏「正解与举一反三」+ 底部「核心方法总结」。
+    private static func drawMistakeLog(_ rules: TemplateRules, ink: TemplateInk, unit: CGFloat) {
+        let ctx = rules.ctx, width = rules.size.width, height = rules.size.height
+        let margin = 36 * unit
+        let headerBottom = 104 * unit
+        let splitX = width * 0.44
+        let summaryTop = height * 0.80
+        let bottom = height - 36 * unit
+
+        // 标题浅底色条
+        ctx.setFillColor(ink.line.faded(0.14).cgColor)
+        ctx.fill(CGRect(x: margin, y: 40 * unit, width: width - margin * 2, height: headerBottom - 40 * unit))
+
+        // 内部横线
+        let leftYs = rules.steps(from: headerBottom + 36 * unit, by: 30 * unit) { $0 < summaryTop - 10 * unit }
+        rules.hLines(leftYs, from: margin + 12 * unit, to: splitX - 12 * unit)
+        rules.hLines(leftYs, from: splitX + 12 * unit, to: width - margin - 12 * unit)
+        let summaryYs = rules.steps(from: summaryTop + 36 * unit, by: 30 * unit) { $0 < bottom - 8 * unit }
+        rules.hLines(summaryYs, from: margin + 12 * unit, to: width - margin - 12 * unit)
+        rules.stroke(ink.line)
+
+        // 外框与结构分隔线
+        ctx.setLineWidth(max(1.0, 1.6 * unit))
+        rules.boxes([CGRect(x: margin, y: 40 * unit, width: width - margin * 2, height: bottom - 40 * unit)], corner: 6 * unit)
+        rules.hLines([headerBottom, summaryTop], from: margin, to: width - margin)
+        rules.vLines([splitX], from: headerBottom, to: summaryTop)
+        rules.stroke(ink.accent)
+
+        // 中文栏目标题
+        TemplateText.draw("错题记录", size: 15 * unit, color: ink.strong, at: CGPoint(x: margin + 14 * unit, y: 78 * unit), alignment: .left, in: rules)
+        TemplateText.draw("日期 / 来源", size: 11.5 * unit, color: ink.strong.faded(0.75), at: CGPoint(x: width - margin - 14 * unit, y: 78 * unit), alignment: .right, in: rules)
+        TemplateText.draw("原题与错因分析", size: 11.5 * unit, color: ink.strong, at: CGPoint(x: margin + 12 * unit, y: headerBottom + 22 * unit), alignment: .left, in: rules)
+        TemplateText.draw("规范正解与变式", size: 11.5 * unit, color: ink.strong, at: CGPoint(x: splitX + 12 * unit, y: headerBottom + 22 * unit), alignment: .left, in: rules)
+        TemplateText.draw("核心方法与避坑总结", size: 11.5 * unit, color: ink.strong, at: CGPoint(x: margin + 12 * unit, y: summaryTop + 22 * unit), alignment: .left, in: rules)
+    }
+
+    /// 数学坐标纸模板：主次分明的直角网格 + 居中粗十字坐标轴（含 X/Y 箭头与原点 O）。
+    private static func drawCoordinatePaper(_ rules: TemplateRules, ink: TemplateInk, unit: CGFloat) {
+        let ctx = rules.ctx, width = rules.size.width, height = rules.size.height
+        let step = 20 * unit
+        let originX = (width * 0.5 / step).rounded() * step
+        let originY = (height * 0.5 / step).rounded() * step
+
+        var minorXs: [CGFloat] = [], majorXs: [CGFloat] = []
+        var i = -Int((originX / step).rounded(.up))
+        while originX + CGFloat(i) * step <= width {
+            let x = originX + CGFloat(i) * step
+            if x >= 0 && x <= width {
+                if i % 5 == 0 { majorXs.append(x) } else { minorXs.append(x) }
+            }
+            i += 1
+        }
+        var minorYs: [CGFloat] = [], majorYs: [CGFloat] = []
+        var j = -Int((originY / step).rounded(.up))
+        while originY + CGFloat(j) * step <= height {
+            let y = originY + CGFloat(j) * step
+            if y >= 0 && y <= height {
+                if j % 5 == 0 { majorYs.append(y) } else { minorYs.append(y) }
+            }
+            j += 1
+        }
+
+        // 次网格线
+        ctx.setLineWidth(max(0.45, 0.7 * unit))
+        rules.vLines(minorXs, from: 0, to: height)
+        rules.hLines(minorYs, from: 0, to: width)
+        rules.stroke(ink.line.withAlphaComponent(ink.grid * 0.65))
+
+        // 主网格线（每 5 格）
+        ctx.setLineWidth(max(0.75, 1.15 * unit))
+        rules.vLines(majorXs, from: 0, to: height)
+        rules.hLines(majorYs, from: 0, to: width)
+        rules.stroke(ink.line.withAlphaComponent(min(0.85, ink.grid * 1.45)))
+
+        // 粗十字坐标轴与箭头
+        let pad = 28 * unit
+        ctx.setLineWidth(max(1.3, 2.0 * unit))
+        rules.hLines([originY], from: pad, to: width - pad)
+        rules.vLines([originX], from: pad, to: height - pad)
+        // X 轴箭头
+        let arrow = 8 * unit
+        ctx.move(to: CGPoint(x: width - pad - arrow, y: originY - arrow * 0.55))
+        ctx.addLine(to: CGPoint(x: width - pad, y: originY))
+        ctx.addLine(to: CGPoint(x: width - pad - arrow, y: originY + arrow * 0.55))
+        // Y 轴箭头
+        ctx.move(to: CGPoint(x: originX - arrow * 0.55, y: pad + arrow))
+        ctx.addLine(to: CGPoint(x: originX, y: pad))
+        ctx.addLine(to: CGPoint(x: originX + arrow * 0.55, y: pad + arrow))
+        rules.stroke(ink.strong)
+
+        TemplateText.draw("O", size: 12 * unit, color: ink.strong, at: CGPoint(x: originX - 14 * unit, y: originY + 15 * unit), alignment: .left, in: rules)
+        TemplateText.draw("x", size: 13 * unit, color: ink.strong, at: CGPoint(x: width - pad - 4 * unit, y: originY + 16 * unit), alignment: .right, in: rules)
+        TemplateText.draw("y", size: 13 * unit, color: ink.strong, at: CGPoint(x: originX + 10 * unit, y: pad + 12 * unit), alignment: .left, in: rules)
     }
 }
 

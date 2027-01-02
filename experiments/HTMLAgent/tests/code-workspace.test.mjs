@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  computeCodeDiffHunks,
   createCodeWorkspace,
   detectLanguage,
   formatSourceCode,
-  highlightCodeToDOM
+  highlightCodeLinesToDOM,
+  highlightCodeSliceToDOM,
+  highlightCodeToDOM,
+  validateSourceSyntax
 } from '../src/code-workspace.js';
 import { renderMarkdownInto } from '../src/markdown.js';
 
@@ -288,4 +292,145 @@ test('createCodeWorkspace 支持多文件树、多标签、双向同步、格式
   ws.setWrap(false);
   ws.destroy();
   assert.equal(textarea.hidden, false, '销毁工作台应还原 textarea 可见状态');
+});
+
+test('HTML 内嵌 <script>/<style> 完整嵌套高亮、按行区间着色与孤立片段启发式回退', () => {
+  const doc = createFakeDoc();
+  const filler = Array.from({ length: 600 }, (_, i) => `<!-- line ${i + 2} -->`).join('\n');
+  const fullHtml = [
+    '<!doctype html><html><head><style>.card { color: #0f67d4; padding: 12px; }</style></head><body>',
+    filler,
+    '<script>',
+    'function mathify(el) { const x = 42; return el ? "ok" : ""; }',
+    'function persist() { let state = { count: 1 }; return state.count + 1; }',
+    '</script></body></html>'
+  ].join('\n');
+
+  // 1. 全文 HTML 中内嵌 JS 与 CSS 必须产生着色 span（不再纯白）
+  const fullFrag = highlightCodeToDOM(doc, fullHtml, 'index.html');
+  assert.equal(fullFrag.textContent, fullHtml);
+  const fullSpans = findAll(fullFrag, n => n.nodeType === 1 && n.tagName === 'SPAN');
+  assert.ok(fullSpans.some(s => s.className.includes('vs-kw') && s.textContent === 'function'), 'HTML 内嵌 <script> 的 function 必须着关键字色');
+  assert.ok(fullSpans.some(s => s.className.includes('vs-str') && s.textContent.includes('ok')), 'HTML 内嵌 <script> 字符串必须着色');
+  assert.ok(fullSpans.some(s => s.className.includes('vs-prop') || s.className.includes('vs-num')), 'HTML 内嵌 <style> 属性/数值必须着色');
+
+  // 2. 精确按行区间 [603, 604] 截取内嵌 JS 行（模拟文件速览第 605-634 行）
+  const sliceFrag = highlightCodeSliceToDOM(doc, fullHtml, 'index.html', 603, 604);
+  assert.ok(sliceFrag.textContent.includes('function mathify'));
+  assert.ok(sliceFrag.textContent.includes('function persist'));
+  const sliceSpans = findAll(sliceFrag, n => n.nodeType === 1 && n.tagName === 'SPAN');
+  assert.ok(sliceSpans.some(s => s.className.includes('vs-kw') && s.textContent === 'function'), '区间切片必须保留 <script> 嵌套 JS 着色');
+  assert.ok(sliceSpans.some(s => s.className.includes('vs-num') && s.textContent === '42'));
+
+  // 3. highlightCodeLinesToDOM 按行返回
+  const lineEntries = highlightCodeLinesToDOM(doc, fullHtml, 'index.html', 603, 604);
+  assert.equal(lineEntries.length, 2);
+  assert.equal(lineEntries[0].lineNumber, 603);
+  assert.ok(findAll(lineEntries[0].fragment, n => n.className?.includes('vs-kw')).length > 0);
+
+  // 4. 孤立 JS / CSS 单行以 lang='html' 传入时触发启发式回退，不再纯白
+  const standaloneJs = highlightCodeToDOM(doc, 'function mathify(el){return el?1:0}', 'html');
+  assert.ok(findAll(standaloneJs, n => n.className?.includes('vs-kw')).length > 0, '孤立 JS 行应自动启发式着色');
+  const standaloneCss = highlightCodeToDOM(doc, '  color: #0f67d4;', 'html');
+  assert.ok(findAll(standaloneCss, n => n.className?.includes('vs-prop') || n.className?.includes('vs-atom') || n.className?.includes('vs-punc') || n.nodeType === 1).length > 0);
+});
+
+test('validateSourceSyntax 实时校验 HTML 内嵌 JS/CSS、JSON、TS 与语法正常状态', () => {
+  assert.equal(validateSourceSyntax('const a = 1 + 2;', 'app.js').ok, true);
+  assert.equal(validateSourceSyntax('{"ok": true, "n": 3}', 'data.json').ok, true);
+  assert.equal(validateSourceSyntax('<!doctype html><html><style>.a{color:red}</style><script>const x=1;</script></html>', 'index.html').ok, true);
+
+  const badJson = validateSourceSyntax('{\n  "a": 1,\n}', 'data.json');
+  assert.equal(badJson.ok, false);
+  assert.ok(badJson.errors.length >= 1);
+
+  const badJsInHtml = validateSourceSyntax('<html>\n<body>\n<script>\nconst ok = 1;\nfunction broken( { return 1; }\n</script>\n</body>\n</html>', 'index.html');
+  assert.equal(badJsInHtml.ok, false);
+  assert.equal(badJsInHtml.errors[0].line, 5, '应精准定位到 HTML 第 5 行的内嵌 JS 语法错误');
+
+  const badCssInHtml = validateSourceSyntax('<html>\n<style>\n.card {\n  color: red;\n</style>\n</html>', 'index.html');
+  assert.equal(badCssInHtml.ok, false);
+  assert.ok(badCssInHtml.errors.some(e => e.source === 'css' && e.message.includes('花括号')));
+});
+
+test('computeCodeDiffHunks、AI 红删绿增标记 API 与选区交 AI 修改浮动胶囊', () => {
+  const before = 'line 1\nconst title = "旧标题";\nconst obsolete = true;\nline 4\n';
+  const after = 'line 1\nconst title = "新标题";\nconst added = 123;\nline 4\n';
+  const hunks = computeCodeDiffHunks(before, after);
+  assert.equal(hunks.added, 2);
+  assert.equal(hunks.removed, 2);
+  assert.deepEqual(hunks.addedLines, [2, 3]);
+  assert.equal(hunks.deletedBlocks.length, 1);
+  assert.ok(hunks.deletedBlocks[0].text.includes('旧标题'));
+  assert.ok(hunks.wordAdds.length >= 1, '同位修改应生成词级绿增标记');
+
+  const doc = createFakeDoc();
+  const container = doc.createElement('div');
+  const textarea = doc.createElement('textarea');
+  const project = {
+    name: 'demo.html',
+    source: '',
+    files: {
+      'index.html': '<!doctype html><html><body></body></html>',
+      'src/app.js': before,
+      'PLAN.md': '# 计划\n\n- 步骤一'
+    },
+    assets: []
+  };
+  let active = 'src/app.js';
+  let askPayload = null;
+  let importedClicked = false;
+
+  const ws = createCodeWorkspace({
+    container,
+    textarea,
+    getProject: () => project,
+    getActiveFile: () => active,
+    onSelectFile: p => { active = p; },
+    onAskAIModifySelection: payload => { askPayload = payload; },
+    onImportProjectFiles: () => { importedClicked = true; }
+  });
+
+  // 记录基线并应用 AI Diff
+  ws.recordFileBaseline('src/app.js', before);
+  const diffRes = ws.applyAIDiff('src/app.js', before, after);
+  assert.equal(diffRes.added, 2);
+  assert.equal(ws.getValue(), after);
+  const diffNav = findAll(container, n => n.classList?.contains('cw-diff-nav'))[0];
+  assert.equal(diffNav.hidden, false, '有 Diff 标记时面包屑应显示修改导航条');
+  assert.ok(diffNav.textContent.includes('+2'));
+
+  // 清除标记
+  ws.clearDiffMarkers('src/app.js');
+  assert.equal(diffNav.hidden, true);
+
+  // 选区触发浮动胶囊并提交「让 AI 修改选区」
+  ws.findNext('新标题', 1, true);
+  const pill = findAll(container, n => n.classList?.contains('cw-selection-pill'))[0];
+  assert.equal(pill.hidden, false, '选中文本后应弹出选区操作胶囊');
+  const askBtn = findAll(pill, n => n.attributes?.['data-cw-pill'] === 'ask-ai')[0];
+  askBtn.dispatch('click');
+  const input = findAll(pill, n => n.classList?.contains('cw-pill-input'))[0];
+  input.value = '改为动态标题';
+  const submitBtn = findAll(pill, n => n.attributes?.['data-cw-pill'] === 'submit-ai')[0];
+  submitBtn.dispatch('click');
+  assert.ok(askPayload);
+  assert.equal(askPayload.path, 'src/app.js');
+  assert.equal(askPayload.selectionText, '新标题');
+  assert.equal(askPayload.instruction, '改为动态标题');
+  assert.equal(askPayload.lineStart, 2);
+
+  // 点击文件树「导入文件」按钮
+  const importBtn = findAll(container, n => n.attributes?.['data-cw-action'] === 'import')[0];
+  importBtn.dispatch('click');
+  assert.equal(importedClicked, true);
+
+  // .md 预览态顶栏一键「编辑」切换到源码态
+  ws.openFile('PLAN.md');
+  assert.equal(ws.getMode(), 'preview');
+  const quickEdit = findAll(container, n => n.attributes?.['data-cw-md-edit'] === 'source')[0];
+  quickEdit.dispatch('click');
+  assert.equal(ws.getMode(), 'source');
+
+  ws.destroy();
 });

@@ -160,6 +160,9 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     var customEndpointDelayMsProvider: ((_ partialText: String, _ afterVADEnd: Bool) -> Int)?
     /// 系统来电等真实音频中断结束且系统提示 `.shouldResume` 时是否自动恢复采集（默认 `false` 保持既有助手行为）。
     var autoResumeAfterSystemInterruption: Bool = false
+    /// 延迟打断开关（默认 `true`）：声学 VAD 检测到起音（如走动声、细小噪音）时绝不立即停播或触发 `onBargeInDetected`，
+    /// 必须等 STT 识别出有效文字并准备发送时才由上层显式打断，彻底根治环境噪音误打断在途操作。
+    var deferBargeInUntilTranscriptDispatched: Bool = true
 
     /// 可注入的本地端侧语音引擎（默认指向全局共享单例，便于单测注入 Mock）。
     var localTTSEngine: any LocalNeuralTTSEngineProtocol = NeuTTSLocalEngine.shared
@@ -179,6 +182,13 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     private(set) var isUsingOnDeviceSpeechRecognition = false
     private(set) var isUsingLocalSenseVoiceASR = false
     private(set) var micLevel: Double = 0
+    /// 当前是否存在任意正在播放的扬声器输出（原生远端 PCM、本地 NeuTTS、系统回退人声或外部讲题播报）。
+    var isPlayingAnyOutput: Bool {
+        isPlayingRemoteAudio
+            || isFallbackSynthesizerSpeaking
+            || isLocalNeuTTSSpeaking
+            || isExternalTTSPlaybackActive
+    }
     var isHardwareVPIOActive: Bool { usesHardwareVPIO }
     var latestFallbackPartialTranscript: String { speechCoordinator.latestPartial }
 
@@ -199,6 +209,8 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     private var canUseLocalSpeechRecognition = false
     private var usesHardwareVPIO = false
     private var isPausedBySystemInterruption = false
+    private var isCandidateBargeInWindow = false
+    private var candidateBargeInSuspendTask: Task<Void, Never>?
     private var routeRecoveryTask: Task<Void, Never>?
 
     // dBFS 对数声学 VAD（自适应底噪 + 播音初段 350ms AEC 防误打断护盾 + 760ms 自然句末停顿，杜绝句中思考被半截切走）
@@ -654,6 +666,9 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         playbackGeneration += 1
         routeRecoveryTask?.cancel()
         routeRecoveryTask = nil
+        candidateBargeInSuspendTask?.cancel()
+        candidateBargeInSuspendTask = nil
+        isCandidateBargeInWindow = false
         audioFlowWatchdogTask?.cancel()
         audioFlowWatchdogTask = nil
         endpointTimer?.cancel()
@@ -979,15 +994,17 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
 
     /// 统一同步非 VPIO 麦门控与播音活跃态回调，确保 UI 胶囊状态与语音播报真实起止严丝合缝。
     private func syncPlaybackActivityAndNotify(drainPreRollOnUnsuspend: Bool = false) {
-        let active = isRunning && !isSpeakerMuted && (
-            isPlayingRemoteAudio
-                || isFallbackSynthesizerSpeaking
-                || isLocalNeuTTSSpeaking
-                || isExternalTTSPlaybackActive
-        )
+        let active = isRunning && !isSpeakerMuted && isPlayingAnyOutput
         let becameActive = active && !lastReportedPlaybackActive
+        if !active {
+            isCandidateBargeInWindow = false
+            candidateBargeInSuspendTask?.cancel()
+            candidateBargeInSuspendTask = nil
+        }
         if !usesHardwareVPIO {
-            tapGate.setSuspendSpeechFeedForTTS(active, drainPreRoll: !active && drainPreRollOnUnsuspend)
+            // 延迟打断候选识别窗口开启期间暂不关死识别闸门，保证播音中用户真开口仍可转写为文字
+            let shouldSuspend = active && !isCandidateBargeInWindow
+            tapGate.setSuspendSpeechFeedForTTS(shouldSuspend, drainPreRoll: !shouldSuspend && drainPreRollOnUnsuspend)
         }
         if becameActive, isUsingLocalSenseVoiceASR, let session = localASRSession {
             Task { await session.reset() }
@@ -1337,6 +1354,9 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     /// Barge-In 或主动停播时瞬时清空全部待播音队列并取消在途 NeuTTS 合成，不停止麦克风采集。
     func stopOutputPlayback(drainPreRollForBargeIn: Bool = false) {
         playbackGeneration += 1
+        candidateBargeInSuspendTask?.cancel()
+        candidateBargeInSuspendTask = nil
+        isCandidateBargeInWindow = false
         cancelLocalFallbackTTSSynthesis()
         pendingFallbackUtteranceIDs.removeAll(keepingCapacity: true)
         fallbackSynthesizer?.stopSpeaking(at: .immediate)
@@ -1526,11 +1546,22 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             // 用户短暂思考后继续开口说话：立即取消尚未到期的句末计时器，防止把后半句强行切分
             endpointTimer?.cancel()
             endpointTimer = nil
+            candidateBargeInSuspendTask?.cancel()
+            candidateBargeInSuspendTask = nil
             prewarmLocalTTSEngineIfReady(force: false)
             onUserSpeechStarted?(overPlayback)
             if overPlayback && enableBargeIn {
-                flushPlaybackImmediately(drainPreRollForBargeIn: true)
-                onBargeInDetected?()
+                if deferBargeInUntilTranscriptDispatched {
+                    // 延迟打断：声学起音严禁停止播报或触发 onBargeInDetected；
+                    // 非 VPIO 模式下仅临时放开识别喂入闸门（携带 Pre-Roll），待 STT 确认有效文字并发送后再由上层执行打断。
+                    if !usesHardwareVPIO {
+                        isCandidateBargeInWindow = true
+                        tapGate.setSuspendSpeechFeedForTTS(false, drainPreRoll: true)
+                    }
+                } else {
+                    flushPlaybackImmediately(drainPreRollForBargeIn: true)
+                    onBargeInDetected?()
+                }
             }
         case .speechEnded:
             onUserSpeechEnded?()
@@ -1544,6 +1575,18 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             if usesFallbackSpeechRecognition, !isUsingLocalSenseVoiceASR, !speechCoordinator.latestPartial.isEmpty {
                 // 不再在 VAD 刚静音瞬间硬切半句：给尾音识别留 320ms 缓冲，若为未说完前缀（如「帮我」「在空白的地方」）自动留足 820ms 续说窗口
                 armFallbackEndpointTimer(for: speechCoordinator.currentGeneration, afterVADEnd: true)
+            }
+            if isCandidateBargeInWindow && !usesHardwareVPIO {
+                // 若播音仍在进行且未触发有效文字打断，待短片识别冲刷后恢复防自听门控
+                candidateBargeInSuspendTask?.cancel()
+                candidateBargeInSuspendTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(650))
+                    guard !Task.isCancelled, let self else { return }
+                    self.isCandidateBargeInWindow = false
+                    if self.isRunning && !self.isSpeakerMuted && self.isPlayingAnyOutput && !self.usesHardwareVPIO {
+                        self.tapGate.setSuspendSpeechFeedForTTS(true)
+                    }
+                }
             }
         }
 

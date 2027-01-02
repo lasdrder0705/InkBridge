@@ -140,6 +140,15 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     private var unifiedPressureCurve: CanvasPressureCurve = CanvasPressureCurve(ibCurve: InkBridgePreferencesStore.shared.pressureCurve)
     private var lastSyncedToolboxPenSignature: (ink: String, color: UInt32, width: Double)?
     private var isUnifiedTouchDown = false
+    /// 精准厘米直尺（自动识别 A4/A3 随缩放同步，支持切换按平板物理长度固定）。
+    private var usesPrecisionRuler: Bool { softHighlights }
+    private var precisionRulerView: PaperPrecisionRulerView?
+    private var rulerEdgeLock: (edgeSign: CGFloat, startAlongPt: CGFloat)?
+    /// 长按/轻捏进入临时橡皮擦后，若当前一笔尚未抬笔时松开长按，挂起切回原工具直至本笔抬笔结束。
+    private var pendingEndBarrelEraserAfterStroke = false
+    /// 图片与上方手写笔迹联动变换会话（拖动/缩放/旋转期间实时预览并在松手时纳入同一步 Undo）。
+    private var boundImageInkSession: (pageID: UUID, startItem: PageItem, originalDrawing: PKDrawing, boundIndices: Set<Int>)?
+    private let allowDirectLassoDrawForTesting = ProcessInfo.processInfo.arguments.contains("-uiTestingAllowDirectLassoDraw")
     private var paperInteractiveToolMode: PaperInteractiveToolMode = .none
     private var activeTapeColor: TapeColor = .mustard
     private var activeTapeBandWidth: CGFloat = TapeArt.defaultSize.height
@@ -456,6 +465,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
         strokeHold.onTouchDown = { [weak self] in
             self?.hoverOverlayView.hideForTouchDown()
+            if self?.session.canvasPasteMenu != nil { self?.session.canvasPasteMenu = nil }
             self?.session.onTouchDown?()
             self?.onCanvasTouchDown?()
             if let ai = self?.session.aiCoordinator, ai.isAIEnabled {
@@ -521,6 +531,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         guard let scene = notification.object as? UIScene, scene === viewIfLoaded?.window?.windowScene else { return }
         cancelUnifiedStroke()
         clearPendingUnifiedHandoffPreview()
+        finishEndingBarrelEraserIfNeeded(force: true)
         pencilBarrel.cancel()
     }
 
@@ -548,6 +559,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         if covered {
             cancelUnifiedStroke()
             clearPendingUnifiedHandoffPreview()
+            finishEndingBarrelEraserIfNeeded(force: true)
             laser.clear()
             if isPresenting {
                 setPresenting(false)
@@ -591,6 +603,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         isLeavingStack = true
         cancelUnifiedStroke()
         clearPendingUnifiedHandoffPreview()
+        finishEndingBarrelEraserIfNeeded(force: true)
         pencilBarrel.cancel()
         keepsAnchor = false
         endTextEditing()
@@ -982,6 +995,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         updateInsets()
         isBaking = false
         syncInkSelectionViewportRect()
+        syncSelectionViewportRect()
+        syncPrecisionRulerCalibration()
     }
 
     private func position(_ slot: PageSlotView, at index: Int) {
@@ -1220,6 +1235,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         if pendingPage == nil, page != session.currentPage { session.pageDidChange(page) }
         updateInkAppearance()
         dimOtherPages()
+        syncPrecisionRulerCalibration()
         mirrorPresentation()
     }
 
@@ -1382,7 +1398,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     /// A new or reused canvas takes the tool in hand.
     private func syncTool(_ canvas: PageCanvasView) {
-        canvas.take(paperTool, ruler: toolbox.isRulerActive, highlighterOnly: toolbox.eraser.highlighterOnly)
+        canvas.take(paperTool, ruler: usesPrecisionRuler ? false : toolbox.isRulerActive, highlighterOnly: toolbox.eraser.highlighterOnly)
     }
 
     private func attachCanvas(_ page: NotebookPage, to slot: PageSlotView) {
@@ -1735,7 +1751,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     private func pencilGesture(on canvas: PageCanvasView, pageID: UUID, before: PKDrawing?, rest: TimeInterval?) -> Bool {
         guard let before, !before.strokes.isEmpty, let drawn = addedStroke(on: canvas, since: before),
               PencilGestures.writes(canvas.tool), !canvas.rulerIsOut, !document.isReadOnly else { return false }
-        let minHoldDelay = max(InkBridgePreferencesStore.shared.pencilPreferences.holdToSnapDelaySeconds, 0.70)
+        let minHoldDelay = min(max(InkBridgePreferencesStore.shared.pencilPreferences.holdToSnapDelaySeconds, 0.25), ShapeSnap.holdDuration)
         if let rest, rest >= minHoldDelay, PencilGestures.circleSelects, let frame = stackFrames[pageID],
            let outline = PencilGestures.outline(of: drawn, roundInkIn: before) {
             let snapped = ShapeSnap.isEnabled ? ShapeSnap.snapped(drawn) : nil
@@ -1783,10 +1799,10 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         return strokes.last
     }
 
-    /// Draw and hold: honors InkBridge PencilSettings holdToSnapMode & holdToSnapDelaySeconds (>= 0.70s 防止快速汉字误吸附).
+    /// Draw and hold: honors InkBridge PencilSettings holdToSnapMode & holdToSnapDelaySeconds (与 ShapeSnap.holdDuration 0.35s 对齐).
     private func shape(of drawn: PKStroke?, on canvas: PageCanvasView, rest: TimeInterval?) -> (stroke: PKStroke, shape: SnappedShape)? {
         let pencilPrefs = InkBridgePreferencesStore.shared.pencilPreferences
-        let minHoldDelay = max(pencilPrefs.holdToSnapDelaySeconds, 0.70)
+        let minHoldDelay = min(max(pencilPrefs.holdToSnapDelaySeconds, 0.25), ShapeSnap.holdDuration)
         guard pencilPrefs.holdToSnapMode != .off,
               let rest,
               rest >= minHoldDelay,
@@ -2009,6 +2025,12 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     // Switching between ink and eraser re-lays the page's two PencilKit canvases. If the barrel
     // changes state mid-stroke, finish that contact with its original tool before switching.
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        if pendingEndBarrelEraserAfterStroke {
+            DispatchQueue.main.async { [weak self] in
+                self?.finishEndingBarrelEraserIfNeeded(force: false)
+            }
+            return
+        }
         guard let canvas = (canvasView as? PageCanvasView)?.owner,
               (canvas.tool is PKEraserTool) != (session.isBarrelEraserActive || toolbox.choice == .eraser) else { return }
         DispatchQueue.main.async { [weak self, weak canvas] in
@@ -2660,6 +2682,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             selectionView?.removeFromSuperview()
             selectionView = nil
             if session.selection != nil { session.selection = nil }
+            if session.selectionViewportRect != nil { session.selectionViewportRect = nil }
+            boundImageInkSession = nil
             return
         }
         let view = selectionView ?? ItemSelectionView(item: item, pageSize: slot.page.size)
@@ -2674,6 +2698,9 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         view.naturalAspect = { [weak slot, id = item.id] in slot?.itemViews[id]?.naturalAspect }
         if !view.isChanging { view.show(item) }
         view.onChange = { [weak self] item, final in self?.selectedItemChanged(item, final: final) }
+        view.onTransformSession = { [weak self] startItem, currentItem, phase in
+            self?.handleItemTransformSession(startItem: startItem, currentItem: currentItem, phase: phase)
+        }
         view.onTap = { [weak self] point in self?.tappedSelection(at: point) }
         view.onLayer = { [weak self] forward in self?.layer(forward: forward) ?? false }
         selectionView = view
@@ -2685,6 +2712,133 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
             slot.bringSubviewToFront(cropView)
         }
         layoutTextEditor()
+        syncSelectionViewportRect()
+    }
+
+    private func syncSelectionViewportRect() {
+        guard isViewLoaded,
+              cropView == nil,
+              textView == nil,
+              let view = selectionView,
+              let slot = view.superview,
+              !view.isHidden else {
+            if session.selectionViewportRect != nil { session.selectionViewportRect = nil }
+            return
+        }
+        let converted = self.view.convert(view.frame, from: slot)
+        let next: CGRect? = (converted.isNull || converted.isEmpty) ? nil : converted
+        if session.selectionViewportRect != next {
+            session.selectionViewportRect = next
+        }
+    }
+
+    /// 识别落在指定图片区域上方的手写笔迹索引（≥65% 采样点落在图片框内即绑定联动）。
+    static func boundStrokeIndices(in drawing: PKDrawing, over item: PageItem, threshold: Double = 0.65) -> Set<Int> {
+        var result = Set<Int>()
+        for (idx, stroke) in drawing.strokes.enumerated() {
+            let pts = Array(stroke.path.interpolatedPoints(by: .distance(4.0)))
+            let sampleLocations: [CGPoint]
+            if pts.isEmpty {
+                sampleLocations = Array(stroke.path).map { $0.location.applying(stroke.transform) }
+            } else {
+                sampleLocations = pts.map { $0.location.applying(stroke.transform) }
+            }
+            guard !sampleLocations.isEmpty else { continue }
+            var inside = 0
+            for pt in sampleLocations where item.contains(pt, slop: 2.0) {
+                inside += 1
+            }
+            if Double(inside) / Double(sampleLocations.count) >= threshold {
+                result.insert(idx)
+            }
+        }
+        return result
+    }
+
+    static func drawingTransformingBoundStrokes(
+        in original: PKDrawing,
+        indices: Set<Int>,
+        from startItem: PageItem,
+        to endItem: PageItem
+    ) -> PKDrawing {
+        guard !indices.isEmpty else { return original }
+        let affine = PageItem.affineTransform(from: startItem, to: endItem)
+        var strokes = original.strokes
+        for idx in indices where strokes.indices.contains(idx) {
+            strokes[idx] = InkLasso.changed(strokes[idx], by: affine)
+        }
+        return PKDrawing(strokes: strokes)
+    }
+
+    private func handleItemTransformSession(startItem: PageItem, currentItem: PageItem, phase: ItemSelectionView.TransformPhase) {
+        guard let selection = session.selection, startItem.assetFile != nil else { return }
+        let pageID = selection.pageID
+        switch phase {
+        case .began:
+            if let drawing = document.loadedInk(pageID), !drawing.strokes.isEmpty {
+                let bound = Self.boundStrokeIndices(in: drawing, over: startItem)
+                boundImageInkSession = bound.isEmpty ? nil : (pageID, startItem, drawing, bound)
+            } else {
+                boundImageInkSession = nil
+            }
+        case .changed:
+            guard let bound = boundImageInkSession, bound.pageID == pageID, let canvas = canvases[pageID] else { return }
+            let preview = Self.drawingTransformingBoundStrokes(
+                in: bound.originalDrawing,
+                indices: bound.boundIndices,
+                from: bound.startItem,
+                to: currentItem
+            )
+            applyingDrawing { canvas.ink = preview }
+        case .ended:
+            break
+        case .cancelled:
+            if let bound = boundImageInkSession, bound.pageID == pageID, let canvas = canvases[pageID] {
+                applyingDrawing { canvas.ink = bound.originalDrawing }
+            }
+            boundImageInkSession = nil
+        }
+    }
+
+    @discardableResult
+    func fitSelectedImageToPageWithBoundInk() -> Bool {
+        guard !document.isReadOnly,
+              let selection = session.selection,
+              let slot = slots[selection.pageID],
+              let startItem = slot.page.items.first(where: { $0.id == selection.itemID }),
+              startItem.assetFile != nil,
+              !startItem.isLocked else { return false }
+        let pageSize = slot.page.size
+        let margin: CGFloat = 28
+        let maxW = max(60, pageSize.width - margin * 2)
+        let maxH = max(60, pageSize.height - margin * 2)
+        let ratio = min(maxW / max(startItem.size.width, 1), maxH / max(startItem.size.height, 1))
+        var fitted = startItem
+        fitted.size = CGSize(width: (startItem.size.width * ratio).rounded(), height: (startItem.size.height * ratio).rounded())
+        fitted.center = CGPoint(x: pageSize.width * 0.5, y: pageSize.height * 0.5)
+        fitted.rotation = 0
+
+        let originalInk = document.loadedInk(selection.pageID)
+        let boundIndices = originalInk.map { Self.boundStrokeIndices(in: $0, over: startItem) } ?? []
+
+        document.undoManager.beginUndoGrouping()
+        document.updateItems(onPage: selection.pageID, actionName: "适合页面") { items in
+            if let idx = items.firstIndex(where: { $0.id == startItem.id }) {
+                items[idx] = fitted
+            }
+        }
+        if let originalInk, !boundIndices.isEmpty {
+            let transformed = Self.drawingTransformingBoundStrokes(
+                in: originalInk,
+                indices: boundIndices,
+                from: startItem,
+                to: fitted
+            )
+            _ = document.updateInk([selection.pageID: transformed], actionName: "适合页面")
+        }
+        document.undoManager.endUndoGrouping()
+        syncSelectionViewportRect()
+        return true
     }
 
     /// The selected item offers VoiceOver the selection's actions, and the one selected before gives them up.
@@ -2746,9 +2900,27 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         slot.itemViews[item.id]?.update(item, onDark: slot.page.isDark(night: night), links: linkTitles, lifted: session.liftedTapes.contains(item.id))
         slot.itemViews[item.id]?.layout(scale: bakedScale)
         selectionView?.show(item)
+        syncSelectionViewportRect()
         guard final else { return }
-        document.updateItems(onPage: selection.pageID, actionName: String(localized: "Arrange")) { items in
-            if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item }
+        let bound = boundImageInkSession
+        boundImageInkSession = nil
+        if let bound, bound.pageID == selection.pageID, !bound.boundIndices.isEmpty {
+            let transformedDrawing = Self.drawingTransformingBoundStrokes(
+                in: bound.originalDrawing,
+                indices: bound.boundIndices,
+                from: bound.startItem,
+                to: item
+            )
+            document.undoManager.beginUndoGrouping()
+            document.updateItems(onPage: selection.pageID, actionName: "调整图片与笔迹") { items in
+                if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item }
+            }
+            _ = document.updateInk([selection.pageID: transformedDrawing], actionName: "调整图片与笔迹")
+            document.undoManager.endUndoGrouping()
+        } else {
+            document.updateItems(onPage: selection.pageID, actionName: String(localized: "Arrange")) { items in
+                if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item }
+            }
         }
     }
 
@@ -2921,21 +3093,56 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
     }
 
-    /// A finger held on bare paper opens the card that pastes the clipboard's ink or picture there. The Pencil and a pointer, which write, don't.
+    /// 长按 PDF / 纸张空白处弹出「粘贴」微囊（支持剪贴板图片、手写墨迹与文本）。
     private func offerPaste(_ gesture: UILongPressGestureRecognizer) {
         guard itemHoldIsFinger, textView == nil, bakedScale > 0 else { return }
         let point = stackPoint(gesture)
         guard let id = stackFrames.first(where: { $0.value.contains(point) })?.key else { return }
-        let ink = InkClipboard.hasInk
-        guard ink ? pasteTarget(at: point)?.pageID == id : InkClipboard.pasteboard.hasImages else { return }
+        let hasInk = InkClipboard.hasInk && pasteTarget(at: point)?.pageID == id
+        let hasImage = UIPasteboard.general.hasImages
+        let hasText = (UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        guard hasInk || hasImage || hasText else { return }
         dropDot(onPage: id)
         for canvas in canvases[id]?.both ?? [] { LoneFingerHoldGuard.cancelHolds(in: canvas) }
         if lassoTap.isEnabled {
             lassoTap.isEnabled = false
             lassoTap.isEnabled = true
         }
-        session.inkMenu = InkMenu(rect: CGRect(origin: gesture.location(in: view), size: .zero), pastePoint: point, picture: !ink)
+        let ptInView = gesture.location(in: view)
+        session.canvasPasteMenu = CanvasPasteMenuRequest(
+            pointInView: ptInView,
+            stackPoint: point,
+            hasInk: hasInk,
+            hasImage: hasImage,
+            hasText: hasText
+        )
+        session.inkMenu = InkMenu(rect: CGRect(origin: ptInView, size: .zero), pastePoint: point, picture: !hasInk && hasImage)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    @discardableResult
+    func pasteText(_ text: String, at stackPoint: CGPoint) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canDraw, !trimmed.isEmpty,
+              let pageID = InkLasso.page(at: stackPoint, frames: stackFrames),
+              let pageIdx = index(of: pageID),
+              layout.frames.indices.contains(pageIdx) else { return false }
+        let frame = layout.frames[pageIdx]
+        let onPage = CGPoint(
+            x: min(max(stackPoint.x - frame.minX, 24), max(24, frame.width - 24)),
+            y: min(max(stackPoint.y - frame.minY, 20), max(20, frame.height - 20))
+        )
+        let box = TextBox(string: trimmed)
+        let width = min(max(box.naturalWidth(limit: frame.width * 0.65), 140), frame.width * 0.72)
+        let height = box.height(width: width)
+        session.addItem(
+            .text(box),
+            size: CGSize(width: width, height: height),
+            onPage: pageIdx,
+            at: onPage,
+            actionName: "粘贴文本"
+        )
+        return true
     }
 
     // MARK: Typing in a text box
@@ -3606,6 +3813,7 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         isModalShowing = showing
         if showing {
             cancelUnifiedStroke()
+            finishEndingBarrelEraserIfNeeded(force: true)
             pencilBarrel.cancel()
             session.dish = nil
         }
@@ -3639,10 +3847,13 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     }
 
     /// When a finger can draw, scrolling takes two.
+    /// 套索工具下画套索仅响应 Apple Pencil（除非启用 `-uiTestingAllowDirectLassoDraw`），单指滑动始终顺畅滚屏不误触套索。
     private func updateScrollTouches() {
+        let isLassoActive = isSelectingInk || toolbox.choice == .lasso
         let fingersDraw = switch effectivePolicy {
         case _ where isPresenting || isLaserToolActive: fingersPoint
-        case _ where isSelectingInk || textOverlay != nil: true
+        case _ where isLassoActive: allowDirectLassoDrawForTesting
+        case _ where textOverlay != nil: true
         case _ where document.isReadOnly || replay != nil || isFinding: false
         case .anyInput: true
         default: false
@@ -4147,21 +4358,23 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         return overlay.handle(at: point) != nil || overlay.shapeTab(at: point) != nil
     }
 
-    /// The Pencil lassos, and so does a finger where fingers draw. Where they scroll, a finger only drags what is
-    /// caught. A drag under way takes no more touches: they are left to scroll and zoom.
+    /// 画新套索仅响应 Apple Pencil（或 UI 测试开关 `-uiTestingAllowDirectLassoDraw`）；
+    /// 套索已选中后允许手指拖拽调节选区大小、移动与旋转，单指滑屏不误触画套索。
     private func lassoTakes(_ touch: UITouch, for recognizer: UIGestureRecognizer) -> Bool {
         if recognizer.state == .began || recognizer.state == .changed { return false }
         if !holdsInk, isOnInkHandle(touch) { return false }
-        if recognizer === lassoPan { return touch.type == .pencil || fingersDraw }
+        if recognizer === lassoPan {
+            return touch.type == .pencil || allowDirectLassoDrawForTesting
+        }
         let point = touch.location(in: contentView)
-        return !fingersDraw && bakedScale > 0 && isOnInkSelection(CGPoint(x: point.x / bakedScale, y: point.y / bakedScale))
+        return bakedScale > 0 && isOnInkSelection(CGPoint(x: point.x / bakedScale, y: point.y / bakedScale))
     }
 
     /// Where a finger scrolls, one that came down alone on what is caught or on a handle of its box moves or shapes
     /// it, and the pages stay put, as they do while a handle is held. Those drags only take a touch that landed there.
     private func fingerMovesInk(_ pan: UIPanGestureRecognizer) -> Bool {
         if inkShaping != nil || reshaping != nil { return true }
-        guard inkLasso != nil, !fingersDraw, lassoMoveOrigin == nil, !strokeHold.pencilIsNear(), pan.numberOfTouches == 1 else { return false }
+        guard inkLasso != nil, lassoMoveOrigin == nil, !strokeHold.pencilIsNear(), pan.numberOfTouches == 1 else { return false }
         return lassoDrag.numberOfTouches == 1 || inkGrip.numberOfTouches == 1
     }
 
@@ -7560,19 +7773,87 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         syncAllStickyNoteTools()
         updateShapeOverlay()
         updateInkLasso()
+        syncPrecisionRulerVisibility()
+        updateScrollTouches()
         syncUnifiedPencilCaptureState()
         if !shouldUseUnifiedPenEngine {
             cancelUnifiedStroke()
         }
+        if session.canvasPasteMenu != nil { session.canvasPasteMenu = nil }
         if toolbox.typesHandwriting { InkText.warmUp() }
         // Handwriting still waiting when the pen is put down, or the helper turned off, is read there and then.
         if !unreadWriting.isEmpty, !(toolbox.typesHandwriting && PencilGestures.writes(toolbox.tool)) { typeUnreadWriting() }
+    }
+
+    // MARK: 纸张 / PDF 精准厘米直尺管理
+
+    private func syncPrecisionRulerVisibility() {
+        guard usesPrecisionRuler, isViewLoaded else {
+            precisionRulerView?.removeFromSuperview()
+            precisionRulerView = nil
+            return
+        }
+        let wanted = toolbox.isRulerActive && !isLocked && !document.isReadOnly
+        if wanted {
+            let ruler: PaperPrecisionRulerView
+            if let existing = precisionRulerView {
+                ruler = existing
+            } else {
+                let created = PaperPrecisionRulerView()
+                created.onRequestExactAngleInput = { [weak self] currentDeg in
+                    self?.presentRulerAnglePrompt(currentDegrees: currentDeg)
+                }
+                view.insertSubview(created, belowSubview: laser)
+                created.placeCentered(in: view.bounds)
+                precisionRulerView = created
+                ruler = created
+            }
+            ruler.isHidden = false
+            syncPrecisionRulerCalibration()
+        } else {
+            rulerEdgeLock = nil
+            precisionRulerView?.setLiveDrawnLengthCM(nil)
+            precisionRulerView?.isHidden = true
+        }
+    }
+
+    private func syncPrecisionRulerCalibration() {
+        guard usesPrecisionRuler, let ruler = precisionRulerView, !ruler.isHidden, effectiveScale > 0 else { return }
+        let mode = InkBridgePreferencesStore.shared.rulerScaleMode
+        switch mode {
+        case .fixedDeviceLength:
+            let ptsPerCM = PaperPrecisionRulerView.devicePhysicalPointsPerCM(screenScale: traitCollection.displayScale)
+            ruler.updateCalibration(pointsPerCM: ptsPerCM, badgeText: "平板实长 · cm")
+        case .followPageScale:
+            let idx = min(max(currentPage, 0), max(pages.count - 1, 0))
+            let pageSize = pages.indices.contains(idx) ? pages[idx].size : PageSize.a4.points
+            let detected = PageSize.detectStandardPaper(for: pageSize)
+            let renderedWidthPt = pageSize.width * effectiveScale
+            let ptsPerCM = renderedWidthPt / max(detected.widthCM, 1.0)
+            ruler.updateCalibration(pointsPerCM: ptsPerCM, badgeText: "\(detected.label) · cm")
+        }
+    }
+
+    private func presentRulerAnglePrompt(currentDegrees: Double) {
+        let alert = UIAlertController(title: "设置直尺角度", message: "请输入 0° ~ 180° 之间的角度值", preferredStyle: .alert)
+        alert.addTextField { field in
+            field.keyboardType = .decimalPad
+            field.text = String(format: "%.1f", currentDegrees)
+            field.placeholder = "例如 30 或 45"
+        }
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "应用", style: .default) { [weak self] _ in
+            guard let text = alert.textFields?.first?.text, let val = Double(text) else { return }
+            self?.precisionRulerView?.setAngleDegrees(val)
+        })
+        present(alert, animated: true)
     }
 
     // MARK: UIPencilInteractionDelegate & 悬停预览（直连 InkBridgePreferencesStore.shared）
 
     @objc private func inkBridgePencilSettingsChanged() {
         syncUnifiedPreferencesFromStore()
+        syncPrecisionRulerCalibration()
         if !InkBridgePreferencesStore.shared.pencilPreferences.enableHoverPreview {
             hoverOverlayView.clearHover()
         }
@@ -7679,14 +7960,46 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         }
     }
 
+    func setBarrelEraserActive(_ enabled: Bool, haptics: Bool = false) {
+        setBarrelEraser(enabled, haptics: haptics)
+    }
+
     private func setBarrelEraser(_ enabled: Bool, haptics: Bool) {
-        guard session.isBarrelEraserActive != enabled else { return }
-        session.isBarrelEraserActive = enabled
-        if enabled { cancelUnifiedStroke() }
-        feedbackOnBarrelContact = enabled && haptics
+        if enabled {
+            pendingEndBarrelEraserAfterStroke = false
+            guard !session.isBarrelEraserActive else { return }
+            session.isBarrelEraserActive = true
+            cancelUnifiedStroke()
+            feedbackOnBarrelContact = haptics
+            hoverOverlayView.clearHover()
+            inkLasso?.isUserInteractionEnabled = false
+            shapeOverlay?.isUserInteractionEnabled = false
+            for canvas in allCanvases where !canvas.isInUse { syncTool(canvas) }
+            syncAllStickyNoteTools()
+            syncUnifiedPencilCaptureState()
+            return
+        }
+        guard session.isBarrelEraserActive else {
+            pendingEndBarrelEraserAfterStroke = false
+            return
+        }
+        // 若当前这一笔正在擦除且尚未抬笔，挂起切换，保持橡皮擦属性直至这一笔抬笔结束后再自动切回原工具！
+        if allCanvases.contains(where: \.isInUse) {
+            pendingEndBarrelEraserAfterStroke = true
+            return
+        }
+        finishEndingBarrelEraserIfNeeded(force: true)
+    }
+
+    private func finishEndingBarrelEraserIfNeeded(force: Bool) {
+        guard force || (pendingEndBarrelEraserAfterStroke && !allCanvases.contains(where: \.isInUse)) else { return }
+        pendingEndBarrelEraserAfterStroke = false
+        guard session.isBarrelEraserActive else { return }
+        session.isBarrelEraserActive = false
+        feedbackOnBarrelContact = false
         hoverOverlayView.clearHover()
-        inkLasso?.isUserInteractionEnabled = !enabled
-        shapeOverlay?.isUserInteractionEnabled = !enabled
+        inkLasso?.isUserInteractionEnabled = true
+        shapeOverlay?.isUserInteractionEnabled = true
         for canvas in allCanvases where !canvas.isInUse { syncTool(canvas) }
         syncAllStickyNoteTools()
         syncUnifiedPencilCaptureState()
@@ -7814,10 +8127,12 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard !isBaking else { return }
+        if session.canvasPasteMenu != nil { session.canvasPasteMenu = nil }
         updateWindow()
         trackInkDrag()
         trackEndPull()
         syncInkSelectionViewportRect()
+        syncSelectionViewportRect()
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
@@ -7857,10 +8172,13 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         guard !isBaking else { return }
+        if session.canvasPasteMenu != nil { session.canvasPasteMenu = nil }
         updateInsets()
         updateWindow()
         trackInkDrag()
         syncInkSelectionViewportRect()
+        syncSelectionViewportRect()
+        syncPrecisionRulerCalibration()
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
@@ -7878,6 +8196,8 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         updateWindow(force: true)
         trackInkDrag()
         syncInkSelectionViewportRect()
+        syncSelectionViewportRect()
+        syncPrecisionRulerCalibration()
     }
 }
 
@@ -8227,7 +8547,7 @@ extension PageStackController {
         guard canHandwriteOnCanvas,
               !isModalShowing,
               !session.isBarrelEraserActive,
-              !toolbox.isRulerActive,
+              (!toolbox.isRulerActive || usesPrecisionRuler),
               toolbox.shape == nil,
               textView == nil,
               cropView == nil else {
@@ -8246,7 +8566,7 @@ extension PageStackController {
         unifiedPreviewView.pressureCurve = unifiedPressureCurve
         let pencilPrefs = store.pencilPreferences
         unifiedPencilCapture.holdToSnapEnabled = (pencilPrefs.holdToSnapMode != .off)
-        unifiedPencilCapture.holdToSnapDuration = max(pencilPrefs.holdToSnapDelaySeconds, 0.70)
+        unifiedPencilCapture.holdToSnapDuration = min(max(pencilPrefs.holdToSnapDelaySeconds, 0.25), ShapeSnap.holdDuration)
     }
 
     /// 暴露内部识别器给单元测试验证守卫与让行契约。
@@ -8401,11 +8721,28 @@ extension PageStackController {
         unifiedActiveTarget = nil
         activeUnifiedStrokeSnapshot = nil
         pendingUnifiedCircleSelect = nil
+        rulerEdgeLock = nil
+        precisionRulerView?.setLiveDrawnLengthCM(nil)
         unifiedStrokeSession.reset()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         unifiedPreviewView.clearAll()
         CATransaction.commit()
+    }
+
+    private func projectSamplesForPrecisionRuler(_ samples: [PencilSamplePoint], lock: (edgeSign: CGFloat, startAlongPt: CGFloat)) -> [PencilSamplePoint] {
+        guard let ruler = precisionRulerView, !ruler.isHidden else { return samples }
+        var latestAlong = lock.startAlongPt
+        let projected = samples.map { sample -> PencilSamplePoint in
+            var copy = sample
+            if let hit = ruler.projectPointToRulerEdge(sample.location, forcedEdgeSign: lock.edgeSign) {
+                copy.location = hit.projected
+                latestAlong = hit.alongPt
+            }
+            return copy
+        }
+        ruler.setLiveDrawnLengthCM(abs(latestAlong - lock.startAlongPt) / max(ruler.pointsPerCM, 1.0))
+        return projected
     }
 
     /// 统一画笔事件入口（由 `unifiedPencilCapture` 驱动，同时暴露给自动化测试以便与 `NotabilityOverlayView` 做同源样本比对）。
@@ -8486,12 +8823,22 @@ extension PageStackController {
             unifiedPreviewView.pressureCurve = curve
             unifiedPreviewView.displayColorOverride = previewColor(night: night)
 
+            var initialSamples = event.coalescedSamples
+            if usesPrecisionRuler, let ruler = precisionRulerView, !ruler.isHidden,
+               let hit = ruler.projectPointToRulerEdge(probePoint) {
+                let lock = (edgeSign: hit.edgeSign, startAlongPt: hit.alongPt)
+                rulerEdgeLock = lock
+                initialSamples = projectSamplesForPrecisionRuler(initialSamples, lock: lock)
+            } else {
+                rulerEdgeLock = nil
+            }
+
             let started = unifiedStrokeSession.begin(
-                samples: event.coalescedSamples,
+                samples: initialSamples,
                 brush: brush,
                 pressureCurve: curve,
                 stabilization: stabilization,
-                bypassPositionFilter: false
+                bypassPositionFilter: rulerEdgeLock != nil
             )
             unifiedPreviewView.updateActiveRibbon(
                 coalesced: started.ribbonPoints,
@@ -8502,14 +8849,27 @@ extension PageStackController {
 
         case .moved:
             guard isUnifiedTouchDown, let snapshot = activeUnifiedStrokeSnapshot else { return }
+            let movedCoalesced: [PencilSamplePoint]
+            let movedPredicted: [PencilSamplePoint]
+            var movedPrimary = event.primarySample
+            if let lock = rulerEdgeLock {
+                movedCoalesced = projectSamplesForPrecisionRuler(event.coalescedSamples, lock: lock)
+                movedPredicted = []
+                if let ruler = precisionRulerView, let hit = ruler.projectPointToRulerEdge(movedPrimary.location, forcedEdgeSign: lock.edgeSign) {
+                    movedPrimary.location = hit.projected
+                }
+            } else {
+                movedCoalesced = event.coalescedSamples
+                movedPredicted = event.predictedSamples
+            }
             let outcome = unifiedStrokeSession.move(
-                coalesced: event.coalescedSamples,
-                predicted: event.predictedSamples,
-                primary: event.primarySample,
+                coalesced: movedCoalesced,
+                predicted: movedPredicted,
+                primary: movedPrimary,
                 brush: snapshot.brush,
                 pressureCurve: snapshot.pressureCurve,
                 stabilization: snapshot.stabilization,
-                bypassPositionFilter: false,
+                bypassPositionFilter: rulerEdgeLock != nil,
                 viewportBounds: view.bounds
             )
             if let alignedPoint = outcome.alignedAnglePoint,
@@ -8553,17 +8913,32 @@ extension PageStackController {
                 return
             }
             let pendingCircle = pendingUnifiedCircleSelect
+            let activeRulerLock = rulerEdgeLock
+            rulerEdgeLock = nil
+            precisionRulerView?.setLiveDrawnLengthCM(nil)
             unifiedActiveTarget = nil
             pendingUnifiedCircleSelect = nil
 
+            let endedCoalesced: [PencilSamplePoint]
+            var endedPrimary = event.primarySample
+            if let activeRulerLock {
+                endedCoalesced = projectSamplesForPrecisionRuler(event.coalescedSamples, lock: activeRulerLock)
+                if let ruler = precisionRulerView, let hit = ruler.projectPointToRulerEdge(endedPrimary.location, forcedEdgeSign: activeRulerLock.edgeSign) {
+                    endedPrimary.location = hit.projected
+                }
+                precisionRulerView?.setLiveDrawnLengthCM(nil)
+            } else {
+                endedCoalesced = event.coalescedSamples
+            }
+
             let completed = unifiedStrokeSession.end(
-                coalesced: event.coalescedSamples,
-                primary: event.primarySample,
+                coalesced: endedCoalesced,
+                primary: endedPrimary,
                 brush: brush,
                 pressureCurve: curve,
                 stabilization: stabilization,
-                bypassPositionFilter: false,
-                isRuler: false
+                bypassPositionFilter: activeRulerLock != nil,
+                isRuler: activeRulerLock != nil
             )
 
             // 清除预测尾段，准备无闪烁零跳变交接给原生 PKCanvasView
@@ -8749,6 +9124,8 @@ extension PageStackController {
             unifiedActiveTarget = nil
             activeUnifiedStrokeSnapshot = nil
             pendingUnifiedCircleSelect = nil
+            rulerEdgeLock = nil
+            precisionRulerView?.setLiveDrawnLengthCM(nil)
             unifiedStrokeSession.reset()
             CATransaction.begin()
             CATransaction.setDisableActions(true)

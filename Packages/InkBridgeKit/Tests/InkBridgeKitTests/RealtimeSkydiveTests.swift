@@ -345,13 +345,19 @@ final class RealtimeSkydiveTests: XCTestCase {
             XCTFail("期望 OpenAI Realtime 输出 drawShape 工具提交")
         }
 
-        // Barge-In 打断事件
+        // 延迟打断策略：声学 speech_started 不直接触发 .interrupted，仅显式 response.cancelled 触发
         let barge = OpenAIRealtimeTransport.parseServerEvent(
             #"{"type":"input_audio_buffer.speech_started"}"#,
             partialNames: &names,
             partialBuffers: &buffers
         )
-        XCTAssertTrue(barge.contains(.interrupted))
+        XCTAssertFalse(barge.contains(.interrupted))
+        let cancelled = OpenAIRealtimeTransport.parseServerEvent(
+            #"{"type":"response.cancelled"}"#,
+            partialNames: &names,
+            partialBuffers: &buffers
+        )
+        XCTAssertTrue(cancelled.contains(.interrupted))
     }
 
     func testStreamingFallbackNDJSONIncrementalParserAndSSEExtraction() throws {

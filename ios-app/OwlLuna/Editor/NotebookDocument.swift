@@ -1,7 +1,47 @@
 import Foundation
 import PencilKit
 import Observation
+import UIKit
 import os
+import InkBridgeKit
+
+/// Git 式 PDF / 纸张版本历史单条快照元数据（持久化在 `<package>/versions/index.json`，最多保留 30 条防膨胀）。
+struct PDFVersionSnapshotRecord: Codable, Hashable, Identifiable, Sendable {
+    var id: UUID
+    var createdAt: Date
+    var summary: String
+    var tag: String?
+    var pageCount: Int
+    var pageCountDelta: Int
+    var isAutoProtected: Bool
+    var hasThumbnail: Bool
+
+    init(
+        id: UUID = UUID(),
+        createdAt: Date = .now,
+        summary: String,
+        tag: String? = nil,
+        pageCount: Int,
+        pageCountDelta: Int = 0,
+        isAutoProtected: Bool = false,
+        hasThumbnail: Bool = false
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.summary = summary
+        self.tag = tag
+        self.pageCount = pageCount
+        self.pageCountDelta = pageCountDelta
+        self.isAutoProtected = isAutoProtected
+        self.hasThumbnail = hasThumbnail
+    }
+}
+
+/// 页面剪贴板条目（支持跨单页/多选剪切、拷贝与粘贴）。
+struct CopiedPageSnapshot: Sendable {
+    var page: NotebookPage
+    var ink: PKDrawing
+}
 
 /// Tells the canvas layer when the model replaced a page's ink (undo, redo, duplicate), so a live canvas can show it.
 @MainActor
@@ -32,6 +72,11 @@ final class NotebookDocument {
     private(set) var saveState: SaveState = .saved
     private(set) var notices: [DocumentNotice] = []
     private(set) var damagedPages: Set<UUID> = []
+    /// Git 式 PDF / 纸张版本历史列表（按时间倒序，最多 30 条）。
+    private(set) var versionSnapshots: [PDFVersionSnapshotRecord] = []
+    /// 本次打开期间是否发生过任意编辑（退出时决定是否自动落盘版本快照）。
+    @ObservationIgnored private(set) var hasEditsSinceOpen = false
+    @ObservationIgnored private var lastAutoSnapshotAt: Date = .distantPast
     let isReadOnly: Bool
     /// A sync swapped newer files in under it: it writes nothing more, and its editor opens the notebook again.
     private(set) var isSetAside = false
@@ -151,6 +196,7 @@ final class NotebookDocument {
             notices.append(DocumentNotice(kind: .recordingStopped, message: RecordingStop.quit.message(at: recording.duration)))
         }
         if manifestVersion != savedManifestVersion { scheduleSave(after: .zero) }
+        loadVersionSnapshots()
         #if DEBUG
         SaveInterruption.opened(self)
         #endif
@@ -313,8 +359,14 @@ final class NotebookDocument {
     func canvasDidChangeInk(_ pageID: UUID, to drawing: PKDrawing) {
         guard !isReadOnly else { return }
         let before = inks[pageID]?.drawing
+        let beforeCount = before?.strokes.count ?? 0
+        let afterCount = drawing.strokes.count
+        if beforeCount >= 4 && (beforeCount - afterCount >= 4 || Double(beforeCount - afterCount) / Double(beforeCount) >= 0.35) {
+            recordVersionSnapshot(summary: "大面积擦除前自动保护", isAutoProtected: true, respectCooldown: true)
+        }
         setInk(pageID, drawing)
         if let before { registerInkUndo(pageID, restoring: before, then: drawing) }
+        hasEditsSinceOpen = true
         inkChanged()
         recorder?.noteInk(onPage: pageID)
         if editedSinceOpen.insert(pageID).inserted {
@@ -366,10 +418,22 @@ final class NotebookDocument {
 
     private func applyInk(_ changes: [UUID: PKDrawing], actionName: String) {
         var before: [UUID: PKDrawing] = [:]
+        var totalRemovedStrokes = 0
+        var totalBeforeStrokes = 0
         for (pageID, drawing) in changes {
-            before[pageID] = inks[pageID]?.drawing ?? PKDrawing()
+            let old = inks[pageID]?.drawing ?? PKDrawing()
+            totalBeforeStrokes += old.strokes.count
+            totalRemovedStrokes += max(0, old.strokes.count - drawing.strokes.count)
+            before[pageID] = old
+        }
+        if !undoManager.isUndoing && !undoManager.isRedoing && totalBeforeStrokes >= 4 &&
+            (totalRemovedStrokes >= 4 || Double(totalRemovedStrokes) / Double(max(totalBeforeStrokes, 1)) >= 0.35) {
+            recordVersionSnapshot(summary: "\(actionName)前自动保护", isAutoProtected: true, respectCooldown: true)
+        }
+        for (pageID, drawing) in changes {
             replaceInk(pageID, with: drawing)
         }
+        hasEditsSinceOpen = true
         undoManager.registerUndo(withTarget: self) { $0.applyInk(before, actionName: actionName) }
         undoManager.setActionName(actionName)
     }
@@ -381,7 +445,11 @@ final class NotebookDocument {
         let position = min(max(index, 0), manifest.pages.count)
         for (pageID, drawing) in ink { setInk(pageID, drawing) }
         manifest.pages.insert(contentsOf: newPages, at: position)
+        hasEditsSinceOpen = true
         structureChanged()
+        if !undoManager.isUndoing && !undoManager.isRedoing {
+            recordVersionSnapshot(summary: newPages.count > 1 ? "新增 \(newPages.count) 页" : "新增页面", pageCountDelta: newPages.count, respectCooldown: true)
+        }
         let ids = newPages.map(\.id)
         undoManager.registerUndo(withTarget: self) { document in
             document.removePages(ids, actionName: actionName)
@@ -393,8 +461,14 @@ final class NotebookDocument {
         guard !isReadOnly else { return }
         let removed = manifest.pages.enumerated().filter { ids.contains($0.element.id) }.map { (offset: $0.offset, page: $0.element) }
         guard !removed.isEmpty else { return }
+        if !undoManager.isUndoing && !undoManager.isRedoing {
+            recordVersionSnapshot(summary: removed.count > 1 ? "删除 \(removed.count) 页前保护" : "删除第 \(removed[0].offset + 1) 页前保护", isAutoProtected: true, respectCooldown: false)
+        }
         let placeholder = removed.count == manifest.pages.count ? manifest.defaults.newPage() : nil
         applyRemoval(removed, placeholder: placeholder, actionName: actionName)
+        if !undoManager.isUndoing && !undoManager.isRedoing {
+            recordVersionSnapshot(summary: removed.count > 1 ? "已删除 \(removed.count) 页" : "已删除页面", pageCountDelta: -removed.count, respectCooldown: false)
+        }
     }
 
     /// Removing every page leaves one blank page. Redo re-applies exactly the same change, same placeholder
@@ -540,10 +614,398 @@ final class NotebookDocument {
         guard let index = index(of: pageID) else { return }
         let page = manifest.pages[index]
         guard page.template != nil || page.notebookPaper != nil, page.template != template || page.paperColor != color else { return }
-        updatePage(pageID, actionName: String(localized: "Change Paper")) {
+        updatePage(pageID, actionName: "更改纸张模板") {
             $0.background = .template(template)
             $0.paperColor = color
             $0.paperID = nil
+            $0.extra["templateConfigured"] = .bool(true)
+        }
+        recordVersionSnapshot(summary: "更换模板为「\(template.displayName)」", respectCooldown: true)
+    }
+
+    /// 供 PDF / 纸张右上角「模板设置」调用：支持对空白 PDF、此前已设置过模板的页面或当前页随时再次更换模板与纸色（一步可撤销）。
+    func applyTemplateSettings(
+        template: PaperTemplate,
+        color: PaperColor,
+        pageID: UUID,
+        applyToAllTemplatePages: Bool = false
+    ) {
+        guard !isReadOnly else { return }
+        let targets: [UUID]
+        if applyToAllTemplatePages {
+            let matching = manifest.pages.filter {
+                $0.id == pageID || $0.template != nil || $0.extra["templateConfigured"]?.boolValue == true
+            }.map(\.id)
+            targets = matching.isEmpty ? [pageID] : matching
+        } else {
+            targets = [pageID]
+        }
+        undoManager.beginUndoGrouping()
+        for targetID in targets {
+            guard let idx = index(of: targetID) else { continue }
+            let current = manifest.pages[idx]
+            if current.template == template && current.paperColor == color && current.extra["templateConfigured"]?.boolValue == true {
+                continue
+            }
+            updatePage(targetID, actionName: "模板设置") {
+                $0.background = .template(template)
+                $0.paperColor = color
+                $0.paperID = nil
+                $0.extra["templateConfigured"] = .bool(true)
+            }
+        }
+        undoManager.endUndoGrouping()
+        hasEditsSinceOpen = true
+        recordVersionSnapshot(summary: "更换模板 · \(template.displayName)", respectCooldown: false)
+    }
+
+    /// 清除指定页面上的全部手写笔迹、贴图与便签，保留页面原本的 PDF 或纸张模板底图（一步可撤销 + 自动版本快照）。
+    func clearPages(_ pageIDs: [UUID]) async {
+        guard !isReadOnly, !pageIDs.isEmpty else { return }
+        recordVersionSnapshot(summary: pageIDs.count > 1 ? "清除 \(pageIDs.count) 页前保护" : "清除页面前保护", isAutoProtected: true, respectCooldown: false)
+        var inkChanges: [UUID: PKDrawing] = [:]
+        for id in pageIDs where index(of: id) != nil {
+            let current = await ink(id)
+            if !current.strokes.isEmpty {
+                inkChanges[id] = PKDrawing()
+            }
+        }
+        undoManager.beginUndoGrouping()
+        if !inkChanges.isEmpty {
+            _ = updateInk(inkChanges, actionName: "清除页面")
+        }
+        for id in pageIDs {
+            guard let idx = index(of: id) else { continue }
+            if manifest.pages[idx].hasItems || manifest.pages[idx].hasStickyNotes {
+                updatePage(id, actionName: "清除页面") {
+                    $0.items = []
+                    $0.stickyNotes = []
+                }
+            }
+        }
+        undoManager.endUndoGrouping()
+        hasEditsSinceOpen = true
+        recordVersionSnapshot(summary: pageIDs.count > 1 ? "清除 \(pageIDs.count) 个页面" : "清除页面内容", respectCooldown: false)
+    }
+
+    /// 复制背景：新建与目标页完全一致的模板或 PDF/图片底图页面，但不包含手写笔迹、贴图与便签（一步可撤销）。
+    @discardableResult
+    func duplicatePageBackgrounds(_ pageIDs: [UUID]) -> Int? {
+        guard !isReadOnly else { return nil }
+        let chosen = Set(pageIDs)
+        var cleanCopies: [NotebookPage] = []
+        var lastIndex: Int?
+        for (idx, page) in manifest.pages.enumerated() where chosen.contains(page.id) {
+            var copy = page.duplicated()
+            copy.inkHash = nil
+            copy.items = []
+            copy.stickyNotes = []
+            cleanCopies.append(copy)
+            lastIndex = idx
+        }
+        guard let lastIndex, !cleanCopies.isEmpty else { return nil }
+        insertPages(cleanCopies, at: lastIndex + 1, actionName: "复制背景")
+        return lastIndex + 1
+    }
+
+    /// 顺时针旋转指定页面 90°（同步旋转页面尺寸、手写笔迹、图片/文本框条目与便签，一步可撤销）。
+    func rotatePagesClockwise(_ pageIDs: [UUID]) async {
+        guard !isReadOnly, !pageIDs.isEmpty else { return }
+        var inkUpdates: [UUID: PKDrawing] = [:]
+        var prepared: [(id: UUID, oldSize: CGSize)] = []
+        for id in pageIDs {
+            guard let idx = index(of: id), !manifest.pages[idx].isBoard else { continue }
+            let oldSize = manifest.pages[idx].size
+            prepared.append((id, oldSize))
+            let drawing = await ink(id)
+            if !drawing.strokes.isEmpty {
+                // 顺时针 90°: (x, y) -> (oldH - y, x)
+                let transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: oldSize.height, ty: 0)
+                let rotatedStrokes = drawing.strokes.map { stroke -> PKStroke in
+                    var copy = stroke
+                    copy.transform = stroke.transform.concatenating(transform)
+                    return copy
+                }
+                inkUpdates[id] = PKDrawing(strokes: rotatedStrokes)
+            }
+        }
+        guard !prepared.isEmpty else { return }
+        undoManager.beginUndoGrouping()
+        for entry in prepared {
+            let oldSize = entry.oldSize
+            updatePage(entry.id, actionName: "旋转页面") { page in
+                page.size = CGSize(width: oldSize.height, height: oldSize.width)
+                let currentRot = (page.extra["pageRotationDeg"]?.intValue ?? 0)
+                page.extra["pageRotationDeg"] = .number(Double((currentRot + 90) % 360))
+                if page.hasItems {
+                    page.items = page.items.map { item in
+                        var updated = item
+                        updated.center = CGPoint(x: oldSize.height - item.center.y, y: item.center.x)
+                        updated.rotation += .pi / 2
+                        return updated
+                    }
+                }
+                if page.hasStickyNotes {
+                    page.stickyNotes = page.stickyNotes.map { note in
+                        var updated = note
+                        let cx = oldSize.height - note.rect.midY
+                        let cy = note.rect.midX
+                        updated.rect = CGRect(
+                            x: max(8, cx - note.rect.width * 0.5),
+                            y: max(8, cy - note.rect.height * 0.5),
+                            width: note.rect.width,
+                            height: note.rect.height
+                        )
+                        return updated
+                    }
+                }
+            }
+        }
+        if !inkUpdates.isEmpty {
+            _ = updateInk(inkUpdates, actionName: "旋转页面")
+        }
+        undoManager.endUndoGrouping()
+        hasEditsSinceOpen = true
+    }
+
+    /// 在首页插入精致封面页（含居中笔记标题文本框，一步可撤销）。
+    func insertCoverPage(before index: Int = 0) {
+        guard !isReadOnly else { return }
+        let anchorSize = manifest.pages.indices.contains(index) ? manifest.pages[index].size : manifest.defaults.pageSize.points
+        var cover = NotebookPage(background: .template(.blank), paperColor: .ivory, size: anchorSize)
+        var titleBox = TextBox(string: manifest.title.isEmpty ? "学习笔记" : manifest.title)
+        titleBox.fontSize = 30
+        titleBox.isBold = true
+        titleBox.alignment = .center
+        let boxWidth = min(anchorSize.width * 0.72, 420)
+        let boxHeight = titleBox.height(width: boxWidth)
+        let titleItem = PageItem(
+            content: .text(titleBox),
+            center: CGPoint(x: anchorSize.width * 0.5, y: anchorSize.height * 0.42),
+            size: CGSize(width: boxWidth, height: boxHeight)
+        )
+        cover.items = [titleItem]
+        cover.extra["isCoverPage"] = .bool(true)
+        cover.extra["templateConfigured"] = .bool(true)
+        insertPages([cover], at: min(max(index, 0), manifest.pages.count), actionName: "添加封面")
+    }
+
+    /// 导出指定页面快照到剪贴板列表（含全部手写笔迹）。
+    func snapshotPagesForClipboard(_ pageIDs: [UUID]) async -> [CopiedPageSnapshot] {
+        let chosen = Set(pageIDs)
+        var result: [CopiedPageSnapshot] = []
+        for page in manifest.pages where chosen.contains(page.id) {
+            let drawing = await ink(page.id)
+            result.append(CopiedPageSnapshot(page: page, ink: drawing))
+        }
+        return result
+    }
+
+    /// 将剪贴板页面粘贴到指定位置之后（生成新 UUID 并完整保留笔迹与条目，一步可撤销）。
+    @discardableResult
+    func pasteCopiedPages(_ snapshots: [CopiedPageSnapshot], at index: Int) -> Int? {
+        guard !isReadOnly, !snapshots.isEmpty else { return nil }
+        var newPages: [NotebookPage] = []
+        var newInks: [UUID: PKDrawing] = [:]
+        for snap in snapshots {
+            var copy = snap.page.duplicated()
+            copy.inkHash = nil
+            newPages.append(copy)
+            if !snap.ink.strokes.isEmpty {
+                newInks[copy.id] = PKDrawing(strokes: snap.ink.strokes)
+            }
+        }
+        let pos = min(max(index, 0), manifest.pages.count)
+        insertPages(newPages, at: pos, ink: newInks, actionName: "粘贴页面")
+        return pos
+    }
+
+    // MARK: - Git 式 PDF / 纸张版本历史（轻量本地快照，最多保留 30 条防膨胀）
+
+    private static let maxVersionSnapshots = 30
+
+    private var versionsRootURL: URL {
+        package.url.appending(path: "versions", directoryHint: .isDirectory)
+    }
+
+    private var versionsIndexURL: URL {
+        versionsRootURL.appending(path: "index.json")
+    }
+
+    func loadVersionSnapshots() {
+        let url = versionsIndexURL
+        guard let data = try? Data(contentsOf: url) else {
+            versionSnapshots = []
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = (try? decoder.decode([PDFVersionSnapshotRecord].self, from: data)) ?? []
+        versionSnapshots = decoded.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    /// 创建一条轻量化版本快照并异步持久化到本地 `versions/` 目录（自动裁切至最多 30 条）。
+    func recordVersionSnapshot(
+        summary: String,
+        tag: String? = nil,
+        pageCountDelta: Int = 0,
+        isAutoProtected: Bool = false,
+        respectCooldown: Bool = false,
+        thumbnailImage: UIImage? = nil
+    ) {
+        guard !isReadOnly, !isSetAside else { return }
+        let now = Date.now
+        if respectCooldown && tag == nil && now.timeIntervalSince(lastAutoSnapshotAt) < 12.0 {
+            return
+        }
+        lastAutoSnapshotAt = now
+
+        let snapshotID = UUID()
+        let cleanedTag = tag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = PDFVersionSnapshotRecord(
+            id: snapshotID,
+            createdAt: now,
+            summary: summary,
+            tag: cleanedTag?.isEmpty == false ? cleanedTag : nil,
+            pageCount: manifest.pages.count,
+            pageCountDelta: pageCountDelta,
+            isAutoProtected: isAutoProtected,
+            hasThumbnail: thumbnailImage != nil
+        )
+
+        var updated = versionSnapshots
+        updated.insert(record, at: 0)
+        var prunedIDs: [UUID] = []
+        if updated.count > Self.maxVersionSnapshots {
+            let dropped = updated.suffix(from: Self.maxVersionSnapshots)
+            prunedIDs = dropped.map(\.id)
+            updated = Array(updated.prefix(Self.maxVersionSnapshots))
+        }
+        versionSnapshots = updated
+
+        let manifestSnapshot = manifest
+        var inkDataMap: [UUID: Data] = [:]
+        for page in manifestSnapshot.pages {
+            if let loaded = inks[page.id]?.drawing {
+                if !loaded.strokes.isEmpty {
+                    inkDataMap[page.id] = loaded.dataRepresentation()
+                }
+            } else {
+                let existingURL = package.inkURL(page.id)
+                if let diskData = try? Data(contentsOf: existingURL), !diskData.isEmpty {
+                    inkDataMap[page.id] = diskData
+                }
+            }
+        }
+        let thumbData = thumbnailImage?.jpegData(compressionQuality: 0.72)
+        let rootURL = versionsRootURL
+        let indexURL = versionsIndexURL
+        let indexSnapshot = updated
+
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+            let snapDir = rootURL.appending(path: snapshotID.uuidString, directoryHint: .isDirectory)
+            let inkDir = snapDir.appending(path: "ink", directoryHint: .isDirectory)
+            try? fm.createDirectory(at: inkDir, withIntermediateDirectories: true)
+
+            if let manifestBytes = try? ManifestCodec.encode(manifestSnapshot) {
+                try? manifestBytes.write(to: snapDir.appending(path: "manifest.json"), options: .atomic)
+            }
+            for (pageID, bytes) in inkDataMap {
+                try? bytes.write(to: inkDir.appending(path: "\(pageID.uuidString).pkdrawing"), options: .atomic)
+            }
+            if let thumbData {
+                try? thumbData.write(to: snapDir.appending(path: "preview.jpg"), options: .atomic)
+            }
+            for oldID in prunedIDs {
+                try? fm.removeItem(at: rootURL.appending(path: oldID.uuidString, directoryHint: .isDirectory))
+            }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            if let indexBytes = try? encoder.encode(indexSnapshot) {
+                try? indexBytes.write(to: indexURL, options: .atomic)
+            }
+        }
+
+        InkBridgeDiagnosticLogger.shared.log(
+            .canvas,
+            action: "pdf.version.snapshot",
+            detail: "summary=\(summary) pages=\(manifest.pages.count) delta=\(pageCountDelta)"
+        )
+    }
+
+    func versionSnapshotThumbnail(for id: UUID) -> UIImage? {
+        let thumbURL = versionsRootURL
+            .appending(path: id.uuidString, directoryHint: .isDirectory)
+            .appending(path: "preview.jpg")
+        guard let data = try? Data(contentsOf: thumbURL) else { return nil }
+        return UIImage(data: data)
+    }
+
+    /// 一键恢复到指定历史版本（恢复前自动为当前状态创建保护快照，防误操作不可逆）。
+    @discardableResult
+    func restoreVersionSnapshot(_ record: PDFVersionSnapshotRecord, currentThumbnail: UIImage? = nil) async -> Bool {
+        guard !isReadOnly, !isSetAside else { return false }
+        let snapDir = versionsRootURL.appending(path: record.id.uuidString, directoryHint: .isDirectory)
+        let manifestURL = snapDir.appending(path: "manifest.json")
+        guard let manifestData = try? Data(contentsOf: manifestURL),
+              let decoded = try? ManifestCodec.decode(manifestData, fallbackID: id) else {
+            return false
+        }
+        let restoredManifest = decoded.manifest
+
+        // 恢复前自动创建保护快照
+        recordVersionSnapshot(
+            summary: "恢复「\(record.summary)」前自动保护",
+            isAutoProtected: true,
+            respectCooldown: false,
+            thumbnailImage: currentThumbnail
+        )
+
+        let inkDir = snapDir.appending(path: "ink", directoryHint: .isDirectory)
+        var restoredInks: [UUID: PKDrawing] = [:]
+        for page in restoredManifest.pages {
+            let inkURL = inkDir.appending(path: "\(page.id.uuidString).pkdrawing")
+            if let data = try? Data(contentsOf: inkURL),
+               let drawing = try? NotebookPackage.decodeInk(data) {
+                restoredInks[page.id] = drawing
+            } else {
+                restoredInks[page.id] = PKDrawing()
+            }
+        }
+
+        manifest = restoredManifest
+        manifest.modifiedAt = .now
+        for (pageID, drawing) in restoredInks {
+            setInk(pageID, drawing)
+            inkObserver?.document(self, didReplaceInkOf: pageID)
+        }
+        hasEditsSinceOpen = true
+        structureChanged()
+        _ = await save()
+
+        InkBridgeDiagnosticLogger.shared.log(
+            .canvas,
+            action: "pdf.version.restore",
+            detail: "target=\(record.id.uuidString) summary=\(record.summary) pages=\(manifest.pages.count)"
+        )
+        return true
+    }
+
+    func deleteVersionSnapshot(_ id: UUID) {
+        versionSnapshots.removeAll { $0.id == id }
+        let rootURL = versionsRootURL
+        let indexURL = versionsIndexURL
+        let indexSnapshot = versionSnapshots
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            try? fm.removeItem(at: rootURL.appending(path: id.uuidString, directoryHint: .isDirectory))
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            if let bytes = try? encoder.encode(indexSnapshot) {
+                try? bytes.write(to: indexURL, options: .atomic)
+            }
         }
     }
 

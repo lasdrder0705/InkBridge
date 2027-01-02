@@ -49,9 +49,21 @@
   display:inline-flex;align-items:center;gap:6px;flex:none;
 }
 #chat .dsh-dock .composer-rows > button,
-#chat .dsh-dock .composer-end > button {
+#chat .dsh-dock .composer-end > .icon-button {
   width:36px;height:36px;min-height:0;margin:0;padding:0;
   border-radius:50%;border:0;background:var(--dock-key);color:var(--dock-fg);
+}
+#chat .dsh-dock .composer-end > .ghost-tab-btn {
+  height:28px;min-height:28px;margin:0;padding:0 9px;border-radius:8px;
+  border:1px solid color-mix(in srgb,var(--dock-fg) 16%,transparent);
+  background:color-mix(in srgb,var(--dock-fg) 6%,transparent);
+  color:var(--dock-dim);font:600 11.5px/1 var(--mono,ui-monospace,monospace);
+  letter-spacing:.02em;
+}
+#chat .dsh-dock .composer-end > .ghost-tab-btn:active {
+  background:color-mix(in srgb,var(--dock-accent) 16%,transparent);
+  border-color:color-mix(in srgb,var(--dock-accent) 42%,transparent);
+  color:var(--dock-accent);
 }
 #chat .dsh-dock #stop-run {
   background:var(--red-soft,#fdf1ef);color:var(--red,#b93a2e);
@@ -61,21 +73,34 @@
 #chat .dsh-dock #send {background:var(--dock-accent);color:var(--dsh-on-accent,white)}
 #chat .dsh-dock #send .icon {width:21px;height:21px;stroke-width:1.55}
 #chat .dsh-dock #send.stop .icon {width:18px;height:18px;fill:currentColor}
-#chat .dsh-dock #prompt:placeholder-shown ~ .composer-end #send:not(.stop) {
+#chat .dsh-dock .composer-rows:has(#prompt:placeholder-shown) .composer-end #send:not(.stop) {
   background:color-mix(in srgb,var(--dock-fg) 12%,transparent);
   color:color-mix(in srgb,var(--dock-fg) 40%,transparent);
 }
-.dsh-dock #prompt, .dock-measure {
+.dsh-dock .prompt-stack {
+  position:relative;min-width:0;width:100%;display:grid;
+}
+.dsh-dock #prompt, .dsh-dock .prompt-ghost, .dock-measure {
   margin:0; border:0; padding:0; font:400 var(--dsh-font-size,15px)/1.45 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;
   white-space:pre-wrap; overflow-wrap:anywhere; word-break:normal; letter-spacing:normal;
 }
+.dsh-dock .prompt-ghost {
+  grid-area:1/1;pointer-events:none;user-select:none;-webkit-user-select:none;
+  overflow:hidden;color:transparent;min-width:0;width:100%;box-sizing:border-box;
+}
+.dsh-dock .prompt-ghost .ghost-prefix {color:transparent}
+.dsh-dock .prompt-ghost .ghost-suffix {
+  color:color-mix(in srgb,var(--dock-fg) 36%,transparent);
+}
 .dock-measure {position:absolute;visibility:hidden;pointer-events:none;top:0;left:0;contain:layout}
 #chat .dsh-dock #prompt {
-  min-height:36px;height:36px;max-height:none;min-width:0;field-sizing:fixed;
+  grid-area:1/1;position:relative;z-index:1;background:transparent;
+  min-height:36px;height:36px;max-height:none;min-width:0;width:100%;field-sizing:fixed;
   scrollbar-width:none;color:var(--dock-fg);caret-color:var(--dock-accent);-webkit-appearance:none;
 }
 #chat .dsh-dock #prompt::placeholder {color:var(--dock-dim);white-space:nowrap;text-overflow:ellipsis}
-#chat .dsh-dock .opened #prompt {grid-area:1/1/2/-1;padding-inline:8px}
+#chat .dsh-dock #prompt[data-has-ghost=true]::placeholder {color:transparent}
+#chat .dsh-dock .opened .prompt-stack {grid-area:1/1/2/-1;padding-inline:8px}
 .dock-tools {display:none}
 .opened .dock-tools {display:flex;min-width:0;overflow-x:auto;scrollbar-width:none;gap:4px;justify-content:safe center}
 .dock-tools button {min-height:0;height:34px;padding:0 9px;gap:4px;font-size:13px;border-radius:17px;color:var(--dock-dim)}

@@ -30,13 +30,31 @@ struct HomeQADeskView: View {
     @Environment(LibraryStore.self) private var libraryStore
     @Environment(\.windowChromeMetrics) private var windowChromeMetrics
 
+    var initialAutoSubmitImage: UIImage? = nil
+    var initialPrompt: String? = nil
+    var backButtonTitle: String = "返回书架"
     var onClose: () -> Void
-    var onOpenSavedNotebook: ((UUID) -> Void)?
+    var onOpenSavedNotebook: ((UUID) -> Void)? = nil
+
+    init(
+        initialAutoSubmitImage: UIImage? = nil,
+        initialPrompt: String? = nil,
+        backButtonTitle: String = "返回书架",
+        onClose: @escaping () -> Void,
+        onOpenSavedNotebook: ((UUID) -> Void)? = nil
+    ) {
+        self.initialAutoSubmitImage = initialAutoSubmitImage
+        self.initialPrompt = initialPrompt
+        self.backButtonTitle = backButtonTitle
+        self.onClose = onClose
+        self.onOpenSavedNotebook = onOpenSavedNotebook
+    }
 
     @StateObject private var lessonOwner = LessonSessionOwner(windowID: "home-qa-\(UUID().uuidString)")
     private var controller: LessonSessionController { lessonOwner.controller }
     @State private var store = UnifiedAIServiceStore.shared
     @State private var externalDisplay = ExternalDisplay.shared
+    @State private var didAutoSubmitInitialMaterial = false
 
     // 多模态输入弹窗状态
     @State private var showingCamera = false
@@ -113,7 +131,7 @@ struct HomeQADeskView: View {
 
     private var deskChrome: LessonBoardDeskChrome {
         LessonBoardDeskChrome(
-            backTitle: "返回书架",
+            backTitle: backButtonTitle,
             topBarLeadingInset: topBarLeadingPadding,
             onBack: closeDesk,
             onPickCamera: openCameraSafely,
@@ -188,6 +206,11 @@ struct HomeQADeskView: View {
         .background(IBColor.bgWorkbench.ignoresSafeArea())
         .onAppear {
             configureControllerCallbacks()
+            if !didAutoSubmitInitialMaterial, let image = initialAutoSubmitImage {
+                didAutoSubmitInitialMaterial = true
+                photoImport?.cancel()
+                photoImport = Task { await autoSubmitInitialImage(image, prompt: initialPrompt) }
+            }
         }
         .onChange(of: pendingSaveNotice) { _, notice in
             guard let notice else { return }
@@ -312,7 +335,7 @@ struct HomeQADeskView: View {
             Button(action: closeDesk) {
                 HStack(spacing: 4) {
                     InkBridgeIcon(.chevronLeft, size: 15, color: IBColor.textPrimary)
-                    Text("返回书架")
+                    Text(backButtonTitle)
                         .font(IBFont.footnoteSemibold)
                         .foregroundStyle(IBColor.textPrimary)
                         .lineLimit(1)
@@ -795,6 +818,42 @@ struct HomeQADeskView: View {
     private func handlePickedImage(_ image: UIImage, label: String) {
         photoImport?.cancel()
         photoImport = Task { await preparePickedImage(image, label: label) }
+    }
+
+    private func autoSubmitInitialImage(_ image: UIImage, prompt: String?) async {
+        guard !Task.isCancelled else { return }
+        let normalized = await Task.detached(priority: .userInitiated) {
+            Self.encodeNormalizedJPEG(image: image, maxDimension: 2560)
+        }.value
+        guard !Task.isCancelled else { return }
+        photoImport = nil
+        guard let normalizedJPEG = normalized else {
+            showStatus("题目图片处理失败，请重试。", isError: true)
+            return
+        }
+        let trimmedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePrompt = (trimmedPrompt?.isEmpty == false) ? trimmedPrompt : nil
+        let source = LessonSource(
+            kind: .photoAttachment,
+            isReadOnly: true
+        )
+        let draft = LessonMaterialDraft(
+            source: source,
+            compositeImageData: normalizedJPEG,
+            preferredMode: .composite,
+            initialQuestion: effectivePrompt
+        )
+        InkBridgeDiagnosticLogger.shared.log(
+            .teaching,
+            action: "home_qa_auto_submit",
+            detail: "back=\(backButtonTitle), hasPrompt=\(effectivePrompt != nil)"
+        )
+        controller.prepare(material: draft, skipConfirmation: true)
+        if let effectivePrompt {
+            controller.submitTextQuestion(effectivePrompt)
+        } else {
+            controller.startTeaching()
+        }
     }
 
     /// 相册退出动画期间不在主线程解码大图和压缩 JPEG。换题或关闭后丢弃迟到结果。

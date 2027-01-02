@@ -221,8 +221,12 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
                 out.append(.interrupted)
             }
             if let inputTrans = serverContent["inputTranscription"] as? [String: Any],
-               let text = inputTrans["text"] as? String, !text.isEmpty {
-                out.append(.userTranscript(text: text, isFinal: false))
+               let rawText = inputTrans["text"] as? String,
+               let validText = SkydiveTranscriptBargeInFilter.normalizedValidUtterance(
+                rawText,
+                isOperationOrPlaybackActive: false
+               ) {
+                out.append(.userTranscript(text: validText, isFinal: false))
             }
             if let outputTrans = serverContent["outputTranscription"] as? [String: Any],
                let text = outputTrans["text"] as? String, !text.isEmpty {

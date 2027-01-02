@@ -1,6 +1,7 @@
 import SwiftUI
 import CryptoKit
 import Speech
+import AVFoundation
 import InkBridgeKit
 import InkBridgeAuthoring
 
@@ -1466,6 +1467,70 @@ final class CourseAuthoringVoiceInputService: InkAuthoringVoiceInputProvider {
     }
 }
 
+/// 面向 Harness `decodeFile` 的原生音视频离线转写服务：
+/// 优先调用软件内置 `SherpaSenseVoiceEngine.shared`（SenseVoice-Small int8 + Silero VAD），
+/// 未下载本地模型时自动回退系统 `SFSpeechRecognizer`，供工程内音频与视频音轨解码复用。
+@MainActor
+final class CourseAuthoringMediaDecoderService: InkAuthoringMediaDecoderProvider {
+    static let shared = CourseAuthoringMediaDecoderService()
+
+    static func installIfNeeded() {
+        InkAuthoringViewController.sharedMediaDecoderProvider = shared
+    }
+
+    private init() {}
+
+    func transcribeAudioFile(at url: URL, locale: String) async throws -> InkAuthoringAudioTranscriptionResult {
+        let localVoice = UnifiedAIServiceStore.shared.bindings.localVoice
+        if localVoice.preferLocalSenseVoiceASR, await SherpaSenseVoiceEngine.shared.isAvailable {
+            let result = try await SherpaSenseVoiceEngine.shared.transcribeAudioFile(
+                at: url,
+                language: .auto,
+                contextHints: ["HTML", "CSS", "JavaScript", "SVG", "KaTeX", "课件", "公式", "函数", "几何"]
+            )
+            return InkAuthoringAudioTranscriptionResult(
+                transcript: result.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                engine: "sensevoice",
+                durationSec: result.audioDurationSeconds
+            )
+        }
+        let targetLocale = locale.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "zh-CN" : locale
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: targetLocale)) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable else {
+            return InkAuthoringAudioTranscriptionResult(
+                transcript: "",
+                engine: "unavailable",
+                durationSec: nil,
+                error: "端侧语音识别模型未下载且系统语音识别暂不可用。"
+            )
+        }
+        return await withCheckedContinuation { continuation in
+            let request = SFSpeechURLRecognitionRequest(url: url)
+            request.shouldReportPartialResults = false
+            var resumed = false
+            recognizer.recognitionTask(with: request) { result, error in
+                guard !resumed else { return }
+                if let result, result.isFinal {
+                    resumed = true
+                    continuation.resume(returning: InkAuthoringAudioTranscriptionResult(
+                        transcript: result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines),
+                        engine: "system-speech",
+                        durationSec: nil
+                    ))
+                } else if let error {
+                    resumed = true
+                    continuation.resume(returning: InkAuthoringAudioTranscriptionResult(
+                        transcript: "",
+                        engine: "system-speech",
+                        durationSec: nil,
+                        error: error.localizedDescription
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// 嵌入式分屏 AI 开发工坊 SwiftUI 宿主（内置 `.ignoresSafeArea(.keyboard)` 避免与 `LabHost.KeyboardOverlap` 双重扣减键盘高度）。
 struct CourseSplitEditorHost: View {
     @Environment(\.windowChromeMetrics) private var windowChromeMetrics
@@ -1493,6 +1558,7 @@ struct CourseSplitEditorHost: View {
         .ignoresSafeArea(.keyboard)
         .onAppear {
             CourseAuthoringVoiceInputService.installIfNeeded()
+            CourseAuthoringMediaDecoderService.installIfNeeded()
         }
         .onDisappear {
             CourseAuthoringVoiceInputService.shared.cancelVoiceInput()

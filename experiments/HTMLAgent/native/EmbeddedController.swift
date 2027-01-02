@@ -7,6 +7,7 @@ import WebKit
 public final class InkAuthoringViewController: UIViewController {
     public static weak var sharedModelProvider: (any InkAuthoringModelProvider)?
     public static weak var sharedVoiceInputProvider: (any InkAuthoringVoiceInputProvider)?
+    public static weak var sharedMediaDecoderProvider: (any InkAuthoringMediaDecoderProvider)?
 
     /// 用于没有打包离线排版引擎的本地旧课件。新课件自带运行时，脚本会直接退出。
     public static let localCourseMathScript: String? = {

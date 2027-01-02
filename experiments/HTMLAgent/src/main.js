@@ -8,7 +8,8 @@ import {StreamPacer} from './dsh-go/stream-pacer.js';
 import {renderMarkdownInto} from './markdown.js';
 import {createScrollFollow} from './dsh-go/scroll-follow.js';
 import {createFollowUpQueue} from './dsh-go/follow-up-queue.js';
-import {chatCompletion,ChatResponseError} from './dsh-go/chat-stream.js';
+import {chatCompletion,ChatResponseError,parseGrillChoicesFromMarkdown,formatDesignChoicesReply} from './dsh-go/chat-stream.js';
+import {createModel} from './models.js';
 import {ModelRequestTimeout} from './model-timeout.js';
 import {gatewayCompletion} from './dsh-go/gateway-stream.js';
 import {renderDetail} from './dsh-go/detail.js';
@@ -22,6 +23,7 @@ import {canFinalize,finishGoal,finalAnswerText} from './development.js';
 import {sourceFiles} from './project.js';
 import { native, withTimeoutAndAbort } from './bridge.js';
 import { $, all, el, icon, btn, field, box, toast, dateText, showError, input } from './ui.js';
+import * as projectMod from './project.js';
 import { openProject, fromHTML, fromFiles, updateProjectFiles, exportProjectZip, normalizeSource, materializeOffline, addImage, addPDF, listPDFs, resolveProjectAsset, decodeDataURLBytes, encodeBytesBase64, removeAsset, attachImages, missingImages, assetToken } from './project.js';
 import { inspectPDFBytes, createPDFBytes, editPDFBytes } from './pdf-tools.js';
 import { listScaffolds, createScaffold } from './scaffolds.js';
@@ -31,6 +33,7 @@ import { demoTransport, demoConfig, demoPrompt, exampleHTML, blankHTML } from '.
 import { runTask,rememberCheck,toolTitles } from './agent.js';
 import { session, drawModel, settings, dismissSettings } from './session.js';
 import { showChanges, computeProjectDiffSummary, showAssets, showChecks, showPDFPanel, historyRows } from './panels.js';
+import * as codeWorkspaceMod from './code-workspace.js';
 import { createCodeWorkspace, highlightCodeToDOM, formatSourceCode } from './code-workspace.js';
 import { WORKFLOW_MODES, buildSlashCatalog, createSlashMenu, parseLeadingSlashDirectives } from './slash-commands.js';
 import { publicLink } from './sources.js';
@@ -39,7 +42,7 @@ import { createOptions } from './options-panel.js';
 import { createWebPanel } from './webpanel.js';
 import { gitPanel } from './gitpanels.js';
 import { attachWorkspace,syncWorkspace,currentChat,makeChat,newChat,selectChat,restoreConversation,deleteChat,recommendations,
-  recordGoal,invalidateGoal,generationRecovery } from './workspaces.js';
+  normalizeGoal,recordGoal,invalidateGoal,generationRecovery } from './workspaces.js';
 import { estimateTokens,outputTarget } from './runtime.js';
 import {
   buildStableTurnMessages,
@@ -79,6 +82,227 @@ let ink=null,splitExpanded=false,canvasState=null,activeVirtualFile=null;
 let codeWorkspace=null,slashMenu=null;
 const selectedModes=new Set(),selectedSkills=new Set(),selectedPlugins=new Set();
 const voiceInputState={recording:false,prefix:'',engine:''};
+const ghostState={suffix:'',prefix:'',timer:null,abort:null,seq:0,dismissedPrefix:null,lastRemoteKey:''};
+const thoughtRevealPacers=new WeakMap();
+const decodeFileBridge=args=>native('decodeFile',args);
+function findPlanFileEntry(doc){
+  if(!doc?.files)return null;
+  const key=Object.keys(doc.files).find(k=>k.toLowerCase()==='plan.md'||k.toLowerCase().endsWith('/plan.md'));
+  return key?{path:key,content:String(doc.files[key]||'')}:null;
+}
+function extractGoalFromText(rawText,fromPlan=false){
+  const text=String(rawText||'').trim();
+  if(!text)return null;
+  const lines=text.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+  let title='';
+  for(const line of lines){
+    const clean=line.replace(/^#+\s*/,'').replace(/^[-*]\s*(?:\[[ xX]\]\s*)?/,'').replace(/^\d+[.、)）]\s*/,'').trim();
+    if(clean.length>=2){title=limit(clean,200);break}
+  }
+  if(!title)title=limit(text.replace(/\s+/g,' '),200);
+  const items=[];
+  const seen=new Set();
+  for(const line of lines){
+    if(items.length>=10)break;
+    const taskMatch=/^(?:[-*]\s*\[[ xX ]\]\s*|[-*]\s+|\d{1,2}[.、)）]\s+|##\s+)(.+)$/.exec(line);
+    if(!taskMatch)continue;
+    const label=taskMatch[1].replace(/\*\*([^*]+)\*\*/g,'$1').replace(/`([^`]+)`/g,'$1').trim();
+    if(!label||label.length<3||label.length>180)continue;
+    if(fromPlan&&/^(整体架构|目录与?文件结构|核心内容|视觉方向|验收标准)$/.test(label))continue;
+    if(seen.has(label))continue;
+    seen.add(label);
+    items.push({label});
+  }
+  return normalizeGoal({title,status:'active',items});
+}
+function clearGhostSuggestion({cancelTimer=true,abortRemote=true}={}){
+  if(cancelTimer&&ghostState.timer){clearTimeout(ghostState.timer);ghostState.timer=null}
+  if(abortRemote&&ghostState.abort){ghostState.abort.abort();ghostState.abort=null}
+  ghostState.suffix='';
+  ghostState.prefix='';
+  const host=$('prompt-ghost');
+  if(host){
+    const pre=host.querySelector('.ghost-prefix'),suf=host.querySelector('.ghost-suffix');
+    if(pre)pre.textContent='';
+    if(suf)suf.textContent='';
+  }
+  const field=$('prompt');
+  if(field)delete field.dataset.hasGhost;
+  const tabBtn=$('ghost-tab-btn');
+  if(tabBtn)tabBtn.hidden=true;
+}
+function renderGhostSuggestion(prefix,suffix){
+  const field=$('prompt'),host=$('prompt-ghost'),tabBtn=$('ghost-tab-btn');
+  const cleanSuffix=String(suffix||'').replace(/[\r\n]+/g,' ').replace(/\s{2,}/g,' ').slice(0,88);
+  if(!field||!host||!cleanSuffix||field.value!==prefix||busy||dialog.open||slashMenu?.isOpen?.()){
+    clearGhostSuggestion({cancelTimer:false,abortRemote:false});
+    return;
+  }
+  ghostState.prefix=prefix;
+  ghostState.suffix=cleanSuffix;
+  const pre=host.querySelector('.ghost-prefix'),suf=host.querySelector('.ghost-suffix');
+  if(pre)pre.textContent=prefix;
+  if(suf)suf.textContent=cleanSuffix;
+  field.dataset.hasGhost='true';
+  if(tabBtn)tabBtn.hidden=false;
+  if(book?.workspace)renderDock({job:jobs.get(chatID()),book,busy,plan,busySendMode:options.prefs.harness.busySendMode});
+}
+function computeLocalGhostSuggestion(prefix){
+  const trimmed=String(prefix||'');
+  if(!book?.workspace||busy||dialog.open)return '';
+  if(trimmed.startsWith('/')||trimmed.startsWith('@'))return '';
+  const doc=current();
+  const planEntry=findPlanFileEntry(doc);
+  const failures=allChecks().filter(failedCheck);
+  const last=book.messages.at(-1);
+  if(!trimmed){
+    if(failures.length)return '修复检查中发现的布局或报错问题，并重新截屏验证。';
+    if(planEntry&&(last?.plan||book.messages.length>0))return '请严格按 PLAN.md 实施全部模块并完成 iPad 预览验收。';
+    if(last?.role==='assistant'&&last.status==='ok'&&last.suggestions?.length)return limit(last.suggestions[0],60);
+    if(isNewDocument(book))return '制作一份交互式高中数学课件，含动态图像、规范公式与分步讲解。';
+    return '优化当前页面视觉层级、公式排版与触控交互，并截屏核验。';
+  }
+  const rules=[
+    [/^(?:请|帮我)?优化$/, '当前页面的视觉层级、留白节奏与平板触控交互，并截屏复核。'],
+    [/^(?:请|帮我)?修复$/, '检查中发现的排版溢出、公式渲染与交互问题并重新验证。'],
+    [/^(?:请|帮我)?增加|^(?:请|帮我)?添加$/, '一组可交互的参数滑块与实时可视化演示，保持界面克制简洁。'],
+    [/^(?:请|帮我)?改[成造]|^(?:请|帮我)?重构$/, '更清晰的分步互动教学结构，确保公式上下排版无重叠。'],
+    [/^(?:按|根据)\s*plan/i, ' 严格分步实施全部功能，并在 1194×834 视口完成自检。'],
+    [/^(?:检查|测试|验证)$/, '所有按钮交互、公式渲染与横竖屏适配，修复异常项。']
+  ];
+  for(const [re,tail] of rules){
+    if(re.test(trimmed.trim()))return tail;
+  }
+  return '';
+}
+function sanitizeGhostContinuation(prefix,raw){
+  let text=String(raw||'').trim().replace(/^["'「『`]+|["'」』`]+$/g,'').replace(/\r?\n[\s\S]*$/,'').trim();
+  if(!text)return '';
+  if(prefix&&text.startsWith(prefix))text=text.slice(prefix.length);
+  const tailWord=prefix.slice(-12);
+  if(tailWord.length>=4&&text.startsWith(tailWord))text=text.slice(tailWord.length);
+  return text.slice(0,72);
+}
+function scheduleGhostCompletion(){
+  const field=$('prompt');
+  if(!field||!book?.workspace||busy||dialog.open||slashMenu?.isOpen?.()){
+    clearGhostSuggestion();
+    return;
+  }
+  const value=field.value;
+  const caretAtEnd=(field.selectionStart??value.length)===value.length&&(field.selectionEnd??value.length)===value.length;
+  if(!caretAtEnd||value.startsWith('/')||value.startsWith('@')||value.length>400){
+    clearGhostSuggestion();
+    return;
+  }
+  if(ghostState.dismissedPrefix===value){
+    clearGhostSuggestion({cancelTimer:true,abortRemote:true});
+    return;
+  }
+  ghostState.dismissedPrefix=null;
+  const local=computeLocalGhostSuggestion(value);
+  if(local)renderGhostSuggestion(value,local);
+  else clearGhostSuggestion({cancelTimer:false,abortRemote:false});
+  if(ghostState.timer){clearTimeout(ghostState.timer);ghostState.timer=null}
+  if(ghostState.abort){ghostState.abort.abort();ghostState.abort=null}
+  if(!session.config)return;
+  const remoteKey=chatID()+'|'+book.messages.length+'|'+value;
+  if(remoteKey===ghostState.lastRemoteKey)return;
+  const seq=++ghostState.seq;
+  ghostState.timer=setTimeout(async()=>{
+    ghostState.timer=null;
+    if(seq!==ghostState.seq||busy||dialog.open||$('prompt')?.value!==value||!session.config)return;
+    const ac=new AbortController();
+    ghostState.abort=ac;
+    const ghostRunID='ghost-'+newID();
+    try{
+      const cfg=options.config();
+      const doc=current();
+      const lastMsg=book.messages.at(-1);
+      const ctxSummary=[
+        '当前课件：'+(doc?.name||'新课件'),
+        findPlanFileEntry(doc)?'工程内已有 PLAN.md':'',
+        lastMsg?.text?'上轮摘要：'+limit(lastMsg.text.replace(/\s+/g,' '),240):'',
+        value?`用户当前已输入前缀：「${value}」`:'用户输入框为空，请给出最自然的一句下一步开发指令。'
+      ].filter(Boolean).join('\n');
+      const model=createModel({
+        ...cfg,
+        effort:'low',
+        output:80,
+        showReasoning:false,
+        onReasoning:undefined,
+        onUsage:undefined,
+        onModelOutput:undefined,
+        vision:false,
+        promptCache:false
+      },makeStatelessTransport(cfg,ghostRunID));
+      const res=await model.doGenerate({
+        prompt:[
+          {role:'system',content:'你是输入框行内补全助手。只输出紧接在用户光标后的简短中文续写文本（最多 36 字，单行，不要引号、不要解释、不要重复用户已输入的文字）。'},
+          {role:'user',content:[{type:'text',text:ctxSummary}]}
+        ],
+        maxOutputTokens:80,
+        temperature:0.2,
+        abortSignal:ac.signal
+      });
+      if(ac.signal.aborted||seq!==ghostState.seq||$('prompt')?.value!==value)return;
+      const rawOut=(res?.content||[]).filter(p=>p.type==='text').map(p=>p.text).join('')||res?.text||'';
+      const nextSuffix=sanitizeGhostContinuation(value,rawOut);
+      ghostState.lastRemoteKey=remoteKey;
+      if(nextSuffix)renderGhostSuggestion(value,nextSuffix);
+    }catch{}
+    finally{
+      if(ghostState.abort===ac)ghostState.abort=null;
+    }
+  },600);
+}
+function acceptGhostCompletion(){
+  const field=$('prompt');
+  if(!field||!ghostState.suffix||field.value!==ghostState.prefix)return false;
+  const nextVal=(field.value+ghostState.suffix).slice(0,field.maxLength||6000);
+  clearGhostSuggestion();
+  field.value=nextVal;
+  field.focus();
+  field.setSelectionRange(nextVal.length,nextVal.length);
+  drawComposer();
+  return true;
+}
+function activateGoalDirect(explicitText=''){
+  noFileBusy();
+  const field=$('prompt');
+  const rawInput=String(explicitText||'').trim()||String(field?.value||'').trim().replace(/^\/(?:goal|目标)\s*/i,'').trim();
+  const doc=current();
+  const planEntry=findPlanFileEntry(doc);
+  const sourceText=rawInput||planEntry?.content?.trim()||'';
+  if(!sourceText){
+    selectedModes.add('goal');
+    renderModeChips();
+    drawComposer();
+    field?.focus();
+    toast('请输入目标内容，或先用 /plan 生成 PLAN.md 后直接执行目标。');
+    return;
+  }
+  const fromPlan=!rawInput&&Boolean(planEntry);
+  const nextGoal=extractGoalFromText(sourceText,fromPlan);
+  if(!nextGoal)return;
+  book.workspace.goal=nextGoal;
+  plan=false;
+  selectedModes.delete('goal');
+  selectedModes.delete('plan');
+  selectedModes.delete('grill-me');
+  saveSoon(0);
+  if(rawInput&&field&&!explicitText){field.value='';clearGhostSuggestion()}
+  drawComposer();
+  if(busy){
+    toast(fromPlan?'已载入 PLAN.md 作为当前目标，待本轮结束后继续。':'已保存当前目标，待本轮结束后继续。');
+    return;
+  }
+  const execPrompt=fromPlan
+    ?`请严格按当前工程 PLAN.md 设定的目标与清单逐项实施并验证：\n${limit(sourceText,4800)}`
+    :rawInput;
+  toast(fromPlan?'已自动读取 PLAN.md 作为目标并开始执行…':'已将当前输入设为目标并开始执行…');
+  submit(false,true,execPrompt).catch(showError);
+}
 const dialog=$('modal');
 const current = ()=>active(book);
 const noBusy = () => {
@@ -163,7 +387,7 @@ const notebookTasks=notebookActivity({jobs,persist:saveEditors,canResume:()=>
   !$('prompt').value&&![...inputs.values()].some(Boolean)&&!pendingReferences()
 });
 const canNavigate=['sidebar','newChat','chats','projects','new','open','searchChat','detail','tools','dockSide','showPreview','showCode','showPDF','returnChat','splitExpand','splitClose','syncCanvas','toggleAutoSyncCanvas','scrollBottom','about'];
-const nextTurnConfigCommands=['thinking','skills','agents','plugins','context','presets','plan','harness','settings','permissions','addContext','webToggle','goal','attachLink','attachImage','photos','pin','unpin','pickElement','circleElement','quoteCode','browser','webGo','webBack','webForward','webReload','webOpenFile','webAskAI','attachPage','find','voiceInput','slashMenu'];
+const nextTurnConfigCommands=['thinking','skills','agents','plugins','context','presets','plan','harness','settings','permissions','addContext','webToggle','goal','attachLink','attachImage','photos','pin','unpin','pickElement','circleElement','quoteCode','browser','webGo','webBack','webForward','webReload','webOpenFile','webAskAI','attachPage','find','voiceInput','slashMenu','acceptGhost'];
 const inProject=who=>Array.from(jobs.values()).filter(job=>job.owner===who);
 const chatID=()=>book?.workspace?.activeChat;
 function stashChat(){
@@ -974,7 +1198,7 @@ async function pickFiles(kind){
     const binary=atob(item.data);
     const bytes=new Uint8Array(binary.length);
     for(let i=0;i<bytes.length;i++)bytes[i]=binary.charCodeAt(i);
-    return {name:item.name,bytes};
+    return {name:item.name,bytes,...(item.mime?{mime:item.mime}:{})};
   });
 }
 async function openCopy(){
@@ -1596,8 +1820,8 @@ function handleSlashSelect(item,ctx){
     const id=item.modeId||String(item.id||'').replace(/^mode:/,'');
     clearToken();
     if(id==='compact'){drawComposer();runManualCompact('').catch(showError);return}
-    if(id==='goal'){drawComposer();options.goal();return}
-    if(id==='plan'){plan=true;drawComposer();toast('已开启计划模式（只读规划）。');$('prompt').focus();return}
+    if(id==='goal'){drawComposer();activateGoalDirect();return}
+    if(id==='plan'){plan=true;drawComposer();toast('已开启架构规划模式（将生成完整 PLAN.md，不锁只读）。');$('prompt').focus();return}
     selectedModes.add(id);
     renderModeChips();
     drawComposer();
@@ -1665,19 +1889,17 @@ function drawComposer(){
   updateSendButton();
   taskTabs();
   for(const b of all('[data-do="plan"]')) {
-    b.setAttribute('aria-pressed',String(plan));b.title=plan?'计划模式 · 本轮只读，点击退出':'先做计划 · 暂不修改课件';
+    b.setAttribute('aria-pressed',String(plan));b.title=plan?'架构规划模式 · 本轮输出 PLAN.md，完成后自动退出':'架构规划 · 先生成完整 PLAN.md';
   }
   const field=$('prompt');
   const area=$('chat-suggestions');
   const typing=field.value.trim();
   const slashOpen=slashMenu?.isOpen?.()===true;
-  const rows=slashOpen?[]:
-    typing==='@'?[
+  // 移除输入框上方静态提示词预设条；仅当用户输入 @ 时展示快捷引用操作
+  const rows=slashOpen||typing!=='@'?[]:[
       {title:'点选',run:()=>attachments.select('point')},{title:'圈选',run:()=>attachments.select('lasso')},
       {title:'图片',run:()=>attachments.choose()},{title:'链接',run:()=>attachments.linkDialog()},
-      {title:'网页',run:()=>showWork('browser')},{title:'当前页',run:pin}]:
-    !options.prefs.suggest||typing||busy==='file'?[]:recommendations({goal:book.workspace.goal,attachments:attachments.items,reference,
-      issues:allChecks(),pending:!!book.pending,messages:book.messages,blank:isNewDocument(book),tab});
+      {title:'网页',run:()=>showWork('browser')},{title:'当前页',run:pin}];
   const signature=JSON.stringify(rows);
   if(signature!==lastSuggestions){
     lastSuggestions=signature;
@@ -1687,21 +1909,17 @@ function drawComposer(){
       const b=btn(row.title,async()=>{
         noFileBusy();
         if(row.run){field.value='';drawComposer();await row.run();return}
-        if(row.action==='applyPlan')plan=false;
-        if(row.action==='attachImage'){
-          const count=attachments.items.length;await attachments.choose();
-          if(count===attachments.items.length)return;
-        }
         insertPrompt(row.prompt);
       },'suggestion');
       b.title=row.prompt||row.title;area.append(b);
     }
   }
+  scheduleGhostCompletion();
   scheduleLayout();
 }
 function togglePlan(){
   noFileBusy();plan=!plan;drawComposer();
-  toast(plan?'计划模式已开启。下一轮只允许查看课件、运行检查和给出建议。':options.access().readOnly?'当前权限为只读。':'已退出计划模式。');
+  toast(plan?'架构规划模式已开启：本轮将输出完整 PLAN.md（具备完整读写权限，完成后自动恢复并可一键执行）。':options.access().readOnly?'当前权限为只读。':'已退出规划模式。');
 }
 function contextMenu(){
   noFileBusy();
@@ -1802,7 +2020,7 @@ function commandsInText(value) {
   $('prompt').value='';drawComposer();
   if(['permissions','权限'].includes(cmd))options.permissionPanel();
   else if(['model','模型'].includes(cmd))openSettings();
-  else if(['goal','目标'].includes(cmd))options.goal(rest);
+  else if(['goal','目标'].includes(cmd))activateGoalDirect(rest);
   else if(['branch','git','分支'].includes(cmd))branches();
   else if(['context','上下文'].includes(cmd))options.context();
   else if(['compact','压缩'].includes(cmd))runManualCompact(rest).catch(showError);
@@ -1973,7 +2191,7 @@ function readProjectFileContent(filePath){
   if(slice)return {path:filePath,content:source.slice(slice.start,slice.end),virtual:false,slice};
   return null;
 }
-function openFileInWorkspace(filePath,{lineStart,lineEnd}={}){
+function openFileInWorkspace(filePath,{lineStart,lineEnd,mode}={}){
   if(!book||!filePath)return;
   const doc=current();
   if(doc.files&&Object.hasOwn(doc.files,filePath)){
@@ -1982,7 +2200,7 @@ function openFileInWorkspace(filePath,{lineStart,lineEnd}={}){
   }
   showWork('source');
   if(codeWorkspace?.openFile){
-    codeWorkspace.openFile(filePath,{lineStart,lineEnd});
+    codeWorkspace.openFile(filePath,{lineStart,lineEnd,mode});
     return;
   }
   const found=readProjectFileContent(filePath);
@@ -2009,12 +2227,17 @@ function openFileQuickPreview(filePath,{lineStart,lineEnd,detailPreview}={}){
   }else{
     bodyNode=el('div','file-preview-code');
     const maxLines=Math.min(lines.length,800);
+    const sliceHighlight=typeof codeWorkspaceMod.highlightCodeLinesToDOM==='function'
+      ? codeWorkspaceMod.highlightCodeLinesToDOM(document,content,filePath||ext||'html',1,maxLines)
+      : null;
     for(let i=0;i<maxLines;i++){
       const ln=i+1;
       const inRange=lineStart&&ln>=lineStart&&ln<=(lineEnd||lineStart);
       const lineNode=el('div','file-preview-line'+(inRange?' hl':''));
       const codeSpan=el('span');
-      if(typeof highlightCodeToDOM==='function'&&lines[i]){
+      if(sliceHighlight&&sliceHighlight[i]?.fragment){
+        codeSpan.append(sliceHighlight[i].fragment);
+      }else if(typeof highlightCodeToDOM==='function'&&lines[i]){
         try{
           const colored=highlightCodeToDOM(document,lines[i],ext||'html');
           if(colored)codeSpan.append(colored);else codeSpan.textContent=lines[i];
@@ -2081,6 +2304,7 @@ function streamStep(s){
     delete_file:['trash','amber'],rename_file:['compose','amber'],create_scaffold:['filePlus','violet'],list_scaffolds:['folder','blue'],
     view_diff:['diff','violet'],find_text:['pick','violet'],search_files:['pick','violet'],
     search_web:['globe','violet'],read_web:['globe','blue'],browse_web:['globe','teal'],browser_use:['wand','teal'],
+    ask_design_choices:['plan','indigo'],list_project_files:['folder','blue'],read_decoded_file:['document','teal'],
     install_package:['folder','teal'],download_project:['folder','amber'],
     read_note_canvas:['eye','teal'],list_note_pages:['document','blue'],import_note_image:['image','teal'],
     inspect_pdf:['pdf','blue'],create_pdf:['pdf','amber'],edit_pdf:['pdf','violet'],export_pdf:['export','teal'],
@@ -2134,9 +2358,18 @@ function streamStep(s){
   }
   return row;
 }
-function fillThoughtBody(body,actionsWrap,note,open){
+function stopThoughtReveal(row){
+  const existing=thoughtRevealPacers.get(row);
+  if(existing){
+    existing.dispose();
+    thoughtRevealPacers.delete(row);
+  }
+}
+function fillThoughtBody(body,actionsWrap,note,open,{row=null,animate=false}={}){
+  if(row)stopThoughtReveal(row);
   if(!open){
     body.replaceChildren();
+    body.classList.remove('md-rendered');
     if(actionsWrap)actionsWrap.hidden=true;
     return;
   }
@@ -2152,6 +2385,38 @@ function fillThoughtBody(body,actionsWrap,note,open){
     if(actionsWrap)actionsWrap.hidden=true;
     return;
   }
+  if(animate&&row&&text.length>12){
+    body.classList.remove('md-rendered');
+    const streamEl=el('div','thought-stream-text');
+    const textNode=document.createTextNode('');
+    streamEl.append(textNode);
+    body.replaceChildren(streamEl);
+    if(actionsWrap)actionsWrap.hidden=true;
+    const pacer=new StreamPacer((shown)=>{
+      if(!row.isConnected||!row.open){stopThoughtReveal(row);return}
+      if(shown.startsWith(textNode.data))textNode.appendData(shown.slice(textNode.length));
+      else textNode.data=shown;
+      threadFollow.scheduleFollow();
+    },{
+      maxLag:0.42,
+      minRate:140,
+      rateSeconds:0.45,
+      onDone:()=>{
+        if(!row.isConnected||!row.open)return;
+        thoughtRevealPacers.delete(row);
+        body.classList.add('md-rendered','thought-md');
+        renderAssistantMarkdown(body,text);
+        if(actionsWrap){
+          actionsWrap.hidden=false;
+          actionsWrap.replaceChildren(btn('复制思考',messageCopy(text),'quiet mini','document'));
+        }
+        threadFollow.onContentChange();
+      }
+    });
+    thoughtRevealPacers.set(row,pacer);
+    pacer.reveal(text);
+    return;
+  }
   body.classList.add('md-rendered','thought-md');
   renderAssistantMarkdown(body,text);
   if(actionsWrap){
@@ -2159,18 +2424,21 @@ function fillThoughtBody(body,actionsWrap,note,open){
     actionsWrap.replaceChildren(btn('复制思考',messageCopy(text),'quiet mini','document'));
   }
 }
-function thoughtRow(note,open){
+function thoughtRow(note,open=false){
   const label=(note.agent?note.agent+' · ':'')+(note.opaque?'深度思考':note.kind==='summary'?'思考摘要':'思考');
-  const row=toggleRow(note,label,thoughtSummary(note.text),'stars','indigo',open);
+  // 思考步骤融入 AI 操作流且默认收起；仅当用户显式展开过该条时恢复展开
+  const initialOpen=expanded.has(note)?expanded.get(note):Boolean(open);
+  const row=toggleRow(note,label,thoughtSummary(note.text),'stars','indigo',initialOpen);
+  row.classList.add('step-thought');
   const body=el('div','body-text thought-md');
   const actionsWrap=box('thought-actions');
   actionsWrap.hidden=true;
-  fillThoughtBody(body,actionsWrap,note,row.open);
+  fillThoughtBody(body,actionsWrap,note,row.open,{row,animate:false});
   row.ontoggle=()=>{
     if(!row.isConnected)return;
     expanded.set(note,row.open);
     if(!row.classList.contains('streaming')){
-      fillThoughtBody(body,actionsWrap,note,row.open);
+      fillThoughtBody(body,actionsWrap,note,row.open,{row,animate:row.open});
     }
     threadFollow.onContentChange();
   };
@@ -2255,7 +2523,7 @@ function createFoldedHistoryGroup(m,initialEnd,open){
     const limitEnd=Math.min(endCount,curSteps.length);
     const startIdx=Math.max(0,limitEnd-visibleLimit);
     const showReasoning=options.prefs.harness.showReasoning;
-    const openReasoning=options.prefs.harness.expandReasoning===true;
+    const openReasoning=false;
     const before=turnParts(m,showReasoning);
     const frag=document.createDocumentFragment();
     if(startIdx>0){
@@ -2458,7 +2726,7 @@ function collapseStreamingThought(view,note){
   view.row.classList.remove('streaming');
   const finalText=note?.text||view.thoughtLatestText||view.thought?.data||'';
   if(view.tail)view.tail.textContent=thoughtSummary(finalText);
-  if(note&&!expanded.has(note))view.row.open=options.prefs.harness.expandReasoning===true;
+  if(note&&!expanded.has(note))view.row.open=false;
   if(view.thought)view.thought.data=view.row.open?finalText:'';
 }
 function ensurePacers(view){
@@ -2476,14 +2744,12 @@ function ensurePacers(view){
       }
       if(view.row.classList.contains('streaming')&&view.tail){
         const now=performance.now();
-        if(hasMore&&now-lastTailAt<40)return;
-        const snippet=shown.slice(-260);
-        if(snippet!==lastTailText){
+        if(hasMore&&now-lastTailAt<60)return;
+        const summary=thoughtSummary(shown,72)||'正在思考…';
+        if(summary!==lastTailText){
           lastTailAt=now;
-          lastTailText=snippet;
-          view.tail.textContent=snippet;
-          // 固定 3 行滚动窗纯写 scrollTop=1e6，绝不触发同步 scrollHeight 布局读，也不扰动 #thread 滚动。
-          view.tail.scrollTop=1e6;
+          lastTailText=summary;
+          view.tail.textContent=summary;
         }
       }
     });
@@ -2530,27 +2796,28 @@ function paintLive(view,draft){
     if(!view.row){
       threadFollow.runMutation(()=>{
         if(!process.parentNode)body.before(process);
-        view.row=thoughtRow({...note,text:''},options.prefs.harness.expandReasoning===true);
-        view.row.open=expanded.get(note)??(options.prefs.harness.expandReasoning===true);
+        view.row=thoughtRow({...note,text:''},false);
+        view.row.open=expanded.get(note)??false;
         const bodyNode=view.row.querySelector('.body-text');
+        const streamEl=el('div','thought-stream-text');
         view.thought=document.createTextNode('');
-        bodyNode.replaceChildren(view.thought);
+        streamEl.append(view.thought);
+        bodyNode.replaceChildren(streamEl);
         view.row.ontoggle=()=>{
           if(!view.row.isConnected)return;
           expanded.set(note,view.row.open);
           if(view.row.open&&view.thought){
-            view.thought.data=view.thoughtLatestText||note.text||'';
+            // 点开正在进行的思考时用 StreamPacer 平滑流式揭示，避免整块生硬弹出
+            view.thought.data='';
+            view.thoughtPacer?.reveal(note.text||view.thoughtLatestText||'');
           }else if(!view.row.open){
             if(view.thought)view.thought.data='';
-            if(view.row.classList.contains('streaming')&&view.tail){
-              view.tail.scrollTop=1e6;
-            }
           }
           threadFollow.onContentChange();
         };
         view.row.classList.add('streaming');
         view.tail=view.row.querySelector('.stream-note');
-        view.tail.textContent='';
+        view.tail.textContent='正在思考…';
         process.append(view.row);
         view.activeThoughtNote=note;
         view.thoughtNodes.set(note,view.row);
@@ -2756,12 +3023,12 @@ function patchModelCommit(answer,live){
       const actionsNode=view.row.querySelector('.thought-actions');
       const committedRow=view.row;
       if(committed){
-        if(bodyNode)fillThoughtBody(bodyNode,actionsNode,committed,committedRow.open);
+        if(bodyNode)fillThoughtBody(bodyNode,actionsNode,committed,committedRow.open,{row:committedRow,animate:false});
         if(view.tail)view.tail.textContent=thoughtSummary(committed.text);
         committedRow.ontoggle=()=>{
           if(!committedRow.isConnected)return;
           expanded.set(committed,committedRow.open);
-          if(bodyNode)fillThoughtBody(bodyNode,actionsNode,committed,committedRow.open);
+          if(bodyNode)fillThoughtBody(bodyNode,actionsNode,committed,committedRow.open,{row:committedRow,animate:committedRow.open});
           threadFollow.onContentChange();
         };
         if(view.activeThoughtNote&&view.activeThoughtNote!==committed){
@@ -2770,10 +3037,10 @@ function patchModelCommit(answer,live){
         view.thoughtNodes.set(committed,committedRow);
       }else if(view.activeThoughtNote){
         const fallbackNote={text:view.thoughtLatestText||''};
-        if(bodyNode)fillThoughtBody(bodyNode,actionsNode,fallbackNote,committedRow.open);
+        if(bodyNode)fillThoughtBody(bodyNode,actionsNode,fallbackNote,committedRow.open,{row:committedRow,animate:false});
         committedRow.ontoggle=()=>{
           if(!committedRow.isConnected)return;
-          if(bodyNode)fillThoughtBody(bodyNode,actionsNode,fallbackNote,committedRow.open);
+          if(bodyNode)fillThoughtBody(bodyNode,actionsNode,fallbackNote,committedRow.open,{row:committedRow,animate:committedRow.open});
           threadFollow.onContentChange();
         };
       }
@@ -2788,7 +3055,7 @@ function patchModelCommit(answer,live){
       for(let i=reasoningStart;i<reasoning.length;i++){
         const note=reasoning[i];
         if(!view.thoughtNodes.has(note)&&(note.afterStep??0)>=foldedEnd){
-          const node=thoughtRow(note,options.prefs.harness.expandReasoning===true);
+          const node=thoughtRow(note,false);
           view.process.append(node);
           view.thoughtNodes.set(note,node);
         }
@@ -2844,14 +3111,12 @@ function patchBeginRequest(answer){
 }
 function turnProcess(m,refs=null){
   const process=box('steps');
-  const steps=m.steps||[],notes=options.prefs.harness.showReasoning?m.reasoning||[]:[];
+  const steps=m.steps||[];
   const before=turnParts(m,options.prefs.harness.showReasoning);
-  const open=options.prefs.harness.expandReasoning===true;
-  // Keep the active steps at the end visible, as in DSH Go's TurnProcess.
-  // 折叠历史区采用按需延迟渲染：收起时 DOM 为空，展开时分页加载，避免 400+ 步导致海量隐藏 DOM 卡顿。
+  // 思考步骤融入 AI 操作流且始终默认收起
   const end=steps.length>6?steps.length-3:0;
   if(end){
-    const previous=createFoldedHistoryGroup(m,end,!!notes.length&&open);
+    const previous=createFoldedHistoryGroup(m,end,false);
     process.append(previous.row);
     if(refs){
       refs.previousGroup=previous;
@@ -2866,7 +3131,7 @@ function turnProcess(m,refs=null){
         process.append(p);
         if(refs)refs.preambleNodes.set(note,p);
       }else{
-        const node=thoughtRow(note,open);
+        const node=thoughtRow(note,false);
         process.append(node);
         if(refs)refs.thoughtNodes.set(note,node);
       }
@@ -2954,6 +3219,143 @@ function recoveryActions(recovery){
   }
   return row;
 }
+function renderGrillChoiceCard(m,choices,alreadyAnswered){
+  const card=box('grill-card'+(alreadyAnswered?' submitted':''));
+  const head=box('grill-card-head',icon('plan'),el('strong','',choices.title||'设计决策确认'),
+    el('span','grill-status',alreadyAnswered?'已提交实施':'共 '+choices.questions.length+' 题'));
+  card.append(head);
+  if(alreadyAnswered){
+    const summaryText=typeof m.designChoicesSubmitted==='string'&&m.designChoicesSubmitted
+      ? m.designChoicesSubmitted
+      : '已在后续对话中确认设计方案并进入实施。';
+    card.append(el('div','grill-submitted-note',summaryText));
+    return card;
+  }
+  const selections={};
+  const submitSelections=(useAllRecommended=false)=>{
+    if(busy)return;
+    const payload={};
+    for(const q of choices.questions){
+      if(useAllRecommended){
+        const recs=q.options.filter(o=>o.recommended).map(o=>o.label);
+        payload[q.id]={selected:recs.length?recs:[q.options[0].label],custom:''};
+      }else{
+        payload[q.id]={
+          selected:[...(selections[q.id]?.selected||[])],
+          custom:String(selections[q.id]?.custom||'').trim()
+        };
+      }
+    }
+    const reply=formatDesignChoicesReply(choices,payload);
+    if(!reply)return;
+    m.designChoicesSubmitted=reply;
+    selectedModes.delete('grill-me');
+    selectedModes.delete('plan');
+    plan=false;
+    drawComposer();
+    submit(false,false,reply).catch(showError);
+  };
+
+  choices.questions.forEach((q,idx)=>{
+    const recOpts=q.options.filter(o=>o.recommended).map(o=>o.label);
+    const state={selected:new Set(q.multi?recOpts:(recOpts[0]?[recOpts[0]]:[])),custom:''};
+    selections[q.id]=state;
+    const qBox=box('grill-question');
+    const titleRow=box('grill-q-title',
+      el('span','',`${idx+1}. ${q.question}`),
+      el('span','grill-q-mode',q.multi?'多选':'单选'));
+    const optsBox=box('grill-options');
+    const optButtons=[];
+    const syncButtons=()=>{
+      for(const {btnNode,label} of optButtons){
+        const on=state.selected.has(label);
+        btnNode.setAttribute('aria-pressed',String(on));
+        const chk=btnNode.querySelector('.grill-opt-check');
+        if(chk)chk.replaceChildren(...(on?[icon('tick')]:[]));
+      }
+    };
+    for(const opt of q.options){
+      const b=document.createElement('button');
+      b.type='button';
+      b.className='grill-opt'+(q.multi?' multi':'');
+      const chk=el('span','grill-opt-check');
+      const top=box('grill-opt-top',el('span','grill-opt-label',opt.label));
+      if(opt.recommended)top.append(el('span','grill-rec-tag','推荐'));
+      const body=box('grill-opt-body',top);
+      if(opt.description)body.append(el('span','grill-opt-desc',opt.description));
+      b.append(chk,body);
+      b.onclick=()=>{
+        if(q.multi){
+          if(state.selected.has(opt.label))state.selected.delete(opt.label);
+          else state.selected.add(opt.label);
+        }else{
+          state.selected.clear();
+          state.selected.add(opt.label);
+        }
+        syncButtons();
+      };
+      optButtons.push({btnNode:b,label:opt.label});
+      optsBox.append(b);
+    }
+    syncButtons();
+    const customInput=document.createElement('input');
+    customInput.type='text';
+    customInput.className='grill-custom-input';
+    customInput.maxLength=300;
+    customInput.placeholder=q.placeholder||'其他想法（自由填写）…';
+    customInput.setAttribute('aria-label',`${q.question} 自定义补充`);
+    customInput.oninput=()=>{
+      state.custom=customInput.value;
+    };
+    qBox.append(titleRow,optsBox,customInput);
+    card.append(qBox);
+  });
+
+  const allRecBtn=btn('全部采用推荐',()=>submitSelections(true),'secondary');
+  const confirmBtn=btn('确认并提交',()=>submitSelections(false),'primary','tick');
+  card.append(box('grill-actions',allRecBtn,confirmBtn));
+  return card;
+}
+function renderPlanActionCard(m,isLatest){
+  const doc=current();
+  const planEntry=findPlanFileEntry(doc);
+  const path=planEntry?.path||m.planFile||'PLAN.md';
+  const lineCount=planEntry?planEntry.content.split(/\r?\n/).length:0;
+  const openPlan=()=>{
+    if($('app').classList.contains('chat-only')||small()){
+      openFileQuickPreview(path,{detailPreview:planEntry?.content||m.text||''});
+    }else{
+      openFileInWorkspace(path,{mode:'preview'});
+    }
+  };
+  const fileBtn=document.createElement('button');
+  fileBtn.type='button';
+  fileBtn.className='plan-file-btn';
+  fileBtn.onclick=openPlan;
+  fileBtn.append(
+    threadBadge('plan','blue'),
+    box('plan-file-meta',
+      el('strong','','架构与实施计划 · '+path),
+      el('span','',lineCount?`共 ${lineCount} 行 · 点击预览排版`:'点击查看计划文档'))
+  );
+  const card=box('plan-card',fileBtn);
+  if(isLatest&&busy!=='agent'){
+    const execBtn=btn('执行计划',()=>{
+      noBusy();
+      plan=false;
+      selectedModes.delete('plan');
+      selectedModes.delete('grill-me');
+      drawComposer();
+      const latestPlan=findPlanFileEntry(current());
+      const promptText=latestPlan
+        ?`请严格按照工程内 ${latestPlan.path} 的完整架构、目录结构、功能交互与验收标准，立即开始全量实施并完成自检验证。`
+        :`请严格按照上一轮确定的实施计划立即开始全量实施并完成自检验证。\n\n计划参考：\n${limit(m.text||'',4000)}`;
+      submit(false,false,promptText).catch(showError);
+    },'plan-execute-btn primary','play');
+    card.append(execBtn);
+  }
+  return card;
+}
 function drawThread(scroll=true){
   taskTabs();
   const t=$('thread'),activeId=chatID();
@@ -3005,6 +3407,17 @@ function drawThread(scroll=true){
       if(steerList.childElementCount)bubble.append(steerList);
       const body=assistantText(m);
       bubble.append(body);
+      const isLatestMsg=position===book.messages.length-1;
+      if(m.status!=='busy'){
+        const grillChoices=m.designChoices||(m.role==='assistant'&&(isLatestMsg||m.designChoicesSubmitted)?parseGrillChoicesFromMarkdown(m.text):null);
+        if(grillChoices){
+          const answered=Boolean(m.designChoicesSubmitted)||!isLatestMsg;
+          bubble.append(renderGrillChoiceCard(m,grillChoices,answered));
+        }
+        if(m.plan||m.planFile){
+          bubble.append(renderPlanActionCard(m,isLatestMsg));
+        }
+      }
       const noticeBar=answerNoticeBanner(m);
       if(noticeBar)bubble.append(noticeBar);
       if(isLive){
@@ -3152,9 +3565,9 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
     else if(immediateId==='memory')setupHarness('personal');
     return;
   }
-  if(!demo&&parsedSlash.modes?.includes('goal')&&!parsedSlash.cleanPrompt){
+  if(!demo&&parsedSlash.modes?.includes('goal')){
     $('prompt').value='';drawComposer();
-    options.goal();
+    activateGoalDirect(parsedSlash.cleanPrompt||'');
     return;
   }
   const parsedSkillIds=(parsedSlash.skills||[]).map(s=>typeof s==='string'?s:s?.id).filter(Boolean);
@@ -3273,7 +3686,13 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
   chat.updatedAt=Date.now();
   if(!chat.customName&&chat.name==='新对话')chat.name=limit(prompt.replace(/\s+/g,' '),26);
   book.messages.push({role:'user',text:visiblePrompt,promptOffset:visiblePrompt.length-prompt.length},answer);
-  if(!demo&&overridePrompt==null){$('prompt').value='';inputs.delete(chat.id);selectedModes.clear();selectedSkills.clear();selectedPlugins.clear()}
+  if(!demo&&overridePrompt==null){$('prompt').value='';clearGhostSuggestion();inputs.delete(chat.id);selectedModes.clear();selectedSkills.clear();selectedPlugins.clear()}
+  const baselineFiles=doc.files?{...doc.files}:{'index.html':doc.source};
+  if(codeWorkspace?.recordFileBaseline){
+    for(const [p,content] of Object.entries(baselineFiles)){
+      try{codeWorkspace.recordFileBaseline(p,content)}catch{}
+    }
+  }
   drawThread(false);threadFollow.pinToBottom();saveSoon();controls();drawComposer();
   let transportFailure;
   const makeTransportFor = cfg => (payload, signal, agentName = '') => {
@@ -3479,7 +3898,7 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
       autoRecoverArguments:!demo,
       autoRecoverTimeout:!demo&&access.automatic&&!planMode&&!access.readOnly,
       criticGate:!demo&&access.automatic&&!planMode&&!activeModes.includes('grill-me')&&!!harness?.team&&harness?.strictReview!==false,
-      criticConfig,criticTransmit,canvas:canvasBridge,pdfBridge:demo?null:makeNativePDFBridge(token.signal),browserUse,
+      criticConfig,criticTransmit,canvas:canvasBridge,pdfBridge:demo?null:makeNativePDFBridge(token.signal),browserUse,decodeFileBridge:demo?null:decodeFileBridge,
       activeModes,activePlugins,explicitSkills,
       onPersistHarness:demo?null:async patch=>{
         await options.persist({harness:{...options.prefs.harness,...patch}});
@@ -3537,6 +3956,15 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
         if(owner.pending)owner.pending.chatID=chat.id;
         if(!goalRun)invalidateGoal(owner);
         if(owner===book){
+          if(codeWorkspace?.applyAIDiff){
+            const nextFiles=doc.files?doc.files:{'index.html':doc.source};
+            for(const [p,afterText] of Object.entries(nextFiles)){
+              const beforeText=Object.hasOwn(baselineFiles,p)?baselineFiles[p]:'';
+              if(beforeText!==afterText){
+                try{codeWorkspace.applyAIDiff(p,beforeText,afterText)}catch{}
+              }
+            }
+          }
           previewReport=null;
           if(!visible()&&!jobs.has(chatID()))reports=[];
           updateStatus();saveSoon();
@@ -3623,6 +4051,24 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
       answer.text+=left?'\n还有 '+left+' 项待办，已暂停本次执行。':'\n清单已核对，请打开目标确认完成。';
     }
     answer.suggestions=result.suggestions;
+    if(result.designChoices)answer.designChoices=result.designChoices;
+    if(planMode&&!access.readOnly&&answer.status!=='error'){
+      const existingPlan=findPlanFileEntry(latestTaskProject);
+      if(existingPlan){
+        answer.planFile=existingPlan.path;
+      }else if(String(answer.text||'').trim().length>=80){
+        const baseFiles=latestTaskProject.files?{...latestTaskProject.files}:{'index.html':latestTaskProject.source};
+        const nextWithPlan=updateProjectFiles(latestTaskProject,{...baseFiles,'PLAN.md':String(answer.text).trim()+'\n'});
+        latestTaskProject=nextWithPlan;
+        if(edit.write(nextWithPlan,'生成 PLAN.md 架构与实施计划')){
+          if(owner.pending)owner.pending.chatID=chat.id;
+          answer.planFile='PLAN.md';
+          if(owner===book)codeWorkspace?.refresh?.();
+        }
+      }
+      plan=false;
+      selectedModes.delete('plan');
+    }
     if(research?.sources.length)answer.sources=research.sources.map(({id,title,url})=>({id,title,url}));
     if(!demo&&!result.stopped){
       if(visible()&&!planMode)attachments.clear();
@@ -3731,6 +4177,7 @@ async function submit(demo=false,goalRun=false,overridePrompt=null){
       },
       cleanupSteps:[
         async()=>{
+          if(planMode&&visible()){plan=false;selectedModes.delete('plan')}
           await native('endRun',{runID},{timeoutMs:3000}).catch(()=>{});
         },
         async()=>{
@@ -4117,7 +4564,7 @@ const commands={
     await options.persist({autoSyncCanvas:next});
     toast(next?'已开启发消息时自动同步笔记画布':'已关闭自动同步画布，可在 + 菜单手动同步');
   },
-  branches,sidebar,goal:()=>options.goal(),newChat:()=>changeChat('new'),chats:manageChats,
+  branches,sidebar,goal:()=>activateGoalDirect(),acceptGhost:()=>{acceptGhostCompletion()},newChat:()=>changeChat('new'),chats:manageChats,
   addContext:contextMenu,pickElement:()=>attachments.select('point'),circleElement:()=>attachments.select('lasso'),
   attachImage:()=>attachments.choose(),photos:()=>attachments.choose('photos'),attachLink:()=>attachments.linkDialog(),
   quoteCode:()=>{
@@ -4341,15 +4788,80 @@ async function init(){
         if(!selected?.trim())return;
         insertPrompt(`关于 \`${path||activeVirtualFile||book?.name||'index.html'}\` 中的这段代码：\n\`\`\`\n${limit(selected,2400)}\n\`\`\`\n`);
       },
+      onAskAIModifySelection:({path,selectionText,lineStart,lineEnd,instruction=''}={})=>{
+        if(!selectionText?.trim())return;
+        const targetPath=path||activeVirtualFile||book?.name||'index.html';
+        const loc=lineStart?`（第 ${lineStart}${lineEnd&&lineEnd>lineStart?'-'+lineEnd:''} 行）`:'';
+        const ask=String(instruction||'').trim();
+        const promptText=`请修改 \`${targetPath}\`${loc} 中我选中的这段代码：\n\`\`\`\n${limit(selectionText,3200)}\n\`\`\`\n${ask||'请优化这段代码并保持其余逻辑不变。'}`;
+        if(ask&&!busy){
+          submit(false,false,promptText).catch(showError);
+        }else{
+          insertPrompt(promptText);
+          toast('已将选中代码填入输入框，补充修改要求后发送即可。');
+        }
+      },
+      onImportProjectFiles:async()=>{
+        noBusy();
+        await fileOperation(async()=>{
+          const files=await pickFiles('projectFiles');
+          if(!files.length)return;
+          let doc=current();
+          let imported=0;
+          let firstPath='';
+          for(const f of files){
+            if(typeof projectMod.addProjectFile==='function'){
+              const res=projectMod.addProjectFile(doc,{name:f.name,bytes:f.bytes,mime:f.mime});
+              doc=res.project;
+              if(!firstPath)firstPath=res.path||f.name;
+              imported++;
+            }else{
+              const isText=/\.(?:html?|css|js|mjs|cjs|ts|tsx|jsx|json|md|markdown|txt|csv|tsv|svg|xml|py|ya?ml)$/i.test(f.name);
+              if(isText){
+                const text=new TextDecoder('utf-8',{fatal:false}).decode(f.bytes);
+                const nextFiles=doc.files?{...doc.files}:{'index.html':doc.source};
+                nextFiles[f.name]=text;
+                doc=updateProjectFiles(doc,nextFiles);
+                if(!firstPath)firstPath=f.name;
+                imported++;
+              }
+            }
+          }
+          if(imported>0){
+            staged(doc,`导入 ${imported} 个工程文件`);
+            codeWorkspace?.refresh?.();
+            if(firstPath)codeWorkspace?.openFile?.(firstPath);
+            toast(`已导入 ${imported} 个文件到当前工程，AI 可直接解码读取。`);
+          }
+        },true);
+      },
+      decodeFileBridge,
       onPreview:()=>switchTab('preview'),
       getTheme:()=>document.documentElement.dataset.theme||'light'
     });
   }
   $('prompt').addEventListener('input',drawComposer);
+  $('prompt').addEventListener('focus',scheduleGhostCompletion);
+  $('prompt').addEventListener('click',scheduleGhostCompletion);
+  $('prompt').addEventListener('keyup',e=>{
+    if(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(e.key))scheduleGhostCompletion();
+  });
   $('prompt').addEventListener('keydown',e=>{
     if(slashMenu?.handleKeyDown?.(e))return;
+    if(e.key==='Tab'&&!e.shiftKey&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&!e.isComposing&&ghostState.suffix&&$('prompt').value===ghostState.prefix){
+      e.preventDefault();
+      acceptGhostCompletion();
+      return;
+    }
+    if(e.key==='Escape'&&ghostState.suffix){
+      e.preventDefault();
+      ghostState.dismissedPrefix=$('prompt').value;
+      clearGhostSuggestion();
+      return;
+    }
     if(e.key==='Enter' && !e.isComposing && !e.shiftKey && (!busy || busy==='agent') && (options.prefs.harness.enterSends||e.metaKey||e.ctrlKey)){
       e.preventDefault();
+      clearGhostSuggestion();
       if(busy==='agent')handleMidRunSend().catch(showError);
       else submit(false).catch(showError);
     }

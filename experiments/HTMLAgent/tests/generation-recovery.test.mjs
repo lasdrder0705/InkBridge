@@ -616,9 +616,9 @@ test('文本兼容模式只对可识别的损坏指令要求完整重发，保�
   assert.doesNotMatch(JSON.stringify(seen),/私有残片/);
 });
 
-test('只限制同一步连续纠正，关闭自动恢复、只读、计划和取消时都不补发',async()=>{
+test('只限制同一步连续纠正，关闭自动恢复、只读和取消时都不补发，计划模式支持工具参数恢复',async()=>{
   for(const [options,expected] of [
-    [{},3],[{autoRecoverArguments:false},1],[{automatic:false},3],[{readOnly:true},1],[{plan:true},1],[{cancel:true},1]
+    [{},3],[{autoRecoverArguments:false},1],[{automatic:false},3],[{readOnly:true},1],[{plan:true},3],[{cancel:true},1]
   ]){
     const controller=new AbortController();
     let attempts=0;

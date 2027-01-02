@@ -1895,7 +1895,8 @@ final class InkBridgeHTMLLassoTests: XCTestCase {
 
         workspace.selectTool(.lasso)
         workspace.lassoMode = .rectangle
-        XCTAssertTrue(captureRecognizer.allowsFingerInput)
+        // 新规格：套索画框仅响应 Apple Pencil，手指滑屏透传给 WKWebView 防误触
+        XCTAssertFalse(captureRecognizer.allowsFingerInput, "方形框选未建立选区时手指滑屏应透传防误触")
         XCTAssertFalse(captureRecognizer.blankLongPressEnabled, "方形框选下必须关闭空白长按菜单防误弹")
 
         // 1. 触发笔偏好同步（模拟修改压感/稳笔设置）：绝不可把 blankLongPressEnabled 覆写回 true
@@ -1903,26 +1904,26 @@ final class InkBridgeHTMLLassoTests: XCTestCase {
         updatedPencilPrefs.enableHoverPreview.toggle()
         workspace.pencilController.preferences = updatedPencilPrefs
         XCTAssertFalse(captureRecognizer.blankLongPressEnabled, "syncPencilPreferencesToCanvas 不得在方形框选下重新打开空白长按")
-        XCTAssertTrue(captureRecognizer.allowsFingerInput)
+        XCTAssertFalse(captureRecognizer.allowsFingerInput)
 
-        // 2. 模拟另一窗口/纸张端直接改写共享 prefs.lassoMode：HTML 宿主必须即时同步恢复手指透传与自由套索
+        // 2. 模拟另一窗口/纸张端直接改写共享 prefs.lassoMode：HTML 宿主必须即时同步恢复自由套索
         sharedPrefs.lassoMode = .freeform
         for _ in 0..<40 {
-            if overlay.lassoMode == .freeform && !captureRecognizer.allowsFingerInput { break }
+            if overlay.lassoMode == .freeform && captureRecognizer.blankLongPressEnabled { break }
             try await Task.sleep(for: .milliseconds(15))
         }
         XCTAssertEqual(overlay.lassoMode, .freeform, "跨窗口修改共享 prefs.lassoMode 必须同步更新 HTML overlayView.lassoMode")
-        XCTAssertFalse(captureRecognizer.allowsFingerInput, "切回自由套索必须立刻还原单指透传给 WKWebView")
+        XCTAssertFalse(captureRecognizer.allowsFingerInput, "自由套索保持单指透传给 WKWebView")
         XCTAssertTrue(captureRecognizer.blankLongPressEnabled, "切回自由套索应恢复空白长按菜单能力")
 
         // 3. 反向跨窗口切回方形框选亦即时同步
         sharedPrefs.lassoMode = .rectangle
         for _ in 0..<40 {
-            if overlay.lassoMode == .rectangle && captureRecognizer.allowsFingerInput { break }
+            if overlay.lassoMode == .rectangle && !captureRecognizer.blankLongPressEnabled { break }
             try await Task.sleep(for: .milliseconds(15))
         }
         XCTAssertEqual(overlay.lassoMode, .rectangle)
-        XCTAssertTrue(captureRecognizer.allowsFingerInput)
+        XCTAssertFalse(captureRecognizer.allowsFingerInput)
         XCTAssertFalse(captureRecognizer.blankLongPressEnabled)
     }
 

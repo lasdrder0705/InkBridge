@@ -229,3 +229,37 @@ test('版本复用同一素材，可回退并保留初始版本和未接受代�
   assert.throws(()=>decodeBook(payload,'another'));
   assert.equal(active(newBook(project,'原稿')).source,exampleHTML);
 });
+test('/grill-me 模式注册 ask_design_choices 结构化选择题工具并返回 designChoices 供卡片渲染',async()=>{
+  const calls=[['ask_design_choices',{
+    title:'改版设计确认',
+    intro:'请先确认以下两项关键决策：',
+    questions:[
+      {
+        id:'style',
+        question:'视觉风格倾向？',
+        options:[
+          {label:'纸墨学术风',description:'高对比、低噪声',recommended:true},
+          {label:'柔和分色风',description:'按学科分色'}
+        ]
+      },
+      {
+        id:'scope',
+        question:'需要哪些互动能力？',
+        multi:true,
+        options:[
+          {label:'可折叠思维导图',recommended:true},
+          {label:'数学符号输入键盘',recommended:true},
+          {label:'仅静态展示'}
+        ]
+      }
+    ]
+  }]];
+  const h=script('openai',calls,{activeModes:['grill-me']});
+  const res=await h.invoke();
+  const toolNames=h.requests[0].tools.map(t=>t.function.name);
+  assert.ok(toolNames.includes('ask_design_choices'));
+  assert.equal(toolNames.includes('write_document'),false,'/grill-me 不直接修改源码');
+  assert.equal(res.designChoices?.questions?.length,2);
+  assert.equal(res.designChoices.questions[0].options[0].recommended,true);
+  assert.equal(res.designChoices.questions[1].multi,true);
+});

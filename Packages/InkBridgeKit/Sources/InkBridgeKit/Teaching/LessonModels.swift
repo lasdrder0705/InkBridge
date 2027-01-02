@@ -782,6 +782,148 @@ public enum LessonGradeLevel: String, Codable, Hashable, Sendable, CaseIterable,
     }
 }
 
+/// 年级/学段知识边界策略：自动识别题目所属学段（支持显式选择覆盖），并注入硬性防超纲负面清单。
+public enum LessonGradeBoundaryPolicy: Sendable {
+    public struct Resolution: Equatable, Sendable {
+        public var gradeLevel: LessonGradeLevel
+        public var isInferred: Bool
+        public var matchedSignals: [String]
+
+        public init(gradeLevel: LessonGradeLevel, isInferred: Bool, matchedSignals: [String] = []) {
+            self.gradeLevel = gradeLevel
+            self.isInferred = isInferred
+            self.matchedSignals = matchedSignals
+        }
+    }
+
+    private static let highExplicitSignals: [String] = [
+        "高考", "高一", "高二", "高三", "高中", "选修", "必修一", "必修二", "强基"
+    ]
+    private static let highConceptSignals: [String] = [
+        "导数", "极值", "单调区间", "切线方程", "指数函数", "对数函数", "三角函数图像",
+        "正弦定理", "余弦定理", "等差数列", "等比数列", "通项公式", "数列",
+        "平面向量", "空间向量", "数量积", "向量", "椭圆", "双曲线", "抛物线", "焦点三角形",
+        "离心率", "渐近线", "圆锥曲线", "二项式", "排列组合", "正态分布", "条件概率",
+        "复数", "二面角", "直三棱柱", "三棱锥", "四棱锥", "空间几何"
+    ]
+    private static let middleExplicitSignals: [String] = [
+        "中考", "初一", "初二", "初三", "七年级", "八年级", "九年级", "初中"
+    ]
+    private static let middleExamSignals: [String] = [
+        "一模", "二模", "三模", "模拟"
+    ]
+    private static let middleConceptSignals: [String] = [
+        "全等", "相似", "勾股", "一元二次方程", "二次函数", "反比例函数", "一次函数",
+        "因式分解", "平行四边形", "菱形", "矩形", "正方形", "梯形", "垂径定理", "圆周角",
+        "角平分线", "中垂线", "垂直平分线", "中位线", "内错角", "同位角", "同旁内角",
+        "顺时针旋转", "逆时针旋转", "翻折", "折叠", "动点", "求证", "分式方程", "不等式组"
+    ]
+    private static let elementaryExplicitSignals: [String] = [
+        "小学", "一年级", "二年级", "三年级", "四年级", "五年级", "六年级", "小升初", "奥数"
+    ]
+    private static let elementaryConceptSignals: [String] = [
+        "鸡兔同笼", "植树问题", "盈亏问题", "和差问题", "和倍问题", "差倍问题",
+        "工程问题", "相遇问题", "追及问题", "分数应用题", "百分数", "长方体", "正方体",
+        "圆柱", "圆锥", "最大公因数", "最小公倍数", "平均数"
+    ]
+
+    /// 自动识别题目所属学段；当 `explicit != .auto` 时严格尊重显式覆盖。
+    public static func resolve(
+        explicit: LessonGradeLevel = .auto,
+        problemText: String,
+        question: String? = nil
+    ) -> Resolution {
+        if explicit != .auto {
+            return Resolution(
+                gradeLevel: explicit,
+                isInferred: false,
+                matchedSignals: ["显式选择:\(explicit.displayTitle)"]
+            )
+        }
+
+        let combined = [problemText, question ?? ""]
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !combined.isEmpty else {
+            return Resolution(gradeLevel: .auto, isInferred: false, matchedSignals: [])
+        }
+
+        let highExplicit = highExplicitSignals.filter { combined.contains($0) }
+        let middleExplicit = middleExplicitSignals.filter { combined.contains($0) }
+        let elemExplicit = elementaryExplicitSignals.filter { combined.contains($0) }
+        if !highExplicit.isEmpty {
+            return Resolution(gradeLevel: .high, isInferred: true, matchedSignals: highExplicit)
+        }
+        if !middleExplicit.isEmpty {
+            return Resolution(gradeLevel: .middle, isInferred: true, matchedSignals: middleExplicit)
+        }
+        if !elemExplicit.isEmpty {
+            return Resolution(gradeLevel: .elementary, isInferred: true, matchedSignals: elemExplicit)
+        }
+
+        let highConcepts = highConceptSignals.filter { combined.contains($0) }
+        let middleConcepts = middleConceptSignals.filter { combined.contains($0) }
+        let middleExams = middleExamSignals.filter { combined.contains($0) }
+        let elemConcepts = elementaryConceptSignals.filter { combined.contains($0) }
+
+        if !highConcepts.isEmpty {
+            return Resolution(gradeLevel: .high, isInferred: true, matchedSignals: highConcepts)
+        }
+        if !middleConcepts.isEmpty || !middleExams.isEmpty {
+            return Resolution(gradeLevel: .middle, isInferred: true, matchedSignals: middleExams + middleConcepts)
+        }
+        if !elemConcepts.isEmpty {
+            return Resolution(gradeLevel: .elementary, isInferred: true, matchedSignals: elemConcepts)
+        }
+        return Resolution(gradeLevel: .auto, isInferred: false, matchedSignals: [])
+    }
+
+    /// 返回对应学段的硬性防超纲负面清单与教学方法约束（纯中文、零 Emoji）。
+    public static func promptDirective(for gradeLevel: LessonGradeLevel) -> String {
+        switch gradeLevel {
+        case .elementary:
+            return """
+            【学段知识边界硬约束：小学（严禁超纲）】
+            - 严禁使用二元一次方程组、一元二次方程、负数运算、三角函数、形式化几何全等/相似证明、解析几何或初高中代数技巧。
+            - 必须严格在小学课标范围内，使用直观线段图、份数/比例关系、算术步进或小学简易一元方程讲透。
+            """
+        case .middle:
+            return """
+            【学段知识边界硬约束：初中（严禁超纲）】
+            - 严禁使用高中解析几何建系暴力硬算（如给纯几何题硬建平面直角坐标系联立直线方程）、三角和差化积/倍角/半角/辅助角公式、正弦定理/余弦定理、向量点积或叉积、导数、矩阵、复数，以及未在初中课标出现的超纲竞赛定理（如梅涅劳斯、塞瓦、托勒密、斯特瓦尔特、圆幂定理未证直用）。
+            - 必须严格采用初中课标内的全等三角形、相似三角形、勾股定理、特殊直角三角形、图形旋转/翻折/平移性质、圆的基本性质、一元二次方程与初中函数思想完成严谨清晰的推导。
+            """
+        case .high:
+            return """
+            【学段知识边界硬约束：高中（严禁超纲）】
+            - 严禁直接套用大学高等数学工具（如洛必达法则、泰勒/麦克劳林展开、拉格朗日/柯西中值定理、分部积分、线性代数特征值、复变函数）或未加证明的竞赛超纲结论替代高中严谨证明。
+            - 必须使用高中课标内的函数与导数、数列、平面/空间向量、解析几何、三角恒等变换与概率统计完整推导。
+            """
+        case .auto:
+            return """
+            【学段知识边界硬约束：自适应防超纲铁律】
+            - 解题前先根据题干与图形判断题目所属学段（小学 / 初中 / 高中），并严格遵守对应学段知识边界，绝不超纲解题：
+              1) 小学题：禁用二元一次方程组、一元二次方程、负数、三角函数与形式化几何全等证明，用线段图、份数与算术讲透；
+              2) 初中题（含中考/一模/二模几何与代数题）：严禁使用高中解析几何建系硬算、和差化积/倍角公式、正余弦定理、向量叉积、导数或超纲竞赛定理，必须用初中全等、相似、勾股与一元二次方程；
+              3) 高中题：禁用大学微积分洛必达法则、泰勒展开、中值定理未证直用等超纲手段。
+            """
+        }
+    }
+
+    /// 自动解析学段并生成可直接注入 Prompt 的知识边界硬约束。
+    public static func buildBoundaryDirective(
+        explicit: LessonGradeLevel = .auto,
+        problemText: String,
+        question: String? = nil
+    ) -> String {
+        let resolved = resolve(explicit: explicit, problemText: problemText, question: question)
+        let base = promptDirective(for: resolved.gradeLevel)
+        guard resolved.isInferred, !resolved.matchedSignals.isEmpty else { return base }
+        let signals = resolved.matchedSignals.prefix(4).joined(separator: "、")
+        return "\(base)\n（系统已依据题目特征「\(signals)」自动锁定为\(resolved.gradeLevel.displayTitle)学段边界。）"
+    }
+}
+
 /// 护眼教学画布主题（默认护眼米黄 `#FAF6E9`，可选深黑板 `#121619`）。
 public enum LessonCanvasTheme: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
     case warmIvory

@@ -88,14 +88,18 @@
             </div>
             <div class="composer-rows">
               <button data-do="addContext" class="icon-button" title="添加附件与工具" aria-label="添加附件与工具"><i data-icon="plus"></i></button>
-              <textarea id="prompt" rows="1" maxlength="6000" placeholder="给助手发消息，输入 / 选择命令…" aria-label="给编程助手的任务"></textarea>
+              <div class="prompt-stack">
+                <div id="prompt-ghost" class="prompt-ghost" aria-hidden="true"><span class="ghost-prefix"></span><span class="ghost-suffix"></span></div>
+                <textarea id="prompt" rows="1" maxlength="6000" placeholder="给助手发消息，输入 / 选择命令…" aria-label="给编程助手的任务"></textarea>
+              </div>
               <div class="dock-tools">
                 <button data-do="slashMenu" title="斜杠命令与工作流模式"><i data-icon="slash"></i>命令</button>
-                <button data-do="plan" aria-pressed="false" title="计划模式"><i data-icon="plan"></i>计划</button>
+                <button data-do="plan" aria-pressed="false" title="架构规划模式（生成 PLAN.md）"><i data-icon="plan"></i>计划</button>
                 <button data-do="webToggle" aria-pressed="false" title="联网"><i data-icon="globe"></i>联网</button>
                 <button data-do="context" title="上下文用量"><i data-icon="context"></i><span id="context-meter">上下文</span></button>
               </div>
               <div class="composer-end">
+                <button id="ghost-tab-btn" class="ghost-tab-btn" data-do="acceptGhost" title="填入建议（Tab，不直接发送）" aria-label="填入补全建议" hidden>Tab</button>
                 <button id="mic-btn" class="icon-button mic-btn" data-do="voiceInput" aria-pressed="false" title="语音输入（神经语音转文字）" aria-label="语音输入"><i data-icon="mic"></i></button>
                 <button id="stop-run" class="icon-button stop-compact" data-do="stopRun" title="停止当前任务" aria-label="停止当前任务" hidden><i data-icon="stop"></i></button>
                 <button id="send" class="icon-button primary" data-do="send" title="发送任务" aria-label="发送任务"><i data-icon="arrowUp"></i></button>

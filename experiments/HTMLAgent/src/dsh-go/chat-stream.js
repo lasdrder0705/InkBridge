@@ -339,3 +339,176 @@ export async function chatCompletion(transmit,payload,signal){
   }
   return {...response,body:merge(body,input.model,input.tools)};
 }
+
+function cleanInlineMarkdown(raw=''){
+  return String(raw||'')
+    .replace(/\*\*([^*]+)\*\*/g,'$1')
+    .replace(/__([^_]+)__/g,'$1')
+    .replace(/`([^`]+)`/g,'$1')
+    .replace(/\s+/g,' ')
+    .trim();
+}
+
+function splitOptionLabelAndDesc(raw=''){
+  const text=cleanInlineMarkdown(raw).replace(/^[•·\-*]\s*/,'').replace(/[。；;]+$/,'').trim();
+  if(!text)return null;
+  const dash=text.match(/^([^—–：:，,]{2,36}?)\s*(?:——|—|–|：|:)\s*(.+)$/);
+  if(dash&&dash[2].trim().length>=4){
+    return {label:dash[1].trim(),description:dash[2].trim()};
+  }
+  if(text.length>36){
+    const comma=text.match(/^([^，,；;]{2,34}?)[，,]\s*(.+)$/);
+    if(comma&&comma[2].trim().length>=4){
+      return {label:comma[1].trim(),description:comma[2].trim()};
+    }
+  }
+  return {label:text,description:''};
+}
+
+export function normalizeDesignChoices(raw){
+  if(!raw||typeof raw!=='object'||!Array.isArray(raw.questions))return null;
+  const questions=[];
+  for(let i=0;i<raw.questions.length&&questions.length<6;i++){
+    const q=raw.questions[i];
+    const prompt=cleanInlineMarkdown(q?.question||q?.title||'');
+    if(!prompt)continue;
+    const rawOpts=Array.isArray(q?.options)?q.options:[];
+    const options=[];
+    const seen=new Set();
+    for(const opt of rawOpts){
+      if(options.length>=6)break;
+      const label=cleanInlineMarkdown(typeof opt==='string'?opt:opt?.label||opt?.title||'');
+      if(!label)continue;
+      const key=label.toLowerCase();
+      if(seen.has(key))continue;
+      seen.add(key);
+      options.push({
+        label:label.slice(0,160),
+        description:cleanInlineMarkdown(typeof opt==='object'?opt?.description||'':'').slice(0,300),
+        recommended:Boolean(typeof opt==='object'&&opt?.recommended)
+      });
+    }
+    if(options.length<2)continue;
+    questions.push({
+      id:typeof q?.id==='string'&&q.id.trim()?q.id.trim().slice(0,40):'q'+(questions.length+1),
+      question:prompt.slice(0,240),
+      multi:q?.multi===true,
+      placeholder:cleanInlineMarkdown(q?.placeholder||'').slice(0,120)||'其他想法（自由填写）…',
+      options
+    });
+  }
+  if(!questions.length)return null;
+  return {
+    title:cleanInlineMarkdown(raw.title||'').slice(0,120)||'确认关键设计方案',
+    intro:cleanInlineMarkdown(raw.intro||'').slice(0,300),
+    questions
+  };
+}
+
+/**
+ * 智能 Markdown 兜底解析器：
+ * 将 /grill-me 或设计追问常见的 `1. 问题\n- 推荐：...\n- 备选：...` 编号列表自动升级为交互式选择题卡片。
+ */
+export function parseGrillChoicesFromMarkdown(markdown){
+  const text=String(markdown||'').trim();
+  if(!text||text.length<30)return null;
+  const lines=text.split(/\r?\n/);
+  const introLines=[];
+  const blocks=[];
+  let current=null;
+  const headingRe=/^\s*(?:#{1,4}\s*)?(\d{1,2})\s*[.、)）]\s+(.+)$/;
+  const bulletRe=/^\s*(?:[-*•·]|[A-Fa-f][.、)）])\s+(.+)$/;
+
+  for(const rawLine of lines){
+    const line=rawLine.trim();
+    if(!line)continue;
+    const hm=headingRe.exec(line);
+    if(hm){
+      const num=Number(hm[1]);
+      if(!current&&num===1||current&&num===blocks.length+1){
+        current={question:cleanInlineMarkdown(hm[2]),bullets:[]};
+        blocks.push(current);
+        continue;
+      }
+    }
+    if(!current){
+      if(introLines.length<3)introLines.push(cleanInlineMarkdown(line));
+      continue;
+    }
+    const bm=bulletRe.exec(line);
+    if(bm){
+      current.bullets.push(bm[1].trim());
+    }else if(current.bullets.length){
+      current.bullets[current.bullets.length-1]+=' '+line;
+    }else if(line.length<=120){
+      current.question+=' '+cleanInlineMarkdown(line);
+    }
+  }
+
+  if(blocks.length<2||blocks.length>6)return null;
+  let cueHits=0;
+  const questions=[];
+
+  for(let i=0;i<blocks.length;i++){
+    const block=blocks[i];
+    const options=[];
+    const isMulti=/多选|可多选|可同时选/.test(block.question);
+    for(const rawBullet of block.bullets){
+      const cleaned=cleanInlineMarkdown(rawBullet);
+      const recMatch=/^(?:推荐(?:方案|选项)?|建议(?:方案|选项)?|首选)\s*[：:]\s*(.+)$/.exec(cleaned);
+      const altMatch=/^(?:备选(?:方案|选项)?|可选(?:方案|选项)?|其他(?:方案|选项)?|方案\s*[A-Za-z0-9一二三四]+|选项\s*[A-Za-z0-9一二三四]+)\s*[：:]\s*(.+)$/.exec(cleaned);
+      if(recMatch){
+        cueHits++;
+        const parsed=splitOptionLabelAndDesc(recMatch[1]);
+        if(parsed)options.push({...parsed,recommended:true});
+      }else if(altMatch){
+        cueHits++;
+        const body=altMatch[1].trim();
+        const parts=body.split(/[；;]\s*(?:或者|或)\s*|\s+或者\s+/).map(s=>s.trim()).filter(Boolean);
+        for(const p of parts){
+          const parsed=splitOptionLabelAndDesc(p);
+          if(parsed)options.push({...parsed,recommended:false});
+        }
+      }else{
+        const isRec=/[（(]推荐[）)]|【推荐】/.test(cleaned);
+        if(isRec)cueHits++;
+        const stripped=cleaned.replace(/[（(]推荐[）)]|【推荐】/g,'').trim();
+        const parsed=splitOptionLabelAndDesc(stripped);
+        if(parsed)options.push({...parsed,recommended:isRec});
+      }
+    }
+    if(options.length>=2){
+      questions.push({
+        id:'q'+(i+1),
+        question:block.question,
+        multi:isMulti,
+        options
+      });
+    }
+  }
+
+  if(questions.length<2||cueHits<2)return null;
+  return normalizeDesignChoices({
+    title:'设计决策确认',
+    intro:introLines.join(' '),
+    questions
+  });
+}
+
+export function formatDesignChoicesReply(choices,selections={}){
+  if(!choices?.questions?.length)return '';
+  const lines=['已确认以下设计决策，请直接按此方案开始实施并完成自检验证：'];
+  choices.questions.forEach((q,idx)=>{
+    const state=selections[q.id]||{};
+    const picked=Array.isArray(state.selected)?state.selected.filter(Boolean):[];
+    const custom=String(state.custom||'').trim();
+    const parts=[...picked];
+    if(custom)parts.push('补充说明：'+custom);
+    if(!parts.length){
+      const rec=q.options.find(o=>o.recommended)||q.options[0];
+      if(rec)parts.push(rec.label+'（采用推荐）');
+    }
+    lines.push(`${idx+1}. ${q.question}：${parts.join('；')}`);
+  });
+  return lines.join('\n');
+}

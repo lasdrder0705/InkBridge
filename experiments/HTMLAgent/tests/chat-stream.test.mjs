@@ -234,3 +234,30 @@ test('兼容中间分片和尾包用量携带空字符串 finish_reason',async()
   assert.equal(packet.choices[0].message.tool_calls[0].function.name,'write_document');
   assert.deepEqual(packet.usage,usage);
 });
+
+test('/grill-me 智能 Markdown 兜底解析器支持 推荐/备选 列表拆分与自定义填空汇总，普通列表不误判',async()=>{
+  const {parseGrillChoicesFromMarkdown,formatDesignChoicesReply}=await import('../src/dsh-go/chat-stream.js');
+  const md=`在改版前，请确认以下 4 项关键设计：
+1. **整体视觉采用哪种风格？**
+• **推荐**：现代学习工具风——纸白背景、深墨文字、砖红点缀；精简首屏。
+• **备选**：传统试卷讲义风，更适合打印；或浅色多彩学习风，不同学科模块使用不同柔和色。
+2. **思维导图希望覆盖什么范围？**
+- **推荐**：新增“公式测试 / 思维导图”双页签，提供全高中数学可折叠知识树。
+- **备选**：只做椭圆专题思维导图；或制作一张不可交互的全景静态图。`;
+  const parsed=parseGrillChoicesFromMarkdown(md);
+  assert.ok(parsed);
+  assert.equal(parsed.questions.length,2);
+  assert.equal(parsed.questions[0].options.length,3);
+  assert.equal(parsed.questions[0].options[0].recommended,true);
+  assert.equal(parsed.questions[0].options[0].label,'现代学习工具风');
+  assert.equal(parsed.questions[1].options.length,3);
+  const reply=formatDesignChoicesReply(parsed,{
+    q1:{selected:['现代学习工具风'],custom:'把字号放大到 18px'},
+    q2:{selected:['只做椭圆专题思维导图'],custom:''}
+  });
+  assert.match(reply,/现代学习工具风/);
+  assert.match(reply,/把字号放大到 18px/);
+  assert.match(reply,/只做椭圆专题思维导图/);
+  // 普通编号说明列表不应误触发交互选择题卡片
+  assert.equal(parseGrillChoicesFromMarkdown('1. 修改了标题颜色\n2. 调整了按钮间距\n3. 补充了公式渲染'),null);
+});

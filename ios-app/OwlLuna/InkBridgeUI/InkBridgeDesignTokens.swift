@@ -197,6 +197,12 @@ public enum IBFont {
     public static let title1 = Font.system(size: 28, weight: .bold)
     public static let large = Font.system(size: 34, weight: .bold)
 
+    /// 首页左侧目录栏专用字号令牌（适度放大，兼顾 iPad mini 等小尺寸平板清晰可读）
+    public static let sidebarDirectoryItem = Font.system(size: 15.5, weight: .medium)
+    public static let sidebarDirectoryItemSelected = Font.system(size: 15.5, weight: .semibold)
+    public static let sidebarDirectorySection = Font.system(size: 13.5, weight: .semibold)
+    public static let sidebarDirectoryCount = Font.system(size: 13, weight: .medium).monospacedDigit()
+
     public static func mono(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
         Font.system(size: size, weight: weight, design: .monospaced)
     }
@@ -255,6 +261,8 @@ public enum IBLayout {
     public static let radialCenter: CGFloat = 72
     public static let radialOrbit: CGFloat = 78
     public static let sidebarWidth: CGFloat = 256
+    public static let sidebarDirectoryRowHeight: CGFloat = 38
+    public static let sidebarDirectoryIconSize: CGFloat = 19
     public static let cardMinWidth: CGFloat = 168
     public static let aiCardWidth: CGFloat = 360
     public static let strokeIcon: CGFloat = 1.75

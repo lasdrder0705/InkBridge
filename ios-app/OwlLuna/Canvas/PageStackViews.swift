@@ -1243,3 +1243,433 @@ extension UIView {
         self.transform = transform
     }
 }
+
+// MARK: - 纸张 / PDF 精准厘米直尺（1mm/5mm/1cm 清晰刻度 + 自动识别 A4/A3 随缩放同步 + 平板物理长度固定模式）
+
+final class PaperPrecisionRulerView: UIView, UIGestureRecognizerDelegate {
+    private static let rulerLength: CGFloat = 1520
+    static let rulerHeight: CGFloat = 68
+    static let fingerTouchHalfHeight: CGFloat = 64
+    static let snapStepRadians: CGFloat = .pi / 4.0
+    static let snapToleranceRadians: CGFloat = 1.8 * .pi / 180.0
+    static let snapMaxAngularVelocity: CGFloat = 1.8
+
+    private(set) var angleRadians: CGFloat = 0
+    private(set) var rulerCenter: CGPoint = CGPoint(x: 460, y: 360)
+    private(set) var pointsPerCM: CGFloat = 28.3465
+    private(set) var scaleBadgeText: String = "A4 · cm"
+
+    var angleDegrees: Double {
+        Self.normalizedDegrees(Double(angleRadians) * 180.0 / .pi)
+    }
+
+    var onRequestExactAngleInput: ((Double) -> Void)?
+
+    private var rotationGestureBaseAngle: CGFloat?
+    private var lastRotationMidpointInSuperview: CGPoint?
+    private var lastSnappedBucket: Int?
+    private let panRecognizer = UIPanGestureRecognizer()
+    private let rotationRecognizer = UIRotationGestureRecognizer()
+    private let degreeBadgeDoubleTap = UITapGestureRecognizer()
+
+    private let backdropView: UIVisualEffectView
+    private let ticksView = PrecisionRulerTicksView()
+    private let centerPill = UIView()
+    private let degreeLabel = UILabel()
+    private let dividerDot = UIView()
+    private let scaleLabel = UILabel()
+    private let liveLengthPill = UILabel()
+
+    override init(frame: CGRect) {
+        if #available(iOS 26.0, *) {
+            let glass = UIGlassEffect(style: .regular)
+            glass.isInteractive = true
+            backdropView = UIVisualEffectView(effect: glass)
+        } else {
+            backdropView = UIVisualEffectView(effect: UIBlurEffect(style: .systemThinMaterial))
+        }
+        super.init(frame: CGRect(x: 0, y: 0, width: Self.rulerLength, height: Self.rulerHeight))
+        isOpaque = false
+        backgroundColor = .clear
+
+        backdropView.frame = bounds
+        backdropView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backdropView.layer.cornerRadius = 10
+        backdropView.layer.masksToBounds = true
+        backdropView.layer.borderWidth = 1.0
+        backdropView.layer.borderColor = UIColor.separator.withAlphaComponent(0.55).cgColor
+        backdropView.isUserInteractionEnabled = false
+        addSubview(backdropView)
+
+        ticksView.frame = bounds
+        ticksView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        ticksView.isUserInteractionEnabled = false
+        addSubview(ticksView)
+
+        centerPill.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.92)
+        centerPill.layer.cornerRadius = 15
+        centerPill.layer.borderWidth = 0.85
+        centerPill.layer.borderColor = UIColor.separator.withAlphaComponent(0.75).cgColor
+        centerPill.isUserInteractionEnabled = true
+        centerPill.accessibilityIdentifier = "paper.ruler.degreeBadge"
+        centerPill.accessibilityLabel = "直尺角度与刻度比例"
+        centerPill.accessibilityHint = "双击输入精确角度"
+        addSubview(centerPill)
+
+        degreeLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        degreeLabel.textColor = .label
+        degreeLabel.text = "0°"
+        centerPill.addSubview(degreeLabel)
+
+        dividerDot.backgroundColor = UIColor.tertiaryLabel
+        dividerDot.layer.cornerRadius = 1.5
+        centerPill.addSubview(dividerDot)
+
+        scaleLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        scaleLabel.textColor = UIColor.systemBlue
+        scaleLabel.text = scaleBadgeText
+        centerPill.addSubview(scaleLabel)
+
+        liveLengthPill.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .bold)
+        liveLengthPill.textColor = .white
+        liveLengthPill.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.92)
+        liveLengthPill.textAlignment = .center
+        liveLengthPill.layer.cornerRadius = 11
+        liveLengthPill.layer.masksToBounds = true
+        liveLengthPill.isHidden = true
+        liveLengthPill.isUserInteractionEnabled = false
+        addSubview(liveLengthPill)
+
+        degreeBadgeDoubleTap.addTarget(self, action: #selector(handleDegreeDoubleTap))
+        degreeBadgeDoubleTap.numberOfTapsRequired = 2
+        degreeBadgeDoubleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        degreeBadgeDoubleTap.delegate = self
+        centerPill.addGestureRecognizer(degreeBadgeDoubleTap)
+
+        panRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+        panRecognizer.minimumNumberOfTouches = 1
+        panRecognizer.maximumNumberOfTouches = 2
+        panRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        panRecognizer.delegate = self
+        panRecognizer.require(toFail: degreeBadgeDoubleTap)
+        addGestureRecognizer(panRecognizer)
+
+        rotationRecognizer.addTarget(self, action: #selector(handleRotation(_:)))
+        rotationRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        rotationRecognizer.delegate = self
+        addGestureRecognizer(rotationRecognizer)
+
+        layoutCenterBadge()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// 按当前 iPad 屏幕物理像素密度计算 1 cm 对应的 UIKit 点数（iPad mini 326 PPI；iPad Pro/Air/标准版 264 PPI）。
+    static func devicePhysicalPointsPerCM(screenScale: CGFloat) -> CGFloat {
+        let scale = max(screenScale, 1.0)
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let model = withUnsafePointer(to: &sysinfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+        }
+        // iPad mini 5/6/7 (A17 Pro) 均为 326 PPI
+        let isMini = model.hasPrefix("iPad11,1") || model.hasPrefix("iPad11,2")
+            || model.hasPrefix("iPad14,1") || model.hasPrefix("iPad14,2")
+            || model.hasPrefix("iPad16,1") || model.hasPrefix("iPad16,2")
+        let ppi: CGFloat = isMini ? 326.0 : 264.0
+        return (ppi / scale) / 2.54
+    }
+
+    static func normalizedDegrees(_ degrees: Double) -> Double {
+        guard degrees.isFinite else { return 0 }
+        var mod = degrees.truncatingRemainder(dividingBy: 180.0)
+        if mod < 0 { mod += 180.0 }
+        if mod >= 180.0 - 1e-6 || abs(mod) < 1e-6 { return 0 }
+        return mod
+    }
+
+    static func formattedAngleText(for degrees: Double) -> String {
+        let norm = normalizedDegrees(degrees)
+        let roundedTenth = (norm * 10.0).rounded() / 10.0
+        let wrapped = roundedTenth >= 180.0 ? 0.0 : roundedTenth
+        if abs(wrapped - wrapped.rounded()) < 0.05 {
+            return "\(Int(wrapped.rounded()))°"
+        }
+        return String(format: "%.1f°", wrapped)
+    }
+
+    func updateCalibration(pointsPerCM newPointsPerCM: CGFloat, badgeText: String) {
+        let clamped = min(max(newPointsPerCM, 6.0), 480.0)
+        let changed = abs(clamped - pointsPerCM) > 0.05 || badgeText != scaleBadgeText
+        pointsPerCM = clamped
+        scaleBadgeText = badgeText
+        guard changed else { return }
+        scaleLabel.text = badgeText
+        ticksView.pointsPerCM = clamped
+        layoutCenterBadge()
+    }
+
+    func setLiveDrawnLengthCM(_ cm: CGFloat?) {
+        if let cm, cm >= 0.05 {
+            liveLengthPill.text = String(format: "%.1f cm", Double(cm))
+            liveLengthPill.sizeToFit()
+            let w = max(56, liveLengthPill.bounds.width + 16)
+            liveLengthPill.frame = CGRect(
+                x: centerPill.frame.maxX + 10,
+                y: (Self.rulerHeight - 22) * 0.5,
+                width: w,
+                height: 22
+            )
+            liveLengthPill.isHidden = false
+        } else {
+            liveLengthPill.isHidden = true
+        }
+    }
+
+    func placeCentered(in containerBounds: CGRect) {
+        rulerCenter = CGPoint(x: containerBounds.midX, y: containerBounds.midY)
+        applyTransform()
+    }
+
+    func setAngleDegrees(_ degrees: Double) {
+        guard degrees.isFinite else { return }
+        let norm = Self.normalizedDegrees(degrees)
+        angleRadians = CGFloat(norm) * .pi / 180.0
+        applyTransform()
+    }
+
+    /// 将父视图中的触控点投影至直尺较近的上/下尺边，用于 Apple Pencil 贴尺画直线。
+    func projectPointToRulerEdge(
+        _ pointInParent: CGPoint,
+        forcedEdgeSign: CGFloat? = nil,
+        maxSnapDistance: CGFloat = 24
+    ) -> (projected: CGPoint, edgeSign: CGFloat, alongPt: CGFloat)? {
+        let dx = pointInParent.x - rulerCenter.x
+        let dy = pointInParent.y - rulerCenter.y
+        let cosA = cos(-angleRadians), sinA = sin(-angleRadians)
+        let localX = dx * cosA - dy * sinA
+        let localY = dx * sinA + dy * cosA
+        let halfH = Self.rulerHeight * 0.5
+        let edgeSign: CGFloat
+        if let forcedEdgeSign {
+            edgeSign = forcedEdgeSign
+        } else {
+            let distTop = abs(localY - (-halfH))
+            let distBot = abs(localY - halfH)
+            if min(distTop, distBot) > maxSnapDistance { return nil }
+            edgeSign = distTop <= distBot ? -1 : 1
+        }
+        let targetLocalY = edgeSign * (halfH + 1.5)
+        let cosF = cos(angleRadians), sinF = sin(angleRadians)
+        let worldX = rulerCenter.x + localX * cosF - targetLocalY * sinF
+        let worldY = rulerCenter.y + localX * sinF + targetLocalY * cosF
+        return (CGPoint(x: worldX, y: worldY), edgeSign, localX)
+    }
+
+    private func layoutCenterBadge() {
+        degreeLabel.sizeToFit()
+        scaleLabel.sizeToFit()
+        let padH: CGFloat = 12
+        let gap: CGFloat = 7
+        let totalW = padH + degreeLabel.bounds.width + gap + 3 + gap + scaleLabel.bounds.width + padH
+        let pillH: CGFloat = 30
+        centerPill.frame = CGRect(
+            x: (Self.rulerLength - totalW) * 0.5,
+            y: (Self.rulerHeight - pillH) * 0.5,
+            width: totalW,
+            height: pillH
+        )
+        degreeLabel.frame = CGRect(
+            x: padH,
+            y: (pillH - degreeLabel.bounds.height) * 0.5,
+            width: degreeLabel.bounds.width,
+            height: degreeLabel.bounds.height
+        )
+        dividerDot.frame = CGRect(
+            x: degreeLabel.frame.maxX + gap,
+            y: (pillH - 3) * 0.5,
+            width: 3,
+            height: 3
+        )
+        scaleLabel.frame = CGRect(
+            x: dividerDot.frame.maxX + gap,
+            y: (pillH - scaleLabel.bounds.height) * 0.5,
+            width: scaleLabel.bounds.width,
+            height: scaleLabel.bounds.height
+        )
+    }
+
+    private func applyTransform() {
+        transform = .identity
+        bounds = CGRect(x: 0, y: 0, width: Self.rulerLength, height: Self.rulerHeight)
+        center = rulerCenter
+        transform = CGAffineTransform(rotationAngle: angleRadians)
+        degreeLabel.text = Self.formattedAngleText(for: angleDegrees)
+        layoutCenterBadge()
+    }
+
+    private static func isPencilOnlyEvent(_ event: UIEvent?) -> Bool {
+        guard let touches = event?.allTouches, !touches.isEmpty else { return false }
+        return touches.allSatisfy { $0.type == .pencil }
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard !isHidden, alpha > 0.01 else { return false }
+        // Apple Pencil 透传至画布，确保贴尺边顺畅画线
+        if Self.isPencilOnlyEvent(event) { return false }
+        let fingerBounds = CGRect(
+            x: bounds.minX,
+            y: bounds.midY - Self.fingerTouchHalfHeight,
+            width: bounds.width,
+            height: Self.fingerTouchHalfHeight * 2
+        )
+        return fingerBounds.contains(point)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        (gestureRecognizer === panRecognizer && otherGestureRecognizer === rotationRecognizer)
+            || (gestureRecognizer === rotationRecognizer && otherGestureRecognizer === panRecognizer)
+    }
+
+    @objc private func handleDegreeDoubleTap() {
+        onRequestExactAngleInput?(angleDegrees)
+    }
+
+    @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        guard let parent = superview else { return }
+        let delta = recognizer.translation(in: parent)
+        recognizer.setTranslation(.zero, in: parent)
+        rulerCenter = CGPoint(
+            x: min(max(rulerCenter.x + delta.x, 40), max(parent.bounds.width - 40, 40)),
+            y: min(max(rulerCenter.y + delta.y, 40), max(parent.bounds.height - 40, 40))
+        )
+        applyTransform()
+    }
+
+    @objc private func handleRotation(_ recognizer: UIRotationGestureRecognizer) {
+        guard let parent = superview else { return }
+        switch recognizer.state {
+        case .began:
+            rotationGestureBaseAngle = angleRadians
+            lastRotationMidpointInSuperview = recognizer.location(in: parent)
+        case .changed:
+            guard let base = rotationGestureBaseAngle else { return }
+            let raw = base + recognizer.rotation
+            let nearestBucket = Int((raw / Self.snapStepRadians).rounded())
+            let snappedTarget = CGFloat(nearestBucket) * Self.snapStepRadians
+            let snapped: CGFloat
+            if abs(raw - snappedTarget) <= Self.snapToleranceRadians && abs(recognizer.velocity) <= Self.snapMaxAngularVelocity {
+                snapped = snappedTarget
+                if lastSnappedBucket != nearestBucket {
+                    lastSnappedBucket = nearestBucket
+                    if InkBridgePreferencesStore.shared.pencilPreferences.enableHapticFeedback {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                    }
+                }
+            } else {
+                snapped = raw
+                lastSnappedBucket = nil
+            }
+            angleRadians = snapped
+            let mid = recognizer.location(in: parent)
+            if let prev = lastRotationMidpointInSuperview {
+                rulerCenter = CGPoint(
+                    x: min(max(rulerCenter.x + mid.x - prev.x, 40), max(parent.bounds.width - 40, 40)),
+                    y: min(max(rulerCenter.y + mid.y - prev.y, 40), max(parent.bounds.height - 40, 40))
+                )
+            }
+            lastRotationMidpointInSuperview = mid
+            applyTransform()
+        default:
+            rotationGestureBaseAngle = nil
+            lastRotationMidpointInSuperview = nil
+            lastSnappedBucket = nil
+        }
+    }
+}
+
+/// 渲染直尺双边 1mm / 5mm / 1cm 精密刻度线与等宽厘米数字读数。
+private final class PrecisionRulerTicksView: UIView {
+    var pointsPerCM: CGFloat = 28.3465 {
+        didSet {
+            if abs(oldValue - pointsPerCM) > 0.05 { setNeedsDisplay() }
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext(), pointsPerCM >= 6 else { return }
+        let width = bounds.width
+        let height = bounds.height
+        let centerX = width * 0.5
+        let ptPerMM = pointsPerCM / 10.0
+        let drawMM = ptPerMM >= 2.2
+        let drawHalfCM = (pointsPerCM * 0.5) >= 4.0
+
+        let majorColor = UIColor.label.withAlphaComponent(0.82)
+        let midColor = UIColor.label.withAlphaComponent(0.55)
+        let minorColor = UIColor.label.withAlphaComponent(0.32)
+        let labelAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold),
+            .foregroundColor: UIColor.label.withAlphaComponent(0.76)
+        ]
+
+        // 从直尺左端留出 24pt 作为 0 cm 起点（自然读数 0, 1, 2, ... cm）
+        let originX: CGFloat = 28.0
+        let maxMM = Int(((width - originX - 24.0) / ptPerMM).rounded(.down))
+        guard maxMM > 0 else { return }
+
+        ctx.saveGState()
+        for mm in 0...maxMM {
+            let x = originX + CGFloat(mm) * ptPerMM
+            if x > width - 20 { break }
+            let isCM = (mm % 10 == 0)
+            let isHalf = (!isCM && mm % 5 == 0)
+            if !isCM && !isHalf && !drawMM { continue }
+            if isHalf && !drawHalfCM { continue }
+
+            let tickLen: CGFloat
+            if isCM {
+                tickLen = 13.5
+                ctx.setStrokeColor(majorColor.cgColor)
+                ctx.setLineWidth(1.2)
+            } else if isHalf {
+                tickLen = 9.0
+                ctx.setStrokeColor(midColor.cgColor)
+                ctx.setLineWidth(0.95)
+            } else {
+                tickLen = 5.2
+                ctx.setStrokeColor(minorColor.cgColor)
+                ctx.setLineWidth(0.65)
+            }
+
+            // 上边缘刻度
+            ctx.move(to: CGPoint(x: x, y: 0.5))
+            ctx.addLine(to: CGPoint(x: x, y: tickLen))
+            // 下边缘刻度
+            ctx.move(to: CGPoint(x: x, y: height - 0.5))
+            ctx.addLine(to: CGPoint(x: x, y: height - tickLen))
+            ctx.strokePath()
+
+            // 厘米数字（避让中间角标胶囊）
+            if isCM && abs(x - centerX) > 96 {
+                let cmValue = mm / 10
+                let stepLabel = pointsPerCM < 16 ? 2 : 1
+                if cmValue % stepLabel == 0 {
+                    let str = "\(cmValue)" as NSString
+                    let sz = str.size(withAttributes: labelAttrs)
+                    str.draw(at: CGPoint(x: x - sz.width * 0.5, y: 15.0), withAttributes: labelAttrs)
+                }
+            }
+        }
+        ctx.restoreGState()
+    }
+}

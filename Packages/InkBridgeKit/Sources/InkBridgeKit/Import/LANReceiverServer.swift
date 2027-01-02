@@ -1,7 +1,9 @@
+import Combine
 import Darwin
 import FlyingFox
 import FlyingSocks
 import Foundation
+import Network
 
 // MARK: - 局域网网络接口探测
 
@@ -202,6 +204,8 @@ public actor LANReceiverServer {
     public static let titleHeader = HTTPHeader("X-InkBridge-Title")
     public static let subjectHeader = HTTPHeader("X-InkBridge-Subject")
     public static let entryHeader = HTTPHeader("X-InkBridge-Entry")
+    public static let includeHandwritingHeader = HTTPHeader("X-InkBridge-Include-Handwriting")
+    public static let pageRangeHeader = HTTPHeader("X-InkBridge-Page-Range")
 
     public typealias CoursewareReceivedHandler = @Sendable (ImportedCoursewarePackage) async throws -> Void
 
@@ -593,7 +597,7 @@ public actor LANReceiverServer {
         }
         headers[HTTPHeader("Access-Control-Allow-Origin")] = "*"
         headers[HTTPHeader("Access-Control-Allow-Methods")] = "GET, POST, OPTIONS"
-        headers[HTTPHeader("Access-Control-Allow-Headers")] = "Content-Type, X-InkBridge-Filename, X-InkBridge-Title, X-InkBridge-Subject, X-InkBridge-Entry"
+        headers[HTTPHeader("Access-Control-Allow-Headers")] = "Content-Type, X-InkBridge-Filename, X-InkBridge-Title, X-InkBridge-Subject, X-InkBridge-Entry, X-InkBridge-Include-Handwriting, X-InkBridge-Page-Range"
         return headers
     }
 
@@ -917,5 +921,495 @@ public actor LANReceiverServer {
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+}
+
+// MARK: - 局域网同伴批量互传选项与 Bonjour 自动发现（_inkbridge._tcp）
+
+/// 局域网同伴批量互传选项（支持 PDF 页码子集、以及 PDF/HTML 是否包含手写批注）。
+public struct LANPeerTransferOptions: Codable, Hashable, Sendable {
+    /// PDF 自定义页码表达式（如 `"1-3, 5"`；nil 或空串表示全部页面，1-based 闭区间）。
+    public var pdfPageRangeExpression: String?
+    /// PDF 发送时是否包含手写批注（true = 含手写合成导出；false = 仅发干净底稿 PDF）。
+    public var includePDFHandwriting: Bool
+    /// HTML 课件发送时是否包含手写批注层（true = 连同手写批注打包；false = 仅发纯净 HTML）。
+    public var includeHTMLHandwriting: Bool
+
+    public init(
+        pdfPageRangeExpression: String? = nil,
+        includePDFHandwriting: Bool = true,
+        includeHTMLHandwriting: Bool = true
+    ) {
+        self.pdfPageRangeExpression = pdfPageRangeExpression
+        self.includePDFHandwriting = includePDFHandwriting
+        self.includeHTMLHandwriting = includeHTMLHandwriting
+    }
+
+    /// 解析 1-based 页码范围表达式（如 `"1-3, 5"`）为升序去重的 0-based 页码索引数组。
+    /// 表达式为空或 nil 时返回全部页码 `Array(0..<totalPages)`；格式非法或越界返回 nil。
+    public static func parsePageIndices(_ expression: String?, totalPages: Int) -> [Int]? {
+        guard totalPages > 0 else { return [] }
+        let trimmed = (expression ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return Array(0..<totalPages)
+        }
+        let normalized = trimmed
+            .replacingOccurrences(of: "，", with: ",")
+            .replacingOccurrences(of: "、", with: ",")
+            .replacingOccurrences(of: "；", with: ",")
+            .replacingOccurrences(of: ";", with: ",")
+            .replacingOccurrences(of: "－", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            .replacingOccurrences(of: "~", with: "-")
+            .replacingOccurrences(of: "至", with: "-")
+            .replacingOccurrences(of: "到", with: "-")
+
+        var picked = Set<Int>()
+        for rawToken in normalized.split(separator: ",") {
+            let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty else { continue }
+            if token.contains("-") {
+                let bounds = token.split(separator: "-", omittingEmptySubsequences: false)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                guard bounds.count == 2,
+                      let startPage = Int(bounds[0]),
+                      let endPage = Int(bounds[1]),
+                      startPage >= 1, endPage >= startPage, endPage <= totalPages else {
+                    return nil
+                }
+                for page in startPage...endPage {
+                    picked.insert(page - 1)
+                }
+            } else {
+                guard let page = Int(token), page >= 1, page <= totalPages else {
+                    return nil
+                }
+                picked.insert(page - 1)
+            }
+        }
+        guard !picked.isEmpty else { return nil }
+        return picked.sorted()
+    }
+}
+
+/// 同局域网中发现或手动探测到的墨页设备。
+public struct DiscoveredLANPeer: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var host: String
+    public var port: UInt16
+    public var serviceVersion: String?
+    public var discoveredAt: Date
+
+    public var baseURLString: String {
+        "http://\(host):\(port)"
+    }
+
+    public init(
+        id: String? = nil,
+        name: String,
+        host: String,
+        port: UInt16 = 8421,
+        serviceVersion: String? = nil,
+        discoveredAt: Date = Date()
+    ) {
+        self.id = id ?? "\(host):\(port)"
+        self.name = name
+        self.host = host
+        self.port = port
+        self.serviceVersion = serviceVersion
+        self.discoveredAt = discoveredAt
+    }
+}
+
+/// 批量发送给局域网同伴的单项载荷。
+public struct LANPeerTransferItem: Sendable {
+    public var data: Data
+    public var filename: String
+    public var title: String?
+    public var subject: String?
+    public var entryRelativePath: String?
+    public var options: LANPeerTransferOptions
+
+    public init(
+        data: Data,
+        filename: String,
+        title: String? = nil,
+        subject: String? = nil,
+        entryRelativePath: String? = nil,
+        options: LANPeerTransferOptions = LANPeerTransferOptions()
+    ) {
+        self.data = data
+        self.filename = filename
+        self.title = title
+        self.subject = subject
+        self.entryRelativePath = entryRelativePath
+        self.options = options
+    }
+}
+
+/// 批量发送单项回执。
+public struct LANPeerBatchItemResult: Sendable {
+    public var filename: String
+    public var title: String?
+    public var response: LANPushResponse?
+    public var errorMessage: String?
+
+    public var succeeded: Bool {
+        response != nil && errorMessage == nil
+    }
+
+    public init(filename: String, title: String?, response: LANPushResponse?, errorMessage: String?) {
+        self.filename = filename
+        self.title = title
+        self.response = response
+        self.errorMessage = errorMessage
+    }
+}
+
+/// 批量发送整体回执。
+public struct LANPeerBatchTransferResult: Sendable {
+    public var targetBaseURL: String
+    public var items: [LANPeerBatchItemResult]
+
+    public var succeededCount: Int {
+        items.filter(\.succeeded).count
+    }
+
+    public var failedCount: Int {
+        items.count - succeededCount
+    }
+
+    public init(targetBaseURL: String, items: [LANPeerBatchItemResult]) {
+        self.targetBaseURL = targetBaseURL
+        self.items = items
+    }
+}
+
+/// 局域网同伴探测与推送错误。
+public enum LANPeerTransferError: Error, LocalizedError, Sendable {
+    case invalidAddress(String)
+    case unreachable(String)
+    case unexpectedResponse(Int, String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidAddress(let raw):
+            return "无效的局域网设备地址：\(raw)"
+        case .unreachable(let detail):
+            return "无法连接到局域网同伴设备：\(detail)"
+        case .unexpectedResponse(let status, let detail):
+            return "同伴设备返回异常（HTTP \(status)）：\(detail)"
+        }
+    }
+}
+
+/// 基于 Network 框架（Bonjour `_inkbridge._tcp`）的局域网墨页设备自动发现、广播与批量 HTTP 推送客户端。
+@MainActor
+public final class LANPeerDiscoveryService: ObservableObject {
+    public static let bonjourServiceType = "_inkbridge._tcp"
+
+    @Published public private(set) var peers: [DiscoveredLANPeer] = []
+    @Published public private(set) var isBrowsing: Bool = false
+    @Published public private(set) var isAdvertising: Bool = false
+    @Published public private(set) var lastError: String?
+
+    private let queue = DispatchQueue(label: "com.inkbridge.lan.discovery", qos: .userInitiated)
+    private var browser: NWBrowser?
+    private var advertiser: NWListener?
+    private var advertisedPort: UInt16?
+    private let session: URLSession
+
+    public init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    deinit {
+        browser?.cancel()
+        advertiser?.cancel()
+    }
+
+    /// 开始发现同一局域网中运行墨页的其他设备。
+    public func startBrowsing() {
+        guard browser == nil else { return }
+        lastError = nil
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: Self.bonjourServiceType, domain: nil)
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let nwBrowser = NWBrowser(for: descriptor, using: params)
+
+        nwBrowser.stateUpdateHandler = { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    self.isBrowsing = true
+                case .failed(let err):
+                    self.isBrowsing = false
+                    self.lastError = "局域网搜索失败：\(err.localizedDescription)"
+                case .cancelled:
+                    self.isBrowsing = false
+                default:
+                    break
+                }
+            }
+        }
+
+        nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.reconcileBrowseResults(results)
+            }
+        }
+
+        self.browser = nwBrowser
+        nwBrowser.start(queue: queue)
+    }
+
+    /// 停止 Bonjour 局域网搜索。
+    public func stopBrowsing() {
+        browser?.cancel()
+        browser = nil
+        isBrowsing = false
+    }
+
+    /// 在局域网广播本机墨页接收服务（携带本机首选 IPv4 与 HTTP 端口 TXT 记录，便于同伴零延迟直连）。
+    public func startAdvertising(
+        deviceName: String,
+        port: UInt16,
+        serviceVersion: String = InkBridgeKitInfo.version
+    ) {
+        stopAdvertising()
+        lastError = nil
+        do {
+            let params = NWParameters.tcp
+            params.includePeerToPeer = true
+            let listener = try NWListener(using: params)
+            var txt = NWTXTRecord()
+            txt["port"] = String(port)
+            txt["ver"] = serviceVersion
+            if let ip = LANNetworkHelper.preferredLANIPv4Address() {
+                txt["host"] = ip
+            }
+            listener.service = NWListener.Service(name: deviceName, type: Self.bonjourServiceType, txtRecord: txt)
+            listener.newConnectionHandler = { connection in
+                // 实际文件传输走 LANReceiverServer 的 HTTP 端口，此处仅用于 Bonjour 发现宣告。
+                connection.cancel()
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        self.isAdvertising = true
+                    case .failed(let err):
+                        self.isAdvertising = false
+                        self.lastError = "局域网广播失败：\(err.localizedDescription)"
+                    case .cancelled:
+                        self.isAdvertising = false
+                    default:
+                        break
+                    }
+                }
+            }
+            self.advertisedPort = port
+            self.advertiser = listener
+            listener.start(queue: queue)
+        } catch {
+            lastError = "无法启动局域网发现广播：\(error.localizedDescription)"
+            isAdvertising = false
+        }
+    }
+
+    /// 停止局域网广播。
+    public func stopAdvertising() {
+        advertiser?.cancel()
+        advertiser = nil
+        advertisedPort = nil
+        isAdvertising = false
+    }
+
+    /// 同时停止发现与广播。
+    public func stopAll() {
+        stopBrowsing()
+        stopAdvertising()
+    }
+
+    /// 手动探测指定 IP（或完整 `http://ip:port`）是否运行墨页接收服务。
+    public func probePeer(
+        host rawHost: String,
+        port defaultPort: UInt16 = 8421,
+        timeout: TimeInterval = 4
+    ) async throws -> DiscoveredLANPeer {
+        let normalized = try Self.normalizeBaseURL(rawHost, defaultPort: defaultPort)
+        guard let infoURL = URL(string: "\(normalized.baseURL)/api/info") else {
+            throw LANPeerTransferError.invalidAddress(rawHost)
+        }
+        var request = URLRequest(url: infoURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = timeout
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw LANPeerTransferError.unreachable(error.localizedDescription)
+        }
+
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let preview = String(data: data.prefix(200), encoding: .utf8) ?? ""
+            throw LANPeerTransferError.unexpectedResponse(http.statusCode, preview)
+        }
+
+        let info = try JSONDecoder().decode(LANServerInfoResponse.self, from: data)
+        let peer = DiscoveredLANPeer(
+            name: info.deviceName,
+            host: normalized.host,
+            port: info.port,
+            serviceVersion: info.serviceVersion,
+            discoveredAt: Date()
+        )
+        upsertPeer(peer)
+        return peer
+    }
+
+    /// 向指定局域网同伴批量发送多个笔记/课件包（逐条顺序推送并实时回调进度）。
+    public func sendBatch(
+        items: [LANPeerTransferItem],
+        toBaseURL baseURLString: String,
+        timeout: TimeInterval = 30,
+        onProgress: (@MainActor (Int, Int, String) -> Void)? = nil
+    ) async -> LANPeerBatchTransferResult {
+        guard let normalized = try? Self.normalizeBaseURL(baseURLString, defaultPort: 8421),
+              let pushURL = URL(string: "\(normalized.baseURL)/api/push") else {
+            let failed = items.map {
+                LANPeerBatchItemResult(
+                    filename: $0.filename,
+                    title: $0.title,
+                    response: nil,
+                    errorMessage: LANPeerTransferError.invalidAddress(baseURLString).localizedDescription
+                )
+            }
+            return LANPeerBatchTransferResult(targetBaseURL: baseURLString, items: failed)
+        }
+
+        var results: [LANPeerBatchItemResult] = []
+        results.reserveCapacity(items.count)
+
+        for (index, item) in items.enumerated() {
+            onProgress?(index, items.count, item.filename)
+            var request = URLRequest(url: pushURL)
+            request.httpMethod = "POST"
+            request.timeoutInterval = timeout
+            request.httpBody = item.data
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            request.setValue(Self.encodeHeaderValue(item.filename), forHTTPHeaderField: LANReceiverServer.filenameHeader.rawValue)
+            if let title = item.title, !title.isEmpty {
+                request.setValue(Self.encodeHeaderValue(title), forHTTPHeaderField: LANReceiverServer.titleHeader.rawValue)
+            }
+            if let subject = item.subject, !subject.isEmpty {
+                request.setValue(Self.encodeHeaderValue(subject), forHTTPHeaderField: LANReceiverServer.subjectHeader.rawValue)
+            }
+            if let entry = item.entryRelativePath, !entry.isEmpty {
+                request.setValue(Self.encodeHeaderValue(entry), forHTTPHeaderField: LANReceiverServer.entryHeader.rawValue)
+            }
+            let lowerName = item.filename.lowercased()
+            let includeInk = lowerName.hasSuffix(".pdf")
+                ? item.options.includePDFHandwriting
+                : item.options.includeHTMLHandwriting
+            request.setValue(includeInk ? "1" : "0", forHTTPHeaderField: LANReceiverServer.includeHandwritingHeader.rawValue)
+            if let pageRange = item.options.pdfPageRangeExpression, !pageRange.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                request.setValue(Self.encodeHeaderValue(pageRange), forHTTPHeaderField: LANReceiverServer.pageRangeHeader.rawValue)
+            }
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   let decoded = try? JSONDecoder().decode(LANPushResponse.self, from: data) {
+                    results.append(LANPeerBatchItemResult(filename: item.filename, title: item.title, response: decoded, errorMessage: nil))
+                } else {
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                    let errPayload = try? JSONDecoder().decode(LANErrorResponse.self, from: data)
+                    let msg = errPayload?.error ?? "发送失败（HTTP \(status)）"
+                    results.append(LANPeerBatchItemResult(filename: item.filename, title: item.title, response: nil, errorMessage: msg))
+                }
+            } catch {
+                results.append(LANPeerBatchItemResult(filename: item.filename, title: item.title, response: nil, errorMessage: error.localizedDescription))
+            }
+        }
+
+        onProgress?(items.count, items.count, "")
+        return LANPeerBatchTransferResult(targetBaseURL: normalized.baseURL, items: results)
+    }
+
+    // MARK: - 内部辅助
+
+    private func reconcileBrowseResults(_ results: Set<NWBrowser.Result>) {
+        let localIPs = Set(LANNetworkHelper.localIPv4Addresses().map(\.address))
+        var discovered: [DiscoveredLANPeer] = []
+
+        for result in results {
+            guard case .service(let name, _, _, _) = result.endpoint else { continue }
+            var host: String?
+            var port: UInt16 = 8421
+            var version: String?
+            if case .bonjour(let txt) = result.metadata {
+                host = txt["host"]
+                if let portStr = txt["port"], let parsed = UInt16(portStr), parsed > 0 {
+                    port = parsed
+                }
+                version = txt["ver"]
+            }
+            guard let resolvedHost = host, !resolvedHost.isEmpty else { continue }
+            // 过滤本机正在广播的同一地址与端口，避免把自身列为同伴
+            if localIPs.contains(resolvedHost) && advertisedPort == port {
+                continue
+            }
+            discovered.append(DiscoveredLANPeer(
+                name: name,
+                host: resolvedHost,
+                port: port,
+                serviceVersion: version
+            ))
+        }
+
+        // 保留此前手动 probe 成功的设备并合并自动发现结果
+        var byID = Dictionary(uniqueKeysWithValues: discovered.map { ($0.id, $0) })
+        for existing in peers where byID[existing.id] == nil {
+            if Date().timeIntervalSince(existing.discoveredAt) < 300 {
+                byID[existing.id] = existing
+            }
+        }
+        peers = byID.values.sorted { lhs, rhs in
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return lhs.host < rhs.host
+        }
+    }
+
+    private func upsertPeer(_ peer: DiscoveredLANPeer) {
+        var next = peers.filter { $0.id != peer.id }
+        next.append(peer)
+        peers = next.sorted { lhs, rhs in
+            if lhs.name != rhs.name { return lhs.name < rhs.name }
+            return lhs.host < rhs.host
+        }
+    }
+
+    private static func normalizeBaseURL(_ raw: String, defaultPort: UInt16) throws -> (baseURL: String, host: String, port: UInt16) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw LANPeerTransferError.invalidAddress(raw) }
+        let withScheme = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let components = URLComponents(string: withScheme),
+              let host = components.host, !host.isEmpty else {
+            throw LANPeerTransferError.invalidAddress(raw)
+        }
+        let port = UInt16(components.port ?? Int(defaultPort))
+        return ("http://\(host):\(port)", host, port)
+    }
+
+    private static func encodeHeaderValue(_ raw: String) -> String {
+        raw.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? raw
     }
 }

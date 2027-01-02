@@ -245,6 +245,13 @@ public actor LocalStreamingASRSession {
 
         if !isInSpeech {
             appendToPreRoll(frame)
+            // 同步记录有效能量帧计数：正常流式仍严格由 Silero VAD 决定起音，
+            // 仅当用户说完短句尚未满 Silero 激活窗便主动点静音（finishCurrentUtterance）时用于抢救尾音
+            if computeFrameRMS(frame) >= energySpeechThreshold {
+                consecutiveEnergySpeechFrames += 1
+            } else {
+                consecutiveEnergySpeechFrames = 0
+            }
             if vadDetected {
                 beginSpeechFromPreRoll()
                 result.didStartSpeech = true

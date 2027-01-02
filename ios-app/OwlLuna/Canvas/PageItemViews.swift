@@ -8,6 +8,8 @@ final class PageItemView: UIView {
     private var loadedFile: String?
     /// A picture is shown by its own layer and nothing is drawn behind it, so it has no bitmap the size of the item.
     private let picture = CALayer()
+    /// 图片底部的可选说明文字标签（启用说明文字时展示）。
+    private let captionLabel = UILabel()
     /// Where a sticker, text box, link or tape is drawn. A picture has none.
     private var art: ItemArtView?
     private var onDark = false
@@ -29,9 +31,16 @@ final class PageItemView: UIView {
         super.init(frame: .zero)
         isOpaque = false
         backgroundColor = .clear
+        clipsToBounds = false
         isUserInteractionEnabled = false
         picture.contentsGravity = .resize
         layer.addSublayer(picture)
+        captionLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        captionLabel.textAlignment = .center
+        captionLabel.numberOfLines = 2
+        captionLabel.isHidden = true
+        captionLabel.isUserInteractionEnabled = false
+        addSubview(captionLabel)
         isAccessibilityElement = true
         reload()
     }
@@ -40,6 +49,9 @@ final class PageItemView: UIView {
 
     func update(_ newItem: PageItem, onDark: Bool = false, links: LinkTitles = LinkTitles(), lifted: Bool = false) {
         let title = newItem.link.map(links.title(for:)) ?? "", resolved = newItem.link.map(links.resolves) ?? true
+        let visualMetaChanged = newItem.isRoundedCorners != item.isRoundedCorners
+            || newItem.showsCaption != item.showsCaption
+            || newItem.captionText != item.captionText
         let changed = newItem.content != item.content || onDark != self.onDark || title != linkTitle || resolved != linkResolved || lifted != isLifted
         item = newItem
         self.onDark = onDark
@@ -49,6 +61,18 @@ final class PageItemView: UIView {
         // Tape takes the touches that land on it, so a tap lifts it and nothing is written on it.
         isUserInteractionEnabled = newItem.isOverInk
         if changed { reload() }
+        if changed || visualMetaChanged { updatePictureAppearance() }
+    }
+
+    private func updatePictureAppearance() {
+        let isPic = item.assetFile != nil
+        if isPic && item.showsCaption {
+            captionLabel.isHidden = false
+            captionLabel.text = item.captionText.isEmpty ? "图片说明" : item.captionText
+            captionLabel.textColor = onDark ? UIColor.white.withAlphaComponent(0.78) : UIColor.secondaryLabel
+        } else {
+            captionLabel.isHidden = true
+        }
     }
 
     func layout(scale: CGFloat) {
@@ -57,6 +81,14 @@ final class PageItemView: UIView {
         CATransaction.withoutActions {
             picture.frame = bounds
             picture.contentsRect = item.crop ?? PageItem.wholePicture
+            picture.cornerRadius = (item.assetFile != nil && item.isRoundedCorners) ? min(12 * scale, min(bounds.width, bounds.height) * 0.25) : 0
+            picture.masksToBounds = item.assetFile != nil && item.isRoundedCorners
+        }
+        if !captionLabel.isHidden {
+            let fontSize = min(max(11 * scale, 10), 16)
+            captionLabel.font = .systemFont(ofSize: fontSize, weight: .medium)
+            let capH = max(18, fontSize * 2.2)
+            captionLabel.frame = CGRect(x: 4, y: bounds.maxY + 4, width: max(bounds.width - 8, 40), height: capH)
         }
         art?.frame = bounds
         art?.fitScale()

@@ -2,6 +2,11 @@ import Foundation
 import CryptoKit
 import WebKit
 import UniformTypeIdentifiers
+import AVFoundation
+import PDFKit
+import Vision
+import ImageIO
+import Speech
 #if os(macOS)
 import AppKit
 typealias LabPlatformView = NSView
@@ -1073,6 +1078,7 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
                 return "data:image/jpeg;base64,"+(try WorkshopImage.jpeg(data)).base64EncodedString()
             }.value
         case "export": return try await exportHTML(html:string("html"), name:string("name"))
+        case "decodeFile": return try await decodeFile(args)
         case "pdfInspect":
             let raw = try string("data")
             let includeText = (args["includeText"] as? Bool) ?? true
@@ -1151,6 +1157,16 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         case "pdf", "pdfs": types = [.pdf]
         case "extension": types = [.json, .plainText] + [UTType(filenameExtension:"md")].compactMap { $0 }
         case "browserFile": types = [.html, .plainText, .json, .svg, .pdf] + [UTType(filenameExtension: "htm"), UTType(filenameExtension: "md"), UTType(filenameExtension: "markdown")].compactMap { $0 }
+        case "projectFiles", "files", "any":
+            let extTypes = [
+                "xlsx", "xls", "csv", "tsv",
+                "docx", "doc", "pptx", "ppt",
+                "md", "markdown", "txt", "html", "htm", "css", "js", "mjs", "ts", "tsx", "jsx", "json", "svg", "xml", "py", "yaml", "yml",
+                "mp3", "wav", "m4a", "flac", "aac", "ogg",
+                "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif",
+                "mp4", "mov", "webm", "m4v"
+            ].compactMap { UTType(filenameExtension: $0) }
+            types = [.pdf, .html, .plainText, .json, .svg, .image, .audio, .movie, .spreadsheet, .presentation] + extTypes
         case "image", "images", "photos": types = [.png,.jpeg,.gif,.webP,.bmp,.heic,.heif] + [UTType(filenameExtension:"avif")].compactMap { $0 }
         default: throw LabError("不支持这种文件。")
         }
@@ -1164,35 +1180,382 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = types
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = kind == "images" || kind == "photos" || kind == "pdfs"
+        panel.allowsMultipleSelection = kind == "images" || kind == "photos" || kind == "pdfs" || kind == "projectFiles" || kind == "files" || kind == "any"
         panel.prompt = kind == "course" ? "打开副本" : (kind == "pdf" || kind == "pdfs" ? "导入 PDF" : "导入")
         guard let window, await panel.beginSheetModal(for:window) == .OK else { return [] }
         urls = panel.urls
         #else
         let picker = UIDocumentPickerViewController(forOpeningContentTypes:types, asCopy:true)
-        picker.allowsMultipleSelection = kind == "images" || kind == "pdfs"
+        picker.allowsMultipleSelection = kind == "images" || kind == "pdfs" || kind == "projectFiles" || kind == "files" || kind == "any"
         urls = await show(picker)
         #endif
         guard urls.count <= 32 else { throw LabError("一次最多选择 32 个文件。") }
+        let maxBudget = (kind == "projectFiles" || kind == "files" || kind == "any") ? (48 * 1024 * 1024) : (24 * 1024 * 1024)
         return try await Task.detached(priority:.userInitiated) {
-            var left = 24 * 1024 * 1024
+            var left = maxBudget
             var result: [[String:String]] = []
             for url in urls {
                 let properties = try url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey, .isSymbolicLinkKey])
                 guard properties.isRegularFile == true, properties.isSymbolicLink != true,
                       let size = properties.fileSize, size > 0, size <= left else {
-                    throw LabError("请选择合计不超过 24 MB 的非空普通文件。")
+                    throw LabError("请选择合计不超过 \(maxBudget / (1024 * 1024)) MB 的非空普通文件。")
                 }
                 let data = try Data(contentsOf:url, options:.mappedIfSafe)
                 guard data.count <= left else { throw LabError("文件过大。") }
                 left -= data.count
-                if ["heic","heif"].contains(url.pathExtension.lowercased()) {
+                let ext = url.pathExtension.lowercased()
+                if ["heic","heif"].contains(ext) {
                     let jpeg=try WorkshopImage.jpeg(data,maxSide:3200,maxBytes:8*1024*1024)
-                    result.append(["name":url.deletingPathExtension().lastPathComponent+".jpg","data":jpeg.base64EncodedString()])
-                }else{result.append(["name":url.lastPathComponent, "data":data.base64EncodedString()])}
+                    result.append(["name":url.deletingPathExtension().lastPathComponent+".jpg","mime":"image/jpeg","data":jpeg.base64EncodedString()])
+                }else{
+                    let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+                    result.append(["name":url.lastPathComponent, "mime":mime, "data":data.base64EncodedString()])
+                }
             }
             return result
         }.value
+    }
+
+    private func decodeFile(_ args: [String: Any]) async throws -> [String: Any] {
+        let name = (args["name"] as? String ?? "file").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+        let mime = (args["mime"] as? String ?? "").lowercased()
+        let requestedKind = (args["kind"] as? String ?? "").lowercased()
+        let rawBase64 = (args["dataBase64"] as? String) ?? (args["data"] as? String) ?? ""
+        guard !rawBase64.isEmpty else {
+            return ["ok": false, "kind": requestedKind.isEmpty ? "unknown" : requestedKind, "error": "缺少待解码文件的 Base64 数据。"]
+        }
+        let maxBase64Chars = 68 * 1024 * 1024
+        guard rawBase64.utf8.count <= maxBase64Chars,
+              let data = Data(base64Encoded: rawBase64, options: .ignoreUnknownCharacters),
+              !data.isEmpty, data.count <= 48 * 1024 * 1024 else {
+            return ["ok": false, "kind": requestedKind.isEmpty ? "unknown" : requestedKind, "error": "文件数据无效或超过 48 MiB 解码上限。"]
+        }
+
+        let resolvedKind: String = {
+            if ["pdf", "audio", "video", "image"].contains(requestedKind) { return requestedKind }
+            if ext == "pdf" || mime.contains("pdf") || PDFEngine.isPDFData(data) { return "pdf" }
+            if ["mp3", "wav", "m4a", "flac", "aac", "ogg", "caf"].contains(ext) || mime.hasPrefix("audio/") { return "audio" }
+            if ["mp4", "mov", "webm", "m4v", "avi"].contains(ext) || mime.hasPrefix("video/") { return "video" }
+            if ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "tiff"].contains(ext) || mime.hasPrefix("image/") { return "image" }
+            return requestedKind.isEmpty ? "document" : requestedKind
+        }()
+
+        let maxPages = max(1, min(60, (args["maxPages"] as? Int) ?? 24))
+        let maxFrames = max(2, min(8, (args["maxFrames"] as? Int) ?? 6))
+
+        switch resolvedKind {
+        case "pdf":
+            return await Task.detached(priority: .userInitiated) {
+                Self.decodePDFWithOCR(data: data, maxPages: maxPages)
+            }.value
+        case "image":
+            return await Task.detached(priority: .userInitiated) {
+                Self.decodeImageWithOCR(data: data)
+            }.value
+        case "audio":
+            return await decodeAudioFile(data: data, ext: ext.isEmpty ? "m4a" : ext)
+        case "video":
+            return await decodeVideoFile(data: data, ext: ext.isEmpty ? "mp4" : ext, maxFrames: maxFrames)
+        default:
+            let text = String(decoding: data.prefix(256 * 1024), as: UTF8.self)
+            return [
+                "ok": true,
+                "kind": resolvedKind,
+                "text": text,
+                "metadata": ["bytes": data.count]
+            ]
+        }
+    }
+
+    private nonisolated static func recognizeText(in cgImage: CGImage) -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+            let observations = request.results ?? []
+            return observations
+                .compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            return ""
+        }
+    }
+
+    private nonisolated static func decodePDFWithOCR(data: Data, maxPages: Int) -> [String: Any] {
+        guard let doc = PDFDocument(data: data) else {
+            return ["ok": false, "kind": "pdf", "error": "无法解析此 PDF 文档。"]
+        }
+        let total = doc.pageCount
+        let limit = min(total, maxPages)
+        var pages = [[String: Any]]()
+        var merged = [String]()
+        var ocrPages = 0
+        for index in 0..<limit {
+            guard let page = doc.page(at: index) else { continue }
+            var pageText = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let compactCount = pageText.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+            var usedOCR = false
+            if compactCount < 24 {
+                let bounds = page.bounds(for: .mediaBox)
+                let scale = min(2.0, max(1.0, 1400.0 / max(1.0, max(bounds.width, bounds.height))))
+                let width = max(1, Int((bounds.width * scale).rounded()))
+                let height = max(1, Int((bounds.height * scale).rounded()))
+                if let ctx = CGContext(
+                    data: nil,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) {
+                    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+                    ctx.scaleBy(x: scale, y: scale)
+                    page.draw(with: .mediaBox, to: ctx)
+                    if let cgImage = ctx.makeImage() {
+                        let ocrText = recognizeText(in: cgImage)
+                        if ocrText.count > pageText.count {
+                            pageText = ocrText
+                            usedOCR = true
+                            ocrPages += 1
+                        }
+                    }
+                }
+            }
+            pages.append(["page": index + 1, "text": String(pageText.prefix(4000)), "ocrUsed": usedOCR])
+            if !pageText.isEmpty {
+                merged.append("【第 \(index + 1) 页】\n" + String(pageText.prefix(4000)))
+            }
+        }
+        return [
+            "ok": true,
+            "kind": "pdf",
+            "text": merged.joined(separator: "\n\n"),
+            "pages": pages,
+            "metadata": [
+                "pageCount": total,
+                "extractedPages": limit,
+                "ocrPages": ocrPages,
+                "engine": ocrPages > 0 ? "PDFKit+VisionOCR" : "PDFKit"
+            ]
+        ]
+    }
+
+    private nonisolated static func decodeImageWithOCR(data: Data) -> [String: Any] {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            return ["ok": false, "kind": "image", "error": "无法解码此图片文件。"]
+        }
+        let text = recognizeText(in: cgImage)
+        return [
+            "ok": true,
+            "kind": "image",
+            "text": text,
+            "metadata": [
+                "width": cgImage.width,
+                "height": cgImage.height,
+                "engine": "VisionOCR"
+            ]
+        ]
+    }
+
+    private func transcribeTempAudioFile(at url: URL) async -> InkAuthoringAudioTranscriptionResult {
+        if let provider = AuthoringBridgeHub.activeMediaDecoderProvider {
+            do {
+                return try await provider.transcribeAudioFile(at: url, locale: "zh-CN")
+            } catch {
+                return InkAuthoringAudioTranscriptionResult(
+                    transcript: "",
+                    engine: "sensevoice-error",
+                    durationSec: nil,
+                    error: error.localizedDescription
+                )
+            }
+        }
+        return await Self.fallbackSystemSpeechTranscribe(at: url, locale: "zh-CN")
+    }
+
+    private static func fallbackSystemSpeechTranscribe(at url: URL, locale: String) async -> InkAuthoringAudioTranscriptionResult {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)) ?? SFSpeechRecognizer(),
+              recognizer.isAvailable else {
+            return InkAuthoringAudioTranscriptionResult(
+                transcript: "",
+                engine: "unavailable",
+                durationSec: nil,
+                error: "系统离线语音识别不可用。"
+            )
+        }
+        return await withCheckedContinuation { continuation in
+            let request = SFSpeechURLRecognitionRequest(url: url)
+            request.shouldReportPartialResults = false
+            var resumed = false
+            recognizer.recognitionTask(with: request) { result, error in
+                guard !resumed else { return }
+                if let result, result.isFinal {
+                    resumed = true
+                    continuation.resume(returning: InkAuthoringAudioTranscriptionResult(
+                        transcript: result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines),
+                        engine: "system-speech",
+                        durationSec: nil
+                    ))
+                } else if let error {
+                    resumed = true
+                    continuation.resume(returning: InkAuthoringAudioTranscriptionResult(
+                        transcript: "",
+                        engine: "system-speech",
+                        durationSec: nil,
+                        error: error.localizedDescription
+                    ))
+                }
+            }
+        }
+    }
+
+    private func decodeAudioFile(data: Data, ext: String) async -> [String: Any] {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ink-decode-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            return ["ok": false, "kind": "audio", "error": error.localizedDescription]
+        }
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let safeExt = ext.filter { $0.isLetter || $0.isNumber }
+        let fileURL = dir.appendingPathComponent("audio." + (safeExt.isEmpty ? "m4a" : safeExt))
+        do {
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            return ["ok": false, "kind": "audio", "error": error.localizedDescription]
+        }
+        let asset = AVURLAsset(url: fileURL)
+        let durationCM = (try? await asset.load(.duration)) ?? .zero
+        let durationSec = durationCM.isNumeric ? max(0, CMTimeGetSeconds(durationCM)) : 0
+        let asr = await transcribeTempAudioFile(at: fileURL)
+        var out: [String: Any] = [
+            "ok": true,
+            "kind": "audio",
+            "transcript": asr.transcript,
+            "text": asr.transcript,
+            "metadata": [
+                "durationSec": (durationSec * 10).rounded() / 10,
+                "engine": asr.engine
+            ]
+        ]
+        if let err = asr.error, !err.isEmpty, asr.transcript.isEmpty {
+            out["error"] = err
+        }
+        return out
+    }
+
+    private func decodeVideoFile(data: Data, ext: String, maxFrames: Int) async -> [String: Any] {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ink-video-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            return ["ok": false, "kind": "video", "error": error.localizedDescription]
+        }
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let safeExt = ext.filter { $0.isLetter || $0.isNumber }
+        let videoURL = dir.appendingPathComponent("video." + (safeExt.isEmpty ? "mp4" : safeExt))
+        do {
+            try data.write(to: videoURL, options: .atomic)
+        } catch {
+            return ["ok": false, "kind": "video", "error": error.localizedDescription]
+        }
+
+        let asset = AVURLAsset(url: videoURL)
+        let durationCM = (try? await asset.load(.duration)) ?? .zero
+        let durationSec = durationCM.isNumeric ? max(0, CMTimeGetSeconds(durationCM)) : 0
+        let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+        let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+        var width = 0
+        var height = 0
+        if let firstTrack = videoTracks.first, let natural = try? await firstTrack.load(.naturalSize) {
+            width = Int(abs(natural.width).rounded())
+            height = Int(abs(natural.height).rounded())
+        }
+
+        let frameCount = max(4, min(6, maxFrames))
+        var frames = [[String: Any]]()
+        if !videoTracks.isEmpty {
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 960, height: 960)
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.6, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.6, preferredTimescale: 600)
+            let sampleTimes: [Double] = durationSec > 0.4
+                ? (0..<frameCount).map { idx in durationSec * (Double(idx) + 0.5) / Double(frameCount) }
+                : [0]
+            for sec in sampleTimes {
+                let cm = CMTime(seconds: sec, preferredTimescale: 600)
+                if let cgImage = try? await generator.image(at: cm).image,
+                   let jpegData = Self.encodeCGImageJPEG(cgImage, quality: 0.72) {
+                    let mins = Int(sec) / 60
+                    let secs = Int(sec) % 60
+                    let label = String(format: "%02d:%02d", mins, secs)
+                    frames.append([
+                        "label": "关键帧 \(label)",
+                        "timestampSec": (sec * 10).rounded() / 10,
+                        "dataURL": "data:image/jpeg;base64," + jpegData.base64EncodedString()
+                    ])
+                }
+            }
+        }
+
+        var transcript = ""
+        var asrEngine = "none"
+        var asrError: String?
+        if !audioTracks.isEmpty {
+            let audioURL = dir.appendingPathComponent("extracted-audio.m4a")
+            var transcribeTarget = videoURL
+            if let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) {
+                export.outputURL = audioURL
+                export.outputFileType = .m4a
+                await export.export()
+                if export.status == .completed && FileManager.default.fileExists(atPath: audioURL.path) {
+                    transcribeTarget = audioURL
+                }
+            }
+            let asr = await transcribeTempAudioFile(at: transcribeTarget)
+            transcript = asr.transcript
+            asrEngine = asr.engine
+            asrError = asr.error
+        }
+
+        var out: [String: Any] = [
+            "ok": true,
+            "kind": "video",
+            "transcript": transcript,
+            "text": transcript,
+            "frames": frames,
+            "metadata": [
+                "durationSec": (durationSec * 10).rounded() / 10,
+                "width": width,
+                "height": height,
+                "frameCount": frames.count,
+                "hasAudio": !audioTracks.isEmpty,
+                "engine": asrEngine
+            ]
+        ]
+        if let asrError, !asrError.isEmpty, transcript.isEmpty {
+            out["error"] = asrError
+        }
+        return out
+    }
+
+    private nonisolated static func encodeCGImageJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
     }
 
     private func exportHTML(html: String, name: String) async throws -> Bool {

@@ -127,12 +127,26 @@ function loop(calls,validate=()=>{}){
   };
 }
 const request={project,config:{provider:'openai',model:'test-agent'},prompt:'按要求完成'};
-test('只读计划中完全移除写工具，不附带未授权联网工具',async()=>{
-  const result=await runAgent({...request,plan:true,canWrite:true,transmit:loop([],body=>{
+test('只读模式完全移除写工具，/plan 规划模式解除只读锁死并可写入 PLAN.md',async()=>{
+  const roResult=await runAgent({...request,readOnly:true,canWrite:true,transmit:loop([],body=>{
     assert.deepEqual(body.tools.map(t=>t.function.name),['inspect_project','list_scaffolds','find_text','read_source','run_browser','list_files','read_file','view_diff']);
-    assert.match(body.messages[0].content,/没有修改权限/);
+    assert.match(body.messages[0].content,/不可修改文件/);
   })});
-  assert.equal(result.changed,false);
+  assert.equal(roResult.changed,false);
+
+  const planResult=await runAgent({...request,plan:true,canWrite:true,transmit:loop([
+    ['write_file',{path:'PLAN.md',revision:0,content:'# 架构计划\n- 核心模块\n- 验收标准\n'}]
+  ],(body,idx)=>{
+    if(idx===0){
+      const names=body.tools.map(t=>t.function.name);
+      assert.ok(names.includes('write_file'));
+      assert.ok(names.includes('edit_file'));
+      assert.match(body.messages[0].content,/PLAN\.md/);
+      assert.doesNotMatch(body.messages[0].content,/没有修改权限/);
+    }
+  })});
+  assert.equal(planResult.changed,true);
+  assert.match(planResult.project.files['PLAN.md'],/# 架构计划/);
 });
 test('工具调用只对已通过检查的目标项登记进度，返回可选下一步',async()=>{
   const events=[],goal=normalizeGoal({title:'调整布局'});

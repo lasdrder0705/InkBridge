@@ -1,10 +1,12 @@
 import SwiftUI
 import SwiftData
 import UIKit
+import PhotosUI
+import PDFKit
 import InkBridgeKit
 import InkBridgeAuthoring
 
-// MARK: - 书架导航筛选范围
+// MARK: - 书架导航筛选范围与搜索维度
 
 public enum IBLibraryNavFilter: Hashable, Sendable {
     case all
@@ -21,16 +23,30 @@ public enum IBLibraryViewMode: String, CaseIterable, Sendable {
     case list
 }
 
-// MARK: - InkBridgeLibraryChrome（经典 Notability 中文书架视图组件）
+public enum IBLibrarySearchScope: String, CaseIterable, Sendable {
+    case byName
+    case byContent
 
-/// 严格 1:1 复刻 `design/design-tokens.json` & `ui-reference.html` 的经典 Notability 中文书架：
-/// - 左侧 256pt 侧栏：全部笔记 / 最近 / 未分类 / 收藏 / 废纸篓 + 可折叠分隔线（Dividers）与色标主题（Subjects）+ 底部局域网接收态芯片
-/// - 右侧主区：60pt 顶栏（搜索框 + 排序 + 网格/列表切换 + 局域网接收 + 导入 HTML·ZIP·PDF + 新建笔记）、3:4 网格卡（含 HTML/实时/PDF/纸张微标）与 60pt 紧凑列表行
+    var title: String {
+        switch self {
+        case .byName: return "按名称"
+        case .byContent: return "按内容"
+        }
+    }
+}
+
+// MARK: - InkBridgeLibraryChrome（墨页中文书架主视图）
+
 struct InkBridgeLibraryChrome: View {
     private struct StagedLinkNotice: Equatable {
         let id = UUID()
         let item: HTMLCoursewareItem
         let destinationName: String
+    }
+
+    private struct BatchTransferWarning: Equatable {
+        let documents: [UnifiedShelfDocument]
+        let totalBytes: Int64
     }
 
     @Environment(LibraryStore.self) private var libraryStore
@@ -44,19 +60,45 @@ struct InkBridgeLibraryChrome: View {
     var onOpenNativeNotebook: (UUID) -> Void
     var onOpenHTMLCourseware: (HTMLCoursewareItem) -> Void
     var onCreatePaperNote: (PaperPattern, UUID?) -> Void
+    var onCreateNotebookWithSpec: (IBNotebookCreationSpec) -> Void
     var onCreateWhiteboard: (UUID?) -> Void
     var onImportFiles: () -> Void
+    var onImportLocalFiles: (UUID?) -> Void
+    var onImportPhotos: ([UIImage], UUID?) -> Void
+    var onScanDocument: (UUID?) -> Void
     var onOpenLANImport: () -> Void
     var onOpenHomeQA: () -> Void
     var onOpenSettings: () -> Void
     var onExportDocumentPDF: (UnifiedShelfDocument) -> Void
     var onExportDocumentHTML: (UnifiedShelfDocument) -> Void
+    var onBatchExportDocuments: ([UnifiedShelfDocument], DocumentExportSheet.Format) -> Void
 
     @State private var selectedFilter: IBLibraryNavFilter = .all
     @State private var viewMode: IBLibraryViewMode = .grid
     @State private var sortOrder: UnifiedShelfSortOrder = .modifiedDescending
     @State private var searchQuery: String = ""
+    @State private var isSearchExpanded: Bool = false
+    @State private var searchScope: IBLibrarySearchScope = .byName
+    @State private var contentSearchMatchIDs: Set<UUID>? = nil
+    @State private var isSearchingContent: Bool = false
+    @FocusState private var isSearchFieldFocused: Bool
+    @Namespace private var topBarGlassNS
     @State private var selectedDocumentID: UUID?
+
+    // 新建/导入液态玻璃悬浮操作卡片状态
+    @State private var showingCreateImportCard = false
+
+    // 主页多选模式状态
+    @State private var isMultiSelectMode = false
+    @State private var selectedMultiIDs: Set<UUID> = []
+    @State private var confirmingBatchDelete = false
+    @State private var pendingBatchTransferWarning: BatchTransferWarning?
+    @State private var isPreparingBatchTransfer = false
+    @State private var batchNoticeText: String?
+    @State private var batchNoticeDismissTask: Task<Void, Never>?
+
+    // 局域网传输脉冲状态
+    @State private var lanPulseAnimating = false
 
     // 新建分隔线 / 主题 / 重命名弹窗状态
     @State private var showingNewDividerAlert = false
@@ -85,45 +127,73 @@ struct InkBridgeLibraryChrome: View {
         onOpenNativeNotebook: @escaping (UUID) -> Void = { _ in },
         onOpenHTMLCourseware: @escaping (HTMLCoursewareItem) -> Void = { _ in },
         onCreatePaperNote: @escaping (PaperPattern, UUID?) -> Void = { _, _ in },
+        onCreateNotebookWithSpec: @escaping (IBNotebookCreationSpec) -> Void = { _ in },
         onCreateWhiteboard: @escaping (UUID?) -> Void = { _ in },
         onImportFiles: @escaping () -> Void = {},
+        onImportLocalFiles: @escaping (UUID?) -> Void = { _ in },
+        onImportPhotos: @escaping ([UIImage], UUID?) -> Void = { _, _ in },
+        onScanDocument: @escaping (UUID?) -> Void = { _ in },
         onOpenLANImport: @escaping () -> Void = {},
         onOpenHomeQA: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {},
         onExportDocumentPDF: @escaping (UnifiedShelfDocument) -> Void = { _ in },
-        onExportDocumentHTML: @escaping (UnifiedShelfDocument) -> Void = { _ in }
+        onExportDocumentHTML: @escaping (UnifiedShelfDocument) -> Void = { _ in },
+        onBatchExportDocuments: @escaping ([UnifiedShelfDocument], DocumentExportSheet.Format) -> Void = { _, _ in }
     ) {
         self._authoring = State(initialValue: CourseAuthoringPresenter(tasks: authoringTasks))
         self.coursewareStore = coursewareStore
         self.onOpenNativeNotebook = onOpenNativeNotebook
         self.onOpenHTMLCourseware = onOpenHTMLCourseware
         self.onCreatePaperNote = onCreatePaperNote
+        self.onCreateNotebookWithSpec = onCreateNotebookWithSpec
         self.onCreateWhiteboard = onCreateWhiteboard
         self.onImportFiles = onImportFiles
+        self.onImportLocalFiles = onImportLocalFiles
+        self.onImportPhotos = onImportPhotos
+        self.onScanDocument = onScanDocument
         self.onOpenLANImport = onOpenLANImport
         self.onOpenHomeQA = onOpenHomeQA
         self.onOpenSettings = onOpenSettings
         self.onExportDocumentPDF = onExportDocumentPDF
         self.onExportDocumentHTML = onExportDocumentHTML
+        self.onBatchExportDocuments = onBatchExportDocuments
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: IBLayout.sidebarWidth)
-            mainWorkspace
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ZStack {
+            HStack(spacing: 0) {
+                sidebar
+                    .frame(width: IBLayout.sidebarWidth)
+                mainWorkspace
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(IBColor.bgWorkbench.ignoresSafeArea())
+
+            if showingCreateImportCard {
+                createImportOverlay
+                    .zIndex(40)
+                    .transition(.opacity)
+            }
         }
-        .background(IBColor.bgWorkbench.ignoresSafeArea())
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: showingCreateImportCard)
         .courseAuthoring(authoring, open: onOpenHTMLCourseware)
         .onAppear {
             coursewareStore.syncSubjectsWithLibrary(libraryStore)
+            if coursewareStore.lanVisualStatus == .transferring {
+                lanPulseAnimating = true
+            }
+        }
+        .onChange(of: coursewareStore.lanVisualStatus) { _, status in
+            lanPulseAnimating = (status == .transferring)
         }
         .task(id: authoring.refresh) {
             await authoring.refreshStaged()
         }
         .task(id: parkedStagingRefreshKey) {
             await authoring.refreshStaged()
+        }
+        .task(id: contentSearchTaskKey) {
+            await runContentSearchIfNeeded()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -134,6 +204,10 @@ struct InkBridgeLibraryChrome: View {
             if filter == .aiStaging {
                 Task { await authoring.refreshStaged() }
             }
+            if isMultiSelectMode {
+                selectedMultiIDs.removeAll()
+            }
+            InkBridgeDiagnosticLogger.shared.log(.shelf, action: "filter.change", detail: currentHeaderTitle)
         }
         .onReceive(NotificationCenter.default.publisher(for: .inkBridgeCoursewareHTMLDidUpdate).receive(on: DispatchQueue.main)) { _ in
             Task { await authoring.refreshStaged() }
@@ -141,6 +215,34 @@ struct InkBridgeLibraryChrome: View {
         .onDisappear {
             linkNoticeDismissTask?.cancel()
             linkNoticeDismissTask = nil
+            batchNoticeDismissTask?.cancel()
+            batchNoticeDismissTask = nil
+        }
+        .alert("移入废纸篓？", isPresented: $confirmingBatchDelete) {
+            Button("取消", role: .cancel) {}
+            Button("移入废纸篓（\(selectedMultiDocuments.count) 份）", role: .destructive) {
+                performBatchTrash()
+            }
+        } message: {
+            Text("选中的 \(selectedMultiDocuments.count) 份笔记与课件将被移入废纸篓，稍后仍可在废纸篓中恢复。")
+        }
+        .alert(
+            "选中文件较多，确认转入「AI 制作课件」？",
+            isPresented: Binding(
+                get: { pendingBatchTransferWarning != nil },
+                set: { if !$0 { pendingBatchTransferWarning = nil } }
+            ),
+            presenting: pendingBatchTransferWarning
+        ) { warning in
+            Button("取消", role: .cancel) { pendingBatchTransferWarning = nil }
+            Button("继续转入") {
+                let docs = warning.documents
+                pendingBatchTransferWarning = nil
+                Task { await executeBatchTransferToAuthoring(docs) }
+            }
+        } message: { warning in
+            let sizeText = ByteCountFormatter.string(fromByteCount: warning.totalBytes, countStyle: .file)
+            Text("当前已选中 \(warning.documents.count) 份文件（预计约 \(sizeText)）。一次转入较多或较大文件可能耗时较长并占用较多 AI 上下文，是否继续转入「AI 制作课件」进行批量改编？")
         }
         .alert("新建分隔线", isPresented: $showingNewDividerAlert) {
             TextField("例如：高三 · 一轮复习", text: $newDividerName)
@@ -328,14 +430,14 @@ struct InkBridgeLibraryChrome: View {
                     }
 
                     // 快捷新建分隔线/主题按钮
-                    HStack(spacing: 12) {
+                    HStack(spacing: 14) {
                         Button {
                             showingNewDividerAlert = true
                         } label: {
-                            HStack(spacing: 4) {
-                                InkBridgeIcon(.folderDivider, size: 14, color: IBColor.textTertiary)
+                            HStack(spacing: 5) {
+                                InkBridgeIcon(.folderDivider, size: 15, color: IBColor.textTertiary)
                                 Text("新建分隔线")
-                                    .font(IBFont.caption)
+                                    .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(IBColor.textTertiary)
                             }
                         }
@@ -345,10 +447,10 @@ struct InkBridgeLibraryChrome: View {
                             addingSubjectDividerID = coursewareStore.dividers.first?.id
                             showingNewSubjectAlert = true
                         } label: {
-                            HStack(spacing: 4) {
-                                InkBridgeIcon(.plus, size: 13, color: IBColor.textTertiary)
+                            HStack(spacing: 5) {
+                                InkBridgeIcon(.plus, size: 14, color: IBColor.textTertiary)
                                 Text("新建主题")
-                                    .font(IBFont.caption)
+                                    .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(IBColor.textTertiary)
                             }
                         }
@@ -359,129 +461,114 @@ struct InkBridgeLibraryChrome: View {
                 }
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
 
-            if UnifiedAIServiceStore.shared.bindings.teaching.isEnabled {
-                Button(action: onOpenHomeQA) {
-                    HStack(spacing: 8) {
-                        InkBridgeIcon(.qaDesk, size: 16, color: IBColor.aiCyan)
-                        Text("AI 实时答疑")
-                            .font(IBFont.footnoteSemibold)
-                            .foregroundStyle(IBColor.textPrimary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        InkBridgeIcon(.chevronRight, size: 12, color: IBColor.textTertiary)
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 40)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(IBColor.aiSoft)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(IBColor.aiCyan.opacity(0.24), lineWidth: 1)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .ibPencilHover(shape: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .accessibilityLabel("AI 实时答疑")
-                .accessibilityIdentifier("shelf.aiHomeQAButton")
-                .padding(.horizontal, 2)
-                .padding(.bottom, 6)
-            }
-
-            Button {
-                authoring.openAuthoring(in: coursewareStore, subject: currentSubjectID)
-            } label: {
-                HStack(spacing: 8) {
-                    InkBridgeIcon(.aiSpark, size: 16, color: IBColor.accent)
-                    Text("AI 制作课件")
-                        .font(IBFont.footnoteSemibold)
-                        .foregroundStyle(IBColor.accent)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if authoring.hasRunningTask {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(IBColor.accent)
-                                .frame(width: 6, height: 6)
-                            Text("生成中")
-                                .font(IBFont.caption2)
-                                .foregroundStyle(IBColor.accent)
-                        }
-                        .padding(.horizontal, 7)
-                        .frame(height: 20)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(IBColor.surface.opacity(0.9))
-                        )
-                    }
-                }
-                .padding(.horizontal, 12)
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(IBColor.accentSoft)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(IBColor.accent.opacity(0.16), lineWidth: 1)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .ibPencilHover(shape: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .accessibilityLabel(authoring.hasRunningTask ? "AI 制作课件，生成中" : "AI 制作课件")
-            .accessibilityIdentifier("shelf.aiAuthoringButton")
-            .padding(.horizontal, 2)
-            .padding(.bottom, 8)
-
-            // 底部局域网接收状态条
-            Button(action: onOpenLANImport) {
-                HStack(spacing: 8) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(coursewareStore.isLANServerRunning ? IBColor.success : IBColor.textDisabled)
-                            .frame(width: 6, height: 6)
-                        Text(coursewareStore.isLANServerRunning ? "局域网接收中" : "开启局域网接收")
-                            .font(IBFont.caption)
-                            .foregroundStyle(coursewareStore.isLANServerRunning ? IBColor.success : IBColor.textSecondary)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: 24)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(coursewareStore.isLANServerRunning ? IBColor.successSoft : IBColor.surfaceHover)
-                    )
-
-                    if let ip = LANNetworkHelper.preferredLANIPv4Address(), coursewareStore.isLANServerRunning {
-                        Text(ip)
-                            .font(IBFont.mono(10.5))
-                            .foregroundStyle(IBColor.textTertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, 10)
-                .padding(.horizontal, 6)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .overlay(alignment: .top) {
-                Rectangle().fill(IBColor.line).frame(height: 1)
-            }
+            // 左侧栏最下方：左右并排两块（左：AI 实时答疑，右：AI 制作课件），克制高级纸墨玻璃层级，彻底移除原局域网 IP 条
+            sidebarBottomDualActionDock
             }
             .padding(.horizontal, 10)
             .padding(.top, 10)
-            .padding(.bottom, 14)
+            .padding(.bottom, 12)
         }
         .background(IBColor.surfaceSunken.ignoresSafeArea(edges: .vertical))
         .overlay(alignment: .trailing) {
             Rectangle().fill(IBColor.line).frame(width: 1).ignoresSafeArea(edges: .vertical)
+        }
+    }
+
+    private var sidebarBottomDualActionDock: some View {
+        let qaEnabled = UnifiedAIServiceStore.shared.bindings.teaching.isEnabled
+        return VStack(spacing: 0) {
+            Rectangle()
+                .fill(IBColor.line)
+                .frame(height: 1)
+                .padding(.bottom, 10)
+
+            HStack(spacing: 8) {
+                // 左块：AI 实时答疑
+                Button {
+                    InkBridgeDiagnosticLogger.shared.log(.teaching, action: "shelf.openHomeQA")
+                    onOpenHomeQA()
+                } label: {
+                    VStack(spacing: 7) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                .fill(IBColor.sRGB("#0E7C94", opacity: qaEnabled ? 0.12 : 0.06))
+                                .frame(width: 30, height: 30)
+                            IBQASidebarEmblem(color: qaEnabled ? IBColor.sRGB("#0E7C94") : IBColor.textTertiary)
+                                .frame(width: 17, height: 17)
+                        }
+                        Text("AI 实时答疑")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(qaEnabled ? IBColor.textPrimary : IBColor.textSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.88)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 68)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(IBColor.surface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(IBColor.line, lineWidth: 1)
+                    )
+                    .ibShadow(.xs)
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .ibPencilHover(shape: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityLabel("AI 实时答疑")
+                .accessibilityIdentifier("shelf.aiHomeQAButton")
+
+                // 右块：AI 制作课件
+                Button {
+                    InkBridgeDiagnosticLogger.shared.log(.authoring, action: "shelf.openAuthoring")
+                    authoring.openAuthoring(in: coursewareStore, subject: currentSubjectID)
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        VStack(spacing: 7) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                    .fill(IBColor.sRGB("#1E56C5", opacity: 0.12))
+                                    .frame(width: 30, height: 30)
+                                IBCourseForgeEmblem(color: IBColor.sRGB("#1E56C5"))
+                                    .frame(width: 17, height: 17)
+                            }
+                            Text("AI 制作课件")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(IBColor.textPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.88)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 68)
+
+                        if authoring.hasRunningTask {
+                            Circle()
+                                .fill(IBColor.accent)
+                                .frame(width: 6, height: 6)
+                                .padding(8)
+                        }
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(IBColor.surface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(IBColor.line, lineWidth: 1)
+                    )
+                    .ibShadow(.xs)
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .ibPencilHover(shape: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityLabel(authoring.hasRunningTask ? "AI 制作课件，生成中" : "AI 制作课件")
+                .accessibilityIdentifier("shelf.aiAuthoringButton")
+            }
+            .padding(.horizontal, 2)
         }
     }
 
@@ -491,17 +578,18 @@ struct InkBridgeLibraryChrome: View {
             selectedFilter = filter
         } label: {
             HStack(spacing: 10) {
-                InkBridgeIcon(icon, size: IBLayout.iconSm, color: isActive ? IBColor.accent : IBColor.textSecondary)
+                InkBridgeIcon(icon, size: 19, color: isActive ? IBColor.accent : IBColor.textSecondary)
                 Text(title)
-                    .font(.system(size: 14, weight: isActive ? .semibold : .regular))
+                    .font(.system(size: 15.5, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? IBColor.accent : IBColor.textPrimary)
+                    .lineLimit(1)
                 Spacer()
                 Text("\(count)")
-                    .font(IBFont.caption.monospacedDigit())
-                    .foregroundStyle(IBColor.textTertiary)
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(isActive ? IBColor.accent.opacity(0.85) : IBColor.textTertiary)
             }
             .padding(.horizontal, 10)
-            .frame(height: 34)
+            .frame(height: 38)
             .background(
                 RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
                     .fill(isActive ? IBColor.accentSoft : .clear)
@@ -517,19 +605,19 @@ struct InkBridgeLibraryChrome: View {
             .filter { $0.dividerId == divider.id }
             .sorted(by: { $0.sortOrder < $1.sortOrder })
 
-        return VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 4) {
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
                 Button {
                     withAnimation(IBMotion.easeBase) {
                         coursewareStore.toggleDividerExpanded(id: divider.id)
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        InkBridgeIcon(.chevronDown, size: 14, color: IBColor.textTertiary)
+                    HStack(spacing: 5) {
+                        InkBridgeIcon(.chevronDown, size: 15, color: IBColor.textTertiary)
                             .rotationEffect(.degrees(divider.isExpanded ? 0 : -90))
                         Text(divider.name)
-                            .font(IBFont.caption)
-                            .foregroundStyle(IBColor.textTertiary)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(IBColor.textSecondary)
                             .lineLimit(1)
                     }
                     .contentShape(Rectangle())
@@ -543,14 +631,14 @@ struct InkBridgeLibraryChrome: View {
                     newSubjectColorHex = "#1E78FF"
                     showingNewSubjectAlert = true
                 } label: {
-                    InkBridgeIcon(.plus, size: 13, color: IBColor.textTertiary)
-                        .frame(width: 22, height: 22)
+                    InkBridgeIcon(.plus, size: 14, color: IBColor.textTertiary)
+                        .frame(width: 24, height: 24)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("在\(divider.name)下新建主题")
             }
-            .frame(height: 30)
-            .padding(.top, 12)
+            .frame(height: 34)
+            .padding(.top, 10)
             .padding(.horizontal, 4)
             .contextMenu {
                 Button(role: .destructive) {
@@ -579,22 +667,22 @@ struct InkBridgeLibraryChrome: View {
             HStack(spacing: 10) {
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
                     .fill(IBColor.sRGB(subject.colorHex))
-                    .frame(width: 10, height: 10)
+                    .frame(width: 11, height: 11)
                     .padding(.horizontal, 4)
 
                 Text(subject.name)
-                    .font(.system(size: 14, weight: isActive ? .semibold : .regular))
+                    .font(.system(size: 15.5, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(isActive ? IBColor.accent : IBColor.textPrimary)
                     .lineLimit(1)
 
                 Spacer()
 
                 Text("\(count)")
-                    .font(IBFont.caption.monospacedDigit())
-                    .foregroundStyle(IBColor.textTertiary)
+                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(isActive ? IBColor.accent.opacity(0.85) : IBColor.textTertiary)
             }
             .padding(.horizontal, 10)
-            .frame(height: 34)
+            .frame(height: 38)
             .background(
                 RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
                     .fill(isActive ? IBColor.accentSoft : .clear)
@@ -633,15 +721,35 @@ struct InkBridgeLibraryChrome: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    // 大标题与份数统计
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(currentHeaderTitle)
-                            .font(IBFont.title1)
-                            .foregroundStyle(IBColor.textPrimary)
-                        Text("\(currentHeaderCount) 份")
-                            .font(IBFont.footnote.monospacedDigit())
-                            .foregroundStyle(IBColor.textTertiary)
-                        Spacer()
+                    // 大标题、份数统计与多选快捷控制条
+                    HStack(alignment: .center, spacing: 10) {
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text(currentHeaderTitle)
+                                .font(IBFont.title1)
+                                .foregroundStyle(IBColor.textPrimary)
+                            Text("\(currentHeaderCount) 份")
+                                .font(IBFont.footnote.monospacedDigit())
+                                .foregroundStyle(IBColor.textTertiary)
+                            if searchScope == .byContent && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                HStack(spacing: 5) {
+                                    if isSearchingContent {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                    Text(isSearchingContent ? "正在检索可见正文…" : "按可见内容匹配")
+                                        .font(IBFont.caption)
+                                        .foregroundStyle(IBColor.accent)
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: 22)
+                                .background(Capsule().fill(IBColor.accentSoft))
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if isMultiSelectMode && canMultiSelectInCurrentFilter {
+                            multiSelectHeaderControls
+                        }
                     }
                     .padding(.horizontal, 24)
                     .padding(.top, 22)
@@ -662,75 +770,84 @@ struct InkBridgeLibraryChrome: View {
                             .modifier(IBLibraryContentRevision(revision: coursewareStore.authoringUpdateRevision))
                     }
                 }
-                .padding(.bottom, 32)
+                .padding(.bottom, isMultiSelectMode && !selectedMultiDocuments.isEmpty ? 104 : 32)
             }
         }
         .background(IBColor.bgWorkbench)
         .overlay(alignment: .bottom) {
-            if let notice = stagedLinkNotice {
-                stagedLinkToast(notice)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            VStack(spacing: 10) {
+                if let batchNoticeText {
+                    batchNoticeToast(batchNoticeText)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                if let notice = stagedLinkNotice {
+                    stagedLinkToast(notice)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+                if isMultiSelectMode && canMultiSelectInCurrentFilter && !selectedMultiDocuments.isEmpty {
+                    multiSelectBottomCapsule
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 18)
         }
+        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: isMultiSelectMode)
+        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: selectedMultiIDs.count)
         .animation(IBMotion.easeBase, value: stagedLinkNotice?.id)
+        .animation(IBMotion.easeBase, value: batchNoticeText)
     }
 
-    // MARK: 60pt 书架顶部操作条
+    // MARK: 60pt 书架顶部操作条（极简纯图标 + 液态玻璃丝滑展开搜索栏 + 局域网状态圆点）
 
     private var libraryTopBar: some View {
         HStack(spacing: 8) {
-            // 搜索栏
-            HStack(spacing: 8) {
-                InkBridgeIcon(.search, size: 17, color: IBColor.textTertiary)
-                TextField(
-                    selectedFilter == .aiStaging ? "搜索暂存课件标题、文件名或对话摘要" : "搜索笔记、手写与课件内容",
-                    text: $searchQuery
-                )
-                    .font(IBFont.footnote)
-                    .foregroundStyle(IBColor.textPrimary)
-                if !searchQuery.isEmpty {
-                    Button {
-                        searchQuery = ""
-                    } label: {
-                        InkBridgeIcon(.close, size: 13, color: IBColor.textTertiary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: 340)
-            .frame(height: 34)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(IBColor.surfaceSunken)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(IBColor.lineHairline, lineWidth: 1)
-            )
+            // 左侧：Apple Liquid Glass 高帧率丝滑展开搜索栏（默认仅保留放大镜图标）
+            liquidGlassSearchControl
 
             Spacer(minLength: 8)
 
-            // 排序菜单
+            // 排序（纯矢量图标，保留完整排序菜单）
             Menu {
-                Button("按修改日期") { sortOrder = .modifiedDescending }
-                Button("按创建日期") { sortOrder = .createdDescending }
-                Button("按名称排序") { sortOrder = .titleAscending }
-            } label: {
-                HStack(spacing: 6) {
-                    InkBridgeIcon(.sort, size: 16, color: IBColor.textSecondary)
-                    Text(sortOrderLabel)
-                        .font(IBFont.footnote)
-                        .foregroundStyle(IBColor.textSecondary)
+                Button {
+                    sortOrder = .modifiedDescending
+                    InkBridgeDiagnosticLogger.shared.log(.shelf, action: "sort.change", detail: "modifiedDescending")
+                } label: {
+                    HStack {
+                        Text("按修改日期")
+                        if sortOrder == .modifiedDescending { Image(systemName: "checkmark") }
+                    }
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 34)
-                .contentShape(RoundedRectangle(cornerRadius: 9))
+                Button {
+                    sortOrder = .createdDescending
+                    InkBridgeDiagnosticLogger.shared.log(.shelf, action: "sort.change", detail: "createdDescending")
+                } label: {
+                    HStack {
+                        Text("按创建日期")
+                        if sortOrder == .createdDescending { Image(systemName: "checkmark") }
+                    }
+                }
+                Button {
+                    sortOrder = .titleAscending
+                    InkBridgeDiagnosticLogger.shared.log(.shelf, action: "sort.change", detail: "titleAscending")
+                } label: {
+                    HStack {
+                        Text("按名称排序")
+                        if sortOrder == .titleAscending { Image(systemName: "checkmark") }
+                    }
+                }
+            } label: {
+                InkBridgeIcon(.sort, size: 17, color: IBColor.textSecondary)
+                    .frame(width: 36, height: 36)
+                    .ibLiquidGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous), style: .clear)
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
+            .help("排序方式（当前：\(sortOrderLabel)）")
+            .accessibilityLabel("排序方式，当前\(sortOrderLabel)")
+            .accessibilityIdentifier("shelf.sortButton")
+            .ibPencilHover(shape: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            // 网格 / 列表切换
+            // 网格 / 列表切换（纯图标）
             HStack(spacing: 2) {
                 viewModeButton(.grid, icon: .gridView, label: "网格视图")
                 viewModeButton(.list, icon: .listView, label: "列表视图")
@@ -745,80 +862,240 @@ struct InkBridgeLibraryChrome: View {
                     .stroke(IBColor.lineHairline, lineWidth: 1)
             )
 
+            // 多选模式开关按钮（纯矢量图标）
+            if canMultiSelectInCurrentFilter {
+                Button {
+                    toggleMultiSelectMode()
+                } label: {
+                    IBMultiSelectIcon(
+                        active: isMultiSelectMode,
+                        color: isMultiSelectMode ? IBColor.onAccent : IBColor.textPrimary
+                    )
+                    .frame(width: 17, height: 17)
+                    .frame(width: 36, height: 36)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(isMultiSelectMode ? IBColor.accent : Color.clear)
+                    )
+                    .ibLiquidGlass(
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                        style: .clear,
+                        tint: isMultiSelectMode ? IBColor.accent.opacity(0.28) : nil
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(isMultiSelectMode ? "退出多选" : "批量多选")
+                .accessibilityLabel(isMultiSelectMode ? "退出多选模式" : "开启多选模式")
+                .accessibilityIdentifier("shelf.multiSelectButton")
+                .ibPencilHover(shape: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
             Rectangle()
                 .fill(IBColor.line)
                 .frame(width: 1, height: 20)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, 2)
 
-            // 局域网接收
-            Button(action: onOpenLANImport) {
-                HStack(spacing: 6) {
-                    InkBridgeIcon(.lanPush, size: 16, color: IBColor.textPrimary)
-                    Text("局域网接收")
-                        .font(IBFont.footnote)
-                        .fontWeight(.medium)
-                        .foregroundStyle(IBColor.textPrimary)
-                }
-                .padding(.horizontal, 11)
-                .frame(height: 34)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(IBColor.surface))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(IBColor.line, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .ibPencilHover(shape: RoundedRectangle(cornerRadius: 9, style: .continuous))
-
-            // 导入 HTML / ZIP / PDF
+            // 局域网收发（纯矢量图标 + 右下角四态彩色状态圆点：绿/蓝脉冲/红/浅灰）
             Button {
-                if coursewareStore.isCatalogSaveSuspended {
-                    archiveErrorMessage = "目录处于只读保护状态，请先恢复或备份重建目录后再导入。"
-                } else {
-                    onImportFiles()
-                }
+                InkBridgeDiagnosticLogger.shared.log(.lan, action: "shelf.openLANSheet", detail: coursewareStore.lanVisualStatus.rawValue)
+                onOpenLANImport()
             } label: {
-                HStack(spacing: 6) {
-                    InkBridgeIcon(.importDoc, size: 16, color: IBColor.textPrimary)
-                    Text("导入")
-                        .font(IBFont.footnote)
-                        .fontWeight(.medium)
-                        .foregroundStyle(IBColor.textPrimary)
+                ZStack {
+                    InkBridgeIcon(.lanPush, size: 17, color: IBColor.textPrimary)
+                        .frame(width: 36, height: 36)
+                        .ibLiquidGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous), style: .clear)
+
+                    lanStatusIndicatorDot
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                        .padding(.trailing, 3)
+                        .padding(.bottom, 3)
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 34)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(IBColor.surface))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(IBColor.line, lineWidth: 1))
+                .frame(width: 36, height: 36)
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
-            .ibPencilHover(shape: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .help("局域网收发（\(coursewareStore.lanVisualStatus.accessibilityDescription)）")
+            .accessibilityLabel("局域网收发，\(coursewareStore.lanVisualStatus.accessibilityDescription)")
+            .accessibilityIdentifier("shelf.lanButton")
+            .ibPencilHover(shape: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-            // 主按钮：新建笔记（支持直接点选或展开纸张模板菜单）
-            Menu {
-                Button("AI 制作课件") { authoring.openAuthoring(in: coursewareStore, subject: currentSubjectID) }
-                Divider()
-                Button("横线纸笔记") { onCreatePaperNote(.ruled, currentSubjectID) }
-                Button("数学方格纸") { onCreatePaperNote(.grid, currentSubjectID) }
-                Button("点阵纸笔记") { onCreatePaperNote(.dotted, currentSubjectID) }
-                Button("空白纸笔记") { onCreatePaperNote(.plain, currentSubjectID) }
-                Divider()
-                Button("自由无限白板") { onCreateWhiteboard(currentSubjectID) }
-            } label: {
-                HStack(spacing: 6) {
-                    InkBridgeIcon(.plus, size: 16, color: IBColor.onAccent)
-                    Text("新建笔记")
-                        .font(IBFont.footnote)
-                        .fontWeight(.medium)
-                        .foregroundStyle(IBColor.onAccent)
+            // 新建与导入融合主按钮（纯 + 矢量图标，点击弹出 Apple Liquid Glass 悬浮操作卡片）
+            Button {
+                if isMultiSelectMode { exitMultiSelectMode() }
+                Task { await authoring.refreshStaged() }
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    showingCreateImportCard = true
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(IBColor.accent))
-            } primaryAction: {
-                onCreatePaperNote(.ruled, currentSubjectID)
+                InkBridgeDiagnosticLogger.shared.log(.shelf, action: "createImportCard.open")
+            } label: {
+                InkBridgeIcon(.plus, size: 17, color: IBColor.onAccent)
+                    .frame(width: 36, height: 36)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(IBColor.accent)
+                    )
+                    .ibShadow(.xs)
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
-            .ibPencilHover(shape: RoundedRectangle(cornerRadius: 9, style: .continuous), prominent: true)
+            .buttonStyle(.plain)
+            .help("新建或导入笔记")
+            .accessibilityLabel("新建或导入笔记")
+            .accessibilityIdentifier("shelf.createOrImportButton")
+            .ibPencilHover(shape: RoundedRectangle(cornerRadius: 10, style: .continuous), prominent: true)
         }
         .padding(.horizontal, 20)
         .frame(height: 60)
         .background(IBColor.surface.ignoresSafeArea(edges: .top))
+    }
+
+    // MARK: 顶栏液态玻璃高帧率丝滑展开搜索栏
+
+    private var liquidGlassSearchControl: some View {
+        IBLiquidGlassContainer(spacing: 8) {
+            HStack(spacing: 0) {
+                if !isSearchExpanded {
+                    Button {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                            isSearchExpanded = true
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                            isSearchFieldFocused = true
+                        }
+                        InkBridgeDiagnosticLogger.shared.log(.shelf, action: "search.expand", detail: searchScope.rawValue)
+                    } label: {
+                        InkBridgeIcon(.search, size: 17, color: IBColor.textSecondary)
+                            .frame(width: 36, height: 36)
+                            .ibLiquidGlass(in: Capsule(style: .continuous), style: .clear)
+                            .ibGlassMorph(id: "shelfSearchBar", in: topBarGlassNS)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("搜索笔记与课件")
+                    .accessibilityLabel("展开搜索栏")
+                    .accessibilityIdentifier("shelf.searchExpandButton")
+                    .ibPencilHover(shape: Capsule())
+                } else {
+                    HStack(spacing: 8) {
+                        InkBridgeIcon(.search, size: 16, color: IBColor.accent)
+
+                        TextField(
+                            selectedFilter == .aiStaging
+                                ? "搜索暂存课件标题或摘要"
+                                : (searchScope == .byName ? "搜索笔记名称…" : "搜索页面可见正文与手写…"),
+                            text: $searchQuery
+                        )
+                        .font(IBFont.footnote)
+                        .foregroundStyle(IBColor.textPrimary)
+                        .focused($isSearchFieldFocused)
+                        .submitLabel(.search)
+                        .autocorrectionDisabled()
+
+                        if !searchQuery.isEmpty {
+                            Button {
+                                searchQuery = ""
+                            } label: {
+                                InkBridgeIcon(.close, size: 11, color: IBColor.textTertiary)
+                                    .frame(width: 22, height: 22)
+                                    .background(Circle().fill(IBColor.surfaceHover))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清空搜索内容")
+                        }
+
+                        // 按名称 / 按内容切换胶囊
+                        if selectedFilter != .aiStaging {
+                            HStack(spacing: 2) {
+                                ForEach(IBLibrarySearchScope.allCases, id: \.self) { scope in
+                                    let active = searchScope == scope
+                                    Button {
+                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
+                                            searchScope = scope
+                                        }
+                                        InkBridgeDiagnosticLogger.shared.log(.shelf, action: "search.scope", detail: scope.rawValue)
+                                    } label: {
+                                        Text(scope.title)
+                                            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                            .foregroundStyle(active ? IBColor.onAccent : IBColor.textSecondary)
+                                            .padding(.horizontal, 8)
+                                            .frame(height: 24)
+                                            .background(
+                                                Capsule(style: .continuous)
+                                                    .fill(active ? IBColor.accent : Color.clear)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(2)
+                            .background(Capsule(style: .continuous).fill(IBColor.surfaceSunken))
+                        }
+
+                        // 收起按钮
+                        Button {
+                            collapseSearchBar()
+                        } label: {
+                            InkBridgeIcon(.chevronLeft, size: 13, color: IBColor.textSecondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("收起搜索栏")
+                        .accessibilityLabel("收起搜索栏")
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, 8)
+                    .frame(width: 396, height: 36)
+                    .ibLiquidGlass(in: Capsule(style: .continuous), style: .regular, interactive: true)
+                    .ibGlassMorph(id: "shelfSearchBar", in: topBarGlassNS)
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 0.88, anchor: .leading).combined(with: .opacity),
+                        removal: .scale(scale: 0.88, anchor: .leading).combined(with: .opacity)
+                    ))
+                }
+            }
+            .animation(.spring(response: 0.34, dampingFraction: 0.82), value: isSearchExpanded)
+        }
+    }
+
+    private func collapseSearchBar() {
+        isSearchFieldFocused = false
+        searchQuery = ""
+        contentSearchMatchIDs = nil
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+            isSearchExpanded = false
+        }
+    }
+
+    /// 局域网图标右下角彩色状态小圆点：翠绿正常 / 蓝色脉冲传输 / 红色异常 / 浅灰关闭。
+    @ViewBuilder
+    private var lanStatusIndicatorDot: some View {
+        let status = coursewareStore.lanVisualStatus
+        let dotColor: Color = {
+            switch status {
+            case .running: return IBColor.sRGB("#16A34A")
+            case .transferring: return IBColor.accent
+            case .error: return IBColor.danger
+            case .stopped: return IBColor.textDisabled
+            }
+        }()
+
+        ZStack {
+            if status == .transferring {
+                Circle()
+                    .fill(dotColor.opacity(0.42))
+                    .frame(width: 14, height: 14)
+                    .scaleEffect(lanPulseAnimating ? 1.35 : 0.72)
+                    .opacity(lanPulseAnimating ? 0.0 : 0.85)
+                    .animation(.easeOut(duration: 1.05).repeatForever(autoreverses: false), value: lanPulseAnimating)
+            }
+            Circle()
+                .fill(dotColor)
+                .frame(width: 8, height: 8)
+                .overlay(Circle().stroke(IBColor.surface, lineWidth: 1.5))
+        }
+        .frame(width: 10, height: 10)
+        .allowsHitTesting(false)
     }
 
     private func viewModeButton(_ mode: IBLibraryViewMode, icon: InkBridgeIconName, label: String) -> some View {
@@ -839,21 +1116,222 @@ struct InkBridgeLibraryChrome: View {
         .accessibilityLabel(label)
     }
 
+    // MARK: 多选顶部快捷条（全选 / 按课程全选 / 完成）与底部液态玻璃批量操作胶囊
+
+    private var canMultiSelectInCurrentFilter: Bool {
+        selectedFilter != .trash && selectedFilter != .aiStaging
+    }
+
+    private var selectedMultiDocuments: [UnifiedShelfDocument] {
+        filteredDocuments.filter { selectedMultiIDs.contains($0.id) }
+    }
+
+    private var multiSelectHeaderControls: some View {
+        let visibleIDs = Set(filteredDocuments.map(\.id))
+        let allSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: selectedMultiIDs)
+
+        return HStack(spacing: 8) {
+            Text("已选 \(selectedMultiDocuments.count) 份")
+                .font(IBFont.footnoteSemibold.monospacedDigit())
+                .foregroundStyle(IBColor.accent)
+
+            Button(allSelected ? "取消全选" : "全选") {
+                if allSelected {
+                    selectedMultiIDs.subtract(visibleIDs)
+                } else {
+                    selectedMultiIDs.formUnion(visibleIDs)
+                }
+                InkBridgeDiagnosticLogger.shared.log(.shelf, action: "multiSelect.toggleAll", detail: "selected=\(selectedMultiIDs.count)")
+            }
+            .font(IBFont.caption)
+            .fontWeight(.semibold)
+            .foregroundStyle(IBColor.textPrimary)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(Capsule().fill(IBColor.surface))
+            .overlay(Capsule().stroke(IBColor.line, lineWidth: 1))
+            .buttonStyle(.plain)
+            .disabled(filteredDocuments.isEmpty)
+
+            // 按课程全选菜单
+            Menu {
+                let unfiledDocs = filteredDocuments.filter { $0.subjectId == nil && $0.folderID == nil }
+                if !unfiledDocs.isEmpty {
+                    let unfiledIDs = Set(unfiledDocs.map(\.id))
+                    let unfiledAllPicked = unfiledIDs.isSubset(of: selectedMultiIDs)
+                    Button {
+                        toggleCourseSelection(ids: unfiledIDs, label: "未分类")
+                    } label: {
+                        HStack {
+                            Text("未分类（\(unfiledDocs.count) 份）")
+                            if unfiledAllPicked { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+
+                if !coursewareStore.subjects.isEmpty {
+                    Divider()
+                    ForEach(coursewareStore.subjects.sorted(by: { $0.sortOrder < $1.sortOrder })) { subject in
+                        let courseDocs = documentsInFilteredList(forSubject: subject)
+                        let courseIDs = Set(courseDocs.map(\.id))
+                        let courseAllPicked = !courseIDs.isEmpty && courseIDs.isSubset(of: selectedMultiIDs)
+                        Button {
+                            toggleCourseSelection(ids: courseIDs, label: subject.name)
+                        } label: {
+                            HStack {
+                                Text("\(subject.name)（\(courseDocs.count) 份）")
+                                if courseAllPicked { Image(systemName: "checkmark") }
+                            }
+                        }
+                        .disabled(courseDocs.isEmpty)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text("按课程全选")
+                        .font(IBFont.caption)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(IBColor.accent)
+                    InkBridgeIcon(.chevronDown, size: 12, color: IBColor.accent)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(Capsule().fill(IBColor.accentSoft))
+            }
+
+            Button("完成") {
+                exitMultiSelectMode()
+            }
+            .font(IBFont.caption)
+            .fontWeight(.semibold)
+            .foregroundStyle(IBColor.textSecondary)
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(Capsule().fill(IBColor.surfaceSunken))
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var multiSelectBottomCapsule: some View {
+        let count = selectedMultiDocuments.count
+        return HStack(spacing: 10) {
+            Text("已选 \(count) 份")
+                .font(IBFont.footnoteSemibold.monospacedDigit())
+                .foregroundStyle(IBColor.textPrimary)
+                .padding(.leading, 6)
+
+            Rectangle()
+                .fill(IBColor.line)
+                .frame(width: 1, height: 18)
+
+            // 批量导出
+            Menu {
+                Button("批量导出为 PDF") {
+                    let docs = selectedMultiDocuments
+                    onBatchExportDocuments(docs, .pdf)
+                }
+                Button("批量导出为离线 HTML") {
+                    let docs = selectedMultiDocuments
+                    onBatchExportDocuments(docs, .html)
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    InkBridgeIcon(.share, size: 15, color: IBColor.textPrimary)
+                    Text("批量导出")
+                        .font(IBFont.footnoteSemibold)
+                        .foregroundStyle(IBColor.textPrimary)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(Capsule().fill(IBColor.surface.opacity(0.85)))
+                .overlay(Capsule().stroke(IBColor.lineHairline, lineWidth: 1))
+            }
+
+            // 批量编辑（转移至 AI 制作课件）
+            Button {
+                requestBatchTransferToAuthoring()
+            } label: {
+                HStack(spacing: 6) {
+                    if isPreparingBatchTransfer {
+                        ProgressView().controlSize(.mini).tint(IBColor.onAccent)
+                    } else {
+                        IBCourseForgeEmblem(color: IBColor.onAccent)
+                            .frame(width: 15, height: 15)
+                    }
+                    Text(isPreparingBatchTransfer ? "正在整理…" : "转至 AI 制作课件")
+                        .font(IBFont.footnoteSemibold)
+                        .foregroundStyle(IBColor.onAccent)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .background(Capsule().fill(IBColor.accent))
+            }
+            .buttonStyle(.plain)
+            .disabled(isPreparingBatchTransfer)
+
+            // 批量删除
+            Button {
+                confirmingBatchDelete = true
+            } label: {
+                HStack(spacing: 5) {
+                    InkBridgeIcon(.trash, size: 15, color: IBColor.danger)
+                    Text("批量删除")
+                        .font(IBFont.footnoteSemibold)
+                        .foregroundStyle(IBColor.danger)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 36)
+                .background(Capsule().fill(IBColor.dangerSoft))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .ibLiquidGlass(in: Capsule(style: .continuous), style: .regular, interactive: true)
+        .ibShadow(.lg)
+    }
+
+    private func batchNoticeToast(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            InkBridgeIcon(.check, size: 14, color: IBColor.success)
+            Text(message)
+                .font(IBFont.footnote)
+                .foregroundStyle(IBColor.textPrimary)
+                .lineLimit(2)
+            Button {
+                batchNoticeDismissTask?.cancel()
+                batchNoticeText = nil
+            } label: {
+                InkBridgeIcon(.close, size: 12, color: IBColor.textTertiary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .ibLiquidGlass(in: Capsule(style: .continuous), style: .regular, interactive: false)
+        .ibShadow(.md)
+    }
+
     // MARK: 网格模式（按时间分组：今天 / 本周 / 更早）
 
     private func gridCard(_ doc: UnifiedShelfDocument) -> some View {
-        let isSelected = selectedDocumentID == doc.id
+        let isPicked = isMultiSelectMode ? selectedMultiIDs.contains(doc.id) : (selectedDocumentID == doc.id)
         let subject = doc.subjectId.flatMap { id in coursewareStore.subjects.first(where: { $0.id == id }) }
 
         return Button {
-            selectedDocumentID = doc.id
-            openDocument(doc)
+            if isMultiSelectMode {
+                toggleSelection(for: doc.id)
+            } else {
+                selectedDocumentID = doc.id
+                openDocument(doc)
+            }
         } label: {
             IBLibraryGridLabel(
                 title: doc.title,
                 subject: subject,
                 date: formattedRelativeDate(doc.modifiedAt),
-                isSelected: isSelected
+                isSelected: isPicked
             ) {
                 documentThumbnailContent(doc, isCompact: false)
             } badges: {
@@ -863,16 +1341,23 @@ struct InkBridgeLibraryChrome: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         .padding(7)
 
-                    // 右下角页数微标（仅原生多页 PDF 展示，与左下角 PDF 微标呼应且不遮挡页面主体）
+                    // 右下角页数微标（仅原生多页 PDF 展示）
                     if doc.documentType == .pdf && doc.pageCount > 1 {
                         pdfPageCountBadge(doc.pageCount)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                             .padding(7)
                     }
 
-                    // 右上角星标
-                    if doc.isFavorite {
+                    // 右上角星标（非多选态展示）
+                    if doc.isFavorite && !isMultiSelectMode {
                         InkBridgeIcon(.star, size: 14, color: IBColor.warning, filled: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                            .padding(8)
+                    }
+
+                    // 多选复选框（多选态右上角清晰展示）
+                    if isMultiSelectMode {
+                        selectionCheckBadge(isSelected: selectedMultiIDs.contains(doc.id))
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                             .padding(8)
                     }
@@ -884,11 +1369,29 @@ struct InkBridgeLibraryChrome: View {
         .contextMenu { documentContextMenu(doc) }
     }
 
+    private func selectionCheckBadge(isSelected: Bool) -> some View {
+        ZStack {
+            Circle()
+                .fill(isSelected ? IBColor.accent : IBColor.surface.opacity(0.92))
+                .frame(width: 24, height: 24)
+            Circle()
+                .stroke(isSelected ? IBColor.accent : IBColor.lineStrong, lineWidth: 1.6)
+                .frame(width: 24, height: 24)
+            if isSelected {
+                InkBridgeIcon(.check, size: 13, color: IBColor.onAccent)
+            }
+        }
+        .ibShadow(.xs)
+    }
+
     // MARK: 紧凑列表模式（60pt 行）
 
     private var compactListContent: some View {
         VStack(spacing: 0) {
             HStack(spacing: 14) {
+                if isMultiSelectMode {
+                    Color.clear.frame(width: 26, height: 1)
+                }
                 Color.clear.frame(width: 40, height: 1)
                 Text("名称").frame(maxWidth: .infinity, alignment: .leading)
                 Text("主题").frame(width: 110, alignment: .leading)
@@ -903,14 +1406,23 @@ struct InkBridgeLibraryChrome: View {
             .overlay(alignment: .bottom) { Rectangle().fill(IBColor.line).frame(height: 1) }
 
             ForEach(filteredDocuments) { doc in
-                let isSelected = selectedDocumentID == doc.id
+                let isPicked = isMultiSelectMode ? selectedMultiIDs.contains(doc.id) : (selectedDocumentID == doc.id)
                 let subject = doc.subjectId.flatMap { id in coursewareStore.subjects.first(where: { $0.id == id }) }
 
                 Button {
-                    selectedDocumentID = doc.id
-                    openDocument(doc)
+                    if isMultiSelectMode {
+                        toggleSelection(for: doc.id)
+                    } else {
+                        selectedDocumentID = doc.id
+                        openDocument(doc)
+                    }
                 } label: {
                     HStack(spacing: 14) {
+                        if isMultiSelectMode {
+                            selectionCheckBadge(isSelected: selectedMultiIDs.contains(doc.id))
+                                .frame(width: 26)
+                        }
+
                         documentThumbnailContent(doc, isCompact: true)
                             .frame(width: 34, height: 44)
                             .clipShape(RoundedRectangle(cornerRadius: IBRadius.xs, style: .continuous))
@@ -961,7 +1473,7 @@ struct InkBridgeLibraryChrome: View {
                     }
                     .frame(height: 60)
                     .padding(.horizontal, 10)
-                    .background(isSelected ? IBColor.accentSoft : .clear)
+                    .background(isPicked ? IBColor.accentSoft : .clear)
                     .overlay(alignment: .bottom) { Rectangle().fill(IBColor.line).frame(height: 1) }
                     .contentShape(Rectangle())
                 }
@@ -1525,9 +2037,12 @@ struct InkBridgeLibraryChrome: View {
             if searchQuery.isEmpty {
                 HStack(spacing: 10) {
                     Button {
-                        onCreatePaperNote(.ruled, currentSubjectID)
+                        Task { await authoring.refreshStaged() }
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                            showingCreateImportCard = true
+                        }
                     } label: {
-                        Text("新建纸张笔记")
+                        Text("新建或导入笔记")
                             .font(IBFont.footnoteSemibold)
                             .foregroundStyle(IBColor.onAccent)
                             .padding(.horizontal, 14)
@@ -1537,7 +2052,7 @@ struct InkBridgeLibraryChrome: View {
                     .buttonStyle(.plain)
 
                     Button(action: onOpenLANImport) {
-                        Text("局域网接收课件")
+                        Text("局域网收发课件")
                             .font(IBFont.footnoteSemibold)
                             .foregroundStyle(IBColor.textPrimary)
                             .padding(.horizontal, 14)
@@ -1779,10 +2294,280 @@ struct InkBridgeLibraryChrome: View {
                 matchesFilter = doc.subjectId == subjectID || (linkedFolder != nil && doc.folderID == linkedFolder)
             }
             guard matchesFilter else { return false }
-            if !query.isEmpty {
+            guard !query.isEmpty else { return true }
+            switch searchScope {
+            case .byName:
                 return doc.title.localizedStandardContains(query)
+            case .byContent:
+                if doc.title.localizedStandardContains(query) { return true }
+                if let matched = contentSearchMatchIDs {
+                    return matched.contains(doc.id)
+                }
+                return false
             }
-            return true
+        }
+    }
+
+    private var contentSearchTaskKey: String {
+        "\(searchScope.rawValue)|\(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines))|\(allUnifiedDocuments.count)|\(libraryStore.searchVersion)|\(coursewareStore.authoringUpdateRevision)"
+    }
+
+    /// 异步执行按可见内容搜索：HTML 调用 `HTMLVisibleTextExtractor` 仅检索可见正文，PDF/纸张检索手写与文本索引。
+    private func runContentSearchIfNeeded() async {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard searchScope == .byContent, !query.isEmpty else {
+            contentSearchMatchIDs = nil
+            isSearchingContent = false
+            return
+        }
+        isSearchingContent = true
+        try? await Task.sleep(for: .milliseconds(120))
+        guard !Task.isCancelled else { return }
+
+        let docs = allUnifiedDocuments
+        var matches = Set<UUID>()
+        for doc in docs {
+            if Task.isCancelled { return }
+            if doc.title.localizedStandardContains(query) {
+                matches.insert(doc.id)
+                continue
+            }
+            switch doc.source {
+            case .htmlCourseware(let item):
+                let visibleText = await coursewareStore.visibleText(for: item)
+                if visibleText.localizedStandardContains(query) {
+                    matches.insert(doc.id)
+                }
+            case .nativeNotebook(let notebookID):
+                let indexed = libraryStore.searchText(for: notebookID)
+                if indexed.localizedStandardContains(query) {
+                    matches.insert(doc.id)
+                } else if doc.documentType == .pdf {
+                    let root = libraryStore.root
+                    let hit = await Task.detached(priority: .utility) { () -> Bool in
+                        let assetsDir = root.package(notebookID).appending(path: "assets", directoryHint: .isDirectory)
+                        guard let files = try? FileManager.default.contentsOfDirectory(at: assetsDir, includingPropertiesForKeys: nil) else {
+                            return false
+                        }
+                        for file in files where file.pathExtension.lowercased() == "pdf" {
+                            if let pdf = PDFDocument(url: file), let text = pdf.string, text.localizedStandardContains(query) {
+                                return true
+                            }
+                        }
+                        return false
+                    }.value
+                    if hit { matches.insert(doc.id) }
+                }
+            }
+        }
+        guard !Task.isCancelled else { return }
+        contentSearchMatchIDs = matches
+        isSearchingContent = false
+        InkBridgeDiagnosticLogger.shared.log(.shelf, action: "search.content", detail: "hits=\(matches.count)")
+    }
+
+    // MARK: 多选模式与批量操作逻辑
+
+    private func toggleMultiSelectMode() {
+        if isMultiSelectMode {
+            exitMultiSelectMode()
+        } else {
+            isMultiSelectMode = true
+            selectedMultiIDs.removeAll()
+            InkBridgeDiagnosticLogger.shared.log(.shelf, action: "multiSelect.enter")
+        }
+    }
+
+    private func exitMultiSelectMode() {
+        isMultiSelectMode = false
+        selectedMultiIDs.removeAll()
+    }
+
+    private func toggleSelection(for id: UUID) {
+        if selectedMultiIDs.contains(id) {
+            selectedMultiIDs.remove(id)
+        } else {
+            selectedMultiIDs.insert(id)
+        }
+    }
+
+    private func documentsInFilteredList(forSubject subject: CoursewareSubject) -> [UnifiedShelfDocument] {
+        filteredDocuments.filter { doc in
+            doc.subjectId == subject.id || (subject.linkedFolderID != nil && doc.folderID == subject.linkedFolderID)
+        }
+    }
+
+    private func toggleCourseSelection(ids: Set<UUID>, label: String) {
+        guard !ids.isEmpty else { return }
+        if ids.isSubset(of: selectedMultiIDs) {
+            selectedMultiIDs.subtract(ids)
+        } else {
+            selectedMultiIDs.formUnion(ids)
+        }
+        InkBridgeDiagnosticLogger.shared.log(.shelf, action: "multiSelect.byCourse", detail: "\(label) count=\(ids.count)")
+    }
+
+    private func performBatchTrash() {
+        let targets = selectedMultiDocuments
+        guard !targets.isEmpty else { return }
+        var nativeToTrash: [NotebookRecord] = []
+        var firstError: String?
+        for doc in targets {
+            switch doc.source {
+            case .htmlCourseware(let item):
+                if let err = coursewareStore.deleteItem(id: item.id), firstError == nil {
+                    firstError = err
+                }
+            case .nativeNotebook(let id):
+                if let record = libraryStore.record(id) {
+                    nativeToTrash.append(record)
+                }
+            }
+        }
+        if !nativeToTrash.isEmpty {
+            libraryStore.moveToTrash(nativeToTrash)
+        }
+        InkBridgeDiagnosticLogger.shared.log(.shelf, action: "multiSelect.batchTrash", detail: "count=\(targets.count)")
+        exitMultiSelectMode()
+        if let firstError {
+            archiveErrorMessage = firstError
+        } else {
+            showBatchNotice("已将 \(targets.count) 份笔记移入废纸篓")
+        }
+    }
+
+    private func requestBatchTransferToAuthoring() {
+        let docs = selectedMultiDocuments
+        guard !docs.isEmpty else { return }
+        let estimatedBytes = coursewareStore.estimatedTotalBytes(for: docs, library: libraryStore)
+        let maxRecommendedCount = 5
+        let maxRecommendedBytes: Int64 = 30 * 1024 * 1024
+        if docs.count > maxRecommendedCount || estimatedBytes > maxRecommendedBytes {
+            pendingBatchTransferWarning = BatchTransferWarning(documents: docs, totalBytes: estimatedBytes)
+            InkBridgeDiagnosticLogger.shared.log(.authoring, action: "batchTransfer.warn", detail: "count=\(docs.count) bytes=\(estimatedBytes)")
+            return
+        }
+        Task { await executeBatchTransferToAuthoring(docs) }
+    }
+
+    private func executeBatchTransferToAuthoring(_ docs: [UnifiedShelfDocument]) async {
+        guard !isPreparingBatchTransfer else { return }
+        isPreparingBatchTransfer = true
+        defer { isPreparingBatchTransfer = false }
+        do {
+            _ = try await coursewareStore.prepareBatchAuthoringTransfer(documents: docs, library: libraryStore)
+            exitMultiSelectMode()
+            authoring.openAuthoring(in: coursewareStore, subject: currentSubjectID)
+            showBatchNotice("已将 \(docs.count) 份笔记与课件转入「AI 制作课件」，清单已自动复制到剪贴板")
+        } catch {
+            archiveErrorMessage = "转入 AI 制作课件失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func showBatchNotice(_ text: String) {
+        batchNoticeDismissTask?.cancel()
+        batchNoticeText = text
+        batchNoticeDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            batchNoticeText = nil
+        }
+    }
+
+    // MARK: 新建与导入融合液态玻璃悬浮操作卡片
+
+    private var createImportOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.22)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        showingCreateImportCard = false
+                    }
+                }
+
+            IBCreateAndImportPopoverCard(
+                currentSubjectID: currentSubjectID,
+                subjects: coursewareStore.subjects.sorted(by: { $0.sortOrder < $1.sortOrder }),
+                stagedItems: authoring.staged,
+                isCatalogReadOnly: coursewareStore.isCatalogSaveSuspended,
+                onClose: {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        showingCreateImportCard = false
+                    }
+                },
+                onCreateSpec: { spec in
+                    showingCreateImportCard = false
+                    onCreateNotebookWithSpec(spec)
+                },
+                onImportLocalFiles: { subjectID in
+                    showingCreateImportCard = false
+                    if coursewareStore.isCatalogSaveSuspended {
+                        archiveErrorMessage = "目录处于只读保护状态，请先恢复或备份重建目录后再导入。"
+                    } else {
+                        onImportLocalFiles(subjectID)
+                    }
+                },
+                onImportPhotos: { images, subjectID in
+                    showingCreateImportCard = false
+                    onImportPhotos(images, subjectID)
+                },
+                onScanDocument: { subjectID in
+                    showingCreateImportCard = false
+                    onScanDocument(subjectID)
+                },
+                onOpenLANImport: {
+                    showingCreateImportCard = false
+                    onOpenLANImport()
+                },
+                onImportClipboardURL: { url, subjectID in
+                    showingCreateImportCard = false
+                    let item = coursewareStore.addLiveURL(url, subjectId: subjectID)
+                    onOpenHTMLCourseware(item)
+                },
+                onImportClipboardHTML: { html, subjectID in
+                    showingCreateImportCard = false
+                    Task {
+                        do {
+                            let item = try await coursewareStore.addAuthoredHTML(
+                                html,
+                                title: "剪贴板导入课件",
+                                subjectId: subjectID
+                            )
+                            onOpenHTMLCourseware(item)
+                        } catch {
+                            archiveErrorMessage = error.localizedDescription
+                        }
+                    }
+                },
+                onImportStagedItems: { items, subject in
+                    showingCreateImportCard = false
+                    Task {
+                        var importedCount = 0
+                        var lastAdded: HTMLCoursewareItem?
+                        for item in items {
+                            do {
+                                let added = try await authoring.moveStagedToNotes(item, in: coursewareStore, subject: subject)
+                                importedCount += 1
+                                lastAdded = added
+                            } catch {
+                                archiveErrorMessage = error.localizedDescription
+                            }
+                        }
+                        if importedCount == 1, let added = lastAdded {
+                            showStagedLinkNotice(item: added, destinationName: subject?.name ?? "未分类")
+                        } else if importedCount > 1 {
+                            showBatchNotice("已从「AI 制作课件」成功导入 \(importedCount) 份课件到书架")
+                        }
+                    }
+                },
+                onOpenAIAuthoring: {
+                    showingCreateImportCard = false
+                    authoring.openAuthoring(in: coursewareStore, subject: currentSubjectID)
+                }
+            )
+            .padding(24)
+            .transition(.scale(scale: 0.94).combined(with: .opacity))
         }
     }
 
@@ -2420,6 +3205,854 @@ private struct ProceduralDocumentThumbnail: View {
                 )
                 ctx.stroke(ink, with: .color(IBColor.textPrimary.opacity(0.65)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
             }
+        }
+    }
+}
+
+// MARK: - 书架定制精雕矢量图标（零 Emoji，纯矢量 Path）
+
+/// 左侧栏「AI 实时答疑」专属克制线性图标（简洁白板对话与题解笔触）。
+private struct IBQASidebarEmblem: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let stroke = StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round)
+
+            // 精致圆角问答气泡框
+            let bubble = Path(roundedRect: CGRect(x: w * 0.08, y: h * 0.10, width: w * 0.84, height: h * 0.64), cornerRadius: w * 0.18)
+            ctx.stroke(bubble, with: .color(color), style: stroke)
+
+            // 左下角收尾小折角
+            var tail = Path()
+            tail.move(to: CGPoint(x: w * 0.26, y: h * 0.74))
+            tail.addLine(to: CGPoint(x: w * 0.20, y: h * 0.90))
+            tail.addLine(to: CGPoint(x: w * 0.44, y: h * 0.74))
+            ctx.stroke(tail, with: .color(color), style: stroke)
+
+            // 内部几何图示 + 两条简洁演算线
+            var tri = Path()
+            tri.move(to: CGPoint(x: w * 0.24, y: h * 0.56))
+            tri.addLine(to: CGPoint(x: w * 0.36, y: h * 0.28))
+            tri.addLine(to: CGPoint(x: w * 0.48, y: h * 0.56))
+            tri.closeSubpath()
+            ctx.stroke(tri, with: .color(color), style: StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+
+            var lines = Path()
+            lines.move(to: CGPoint(x: w * 0.58, y: h * 0.36))
+            lines.addLine(to: CGPoint(x: w * 0.78, y: h * 0.36))
+            lines.move(to: CGPoint(x: w * 0.58, y: h * 0.52))
+            lines.addLine(to: CGPoint(x: w * 0.74, y: h * 0.52))
+            ctx.stroke(lines, with: .color(color), style: stroke)
+        }
+    }
+}
+
+/// 左侧栏「AI 制作课件」专属克制线性图标（交互课件画框 + 精密版式模块）。
+private struct IBCourseForgeEmblem: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let stroke = StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round)
+
+            // 外框页面
+            let frame = Path(roundedRect: CGRect(x: w * 0.08, y: h * 0.12, width: w * 0.84, height: h * 0.76), cornerRadius: w * 0.16)
+            ctx.stroke(frame, with: .color(color), style: stroke)
+
+            // 顶部细分隔线
+            var topLine = Path()
+            topLine.move(to: CGPoint(x: w * 0.10, y: h * 0.34))
+            topLine.addLine(to: CGPoint(x: w * 0.90, y: h * 0.34))
+            ctx.stroke(topLine, with: .color(color), style: StrokeStyle(lineWidth: 1.35, lineCap: .round))
+
+            // 左侧坐标曲线微图
+            var curve = Path()
+            curve.move(to: CGPoint(x: w * 0.22, y: h * 0.70))
+            curve.addQuadCurve(to: CGPoint(x: w * 0.52, y: h * 0.50), control: CGPoint(x: w * 0.34, y: h * 0.48))
+            ctx.stroke(curve, with: .color(color), style: stroke)
+
+            // 右侧交互滑块与短线
+            var slider = Path()
+            slider.move(to: CGPoint(x: w * 0.62, y: h * 0.52))
+            slider.addLine(to: CGPoint(x: w * 0.80, y: h * 0.52))
+            slider.move(to: CGPoint(x: w * 0.62, y: h * 0.68))
+            slider.addLine(to: CGPoint(x: w * 0.76, y: h * 0.68))
+            ctx.stroke(slider, with: .color(color), style: stroke)
+        }
+    }
+}
+
+/// 顶栏多选模式开关矢量图标。
+private struct IBMultiSelectIcon: View {
+    let active: Bool
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let stroke = StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round)
+
+            let box = Path(roundedRect: CGRect(x: w * 0.14, y: h * 0.14, width: w * 0.72, height: h * 0.72), cornerRadius: w * 0.20)
+            ctx.stroke(box, with: .color(color), style: stroke)
+
+            var check = Path()
+            check.move(to: CGPoint(x: w * 0.32, y: h * 0.51))
+            check.addLine(to: CGPoint(x: w * 0.45, y: h * 0.64))
+            check.addLine(to: CGPoint(x: w * 0.70, y: h * 0.37))
+            ctx.stroke(check, with: .color(color), style: StrokeStyle(lineWidth: active ? 2.0 : 1.7, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
+
+/// 相册图片导入矢量图标。
+private struct IBPhotoIcon: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let stroke = StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
+            let frame = Path(roundedRect: CGRect(x: w * 0.10, y: h * 0.16, width: w * 0.80, height: h * 0.68), cornerRadius: w * 0.16)
+            ctx.stroke(frame, with: .color(color), style: stroke)
+            ctx.fill(Path(ellipseIn: CGRect(x: w * 0.26, y: h * 0.30, width: w * 0.14, height: w * 0.14)), with: .color(color))
+            var ridge = Path()
+            ridge.move(to: CGPoint(x: w * 0.14, y: h * 0.74))
+            ridge.addLine(to: CGPoint(x: w * 0.42, y: h * 0.50))
+            ridge.addLine(to: CGPoint(x: w * 0.58, y: h * 0.63))
+            ridge.addLine(to: CGPoint(x: w * 0.72, y: h * 0.48))
+            ridge.addLine(to: CGPoint(x: w * 0.86, y: h * 0.74))
+            ctx.stroke(ridge, with: .color(color), style: stroke)
+        }
+    }
+}
+
+/// 扫描文档矢量图标。
+private struct IBScanDocIcon: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let stroke = StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round)
+            var corners = Path()
+            // 四角扫描框
+            corners.move(to: CGPoint(x: w * 0.14, y: h * 0.34))
+            corners.addLine(to: CGPoint(x: w * 0.14, y: h * 0.14))
+            corners.addLine(to: CGPoint(x: w * 0.34, y: h * 0.14))
+
+            corners.move(to: CGPoint(x: w * 0.66, y: h * 0.14))
+            corners.addLine(to: CGPoint(x: w * 0.86, y: h * 0.14))
+            corners.addLine(to: CGPoint(x: w * 0.86, y: h * 0.34))
+
+            corners.move(to: CGPoint(x: w * 0.86, y: h * 0.66))
+            corners.addLine(to: CGPoint(x: w * 0.86, y: h * 0.86))
+            corners.addLine(to: CGPoint(x: w * 0.66, y: h * 0.86))
+
+            corners.move(to: CGPoint(x: w * 0.34, y: h * 0.86))
+            corners.addLine(to: CGPoint(x: w * 0.14, y: h * 0.86))
+            corners.addLine(to: CGPoint(x: w * 0.14, y: h * 0.66))
+
+            // 居中扫描线
+            corners.move(to: CGPoint(x: w * 0.20, y: h * 0.50))
+            corners.addLine(to: CGPoint(x: w * 0.80, y: h * 0.50))
+            ctx.stroke(corners, with: .color(color), style: stroke)
+        }
+    }
+}
+
+// MARK: - 新建笔记与导入融合液态玻璃悬浮操作卡片
+
+private struct IBCreateAndImportPopoverCard: View {
+    enum CompactTab: String, CaseIterable, Identifiable {
+        case create = "新建空白笔记"
+        case importDoc = "导入笔记与课件"
+        var id: String { rawValue }
+    }
+
+    let currentSubjectID: UUID?
+    let subjects: [CoursewareSubject]
+    let stagedItems: [InkStagedCourseware]
+    let isCatalogReadOnly: Bool
+
+    let onClose: () -> Void
+    let onCreateSpec: (IBNotebookCreationSpec) -> Void
+    let onImportLocalFiles: (UUID?) -> Void
+    let onImportPhotos: ([UIImage], UUID?) -> Void
+    let onScanDocument: (UUID?) -> Void
+    let onOpenLANImport: () -> Void
+    let onImportClipboardURL: (URL, UUID?) -> Void
+    let onImportClipboardHTML: (String, UUID?) -> Void
+    let onImportStagedItems: ([InkStagedCourseware], CoursewareSubject?) -> Void
+    let onOpenAIAuthoring: () -> Void
+
+    @State private var compactTab: CompactTab = .create
+    @State private var titleInput: String = ""
+    @State private var selectedStyle: IBPaperStylePreset = .narrowRuled
+    @State private var selectedColor: PaperColor = UserDefaults.standard.defaultPaperColor
+    @State private var selectedSize: IBPaperSizePreset = .a4
+    @State private var targetSubjectID: UUID?
+
+    // 导入板块状态
+    @State private var showingShareGuide = false
+    @State private var clipboardFeedback: String?
+    @State private var pickedPhotoItems: [PhotosPickerItem] = []
+    @State private var isLoadingPhotos = false
+    @State private var selectedStagedIDs: Set<String> = []
+
+    init(
+        currentSubjectID: UUID?,
+        subjects: [CoursewareSubject],
+        stagedItems: [InkStagedCourseware],
+        isCatalogReadOnly: Bool,
+        onClose: @escaping () -> Void,
+        onCreateSpec: @escaping (IBNotebookCreationSpec) -> Void,
+        onImportLocalFiles: @escaping (UUID?) -> Void,
+        onImportPhotos: @escaping ([UIImage], UUID?) -> Void,
+        onScanDocument: @escaping (UUID?) -> Void,
+        onOpenLANImport: @escaping () -> Void,
+        onImportClipboardURL: @escaping (URL, UUID?) -> Void,
+        onImportClipboardHTML: @escaping (String, UUID?) -> Void,
+        onImportStagedItems: @escaping ([InkStagedCourseware], CoursewareSubject?) -> Void,
+        onOpenAIAuthoring: @escaping () -> Void
+    ) {
+        self.currentSubjectID = currentSubjectID
+        self.subjects = subjects
+        self.stagedItems = stagedItems
+        self.isCatalogReadOnly = isCatalogReadOnly
+        self.onClose = onClose
+        self.onCreateSpec = onCreateSpec
+        self.onImportLocalFiles = onImportLocalFiles
+        self.onImportPhotos = onImportPhotos
+        self.onScanDocument = onScanDocument
+        self.onOpenLANImport = onOpenLANImport
+        self.onImportClipboardURL = onImportClipboardURL
+        self.onImportClipboardHTML = onImportClipboardHTML
+        self.onImportStagedItems = onImportStagedItems
+        self.onOpenAIAuthoring = onOpenAIAuthoring
+        self._targetSubjectID = State(initialValue: currentSubjectID)
+    }
+
+    private var targetSubject: CoursewareSubject? {
+        guard let targetSubjectID else { return nil }
+        return subjects.first(where: { $0.id == targetSubjectID })
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let isWide = geo.size.width >= 680
+            let cardWidth = min(isWide ? 760 : 480, geo.size.width)
+            let cardMaxHeight = min(isWide ? 600 : 660, geo.size.height)
+
+            VStack(spacing: 0) {
+                // 顶部标题与目标主题选择器 + 关闭按钮
+                HStack(spacing: 12) {
+                    Text("新建与导入")
+                        .font(IBFont.headlineBold)
+                        .foregroundStyle(IBColor.textPrimary)
+
+                    Menu {
+                        Button("存入：未分类") { targetSubjectID = nil }
+                        if !subjects.isEmpty {
+                            Divider()
+                            ForEach(subjects) { subject in
+                                Button(subject.name) { targetSubjectID = subject.id }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if let subject = targetSubject {
+                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                    .fill(IBColor.sRGB(subject.colorHex))
+                                    .frame(width: 8, height: 8)
+                                Text(subject.name)
+                                    .foregroundStyle(IBColor.textPrimary)
+                            } else {
+                                Text("未分类")
+                                    .foregroundStyle(IBColor.textSecondary)
+                            }
+                            InkBridgeIcon(.chevronDown, size: 12, color: IBColor.textTertiary)
+                        }
+                        .font(IBFont.caption)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(Capsule().fill(IBColor.surfaceSunken))
+                        .overlay(Capsule().stroke(IBColor.line, lineWidth: 1))
+                    }
+
+                    Spacer()
+
+                    Button(action: onClose) {
+                        InkBridgeIcon(.close, size: 14, color: IBColor.textSecondary)
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(IBColor.surfaceSunken))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭悬浮卡片")
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+
+                Rectangle().fill(IBColor.line).frame(height: 1)
+
+                if isWide {
+                    HStack(alignment: .top, spacing: 0) {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            createNotebookSection
+                                .padding(18)
+                        }
+                        .frame(width: cardWidth * 0.54)
+
+                        Rectangle().fill(IBColor.line).frame(width: 1)
+
+                        ScrollView(.vertical, showsIndicators: false) {
+                            importSection
+                                .padding(18)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    // 窄屏自动分段，避免信息挤压
+                    HStack(spacing: 2) {
+                        ForEach(CompactTab.allCases) { tab in
+                            let active = compactTab == tab
+                            Button {
+                                withAnimation(IBMotion.easeFast) { compactTab = tab }
+                            } label: {
+                                Text(tab.rawValue)
+                                    .font(.system(size: 13, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? IBColor.textPrimary : IBColor.textSecondary)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 32)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(active ? IBColor.surfaceRaised : .clear)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(3)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(IBColor.surfaceSunken))
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
+
+                    ScrollView(.vertical, showsIndicators: false) {
+                        if compactTab == .create {
+                            createNotebookSection.padding(18)
+                        } else {
+                            importSection.padding(18)
+                        }
+                    }
+                }
+            }
+            .frame(width: cardWidth)
+            .frame(maxHeight: cardMaxHeight)
+            .ibLiquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), style: .regular, interactive: false)
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(IBColor.lineHairline, lineWidth: 1)
+            )
+            .ibShadow(.popover)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        }
+        .onChange(of: pickedPhotoItems) { _, items in
+            guard !items.isEmpty else { return }
+            Task { await loadPickedPhotos(items) }
+        }
+    }
+
+    // MARK: 板块 (a) 新建空白笔记
+
+    private var createNotebookSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("新建空白笔记")
+                    .font(IBFont.subheadSemibold)
+                    .foregroundStyle(IBColor.textPrimary)
+                Spacer()
+                Text("\(selectedStyle.title) · \(selectedSize.title)")
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textTertiary)
+            }
+
+            TextField("笔记名称（留空按样式与日期自动命名）", text: $titleInput)
+                .font(IBFont.footnote)
+                .foregroundStyle(IBColor.textPrimary)
+                .padding(.horizontal, 11)
+                .frame(height: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(IBColor.surfaceSunken)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(IBColor.line, lineWidth: 1)
+                )
+
+            // 8 种纸张样式缩略图网格
+            VStack(alignment: .leading, spacing: 8) {
+                Text("纸张样式")
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textTertiary)
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 74, maximum: 92), spacing: 9)], spacing: 10) {
+                    ForEach(IBPaperStylePreset.allCases) { preset in
+                        let isSelected = selectedStyle == preset
+                        Button {
+                            withAnimation(IBMotion.easeFast) { selectedStyle = preset }
+                        } label: {
+                            VStack(spacing: 5) {
+                                IBPaperStyleThumbnailView(
+                                    preset: preset,
+                                    paperColor: selectedColor,
+                                    isSelected: isSelected
+                                )
+                                .frame(height: 76)
+                                Text(preset.title)
+                                    .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                    .foregroundStyle(isSelected ? IBColor.accent : IBColor.textSecondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // 纸张底色
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("纸张底色")
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textTertiary)
+                    Spacer()
+                    Text(selectedColor.chineseLabel)
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.textSecondary)
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(PaperColor.allCases) { colorOption in
+                            let active = selectedColor == colorOption
+                            Button {
+                                selectedColor = colorOption
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(colorOption.previewColor)
+                                        .frame(width: 24, height: 24)
+                                        .overlay(Circle().stroke(IBColor.lineStrong, lineWidth: 0.8))
+                                    if active {
+                                        Circle()
+                                            .stroke(IBColor.accent, lineWidth: 2.2)
+                                            .frame(width: 30, height: 30)
+                                    }
+                                }
+                                .frame(width: 32, height: 32)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(colorOption.chineseLabel)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            // 纸张尺寸（A4 / A3 / A5 / B5 / iPad 比例 / 无限白板）
+            VStack(alignment: .leading, spacing: 7) {
+                Text("纸张尺寸")
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textTertiary)
+
+                LazyVGrid(
+                    columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)],
+                    spacing: 7
+                ) {
+                    ForEach(IBPaperSizePreset.allCases) { sizeOption in
+                        let active = selectedSize == sizeOption
+                        Button {
+                            withAnimation(IBMotion.easeFast) { selectedSize = sizeOption }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(sizeOption.title)
+                                    .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? IBColor.accent : IBColor.textPrimary)
+                                    .lineLimit(1)
+                                Text(sizeOption.dimensionHint)
+                                    .font(.system(size: 10, weight: .regular).monospacedDigit())
+                                    .foregroundStyle(IBColor.textTertiary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(active ? IBColor.accentSoft : IBColor.surfaceSunken)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(active ? IBColor.accent : IBColor.line, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Button {
+                let spec = IBNotebookCreationSpec(
+                    title: titleInput,
+                    style: selectedStyle,
+                    paperColor: selectedColor,
+                    sizePreset: selectedSize,
+                    subjectID: targetSubjectID
+                )
+                onCreateSpec(spec)
+            } label: {
+                HStack(spacing: 6) {
+                    InkBridgeIcon(.plus, size: 15, color: IBColor.onAccent)
+                    Text(selectedSize.isWhiteboard ? "创建无限白板" : "创建\(selectedStyle.title)笔记")
+                        .font(IBFont.subheadSemibold)
+                        .foregroundStyle(IBColor.onAccent)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(IBColor.accent))
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 2)
+        }
+    }
+
+    // MARK: 板块 (b) 导入笔记与课件（4 大渠道）
+
+    private var importSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("导入笔记与课件")
+                .font(IBFont.subheadSemibold)
+                .foregroundStyle(IBColor.textPrimary)
+
+            // ① 本地文件夹 / 系统文件（PDF / HTML / ZIP / OwlLuna）
+            Button {
+                onImportLocalFiles(targetSubjectID)
+            } label: {
+                importSourceRow(
+                    title: "本地文件夹 / 系统文件",
+                    subtitle: "支持 PDF、HTML 课件、ZIP 课件包与 OwlLuna 笔记包"
+                ) {
+                    InkBridgeIcon(.importDoc, size: 17, color: IBColor.accent)
+                }
+            }
+            .buttonStyle(.plain)
+
+            // ② 微信或其他应用分享传入
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    withAnimation(IBMotion.easeFast) { showingShareGuide.toggle() }
+                } label: {
+                    importSourceRow(
+                        title: "微信或其他应用分享传入",
+                        subtitle: "在微信、Safari 或文件 App 选择「用其他应用打开 → 墨页」"
+                    ) {
+                        InkBridgeIcon(.share, size: 17, color: IBColor.sRGB("#0E7C94"))
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if showingShareGuide {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("1. 在微信或第三方应用中打开 PDF / HTML / ZIP 文件，点击右上角「用其他应用打开」并选择「墨页」即可自动导入。")
+                            .font(IBFont.caption)
+                            .foregroundStyle(IBColor.textSecondary)
+                        Text("2. 也可复制网页链接或 HTML 代码后，点下方按钮直接导入。")
+                            .font(IBFont.caption)
+                            .foregroundStyle(IBColor.textSecondary)
+
+                        HStack(spacing: 8) {
+                            Button("检测剪贴板导入") {
+                                handleClipboardImport()
+                            }
+                            .font(IBFont.caption)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(IBColor.accent)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(IBColor.accentSoft))
+                            .buttonStyle(.plain)
+
+                            Button("打开局域网接收") {
+                                onOpenLANImport()
+                            }
+                            .font(IBFont.caption)
+                            .foregroundStyle(IBColor.textPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(IBColor.surface))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(IBColor.line, lineWidth: 1))
+                            .buttonStyle(.plain)
+                        }
+
+                        if let clipboardFeedback {
+                            Text(clipboardFeedback)
+                                .font(IBFont.caption2)
+                                .foregroundStyle(IBColor.textTertiary)
+                        }
+                    }
+                    .padding(11)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(IBColor.surfaceSunken))
+                }
+            }
+
+            // ③ 相册图片 / 扫描文档
+            HStack(spacing: 8) {
+                PhotosPicker(selection: $pickedPhotoItems, maxSelectionCount: 20, matching: .images) {
+                    HStack(spacing: 8) {
+                        if isLoadingPhotos {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            IBPhotoIcon(color: IBColor.textPrimary)
+                                .frame(width: 17, height: 17)
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("相册图片")
+                                .font(IBFont.footnoteSemibold)
+                                .foregroundStyle(IBColor.textPrimary)
+                            Text("多选转为笔记")
+                                .font(IBFont.caption2)
+                                .foregroundStyle(IBColor.textTertiary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(height: 52)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(IBColor.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(IBColor.line, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoadingPhotos)
+
+                Button {
+                    onScanDocument(targetSubjectID)
+                } label: {
+                    HStack(spacing: 8) {
+                        IBScanDocIcon(color: IBColor.textPrimary)
+                            .frame(width: 17, height: 17)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("扫描文档")
+                                .font(IBFont.footnoteSemibold)
+                                .foregroundStyle(IBColor.textPrimary)
+                            Text("纸质资料入库")
+                                .font(IBFont.caption2)
+                                .foregroundStyle(IBColor.textTertiary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 11)
+                    .frame(height: 52)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(IBColor.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(IBColor.line, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // ④ 从「AI 制作课件」已制作好的课件列表勾选导入
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    HStack(spacing: 6) {
+                        IBCourseForgeEmblem(color: IBColor.accent)
+                            .frame(width: 15, height: 15)
+                        Text("从「AI 制作课件」勾选导入")
+                            .font(IBFont.footnoteSemibold)
+                            .foregroundStyle(IBColor.textPrimary)
+                    }
+                    Spacer()
+                    if !stagedItems.isEmpty {
+                        let allIDs = Set(stagedItems.map(\.id))
+                        let allPicked = allIDs.isSubset(of: selectedStagedIDs)
+                        Button(allPicked ? "取消全选" : "全选") {
+                            if allPicked {
+                                selectedStagedIDs.removeAll()
+                            } else {
+                                selectedStagedIDs = allIDs
+                            }
+                        }
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.accent)
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if stagedItems.isEmpty {
+                    HStack(spacing: 10) {
+                        Text("暂无待导入的 AI 制作课件")
+                            .font(IBFont.caption)
+                            .foregroundStyle(IBColor.textTertiary)
+                        Spacer()
+                        Button("去制作") {
+                            onOpenAIAuthoring()
+                        }
+                        .font(IBFont.caption)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(IBColor.accent)
+                        .buttonStyle(.plain)
+                    }
+                    .padding(11)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(IBColor.surfaceSunken))
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(stagedItems.prefix(8).enumerated()), id: \.element.id) { idx, item in
+                            let picked = selectedStagedIDs.contains(item.id)
+                            let title = AIStagingFilter.displayTitle(for: item)
+                            Button {
+                                if picked {
+                                    selectedStagedIDs.remove(item.id)
+                                } else {
+                                    selectedStagedIDs.insert(item.id)
+                                }
+                            } label: {
+                                HStack(spacing: 9) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(picked ? IBColor.accent : .clear)
+                                            .frame(width: 18, height: 18)
+                                        Circle()
+                                            .stroke(picked ? IBColor.accent : IBColor.lineStrong, lineWidth: 1.4)
+                                            .frame(width: 18, height: 18)
+                                        if picked {
+                                            InkBridgeIcon(.check, size: 10, color: IBColor.onAccent)
+                                        }
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(title)
+                                            .font(IBFont.caption)
+                                            .fontWeight(.semibold)
+                                            .foregroundStyle(IBColor.textPrimary)
+                                            .lineLimit(1)
+                                        Text(item.chatTitle.isEmpty ? item.name : item.chatTitle)
+                                            .font(IBFont.caption2)
+                                            .foregroundStyle(IBColor.textTertiary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(picked ? IBColor.accentSoft.opacity(0.45) : .clear)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            if idx < min(stagedItems.count, 8) - 1 {
+                                Rectangle().fill(IBColor.line).frame(height: 1).padding(.leading, 36)
+                            }
+                        }
+                    }
+                    .background(IBColor.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(IBColor.line, lineWidth: 1))
+
+                    let chosenStaged = stagedItems.filter { selectedStagedIDs.contains($0.id) }
+                    Button {
+                        guard !chosenStaged.isEmpty else { return }
+                        onImportStagedItems(chosenStaged, targetSubject)
+                    } label: {
+                        Text(chosenStaged.isEmpty ? "请勾选上方课件导入" : "导入所选课件（\(chosenStaged.count) 份）")
+                            .font(IBFont.footnoteSemibold)
+                            .foregroundStyle(chosenStaged.isEmpty ? IBColor.textTertiary : IBColor.onAccent)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 36)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(chosenStaged.isEmpty ? IBColor.surfaceSunken : IBColor.accent)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(chosenStaged.isEmpty || isCatalogReadOnly)
+                }
+            }
+            .padding(11)
+            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(IBColor.surfaceSunken.opacity(0.65)))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(IBColor.lineHairline, lineWidth: 1))
+        }
+    }
+
+    private func importSourceRow<Icon: View>(
+        title: String,
+        subtitle: String,
+        @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(IBColor.surfaceSunken)
+                    .frame(width: 34, height: 34)
+                icon()
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(IBFont.footnoteSemibold)
+                    .foregroundStyle(IBColor.textPrimary)
+                Text(subtitle)
+                    .font(IBFont.caption2)
+                    .foregroundStyle(IBColor.textTertiary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            InkBridgeIcon(.chevronRight, size: 13, color: IBColor.textTertiary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(IBColor.surface))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(IBColor.line, lineWidth: 1))
+    }
+
+    private func handleClipboardImport() {
+        guard let raw = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            clipboardFeedback = "剪贴板为空，请先复制网页地址或 HTML 课件源码。"
+            return
+        }
+        if let url = URL(string: raw),
+           let scheme = url.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           url.host != nil {
+            onImportClipboardURL(url, targetSubjectID)
+            return
+        }
+        let lower = raw.lowercased()
+        if lower.contains("<html") || lower.contains("<!doctype") || lower.contains("<body") {
+            onImportClipboardHTML(raw, targetSubjectID)
+            return
+        }
+        clipboardFeedback = "未识别为网址或 HTML 源码；如需导入文件，请使用上方「本地文件夹」或在微信中「用其他应用打开 → 墨页」。"
+    }
+
+    private func loadPickedPhotos(_ items: [PhotosPickerItem]) async {
+        isLoadingPhotos = true
+        defer {
+            isLoadingPhotos = false
+            pickedPhotoItems = []
+        }
+        var images: [UIImage] = []
+        for item in items {
+            if let data = try? await item.loadTransferable(type: Data.self),
+               let img = UIImage(data: data) {
+                images.append(img)
+            }
+        }
+        if !images.isEmpty {
+            onImportPhotos(images, targetSubjectID)
         }
     }
 }

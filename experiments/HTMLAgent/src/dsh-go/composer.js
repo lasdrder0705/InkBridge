@@ -8,30 +8,42 @@ import {$,el} from '../ui.js';
 // Measure the draft at the *closed* width, even when the text occupies its
 // own row. Otherwise a draft on the wrap boundary toggles on every redraw.
 function fitComposer(){
-  const field=$('prompt'), rows=field.parentElement;
+  const field=$('prompt'), rows=field.closest('.composer-rows')||field.parentElement;
+  const ghost=$('prompt-ghost');
   const measure=el('div','dock-measure');
   measure.setAttribute('aria-hidden','true');
   rows.append(measure);
-  let priorWidth,priorHeight,priorDraft,priorFocus,priorLine;
+  let priorWidth,priorHeight,priorDraft,priorFocus,priorLine,priorGhost;
+  function syncGhostScroll(){
+    if(ghost)ghost.scrollTop=field.scrollTop;
+  }
   function fit(){
     const width=rows.clientWidth, height=$('app').clientHeight, draft=field.value;
+    const ghostText=ghost?.textContent||'';
     const focus=rows.contains(document.activeElement);
     const line=parseFloat(getComputedStyle(field).lineHeight);
-    if(!width || (width===priorWidth && height===priorHeight && draft===priorDraft && focus===priorFocus&&line===priorLine))return;
-    priorWidth=width;priorHeight=height;priorDraft=draft;priorFocus=focus;priorLine=line;
+    if(!width || (width===priorWidth && height===priorHeight && draft===priorDraft && ghostText===priorGhost && focus===priorFocus&&line===priorLine))return;
+    priorWidth=width;priorHeight=height;priorDraft=draft;priorGhost=ghostText;priorFocus=focus;priorLine=line;
     const pad=Math.max(4,(36-line)/2);
     const lines=Math.max(2,Math.min(6,Math.floor(height*.4/line)));
     const endWidth=rows.querySelector('.composer-end')?.offsetWidth||36;
     const closed=Math.max(80,width-(36+8)-(endWidth+8));
-    measure.textContent=draft+'\u200b';
+    measure.textContent=(draft.length>=ghostText.length?draft:ghostText)+'\u200b';
     measure.style.width=closed+'px';
     const open=height>=150 && (measure.offsetHeight>1.5*line || (focus&&width<570&&height>=320));
     rows.classList.toggle('opened',open);
     if(open)measure.style.width=(width-16)+'px';
     const needed=Math.ceil(Math.min(lines*line,measure.offsetHeight)+2*pad);
-    field.style.height=Math.max(36,needed)+'px';
+    const h=Math.max(36,needed)+'px';
+    field.style.height=h;
     field.style.paddingBlock=pad+'px';
+    if(ghost){
+      ghost.style.height=h;
+      ghost.style.paddingBlock=pad+'px';
+      syncGhostScroll();
+    }
   }
+  field.addEventListener('scroll',syncGhostScroll,{passive:true});
   const observer=new ResizeObserver(fit);
   observer.observe(rows);
   observer.observe($('app'));
@@ -40,7 +52,7 @@ function fitComposer(){
   // WebKit does not focus a tapped button. Keep the row alive through its
   // click instead of hiding the controls between pointerdown and pointerup.
   rows.addEventListener('pointerdown',e=>{
-    if(e.target.closest('.dock-tools button'))e.preventDefault();
+    if(e.target.closest('.dock-tools button,.ghost-tab-btn'))e.preventDefault();
   });
   rows.addEventListener('focusout',()=>queueMicrotask(fit));
   return fit;
@@ -66,11 +78,11 @@ export function renderDock({job,book,busy,plan,busySendMode='steer'}){
   field.placeholder=job?.kind==='agent'
     ?(busySendMode==='queue'?'运行中 · 发送后自动排队接力':'运行中 · 发送可立即插入纠偏')
     :job?'运行中 · 可先写下一条消息'
-    :plan?'先制定计划…'
-    :$('access').dataset.mode==='read'?'查看或测试课件…':'给助手发消息…';
+    :plan?'输入需求以生成完整 PLAN.md…'
+    :$('access').dataset.mode==='read'?'查看或测试课件…':'给助手发消息，输入 / 选择命令…';
   const typed=field.value.trim();
-  $('chat-suggestions').classList.toggle('dock-visible',
-    typed.startsWith('/')||typed==='@'||!$('attachments').hidden||!$('reference').hidden);
+  // 已移除静态预设按钮栏；仅用户显式输入 @ 时展示快捷引用条
+  $('chat-suggestions').classList.toggle('dock-visible',typed==='@');
   if(!resize)resize=fitComposer();
   resize();
   elapsed(job);

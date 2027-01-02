@@ -423,6 +423,10 @@ enum UnifiedNoteContextExtractor {
                     normPoints = corners.prefix(8).map { UnifiedNormPoint(point: $0, in: referenceRect) }
                 case .ellipse:
                     break
+                case .curve(let start, let mid, let end):
+                    tailPt = start
+                    tipPt = end
+                    normPoints = [start, mid, end].map { UnifiedNormPoint(point: $0, in: referenceRect) }
                 }
 
                 let normBounds = UnifiedNormRect(rect: strokeBounds, in: referenceRect)
@@ -541,6 +545,8 @@ enum UnifiedNoteContextExtractor {
                 }
             }
             return "ellipse"
+        case .curve:
+            return "curve"
         }
     }
 

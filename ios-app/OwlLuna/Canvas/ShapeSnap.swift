@@ -12,6 +12,8 @@ enum SnappedShape: Equatable {
     /// A closed figure with straight sides: a triangle, a rectangle, a diamond, a star.
     case polygon([CGPoint])
     case ellipse(center: CGPoint, radii: CGSize, rotation: CGFloat)
+    /// 精确穿过前端、弧长中点与末端的三点光滑二次贝塞尔曲线。
+    case curve(start: CGPoint, mid: CGPoint, end: CGPoint)
 
     var displayName: String {
         switch self {
@@ -21,6 +23,7 @@ enum SnappedShape: Equatable {
         case .polygon(let corners):
             corners.count == 3 ? String(localized: "triangle") : corners.count == 4 ? String(localized: "rectangle") : String(localized: "shape")
         case .ellipse(_, let radii, _): abs(radii.width - radii.height) < 0.5 ? String(localized: "circle") : String(localized: "ellipse")
+        case .curve: String(localized: "curve", defaultValue: "光滑曲线")
         }
     }
 }
@@ -32,7 +35,7 @@ enum ShapeRecognizer {
         guard points.count >= 4, let first = points.first, let last = points.last else { return nil }
         let box = bounds(of: points)
         let diagonal = hypot(box.width, box.height)
-        guard diagonal >= 48 else { return nil }
+        guard diagonal >= 30 else { return nil }
         let gap = distance(first, last)
         // Measured in long steps, so a hand's small tremor doesn't count as distance travelled.
         var length: CGFloat = 0, from = first
@@ -43,7 +46,8 @@ enum ShapeRecognizer {
 
         if gap > max(0.2 * diagonal, 16) {
             let wander = points.map { distance($0, toSegment: first, last) }.max() ?? 0
-            if gap / max(length, 1) >= 0.94, wander <= max(0.05 * gap, 3.2) {
+            let lineWanderLimit = max(0.095 * gap, 6.5)
+            if gap / max(length, 1) >= 0.885, wander <= lineWanderLimit {
                 // A head too small to be a corner of so long a line still makes it an arrow: a barb either side, or a lone hook of 16 pt.
                 let fine = simplified(points, tolerance: max(0.4 * wander, 4))
                 if wander >= 8, let hooked = arrow(fine, turnedAtLeast: 15 * .pi / 180), case .arrow(_, _, let head) = hooked,
@@ -57,11 +61,17 @@ enum ShapeRecognizer {
             let fits = fit(points, to: corners, closed: false) <= 0.022 * diagonal + 1.5
             // A small head shows both its barbs only when looked at more closely.
             if fits, (3...4).contains(corners.count), closer.count == 5, let small = arrow(closer) { return small }
-            guard (3...8).contains(corners.count), closer.count <= corners.count + 1, fits else { return nil }
-            // Explicit shape editing can use open corners. Both writing surfaces still reject
-            // polylines for automatic draw-and-hold, to leave handwritten characters alone.
-            return arrow(corners) ?? .polyline(corners)
+            if (3...8).contains(corners.count), closer.count <= corners.count + 1, fits {
+                // Explicit shape editing can use open corners. Both writing surfaces still reject
+                // polylines for automatic draw-and-hold, to leave handwritten characters alone.
+                return arrow(corners) ?? .polyline(corners)
+            }
+            // 仅在直线、箭头与折线均未命中时，兜底匹配三点光滑开放曲线（绝不干扰闭合多边形/圆/椭圆）。
+            return smoothCurve(points, first: first, last: last, diagonal: diagonal, gap: gap, length: length, wander: wander, lineWanderLimit: lineWanderLimit)
         }
+
+        // 闭合图形（正方形/矩形/圆/椭圆/多边形）保持原有 48pt 最小对角线阈值与精确判定逻辑不动。
+        guard diagonal >= 48 else { return nil }
 
         let ellipse = bestEllipse(points, box: box)
         let ellipseError = ellipse.error / diagonal
@@ -319,6 +329,90 @@ enum ShapeRecognizer {
         let turnedCentre = rotate(CGPoint(x: turnedBox.midX, y: turnedBox.midY), about: mean, by: angle)
         return (shape(turnedBox, centre: turnedCentre, rotation: angle), tilted)
     }
+
+    /// 识别光滑开放弧线并提取前端 `start`、弧长中点 `mid` 与末端 `end`，反求精确穿过三点的二次 Bézier 曲线。
+    private static func smoothCurve(
+        _ points: [CGPoint],
+        first: CGPoint,
+        last: CGPoint,
+        diagonal: CGFloat,
+        gap: CGFloat,
+        length: CGFloat,
+        wander: CGFloat,
+        lineWanderLimit: CGFloat
+    ) -> SnappedShape? {
+        guard points.count >= 6,
+              diagonal >= 36,
+              gap >= 0.22 * diagonal,
+              wander > lineWanderLimit,
+              length <= 2.35 * gap else {
+            return nil
+        }
+
+        // 检查相邻粗弦转角，排除尖锐折角或反复折返的手写笔画
+        let chordStep = max(diagonal / 12, 8)
+        var chords: [CGPoint] = [first]
+        var cursor = first
+        for pt in points.dropFirst() where distance(cursor, pt) >= chordStep {
+            chords.append(pt)
+            cursor = pt
+        }
+        if let tail = chords.last, distance(tail, last) >= 2 {
+            chords.append(last)
+        }
+        if chords.count >= 3 {
+            for idx in 1..<(chords.count - 1) {
+                let d1 = direction(chords[idx - 1], chords[idx])
+                let d2 = direction(chords[idx], chords[idx + 1])
+                let turn = abs((d2 - d1).remainder(dividingBy: 2 * .pi))
+                if turn > 58 * .pi / 180 {
+                    return nil
+                }
+            }
+        }
+
+        // 取弧长中点作为三点曲线中间控制点
+        let mid = arcLengthMidpoint(of: points)
+        guard distance(mid, toSegment: first, last) > max(4.0, 0.04 * gap) else { return nil }
+
+        // 反求二次 Bézier 控制点 C = 2*mid - 0.5*(start + end) 并验证拟合误差
+        let ctrl = CGPoint(
+            x: 2 * mid.x - 0.5 * (first.x + last.x),
+            y: 2 * mid.y - 0.5 * (first.y + last.y)
+        )
+        let samples = 36
+        let bezierPts = (0...samples).map { i -> CGPoint in
+            let t = CGFloat(i) / CGFloat(samples)
+            let u = 1 - t
+            return CGPoint(
+                x: u * u * first.x + 2 * u * t * ctrl.x + t * t * last.x,
+                y: u * u * first.y + 2 * u * t * ctrl.y + t * t * last.y
+            )
+        }
+        let meanError = fit(points, to: bezierPts, closed: false)
+        guard meanError <= max(0.055 * diagonal, 6.0) else { return nil }
+
+        return .curve(start: first, mid: mid, end: last)
+    }
+
+    private static func arcLengthMidpoint(of points: [CGPoint]) -> CGPoint {
+        guard let first = points.first, let last = points.last else { return .zero }
+        let total = length(of: points)
+        guard total > 1e-4 else {
+            return CGPoint(x: (first.x + last.x) * 0.5, y: (first.y + last.y) * 0.5)
+        }
+        let target = total * 0.5
+        var walked: CGFloat = 0
+        for (a, b) in zip(points, points.dropFirst()) {
+            let seg = distance(a, b)
+            if walked + seg >= target, seg > 1e-6 {
+                let frac = (target - walked) / seg
+                return CGPoint(x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac)
+            }
+            walked += seg
+        }
+        return points[points.count / 2]
+    }
 }
 
 extension SnappedShape {
@@ -359,6 +453,23 @@ extension SnappedShape {
                 let point = CGPoint(x: centre.x + radii.width * cos(angle), y: centre.y + radii.height * sin(angle))
                 return ShapeRecognizer.rotate(point, about: centre, by: rotation)
             }
+        case .curve(let a, let mid, let b):
+            // 精确穿过前端 a (t=0)、中点 mid (t=0.5) 与末端 b (t=1) 的二次 Bézier 曲线
+            let c = CGPoint(
+                x: 2 * mid.x - 0.5 * (a.x + b.x),
+                y: 2 * mid.y - 0.5 * (a.y + b.y)
+            )
+            let approxLen = ShapeRecognizer.distance(a, mid) + ShapeRecognizer.distance(mid, b)
+            let rawSteps = max(24, min(120, Int((approxLen / 6.0).rounded())))
+            let evenSteps = rawSteps.isMultiple(of: 2) ? rawSteps : rawSteps + 1
+            return (0...evenSteps).map { idx in
+                let t = CGFloat(idx) / CGFloat(evenSteps)
+                let u = 1 - t
+                return CGPoint(
+                    x: u * u * a.x + 2 * u * t * c.x + t * t * b.x,
+                    y: u * u * a.y + 2 * u * t * c.y + t * t * b.y
+                )
+            }
         }
     }
 
@@ -372,7 +483,7 @@ extension SnappedShape {
 
 enum ShapeSnap {
     /// How long the pen has to rest at the end of a stroke.
-    static let holdDuration: TimeInterval = 0.75
+    static let holdDuration: TimeInterval = 0.35
 
     static var isEnabled: Bool { UserDefaults.standard.bool(forKey: SettingsKey.snapsShapes, default: true) }
 

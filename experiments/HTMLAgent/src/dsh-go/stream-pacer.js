@@ -29,6 +29,7 @@ function defaultCancel(id) {
 export class StreamPacer {
   constructor(onUpdate, options = {}) {
     this.onUpdate = typeof onUpdate === 'function' ? onUpdate : () => {};
+    this.onDone = typeof options.onDone === 'function' ? options.onDone : null;
     this.maxLag = Number.isFinite(options.maxLag) && options.maxLag > 0 ? options.maxLag : STREAM_PACER_DEFAULTS.maxLag;
     this.minRate = Number.isFinite(options.minRate) && options.minRate > 0 ? options.minRate : STREAM_PACER_DEFAULTS.minRate;
     this.rateSeconds = Number.isFinite(options.rateSeconds) && options.rateSeconds > 0 ? options.rateSeconds : STREAM_PACER_DEFAULTS.rateSeconds;
@@ -43,6 +44,25 @@ export class StreamPacer {
     this._rafId = null;
     this._lastTickSec = null;
     this._disposed = false;
+  }
+
+  /** 从头以高帧率丝滑逐字流式揭示已有完整文本（用于点击展开思考步骤等场景）。 */
+  reveal(fullText) {
+    if (this._disposed) return;
+    this._stop();
+    const next = typeof fullText === 'string' ? fullText : '';
+    this._target = next;
+    this._shown = 0;
+    this._carry = 0;
+    this._arrivals.length = 0;
+    this._lastTickSec = null;
+    if (!next.length) {
+      this.onUpdate('', false);
+      this.onDone?.('');
+      return;
+    }
+    this._arrivals.push({ t: this._nowSec(), count: next.length });
+    this._start();
   }
 
   get target() { return this._target; }
@@ -98,6 +118,7 @@ export class StreamPacer {
     if (this._shown !== this._target.length) {
       this._shown = this._target.length;
       this.onUpdate(this._target, false);
+      this.onDone?.(this._target);
     }
     return this._target;
   }
@@ -189,6 +210,7 @@ export class StreamPacer {
     } else {
       this._carry = 0;
       this._lastTickSec = null;
+      this.onDone?.(this._target);
     }
   }
 }

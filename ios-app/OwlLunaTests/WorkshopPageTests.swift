@@ -14,12 +14,18 @@ final class WorkshopPageTests: XCTestCase {
         return nil
     }
 
-    private func waitForPage(_ ready: () -> Bool) async throws {
+    private func waitForPage(
+        _ detail: @autoclosure () -> String = "",
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ ready: () -> Bool
+    ) async throws {
         for _ in 0..<160 {
             if ready() { return }
             try await Task.sleep(for: .milliseconds(40))
         }
-        XCTAssertTrue(ready(), "未等到课件的页面和笔迹定位完成")
+        let extra = detail()
+        XCTAssertTrue(ready(), extra.isEmpty ? "未等到课件的页面和笔迹定位完成" : "未等到课件的页面和笔迹定位完成：\(extra)", file: file, line: line)
     }
 
     private func draw(in overlay: NotabilityOverlayView) {
@@ -208,7 +214,7 @@ final class WorkshopPageTests: XCTestCase {
 
     func testEditingAndReorderingSlidesKeepsDraftInkAndUndo() async throws {
         let html = """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
         <title>Before</title>
         <style>body{margin:0}.slide{display:none;height:100vh}.slide.is-active{display:flex}
         #pane{overflow:auto;width:50vw;height:75vh}</style></head>
@@ -300,7 +306,7 @@ final class WorkshopPageTests: XCTestCase {
 
     func testMultiPaneSplitSidebarCollapseAndSubTabIsolationEndToEnd() async throws {
         let html = """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
         <title>二次函数综合</title>
         <style>
           html,body{margin:0;height:100vh;overflow:hidden;font-family:-apple-system,sans-serif}
@@ -352,7 +358,7 @@ final class WorkshopPageTests: XCTestCase {
         let workspace = host.controller
         let overlay = try XCTUnwrap(find(NotabilityOverlayView.self, in: host.view))
 
-        try await waitForPage {
+        try await waitForPage("initial scene=\(workspace.currentSceneKey) regions=\(overlay.scrollLayout.regions.map(\.containerId))") {
             workspace.currentSceneKey.contains("__tab:例题")
                 && overlay.scrollLayout.regions.contains { $0.containerId == "id:left-pane" }
                 && overlay.scrollLayout.regions.contains { $0.containerId == "id:right-diagram" }
@@ -397,17 +403,17 @@ final class WorkshopPageTests: XCTestCase {
 
         // 3. 切换 [例题] -> [变式3-1] -> [变式3-2] -> [例题] 严格隔离并完整还原
         _ = try await web.evaluateJavaScript("document.getElementById('tab-v1').click();")
-        try await waitForPage { workspace.currentSceneKey.contains("__tab:变式3-1") }
+        try await waitForPage("tab-v1 scene=\(workspace.currentSceneKey)") { workspace.currentSceneKey.contains("__tab:变式3-1") }
         XCTAssertTrue(overlay.contentDrawing.strokes.isEmpty)
         draw(at: rightDrawPt.applying(overlay.anchorTransform.contentToScreen), in: overlay)
         XCTAssertEqual(overlay.contentDrawing.strokes.count, 1)
 
         _ = try await web.evaluateJavaScript("document.getElementById('tab-v2').click();")
-        try await waitForPage { workspace.currentSceneKey.contains("__tab:变式3-2") }
+        try await waitForPage("tab-v2 scene=\(workspace.currentSceneKey)") { workspace.currentSceneKey.contains("__tab:变式3-2") }
         XCTAssertTrue(overlay.contentDrawing.strokes.isEmpty)
 
         _ = try await web.evaluateJavaScript("document.getElementById('tab-ex').click();")
-        try await waitForPage { workspace.currentSceneKey == exampleScene }
+        try await waitForPage("tab-ex scene=\(workspace.currentSceneKey) expected=\(exampleScene)") { workspace.currentSceneKey == exampleScene }
         XCTAssertEqual(overlay.contentDrawing.strokes.count, 2)
     }
 }

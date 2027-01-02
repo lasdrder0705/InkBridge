@@ -5,12 +5,13 @@
  */
 import {$,box,el,icon,btn} from '../ui.js';
 import {active,base} from '../revisions.js';
-import {sourceFiles} from '../project.js';
+import {listAllProjectFiles,sourceFiles} from '../project.js';
 import {differences,limit} from '../edits.js';
 import {activeAgent,allAgents} from '../harness.js';
 import {permissions} from '../development.js';
 import {effortNames,estimateTokens} from '../runtime.js';
 import {thoughtSummary} from './live-turn.js';
+import {highlightCodeLinesToDOM} from '../code-workspace.js';
 
 const labels=['轨迹','改动','文件','进度','上下文'];
 const viewStates=new WeakMap(),diffCache=new WeakMap();
@@ -187,31 +188,82 @@ function changes({book,showWork,busy,dispatch}){
     link('Git 分支',book.git.current,'branch',()=>dispatch('branches'),!!busy)));
   return list;
 }
-function files({book,showWork}){
+function buildSyntaxQuickPreview(fullSource, filePath, startLine = 1, endLine = 260) {
+  const wrap = el('div', 'file-preview-code');
+  const lines = highlightCodeLinesToDOM(document, fullSource, filePath || 'index.html', startLine, endLine);
+  for (const item of lines) {
+    const row = el('div', 'file-preview-line');
+    const codeSpan = el('span');
+    codeSpan.append(item.fragment);
+    row.append(el('span', 'file-preview-ln', String(item.lineNumber)), codeSpan);
+    wrap.append(row);
+  }
+  return wrap;
+}
+
+function files({book,showWork,openFile}){
   const doc=active(book),source=book.buffer??doc.source;
   const nodes=card();
   if(doc.files&&Object.keys(doc.files).length){
     for(const path of Object.keys(doc.files).sort()){
-      nodes.append(link(path,count(doc.files[path].length)+' 字符',/\.(css|js|mjs|ts|tsx|jsx|vue|json|svg)$/i.test(path)?'code':'document',()=>{
+      const content=doc.files[path];
+      const item=el('details','sd-file-row');
+      const head=el('summary','sd-line');
+      const glyph=/\.(css|js|mjs|ts|tsx|jsx|vue|json|svg)$/i.test(path)?'code':'document';
+      const openBtn=btn('打开',e=>{
+        e.preventDefault();e.stopPropagation();
+        if(typeof openFile==='function'){openFile(path);return;}
         showWork('source');
         const picker=$('source-file-select');
         if(picker&&Array.from(picker.options).some(o=>o.value===path)){
           picker.value=path;picker.dispatchEvent(new Event('change'));
         }
-      }));
+      },'quiet mini');
+      head.append(box('sd-badge blue',icon(glyph)),el('span','truncate',path),small(count(content.length)+' 字符'),openBtn);
+      item.append(head);
+      let loaded=false;
+      item.ontoggle=()=>{
+        if(item.open&&!loaded){
+          loaded=true;
+          item.append(buildSyntaxQuickPreview(content,path,1,120));
+        }
+      };
+      nodes.append(item);
     }
   }else{
     for(const f of sourceFiles(source).files){
-      nodes.append(link(f.path,count(f.end-f.start)+' 字符',f.tag?'code':'document',()=>{
+      const startLine=source.slice(0,f.start).split('\n').length;
+      const endLine=Math.min(startLine+120,source.slice(0,f.end).split('\n').length);
+      const item=el('details','sd-file-row');
+      const head=el('summary','sd-line');
+      const openBtn=btn('定位',e=>{
+        e.preventDefault();e.stopPropagation();
+        if(typeof openFile==='function'){openFile(f.path,{lineStart:startLine,lineEnd:endLine});return;}
         showWork('source');
         const code=$('code');
         if(code.value!==source)return;
         code.focus();code.setSelectionRange(f.start,f.end);
-        code.scrollTop=Math.max(0,(source.slice(0,f.start).split('\n').length-2)*parseFloat(getComputedStyle(code).lineHeight));
-      }));
+        code.scrollTop=Math.max(0,(startLine-2)*parseFloat(getComputedStyle(code).lineHeight));
+      },'quiet mini');
+      head.append(box('sd-badge blue',icon(f.tag?'code':'document')),el('span','truncate',f.path),small(`第 ${startLine} 行 · ${count(f.end-f.start)} 字符`),openBtn);
+      item.append(head);
+      let loaded=false;
+      item.ontoggle=()=>{
+        if(item.open&&!loaded){
+          loaded=true;
+          // 传入完整 HTML 源码按行区间高亮，确保 <script>/<style> 内嵌 JS/CSS 完整着色。
+          item.append(buildSyntaxQuickPreview(source,'index.html',startLine,endLine));
+        }
+      };
+      nodes.append(item);
     }
   }
-  return box('sd-list',subsection(book.name),nodes,card(link('课件素材',doc.assets.length+' 项','image',()=>showWork('assets')),
+  const extraAssets=listAllProjectFiles(doc).filter(f=>f.source==='asset');
+  const assetNodes=extraAssets.length?card(...extraAssets.map(a=>link(a.name,`${a.category.toUpperCase()} · ${count(a.byteLength)} B`,a.category==='image'?'image':'document',()=>{
+    if(typeof openFile==='function'){openFile(a.id);return;}
+    showWork('source');
+  }))):null;
+  return box('sd-list',subsection(book.name),nodes,assetNodes?subsection('工程资料（'+extraAssets.length+'）'):null,assetNodes,card(link('课件素材',doc.assets.length+' 项','image',()=>showWork('assets')),
     link('预览课件','','eye',()=>showWork('preview'))));
 }
 function progress({book,reports=[],showWork,busy,dispatch}){

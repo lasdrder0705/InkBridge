@@ -1051,6 +1051,7 @@ private final class AuthoringProbe {
         _ = try await store.applyAuthoredHTML(bgUpdated, to: item.id, expectedRevision: nil, editorSessionID: nil, allowBackgroundAnnotationChanges: true)
         let bgHTML = try await store.authoringSource(for: item.id).html
         try ensure(store.items.count == countBeforeBG && bgHTML == bgUpdated)
+        try await wait { !workspace.isWebLoading && page.title == "课件原位二改" }
         let savedAfterBG = store.loadSceneLayer(itemID: item.id, sceneKey: "slide:two")
         try ensure(try PKDrawing(data: savedAfterBG.drawingData).strokes.count == 1)
         // 恢复回 storedHTML → updated，保持 previousAuthoredHTML == storedHTML 以供下一步「预览上一版」校验
@@ -1058,7 +1059,10 @@ private final class AuthoringProbe {
         _ = try await store.applyAuthoredHTML(updated, to: item.id, expectedRevision: nil, editorSessionID: nil, allowBackgroundAnnotationChanges: true)
         report.passed.append(stage)
         stage = "预览上一版并另存完整素材包"
-        try await wait { !workspace.isWebLoading }
+        // applyAuthoredHTML 通过 queue: .main 异步投递 .inkBridgeCoursewareHTMLDidUpdate 并触发 reloadAuthoredCourse；
+        // 先等待通知触发并由 "课件原位二改" 完成重载回 "课件改稿"，避免 presenter.edit 命中重载瞬态
+        try await Task.sleep(for: .milliseconds(250))
+        try await wait { !workspace.isWebLoading && page.title == "课件改稿" }
         presenter.edit(workspace, in: store)
         let history = try await shell()
         try await typeHTML(history, updated.replacingOccurrences(of: "data-slide=\"two\"", with: "data-slide=\"tmp\""))
