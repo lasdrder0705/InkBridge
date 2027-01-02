@@ -1869,8 +1869,42 @@ struct HTMLCoursewareEditorView: View {
             let h = max(geo.size.height, 320)
             let barHalfW: CGFloat = selection.isCropping ? 120 : 186
             let centerX = min(max(selection.screenBounds.midX, barHalfW + 14), max(barHalfW + 14, w - barHalfW - 14))
-            let preferredY = selection.screenBounds.midY
+            let preferredY = selection.screenBounds.minY > activeTopChromeHeight + 62
+                ? selection.screenBounds.minY - 28
+                : selection.screenBounds.midY
             let clampedY = min(max(preferredY, activeTopChromeHeight + 52), h - 86)
+
+            let menuW: CGFloat = 192
+            let menuH: CGFloat = 266
+            let menuHalfW = menuW * 0.5
+            let menuHalfH = menuH * 0.5
+            let menuMinY = activeTopChromeHeight + menuHalfH + 10
+            let menuMaxY = max(menuMinY, h - menuHalfH - 12)
+            let aboveCandidateY = clampedY - 26 - menuHalfH
+            let belowCandidateY = clampedY + 26 + menuHalfH
+            let rawMenuY = (aboveCandidateY >= menuMinY) ? aboveCandidateY : min(belowCandidateY, menuMaxY)
+            let menuY = min(max(rawMenuY, menuMinY), menuMaxY)
+            let menuX = min(max(centerX + 82, menuHalfW + 12), max(menuHalfW + 12, w - menuHalfW - 12))
+
+            let subW: CGFloat = 184
+            let subH: CGFloat = 124
+            let subHalfW = subW * 0.5
+            let subHalfH = subH * 0.5
+            let rightSubX = menuX + menuHalfW + subHalfW + 8
+            let leftSubX = menuX - menuHalfW - subHalfW - 8
+            let subX: CGFloat = {
+                if rightSubX + subHalfW <= w - 8 { return rightSubX }
+                if leftSubX - subHalfW >= 8 { return leftSubX }
+                return min(max(menuX, subHalfW + 8), max(subHalfW + 8, w - subHalfW - 8))
+            }()
+            let subMinY = activeTopChromeHeight + subHalfH + 10
+            let subMaxY = max(subMinY, h - subHalfH - 12)
+            // 对齐主菜单底部「格式」行，若水平无法左右并列则紧贴主菜单上方/下方
+            let overlapsHorizontally = abs(subX - menuX) < (menuHalfW + subHalfW - 4)
+            let rawSubY = overlapsHorizontally
+                ? ((menuY + menuHalfH + 8 + subHalfH <= subMaxY) ? (menuY + menuHalfH + 8 + subHalfH) : (menuY - menuHalfH - 8 - subHalfH))
+                : (menuY + menuHalfH - subHalfH)
+            let subY = min(max(rawSubY, subMinY), subMaxY)
 
             ZStack(alignment: .topLeading) {
                 if showImageMoreMenu {
@@ -1880,9 +1914,10 @@ struct HTMLCoursewareEditorView: View {
                             showImageMoreMenu = false
                             showImageFormatSubmenu = false
                         }
+                        .zIndex(0)
                 }
 
-                // 主深色磨砂悬浮操作胶囊（1:1 对标截图）
+                // 主深色磨砂悬浮操作胶囊
                 HStack(spacing: 4) {
                     if selection.isCropping {
                         Button {
@@ -1893,6 +1928,7 @@ struct HTMLCoursewareEditorView: View {
                                 .foregroundStyle(Color.white.opacity(0.86))
                                 .padding(.horizontal, 10)
                                 .frame(height: 30)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
 
@@ -1907,43 +1943,45 @@ struct HTMLCoursewareEditorView: View {
                                 .padding(.horizontal, 12)
                                 .frame(height: 30)
                                 .background(Capsule().fill(IBColor.accent))
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     } else {
-                        imageActionIconButton(systemName: "crop", label: "裁剪") {
+                        imageActionVectorButton(kind: .crop, label: "裁剪") {
                             showImageMoreMenu = false
                             showImageFormatSubmenu = false
                             controller.toggleSelectedImageCropping()
                         }
-                        imageActionIconButton(systemName: "plus.square.on.square", label: "复制副本") {
+                        imageActionVectorButton(kind: .duplicate, label: "复制副本") {
                             controller.duplicateSelectedImage()
                         }
-                        imageActionIconButton(systemName: "scissors", label: "剪切") {
+                        imageActionVectorButton(kind: .cut, label: "剪切") {
                             controller.cutSelectedImage()
                         }
-                        imageActionIconButton(systemName: "doc.on.doc", label: "拷贝") {
+                        imageActionVectorButton(kind: .copy, label: "拷贝") {
                             controller.copySelectedImage()
                         }
-                        imageActionIconButton(systemName: item.isLocked ? "lock.fill" : "lock.open", label: item.isLocked ? "解锁" : "锁定") {
+                        imageActionVectorButton(kind: item.isLocked ? .lockClosed : .lockOpen, label: item.isLocked ? "解锁" : "锁定") {
                             controller.toggleSelectedImageLock()
                         }
-                        imageActionIconButton(systemName: "square.3.layers.3d.top.filled", label: "上移一层", disabled: !selection.canBringForward) {
+                        imageActionVectorButton(kind: .bringForward, label: "上移一层", disabled: !selection.canBringForward) {
                             controller.bringSelectedImageForward()
                         }
-                        imageActionIconButton(systemName: "square.3.layers.3d.bottom.filled", label: "下移一层", disabled: !selection.canSendBackward) {
+                        imageActionVectorButton(kind: .sendBackward, label: "下移一层", disabled: !selection.canSendBackward) {
                             controller.sendSelectedImageBackward()
                         }
-                        imageActionIconButton(systemName: "trash", label: "删除", tint: Color(red: 1.0, green: 0.36, blue: 0.36)) {
+                        imageActionVectorButton(kind: .trash, label: "删除", tint: Color(red: 1.0, green: 0.36, blue: 0.36)) {
                             showImageMoreMenu = false
                             showImageFormatSubmenu = false
                             controller.deleteSelectedImage()
                         }
-                        imageActionIconButton(systemName: "ellipsis.circle", label: "更多操作") {
+                        imageActionVectorButton(kind: .more, label: "更多操作") {
                             withAnimation(IBMotion.easeFast) {
                                 showImageMoreMenu.toggle()
                                 if !showImageMoreMenu { showImageFormatSubmenu = false }
                             }
                         }
+                        .accessibilityIdentifier("html.image.actionBar.more")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -1955,136 +1993,159 @@ struct HTMLCoursewareEditorView: View {
                 )
                 .shadow(color: Color.black.opacity(0.24), radius: 14, y: 6)
                 .position(x: centerX, y: clampedY)
+                .zIndex(1)
                 .accessibilityIdentifier("html.image.actionBar")
 
                 if showImageMoreMenu && !selection.isCropping {
-                    let menuW: CGFloat = 186
-                    let menuX = min(max(centerX + 86, menuW * 0.5 + 12), max(menuW * 0.5 + 12, w - menuW * 0.5 - 12))
-                    let menuY = max(activeTopChromeHeight + 135, clampedY - 122)
-
                     VStack(alignment: .leading, spacing: 2) {
-                        imageMoreMenuRow(icon: "paintbrush.pointed", title: item.isInkStamp ? "还原原图" : "转换为墨印") {
+                        imageMoreMenuRow(kind: .inkStamp, title: "转换为墨印") {
                             controller.toggleSelectedImageInkStamp()
                             showImageMoreMenu = false
+                            showImageFormatSubmenu = false
                         }
-                        imageMoreMenuRow(icon: "arrow.left.and.right.righttriangle.left.righttriangle.right", title: "水平翻转") {
+                        .accessibilityIdentifier("html.image.more.inkStamp")
+
+                        imageMoreMenuRow(kind: .flipHorizontal, title: "水平翻转") {
                             controller.flipSelectedImageHorizontal()
                             showImageMoreMenu = false
+                            showImageFormatSubmenu = false
                         }
-                        imageMoreMenuRow(icon: "arrow.up.and.down.righttriangle.up.righttriangle.down", title: "垂直翻转") {
+                        imageMoreMenuRow(kind: .flipVertical, title: "垂直翻转") {
                             controller.flipSelectedImageVertical()
                             showImageMoreMenu = false
+                            showImageFormatSubmenu = false
                         }
-                        imageMoreMenuRow(icon: "arrow.up.left.and.arrow.down.right", title: "适合页面") {
+                        imageMoreMenuRow(kind: .fitPage, title: "适合页面") {
                             controller.fitSelectedImageToPage()
                             showImageMoreMenu = false
+                            showImageFormatSubmenu = false
                         }
-                        imageMoreMenuRow(icon: "square.2.layers.3d.bottom.filled", title: "置于底层") {
+                        .accessibilityIdentifier("html.image.more.fitPage")
+
+                        imageMoreMenuRow(kind: .sendToBack, title: "置于底层") {
                             controller.sendSelectedImageToBack()
                             showImageMoreMenu = false
+                            showImageFormatSubmenu = false
                         }
-                        imageMoreMenuRow(icon: "square.2.layers.3d.top.filled", title: "置于顶层") {
+                        imageMoreMenuRow(kind: .bringToFront, title: "置于顶层") {
                             controller.bringSelectedImageToFront()
                             showImageMoreMenu = false
+                            showImageFormatSubmenu = false
                         }
                         Divider().background(Color.white.opacity(0.18)).padding(.vertical, 2)
+
                         Button {
                             withAnimation(IBMotion.easeFast) {
                                 showImageFormatSubmenu.toggle()
                             }
                         } label: {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 10) {
+                                HTMLImageMenuVectorIcon(kind: .format)
+                                    .frame(width: 16, height: 16)
+                                    .foregroundStyle(Color.white.opacity(0.88))
                                 Text("格式")
                                     .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(Color.white)
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(Color.white.opacity(0.72))
+                                Spacer(minLength: 8)
+                                HTMLImageMenuVectorIcon(kind: .chevronRight)
+                                    .frame(width: 10, height: 10)
+                                    .foregroundStyle(Color.white.opacity(0.75))
                             }
-                            .padding(.horizontal, 12)
-                            .frame(height: 32)
+                            .padding(.horizontal, 10)
+                            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(showImageFormatSubmenu ? Color.white.opacity(0.14) : Color.clear)
+                                    .fill(showImageFormatSubmenu ? Color.white.opacity(0.16) : Color.clear)
                             )
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("html.image.more.format")
                     }
                     .padding(8)
                     .frame(width: menuW)
                     .background(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color(white: 0.24, opacity: 0.92))
+                            .fill(Color(white: 0.22, opacity: 0.94))
                             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.75))
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .onTapGesture {}
                     .shadow(color: Color.black.opacity(0.28), radius: 18, y: 8)
                     .position(x: menuX, y: menuY)
+                    .zIndex(2)
+                    .accessibilityIdentifier("html.image.moreMenu")
 
                     if showImageFormatSubmenu {
-                        let subW: CGFloat = 172
-                        let rightCandidate = menuX + menuW * 0.5 + subW * 0.5 + 8
-                        let subX = (rightCandidate + subW * 0.5 <= w - 8)
-                            ? rightCandidate
-                            : max(subW * 0.5 + 8, menuX - menuW * 0.5 - subW * 0.5 - 8)
-                        let subY = min(h - 76, menuY + 78)
-
                         VStack(alignment: .leading, spacing: 2) {
                             imageMoreMenuRow(
-                                icon: "text.alignleft",
-                                title: item.textWrapEnabled ? "停用文本绕排" : "启用文本绕排"
+                                kind: .textWrap,
+                                title: item.textWrapEnabled ? "停用文本绕排" : "启用文本绕排",
+                                isActive: item.textWrapEnabled
                             ) {
                                 controller.toggleSelectedImageTextWrap()
                                 showImageMoreMenu = false
                                 showImageFormatSubmenu = false
                             }
+                            .accessibilityIdentifier("html.image.format.textWrap")
+
                             imageMoreMenuRow(
-                                icon: item.isRoundedCorners ? "square" : "square.dashed",
-                                title: item.isRoundedCorners ? "方角" : "圆角"
+                                kind: item.isRoundedCorners ? .squareCorners : .roundedCorners,
+                                title: item.isRoundedCorners ? "方角" : "圆角",
+                                isActive: item.isRoundedCorners
                             ) {
                                 controller.toggleSelectedImageRoundedCorners()
                                 showImageMoreMenu = false
                                 showImageFormatSubmenu = false
                             }
+                            .accessibilityIdentifier("html.image.format.corners")
+
                             imageMoreMenuRow(
-                                icon: "captions.bubble",
-                                title: item.captionEnabled ? "停用说明文字" : "启用说明文字"
+                                kind: .caption,
+                                title: item.captionEnabled ? "停用说明文字" : "启用说明文字",
+                                isActive: item.captionEnabled
                             ) {
                                 if item.captionEnabled {
                                     controller.toggleSelectedImageCaption()
                                 } else {
+                                    controller.toggleSelectedImageCaption()
                                     imageCaptionDraft = item.captionText
                                     showImageCaptionAlert = true
                                 }
                                 showImageMoreMenu = false
                                 showImageFormatSubmenu = false
                             }
+                            .accessibilityIdentifier("html.image.format.caption")
                         }
                         .padding(8)
                         .frame(width: subW)
                         .background(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color(white: 0.24, opacity: 0.94))
+                                .fill(Color(white: 0.22, opacity: 0.96))
                                 .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.75))
                         )
-                        .shadow(color: Color.black.opacity(0.28), radius: 16, y: 8)
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .onTapGesture {}
+                        .shadow(color: Color.black.opacity(0.30), radius: 16, y: 8)
                         .position(x: subX, y: subY)
+                        .zIndex(3)
+                        .accessibilityIdentifier("html.image.formatSubmenu")
                     }
                 }
             }
         }
     }
 
-    private func imageActionIconButton(
-        systemName: String,
+    private func imageActionVectorButton(
+        kind: HTMLImageMenuVectorIcon.Kind,
         label: String,
         tint: Color = .white,
         disabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 14.5, weight: .medium))
+            HTMLImageMenuVectorIcon(kind: kind)
+                .frame(width: 15, height: 15)
                 .foregroundStyle(disabled ? Color.white.opacity(0.32) : tint)
                 .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
@@ -2095,21 +2156,30 @@ struct HTMLCoursewareEditorView: View {
         .accessibilityLabel(label)
     }
 
-    private func imageMoreMenuRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+    private func imageMoreMenuRow(
+        kind: HTMLImageMenuVectorIcon.Kind,
+        title: String,
+        isActive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.system(size: 13.5, weight: .medium))
+                HTMLImageMenuVectorIcon(kind: kind)
+                    .frame(width: 16, height: 16)
                     .foregroundStyle(Color.white.opacity(0.88))
-                    .frame(width: 18)
                 Text(title)
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(Color.white)
                     .lineLimit(1)
-                Spacer()
+                Spacer(minLength: 6)
+                if isActive {
+                    HTMLImageMenuVectorIcon(kind: .checkmark)
+                        .frame(width: 12, height: 12)
+                        .foregroundStyle(IBColor.accent)
+                }
             }
             .padding(.horizontal, 10)
-            .frame(height: 32)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3371,5 +3441,260 @@ struct HTMLCoursewareEditorView: View {
             aiCoordinator.onPinCardRequested?(card)
         }
         closeAICard()
+    }
+}
+
+/// HTML 贴图浮动栏、••• 菜单与格式子菜单专用纯自定义矢量路径图标（零 emoji，清晰对齐）。
+private struct HTMLImageMenuVectorIcon: View {
+    enum Kind {
+        case crop, duplicate, cut, copy, lockClosed, lockOpen, bringForward, sendBackward, trash, more
+        case inkStamp, flipHorizontal, flipVertical, fitPage, sendToBack, bringToFront
+        case format, chevronRight, textWrap, roundedCorners, squareCorners, caption, checkmark
+    }
+
+    let kind: Kind
+
+    var body: some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let strokeStyle = StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round)
+
+            func stroke(_ path: Path, width: CGFloat = 1.45, opacity: Double = 1.0) {
+                var ctx = context
+                ctx.opacity = opacity
+                ctx.stroke(
+                    path,
+                    with: .foreground,
+                    style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
+                )
+            }
+            func fill(_ path: Path, opacity: Double = 1.0) {
+                var ctx = context
+                ctx.opacity = opacity
+                ctx.fill(path, with: .foreground)
+            }
+
+            switch kind {
+            case .crop:
+                var p = Path()
+                p.move(to: CGPoint(x: w * 0.28, y: h * 0.10))
+                p.addLine(to: CGPoint(x: w * 0.28, y: h * 0.72))
+                p.addLine(to: CGPoint(x: w * 0.90, y: h * 0.72))
+                p.move(to: CGPoint(x: w * 0.10, y: h * 0.28))
+                p.addLine(to: CGPoint(x: w * 0.72, y: h * 0.28))
+                p.addLine(to: CGPoint(x: w * 0.72, y: h * 0.90))
+                stroke(p)
+
+            case .duplicate:
+                stroke(Path(roundedRect: CGRect(x: w * 0.12, y: h * 0.12, width: w * 0.54, height: h * 0.54), cornerRadius: 2.2), opacity: 0.65)
+                stroke(Path(roundedRect: CGRect(x: w * 0.34, y: h * 0.34, width: w * 0.54, height: h * 0.54), cornerRadius: 2.2))
+                var plus = Path()
+                plus.move(to: CGPoint(x: w * 0.61, y: h * 0.48))
+                plus.addLine(to: CGPoint(x: w * 0.61, y: h * 0.74))
+                plus.move(to: CGPoint(x: w * 0.48, y: h * 0.61))
+                plus.addLine(to: CGPoint(x: w * 0.74, y: h * 0.61))
+                stroke(plus, width: 1.3)
+
+            case .cut:
+                stroke(Path(ellipseIn: CGRect(x: w * 0.12, y: h * 0.16, width: w * 0.26, height: h * 0.26)))
+                stroke(Path(ellipseIn: CGRect(x: w * 0.12, y: h * 0.58, width: w * 0.26, height: h * 0.26)))
+                var blades = Path()
+                blades.move(to: CGPoint(x: w * 0.35, y: h * 0.35))
+                blades.addLine(to: CGPoint(x: w * 0.88, y: h * 0.76))
+                blades.move(to: CGPoint(x: w * 0.35, y: h * 0.65))
+                blades.addLine(to: CGPoint(x: w * 0.88, y: h * 0.24))
+                stroke(blades)
+
+            case .copy:
+                stroke(Path(roundedRect: CGRect(x: w * 0.14, y: h * 0.26, width: w * 0.52, height: h * 0.62), cornerRadius: 2.0), opacity: 0.65)
+                stroke(Path(roundedRect: CGRect(x: w * 0.34, y: h * 0.12, width: w * 0.52, height: h * 0.62), cornerRadius: 2.0))
+
+            case .lockClosed:
+                stroke(Path(roundedRect: CGRect(x: w * 0.20, y: h * 0.46, width: w * 0.60, height: h * 0.42), cornerRadius: 2.4))
+                var shackle = Path()
+                shackle.addArc(center: CGPoint(x: w * 0.50, y: h * 0.36), radius: w * 0.18, startAngle: .degrees(180), endAngle: .degrees(0), clockwise: false)
+                shackle.move(to: CGPoint(x: w * 0.32, y: h * 0.36))
+                shackle.addLine(to: CGPoint(x: w * 0.32, y: h * 0.46))
+                shackle.move(to: CGPoint(x: w * 0.68, y: h * 0.36))
+                shackle.addLine(to: CGPoint(x: w * 0.68, y: h * 0.46))
+                stroke(shackle)
+
+            case .lockOpen:
+                stroke(Path(roundedRect: CGRect(x: w * 0.20, y: h * 0.46, width: w * 0.60, height: h * 0.42), cornerRadius: 2.4))
+                var shackle = Path()
+                shackle.addArc(center: CGPoint(x: w * 0.52, y: h * 0.32), radius: w * 0.18, startAngle: .degrees(180), endAngle: .degrees(-20), clockwise: false)
+                shackle.move(to: CGPoint(x: w * 0.34, y: h * 0.32))
+                shackle.addLine(to: CGPoint(x: w * 0.34, y: h * 0.46))
+                stroke(shackle)
+
+            case .bringForward, .bringToFront:
+                var top = Path()
+                top.move(to: CGPoint(x: w * 0.50, y: h * 0.14))
+                top.addLine(to: CGPoint(x: w * 0.88, y: h * 0.36))
+                top.addLine(to: CGPoint(x: w * 0.50, y: h * 0.58))
+                top.addLine(to: CGPoint(x: w * 0.12, y: h * 0.36))
+                top.closeSubpath()
+                fill(top, opacity: kind == .bringToFront ? 0.95 : 0.72)
+                var bot = Path()
+                bot.move(to: CGPoint(x: w * 0.16, y: h * 0.62))
+                bot.addLine(to: CGPoint(x: w * 0.50, y: h * 0.82))
+                bot.addLine(to: CGPoint(x: w * 0.84, y: h * 0.62))
+                stroke(bot, opacity: 0.75)
+
+            case .sendBackward, .sendToBack:
+                var top = Path()
+                top.move(to: CGPoint(x: w * 0.50, y: h * 0.14))
+                top.addLine(to: CGPoint(x: w * 0.86, y: h * 0.35))
+                top.addLine(to: CGPoint(x: w * 0.50, y: h * 0.56))
+                top.addLine(to: CGPoint(x: w * 0.14, y: h * 0.35))
+                top.closeSubpath()
+                stroke(top, opacity: 0.7)
+                var bot = Path()
+                bot.move(to: CGPoint(x: w * 0.16, y: h * 0.60))
+                bot.addLine(to: CGPoint(x: w * 0.50, y: h * 0.82))
+                bot.addLine(to: CGPoint(x: w * 0.84, y: h * 0.60))
+                stroke(bot, width: kind == .sendToBack ? 1.85 : 1.55)
+
+            case .trash:
+                var p = Path()
+                p.move(to: CGPoint(x: w * 0.16, y: h * 0.26))
+                p.addLine(to: CGPoint(x: w * 0.84, y: h * 0.26))
+                p.move(to: CGPoint(x: w * 0.38, y: h * 0.26))
+                p.addLine(to: CGPoint(x: w * 0.40, y: h * 0.14))
+                p.addLine(to: CGPoint(x: w * 0.60, y: h * 0.14))
+                p.addLine(to: CGPoint(x: w * 0.62, y: h * 0.26))
+                p.move(to: CGPoint(x: w * 0.26, y: h * 0.26))
+                p.addLine(to: CGPoint(x: w * 0.30, y: h * 0.86))
+                p.addLine(to: CGPoint(x: w * 0.70, y: h * 0.86))
+                p.addLine(to: CGPoint(x: w * 0.74, y: h * 0.26))
+                stroke(p)
+
+            case .more:
+                let r = w * 0.085
+                for cx in [w * 0.22, w * 0.50, w * 0.78] {
+                    fill(Path(ellipseIn: CGRect(x: cx - r, y: h * 0.50 - r, width: r * 2, height: r * 2)))
+                }
+
+            case .inkStamp:
+                var nib = Path()
+                nib.move(to: CGPoint(x: w * 0.76, y: h * 0.14))
+                nib.addLine(to: CGPoint(x: w * 0.86, y: h * 0.24))
+                nib.addLine(to: CGPoint(x: w * 0.38, y: h * 0.72))
+                nib.addLine(to: CGPoint(x: w * 0.18, y: h * 0.82))
+                nib.addLine(to: CGPoint(x: w * 0.28, y: h * 0.62))
+                nib.closeSubpath()
+                stroke(nib)
+                var wave = Path()
+                wave.move(to: CGPoint(x: w * 0.16, y: h * 0.88))
+                wave.addQuadCurve(to: CGPoint(x: w * 0.84, y: h * 0.86), control: CGPoint(x: w * 0.50, y: h * 0.78))
+                stroke(wave, width: 1.35)
+
+            case .flipHorizontal:
+                var axis = Path()
+                axis.move(to: CGPoint(x: w * 0.50, y: h * 0.12))
+                axis.addLine(to: CGPoint(x: w * 0.50, y: h * 0.88))
+                stroke(axis, width: 1.2, opacity: 0.6)
+                var leftTri = Path()
+                leftTri.move(to: CGPoint(x: w * 0.40, y: h * 0.22))
+                leftTri.addLine(to: CGPoint(x: w * 0.12, y: h * 0.76))
+                leftTri.addLine(to: CGPoint(x: w * 0.40, y: h * 0.76))
+                leftTri.closeSubpath()
+                fill(leftTri, opacity: 0.88)
+                var rightTri = Path()
+                rightTri.move(to: CGPoint(x: w * 0.60, y: h * 0.22))
+                rightTri.addLine(to: CGPoint(x: w * 0.88, y: h * 0.76))
+                rightTri.addLine(to: CGPoint(x: w * 0.60, y: h * 0.76))
+                rightTri.closeSubpath()
+                stroke(rightTri)
+
+            case .flipVertical:
+                var axis = Path()
+                axis.move(to: CGPoint(x: w * 0.12, y: h * 0.50))
+                axis.addLine(to: CGPoint(x: w * 0.88, y: h * 0.50))
+                stroke(axis, width: 1.2, opacity: 0.6)
+                var topTri = Path()
+                topTri.move(to: CGPoint(x: w * 0.22, y: h * 0.40))
+                topTri.addLine(to: CGPoint(x: w * 0.76, y: h * 0.12))
+                topTri.addLine(to: CGPoint(x: w * 0.76, y: h * 0.40))
+                topTri.closeSubpath()
+                fill(topTri, opacity: 0.88)
+                var botTri = Path()
+                botTri.move(to: CGPoint(x: w * 0.22, y: h * 0.60))
+                botTri.addLine(to: CGPoint(x: w * 0.76, y: h * 0.88))
+                botTri.addLine(to: CGPoint(x: w * 0.76, y: h * 0.60))
+                botTri.closeSubpath()
+                stroke(botTri)
+
+            case .fitPage:
+                var p = Path()
+                p.move(to: CGPoint(x: w * 0.14, y: h * 0.40))
+                p.addLine(to: CGPoint(x: w * 0.14, y: h * 0.14))
+                p.addLine(to: CGPoint(x: w * 0.40, y: h * 0.14))
+                p.move(to: CGPoint(x: w * 0.60, y: h * 0.14))
+                p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.14))
+                p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.40))
+                p.move(to: CGPoint(x: w * 0.86, y: h * 0.60))
+                p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.86))
+                p.addLine(to: CGPoint(x: w * 0.60, y: h * 0.86))
+                p.move(to: CGPoint(x: w * 0.40, y: h * 0.86))
+                p.addLine(to: CGPoint(x: w * 0.14, y: h * 0.86))
+                p.addLine(to: CGPoint(x: w * 0.14, y: h * 0.60))
+                stroke(p)
+
+            case .format:
+                var p = Path()
+                p.move(to: CGPoint(x: w * 0.14, y: h * 0.28))
+                p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.28))
+                p.move(to: CGPoint(x: w * 0.14, y: h * 0.52))
+                p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.52))
+                p.move(to: CGPoint(x: w * 0.14, y: h * 0.76))
+                p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.76))
+                stroke(p, opacity: 0.75)
+                fill(Path(ellipseIn: CGRect(x: w * 0.26, y: h * 0.20, width: w * 0.16, height: h * 0.16)))
+                fill(Path(ellipseIn: CGRect(x: w * 0.60, y: h * 0.44, width: w * 0.16, height: h * 0.16)))
+                fill(Path(ellipseIn: CGRect(x: w * 0.34, y: h * 0.68, width: w * 0.16, height: h * 0.16)))
+
+            case .chevronRight:
+                var p = Path()
+                p.move(to: CGPoint(x: w * 0.32, y: h * 0.14))
+                p.addLine(to: CGPoint(x: w * 0.72, y: h * 0.50))
+                p.addLine(to: CGPoint(x: w * 0.32, y: h * 0.86))
+                context.stroke(p, with: .foreground, style: strokeStyle)
+
+            case .textWrap:
+                stroke(Path(roundedRect: CGRect(x: w * 0.14, y: h * 0.34, width: w * 0.34, height: h * 0.32), cornerRadius: 1.5))
+                var lines = Path()
+                lines.move(to: CGPoint(x: w * 0.14, y: h * 0.18))
+                lines.addLine(to: CGPoint(x: w * 0.86, y: h * 0.18))
+                lines.move(to: CGPoint(x: w * 0.58, y: h * 0.40))
+                lines.addLine(to: CGPoint(x: w * 0.86, y: h * 0.40))
+                lines.move(to: CGPoint(x: w * 0.58, y: h * 0.60))
+                lines.addLine(to: CGPoint(x: w * 0.86, y: h * 0.60))
+                lines.move(to: CGPoint(x: w * 0.14, y: h * 0.82))
+                lines.addLine(to: CGPoint(x: w * 0.86, y: h * 0.82))
+                stroke(lines)
+
+            case .roundedCorners:
+                stroke(Path(roundedRect: CGRect(x: w * 0.16, y: h * 0.16, width: w * 0.68, height: h * 0.68), cornerRadius: w * 0.22))
+
+            case .squareCorners:
+                stroke(Path(CGRect(x: w * 0.16, y: h * 0.16, width: w * 0.68, height: h * 0.68)))
+
+            case .caption:
+                stroke(Path(roundedRect: CGRect(x: w * 0.14, y: h * 0.18, width: w * 0.72, height: h * 0.44), cornerRadius: 2.0))
+                var cap = Path()
+                cap.move(to: CGPoint(x: w * 0.22, y: h * 0.78))
+                cap.addLine(to: CGPoint(x: w * 0.78, y: h * 0.78))
+                stroke(cap, width: 1.65)
+
+            case .checkmark:
+                var p = Path()
+                p.move(to: CGPoint(x: w * 0.16, y: h * 0.54))
+                p.addLine(to: CGPoint(x: w * 0.42, y: h * 0.80))
+                p.addLine(to: CGPoint(x: w * 0.86, y: h * 0.24))
+                stroke(p, width: 1.8)
+            }
+        }
     }
 }

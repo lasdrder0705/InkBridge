@@ -1815,7 +1815,52 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         if pencilPrefs.holdToSnapMode == .straightLinesOnly {
             guard case .line = snapped.shape else { return nil }
         }
+        if let pageID = canvas.pageID, let grid = gridSnapTemplate(for: pageID) {
+            let softSnapped = PaperTemplate.softSnapShape(snapped.shape, in: grid.size, template: grid.template, radius: 6.0)
+            if softSnapped != snapped.shape, let rebuilt = ShapeGeometry.reshaped(snapped.stroke, as: softSnapped) {
+                return (rebuilt, softSnapped)
+            }
+        }
         return snapped
+    }
+
+    /// 返回支持柔和网格吸附的纸张模板与页面尺寸（方格本、点阵本、坐标纸）。
+    private func gridSnapTemplate(for pageID: UUID) -> (template: PaperTemplate, size: CGSize)? {
+        guard let page = pages.first(where: { $0.id == pageID }),
+              let template = page.background.template,
+              template.supportsGridSnap else { return nil }
+        return (template, page.size)
+    }
+
+    /// 将屏幕坐标系下的 `SnappedShape` 转换到指定页面坐标系应用柔和格点吸附后再转回屏幕坐标系。
+    private func softGridSnapViewportShape(_ shape: SnappedShape, pageID: UUID, transform: InkAnchorTransform) -> SnappedShape {
+        guard let grid = gridSnapTemplate(for: pageID) else { return shape }
+        let pageShape = Self.transformSnappedShape(shape, using: transform.screenToContent)
+        let snappedPageShape = PaperTemplate.softSnapShape(pageShape, in: grid.size, template: grid.template, radius: 6.0)
+        guard snappedPageShape != pageShape else { return shape }
+        return Self.transformSnappedShape(snappedPageShape, using: transform.contentToScreen)
+    }
+
+    private static func transformSnappedShape(_ shape: SnappedShape, using t: CGAffineTransform) -> SnappedShape {
+        let s = max(hypot(t.a, t.b), 0.0001)
+        switch shape {
+        case .line(let a, let b):
+            return .line(a.applying(t), b.applying(t))
+        case .arrow(let a, let b, let head):
+            return .arrow(a.applying(t), b.applying(t), head: head * s)
+        case .polygon(let pts):
+            return .polygon(pts.map { $0.applying(t) })
+        case .polyline(let pts):
+            return .polyline(pts.map { $0.applying(t) })
+        case .ellipse(let center, let radii, let rotation):
+            return .ellipse(
+                center: center.applying(t),
+                radii: CGSize(width: radii.width * s, height: radii.height * s),
+                rotation: rotation
+            )
+        case .curve(let start, let mid, let end):
+            return .curve(start: start.applying(t), mid: mid.applying(t), end: end.applying(t))
+        }
     }
 
     /// A highlighter stroke drawn along a line of a PDF page's own text is laid over that line: straight, and as tall
@@ -2809,12 +2854,21 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
               startItem.assetFile != nil,
               !startItem.isLocked else { return false }
         let pageSize = slot.page.size
-        let margin: CGFloat = 28
-        let maxW = max(60, pageSize.width - margin * 2)
-        let maxH = max(60, pageSize.height - margin * 2)
-        let ratio = min(maxW / max(startItem.size.width, 1), maxH / max(startItem.size.height, 1))
+        let maxW = max(60, pageSize.width)
+        let maxH = max(60, pageSize.height)
+        let naturalAspect: CGFloat? = slot.itemViews[startItem.id]?.naturalAspect ?? {
+            guard let file = startItem.assetFile,
+                  let src = PageItemRenderer.image(file, assets: document.package.assetsDirectory, crop: startItem.crop, cached: true),
+                  src.height > 0 else { return nil }
+            return CGFloat(src.width) / CGFloat(src.height)
+        }()
+        let aspect = max(naturalAspect ?? (startItem.size.width / max(startItem.size.height, 1)), 0.01)
         var fitted = startItem
-        fitted.size = CGSize(width: (startItem.size.width * ratio).rounded(), height: (startItem.size.height * ratio).rounded())
+        if maxW / maxH > aspect {
+            fitted.size = CGSize(width: maxH * aspect, height: maxH)
+        } else {
+            fitted.size = CGSize(width: maxW, height: maxW / aspect)
+        }
         fitted.center = CGPoint(x: pageSize.width * 0.5, y: pageSize.height * 0.5)
         fitted.rotation = 0
 
@@ -2885,9 +2939,34 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
         slot?.itemViews[item.id]?.isHidden = false
         selectionView?.isHidden = false
         guard keeping, !document.isReadOnly, let slot, slot.page.items.contains(item), crop != (item.crop ?? PageItem.wholePicture) else { return }
+        let pixelSize: CGSize? = {
+            if let raw = slot.itemViews[item.id]?.shownPicture, CFGetTypeID(raw as CFTypeRef) == CGImage.typeID {
+                let cg = raw as! CGImage
+                return CGSize(width: cg.width, height: cg.height)
+            }
+            if let file = item.assetFile,
+               let cg = PageItemRenderer.image(file, assets: document.package.assetsDirectory, crop: nil, cached: true) {
+                return CGSize(width: cg.width, height: cg.height)
+            }
+            return nil
+        }()
         document.updateItems(onPage: slot.page.id, actionName: String(localized: "Crop")) { items in
-            if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = items[index].cropped(to: crop) }
+            guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+            var updated = items[index].cropped(to: crop)
+            // 严格校验裁剪后像素真实宽高比，杜绝裁剪前后出现拉伸变形
+            if let px = pixelSize, px.width > 0, px.height > 0, crop.width > 0, crop.height > 0 {
+                let trueAspect = (px.width * crop.width) / (px.height * crop.height)
+                let currentAspect = updated.size.width / max(updated.size.height, 1)
+                if trueAspect > 0.01, abs(currentAspect - trueAspect) / trueAspect > 0.015 {
+                    let area = max(updated.size.width * updated.size.height, PageItem.minimumSide * PageItem.minimumSide)
+                    let newW = max(PageItem.minimumSide, (area * trueAspect).squareRoot())
+                    let newH = max(PageItem.minimumSide, newW / trueAspect)
+                    updated.size = CGSize(width: newW, height: newH)
+                }
+            }
+            items[index] = updated
         }
+        syncSelectionViewportRect()
     }
 
     func resetCrop() { cropView?.reset() }
@@ -4575,8 +4654,17 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
     /// Draws the shape as the tab's drag has changed it so far, with the box, the tabs and the tag following it.
     func trackReshape(to point: CGPoint) {
         guard var shaping = reshaping, let overlay = inkLasso, let frame = stackFrames[shaping.page], bakedScale > 0 else { return }
-        let snapped = shaping.follow(point)
-        if snapped { snapFeedback.selectionChanged() }
+        var effectivePoint = point
+        var gridSnapped = false
+        if let grid = gridSnapTemplate(for: shaping.page) {
+            let pagePt = CGPoint(x: point.x - frame.origin.x, y: point.y - frame.origin.y)
+            if let snappedPagePt = PaperTemplate.gridSnapPoint(near: pagePt, in: grid.size, template: grid.template, radius: 6.0) {
+                effectivePoint = CGPoint(x: snappedPagePt.x + frame.origin.x, y: snappedPagePt.y + frame.origin.y)
+                gridSnapped = true
+            }
+        }
+        let snapped = shaping.follow(effectivePoint)
+        if snapped || gridSnapped { snapFeedback.selectionChanged() }
         reshaping = shaping
         let shape = shaping.latest, origin = frame.origin
         let outline = shape.controlPoints(startingNear: .zero).map { CGPoint(x: $0.x + origin.x, y: $0.y + origin.y) }
@@ -8942,7 +9030,10 @@ extension PageStackController {
             )
 
             // 清除预测尾段，准备无闪烁零跳变交接给原生 PKCanvasView
-            if let snapped = completed.snappedShape {
+            let resolvedSnappedShape: SnappedShape? = completed.snappedShape.map {
+                softGridSnapViewportShape($0, pageID: target.pageID, transform: transform)
+            }
+            if let snapped = resolvedSnappedShape {
                 unifiedPreviewView.snappedShapePreview = snapped
                 unifiedPreviewView.snappedStartPoint = completed.snappedStart
                 unifiedPreviewView.setNeedsDisplay()
@@ -8956,7 +9047,7 @@ extension PageStackController {
             }
 
             let newStrokes: [PKStroke]
-            if let snapped = completed.snappedShape {
+            if let snapped = resolvedSnappedShape {
                 newStrokes = CanvasStrokeEngine.makeSnappedPKStrokes(
                     shape: snapped,
                     startingNear: completed.snappedStart,
@@ -9203,7 +9294,8 @@ extension PageStackController {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         }
-        unifiedPreviewView.snappedShapePreview = outcome.shape
+        let previewShape = softGridSnapViewportShape(outcome.shape, pageID: target.pageID, transform: transform)
+        unifiedPreviewView.snappedShapePreview = previewShape
         unifiedPreviewView.snappedStartPoint = outcome.startPoint
         unifiedPreviewView.setNeedsDisplay()
     }

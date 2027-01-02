@@ -36,9 +36,11 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
     /// 单次喂入引擎的最大安全字符数（留出足够余量，远低于 `neutts.cpp` 的 600 无空格字符硬上限）。
     public static let maxBatchCharacters: Int = 360
 
-    /// 段交界余弦交叉淡变时长（18ms @ 24kHz = 432 samples）。
-    private static let crossfadeDurationMs: Int = 18
+    /// 段交界升余弦交叉淡变时长（22ms @ 24kHz = 528 samples，落于 20~24ms 顺滑无痕区间）。
+    public static let crossfadeDurationMs: Int = 22
     private static let crossfadeSampleCount: Int = (outputSampleRate * crossfadeDurationMs) / 1000
+    /// 英文段响度对齐柔和限幅区间（避免过度提拉产生尖锐感或落差感）。
+    public static let englishRMSGainRange: ClosedRange<Float> = 0.82...1.15
     /// 容易吞掉开头/尾音的字母用英文读名发音。只送入英文声库，不修改字幕和原文词标。
     private static let letterNames: [Character: String] = [
         "B": "bee", "C": "see", "D": "Dee", "F": "eff", "L": "ell",
@@ -57,12 +59,12 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         ("8", "八", "ba1"), ("9", "九", "jiu3")
     ]
     private static let letterBankSeed: UInt64 = 42
-    /// 连续不同字母之间的柔和气口（ms，如 `A B` / `B C`）。
-    private static let distinctInterLetterPauseMs: Int = 78
-    /// 连续相同字母之间的清晰气口（ms，如 `CC₁` 中的 `C C` 防止叠粘成单音）。
-    private static let repeatedInterLetterPauseMs: Int = 115
-    /// 保护中英边界，避免“角”盖住 D 的起音、x 的尾音被“等于”吃掉。
-    private static let letterBoundaryPauseMs: Int = 36
+    /// 连续不同字母之间的紧凑自然过渡气口（40ms，配合 22ms 升余弦交叉淡变与柔和底噪桥接，使 AB/CD/ABC 连贯自然无机械硬切）。
+    public static let distinctInterLetterPauseMs: Int = 40
+    /// 连续相同字母之间的清晰气口（78ms，如 `CC₁` 中的 `C C` 防止叠粘成单音）。
+    public static let repeatedInterLetterPauseMs: Int = 78
+    /// 中英边界紧凑过渡气口（38ms，保护起音与尾音同时避免生硬停顿）。
+    public static let letterBoundaryPauseMs: Int = 38
     /// 连续多数字下标之间的微气口（ms）。
     private static let interDigitPauseMs: Int = 35
 
@@ -448,7 +450,8 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                                 guard !letterPCM.isEmpty else {
                                     throw LocalVoiceError.synthesisFailed("无法合成字母 \(letterUnit.uppercaseLetter)。")
                                 }
-                                let scaled = emitter.scaleEnglishToReferenceRMS(letterPCM)
+                                let softened = Self.softenEnglishTimbre(letterPCM, sampleRate: Self.outputSampleRate)
+                                let scaled = emitter.scaleEnglishToReferenceRMS(softened)
                                 let segStart = emitter.append(samples: scaled, isEnglish: true)
                                 let segEnd = emitter.currentEndSeconds
                                 emitMonotonicWordMark(
@@ -521,7 +524,8 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                                 throw LocalVoiceError.cancelled
                             }
                             if !phrasePCM.isEmpty {
-                                let scaled = emitter.scaleEnglishToReferenceRMS(phrasePCM)
+                                let softened = Self.softenEnglishTimbre(phrasePCM, sampleRate: Self.outputSampleRate)
+                                let scaled = emitter.scaleEnglishToReferenceRMS(softened)
                                 let segStart = emitter.append(samples: scaled, isEnglish: true)
                                 let segEnd = emitter.currentEndSeconds
                                 emitMonotonicWordMark(
@@ -1364,7 +1368,110 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         }
     }
 
-    // MARK: - DSP 音频处理辅助（-38 dB 清擦音保护裁剪 / 词标切片 / RMS 对齐 / 18ms 余弦交叉淡变）
+    // MARK: - DSP 音频处理辅助（-38 dB 清擦音保护裁剪 / 轻柔高频柔化去齿音 / 柔和 RMS 对齐 / 22ms 升余弦交叉淡变）
+
+    /// 对英文伴侣合成片段执行轻柔高频柔化与去齿音滤波 + 柔和软限幅，
+    /// 衰减 6~11kHz 金属电音毛刺，同时完整保留 2~5kHz 清擦音与字母辨识度，使中英同声道融合更温暖自然。
+    public static func softenEnglishTimbre(_ samples: [Float], sampleRate: Int = outputSampleRate) -> [Float] {
+        guard samples.count >= 4 else { return samples }
+        let sr = Float(max(8_000, sampleRate))
+        // 一阶低通温暖高频柔化棚（fc ≈ 4.6 kHz，仅 28% 湿声混入，约柔化高频刺耳齿音 2.5~3.5 dB）
+        let cutoffHz: Float = 4_600.0
+        let rc = 1.0 / (2.0 * Float.pi * cutoffHz)
+        let dt = 1.0 / sr
+        let alpha = dt / (rc + dt)
+        let wetMix: Float = 0.28
+        let dryMix: Float = 1.0 - wetMix
+
+        var out = [Float](repeating: 0, count: samples.count)
+        var lpState: Float = samples[0].isFinite ? samples[0] : 0
+        for i in 0..<samples.count {
+            let raw = samples[i].isFinite ? samples[i] : 0
+            lpState += alpha * (raw - lpState)
+            var blended = raw * dryMix + lpState * wetMix
+            // 软拐点防削波饱和（> 0.88 平滑过渡至 ±0.96，杜绝硬限幅金属失真）
+            let absVal = abs(blended)
+            if absVal > 0.88 {
+                let sign: Float = blended >= 0 ? 1.0 : -1.0
+                let excess = (absVal - 0.88) / 0.12
+                blended = sign * (0.88 + 0.08 * tanhf(excess))
+            }
+            out[i] = max(-0.96, min(0.96, blended))
+        }
+        return out
+    }
+
+    /// 公开纯函数 RMS 对齐工具（限幅 `0.82...1.15`），供单测与混排输出器共用。
+    public static func alignEnglishRMS(_ samples: [Float], referenceChineseRMS: Float) -> [Float] {
+        guard referenceChineseRMS > 0.005, !samples.isEmpty else { return samples }
+        let curRMS = computeRMS(samples)
+        guard curRMS > 0.005 else { return samples }
+        let gain = max(englishRMSGainRange.lowerBound, min(englishRMSGainRange.upperBound, referenceChineseRMS / curRMS))
+        guard abs(gain - 1.0) > 0.01 else { return samples }
+        var out = samples
+        for i in 0..<out.count {
+            let scaled = out[i] * gain
+            let absVal = abs(scaled)
+            if absVal > 0.88 {
+                let sign: Float = scaled >= 0 ? 1.0 : -1.0
+                out[i] = sign * (0.88 + 0.08 * tanhf((absVal - 0.88) / 0.12))
+            } else {
+                out[i] = max(-0.96, min(0.96, scaled))
+            }
+        }
+        return out
+    }
+
+    /// 生成极微弱的自然环境空气底噪桥接帧（约 -56 dB 相对参考电平，低通平滑），
+    /// 彻底替代相邻片段之间的数字 `0.0` 真空硬切，使中英与连续字母过渡如同一轨连贯录音。
+    public static func makeNaturalBridgeFloor(
+        sampleCount: Int,
+        referenceRMS: Float,
+        seed: UInt64 = 0x5EED_CAFE_1234_5678
+    ) -> [Float] {
+        guard sampleCount > 0 else { return [] }
+        let baseRMS = referenceRMS > 0.005 ? referenceRMS : 0.06
+        // 目标振幅约为参考语音的 -56 dB（0.0016x），上限严格钳制 <= 0.00032，听感为自然空气底而零嘶声
+        let targetAmp = min(0.00032, max(0.00008, baseRMS * 0.0016))
+        var out = [Float](repeating: 0, count: sampleCount)
+        var state = seed == 0 ? 0x9E37_79B9_7F4A_7C15 : seed
+        var lp: Float = 0
+        for i in 0..<sampleCount {
+            // xorshift64* 确定性伪随机，零系统调用
+            state ^= state >> 12
+            state ^= state << 25
+            state ^= state >> 27
+            let rnd = state &* 0x2545_F491_4F6C_DD1D
+            let unit = Float(Int64(bitPattern: rnd) >> 40) / Float(1 << 23) // [-1, 1]
+            // 温和低通塑形，去除高频白噪感
+            lp = lp * 0.82 + unit * 0.18
+            out[i] = lp * targetAmp
+        }
+        return out
+    }
+
+    /// 升余弦边界交叉淡变纯函数（供输出器与单测共用验证无硬切跳变）。
+    public static func raisedCosineCrossfade(tail: [Float], head: [Float], overlapSamples: Int) -> [Float] {
+        let ov = min(max(0, overlapSamples), min(tail.count, head.count))
+        guard ov > 0 else { return tail + head }
+        let keepPrefix = tail.count - ov
+        var combined: [Float] = []
+        combined.reserveCapacity(tail.count + head.count - ov)
+        if keepPrefix > 0 {
+            combined.append(contentsOf: tail[0..<keepPrefix])
+        }
+        let denom = Float(max(1, ov - 1))
+        for k in 0..<ov {
+            let t = Float(k) / denom
+            let wOut = 0.5 * (1.0 + cosf(Float.pi * t))
+            let wIn = 1.0 - wOut
+            combined.append(tail[keepPrefix + k] * wOut + head[k] * wIn)
+        }
+        if ov < head.count {
+            combined.append(contentsOf: head[ov..<head.count])
+        }
+        return combined
+    }
 
     private static func sanitizeFloats(_ ptr: UnsafePointer<Float>, count: Int) -> [Float] {
         var out = [Float](repeating: 0, count: count)
@@ -1448,10 +1555,21 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         let b = min(pcm.count, max(a, Int((bSec * Double(outputSampleRate)).rounded())))
         guard b > a else { return [] }
         let rawSlice = Array(pcm[a..<b])
-        return trimSilence(pcm: rawSlice, leadKeepMs: 12, trailKeepMs: 24).trimmed
+        var trimmed = trimSilence(pcm: rawSlice, leadKeepMs: 12, trailKeepMs: 22).trimmed
+        // 首尾 6ms 升余弦软边防裁剪爆音
+        let edgeSamples = min((6 * outputSampleRate) / 1000, trimmed.count / 4)
+        if edgeSamples > 1 {
+            let denom = Float(edgeSamples - 1)
+            for k in 0..<edgeSamples {
+                let wIn = 0.5 * (1.0 - cosf(Float.pi * Float(k) / denom))
+                trimmed[k] *= wIn
+                trimmed[trimmed.count - 1 - k] *= wIn
+            }
+        }
+        return trimmed
     }
 
-    /// 流式 18ms 余弦交叉淡变输出器（每段仅尾部保留 ≤18ms 缓冲，其余采样即刻吐给下游播放）。
+    /// 流式 22ms 升余弦交叉淡变输出器（每段尾部保留 ≤22ms 缓冲，过渡段采用自然空气底噪桥接，彻底消除数字 0.0 硬切）。
     private final class StreamingCrossfadeEmitter {
         private let crossfadeSamples: Int
         private let sampleRate: Int
@@ -1462,10 +1580,15 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         private var nextChunkIndex: Int = 0
         private var zhRMSSum: Double = 0
         private var zhRMSCount: Int = 0
-        private var lastEndedWithSilence: Bool = false
+        private var bridgeNoiseSeed: UInt64 = 0x5EED_CAFE_1234_5678
 
         var currentEndSeconds: Double {
             Double(emittedSamples + pendingTail.count) / Double(sampleRate)
+        }
+
+        private var referenceChineseRMS: Float {
+            guard zhRMSCount > 0 else { return 0.06 }
+            return Float(zhRMSSum / Double(zhRMSCount))
         }
 
         init(
@@ -1482,27 +1605,16 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         func emitDirectStreamChunk(_ samples: [Float]) {
             guard !samples.isEmpty else { return }
             recordChineseRMSIfValid(samples)
-            lastEndedWithSilence = false
             deliverToCallback(samples)
         }
 
-        /// 将英文片段按邻近中文 RMS 自动对齐响度（限幅 `0.80–1.25×`）。
+        /// 将英文片段按邻近中文 RMS 柔和对齐响度（限幅 `0.82–1.15×`）。
         func scaleEnglishToReferenceRMS(_ samples: [Float]) -> [Float] {
             guard zhRMSCount > 0, !samples.isEmpty else { return samples }
-            let targetRMS = Float(zhRMSSum / Double(zhRMSCount))
-            guard targetRMS > 0.005 else { return samples }
-            let curRMS = NeuTTSLocalEngine.computeRMS(samples)
-            guard curRMS > 0.005 else { return samples }
-            let gain = max(0.80, min(1.25, targetRMS / curRMS))
-            guard abs(gain - 1.0) > 0.01 else { return samples }
-            var out = samples
-            for i in 0..<out.count {
-                out[i] = max(-0.98, min(0.98, out[i] * gain))
-            }
-            return out
+            return NeuTTSLocalEngine.alignEnglishRMS(samples, referenceChineseRMS: referenceChineseRMS)
         }
 
-        /// 追加一段音频：与上段尾部做 18ms 余弦交叉淡变，立即吐出已确定部分并暂存末尾 ≤18ms。
+        /// 追加一段音频：与上段尾部做 22ms 升余弦交叉淡变，立即吐出已确定部分并暂存末尾 ≤22ms。
         /// 返回本段在最终输出时间轴上的起始秒数。
         @discardableResult
         func append(samples: [Float], isEnglish: Bool) -> Double {
@@ -1512,40 +1624,22 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
             }
 
             let segmentStartSample: Int
-            var combined: [Float] = []
+            let combined: [Float]
 
-            if pendingTail.isEmpty || lastEndedWithSilence {
-                if !pendingTail.isEmpty {
-                    deliverToCallback(pendingTail)
-                    pendingTail.removeAll(keepingCapacity: true)
-                }
+            if pendingTail.isEmpty {
                 segmentStartSample = emittedSamples
                 combined = samples
             } else {
                 let ov = min(crossfadeSamples, min(pendingTail.count, samples.count / 2))
                 let keepPrefix = pendingTail.count - ov
                 segmentStartSample = emittedSamples + keepPrefix
-                combined.reserveCapacity(pendingTail.count + samples.count - ov)
-                if keepPrefix > 0 {
-                    combined.append(contentsOf: pendingTail[0..<keepPrefix])
-                }
-                if ov > 0 {
-                    let denom = Float(max(1, ov - 1))
-                    for k in 0..<ov {
-                        let t = Float(k) / denom
-                        let wOut = 0.5 * (1.0 + cosf(Float.pi * t))
-                        let wIn = 1.0 - wOut
-                        combined.append(pendingTail[keepPrefix + k] * wOut + samples[k] * wIn)
-                    }
-                    combined.append(contentsOf: samples[ov..<samples.count])
-                } else {
-                    combined.append(contentsOf: pendingTail)
-                    combined.append(contentsOf: samples)
-                }
+                combined = NeuTTSLocalEngine.raisedCosineCrossfade(
+                    tail: pendingTail,
+                    head: samples,
+                    overlapSamples: ov
+                )
                 pendingTail.removeAll(keepingCapacity: true)
             }
-
-            lastEndedWithSilence = false
 
             if combined.count > crossfadeSamples {
                 let emitCount = combined.count - crossfadeSamples
@@ -1558,30 +1652,54 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
             return Double(segmentStartSample) / Double(sampleRate)
         }
 
-        /// 插入显式柔和停顿（先对上段尾部做 6ms 软淡出防爆音，再吐出静音采样）。
+        /// 插入紧凑自然的过渡气口：与上段尾部做升余弦软淡入至极微弱自然空气底噪（绝不插入死寂数字 0.0 真空硬切），
+        /// 并保留尾部桥接缓冲供下一段语音做 22ms 升余弦顺滑淡入。
         func appendSilence(milliseconds: Int) {
             guard milliseconds > 0 else { return }
-            if !pendingTail.isEmpty {
-                let fade = min((6 * sampleRate) / 1000, pendingTail.count)
-                if fade > 1 {
-                    let start = pendingTail.count - fade
-                    for k in 0..<fade {
-                        let w = 0.5 * (1.0 + cosf(Float.pi * Float(k) / Float(fade)))
-                        pendingTail[start + k] *= w
-                    }
-                }
-                deliverToCallback(pendingTail)
+            let bridgeSamples = (milliseconds * sampleRate) / 1000
+            guard bridgeSamples > 0 else { return }
+
+            bridgeNoiseSeed &+= 0x9E37_79B9_7F4A_7C15
+            let floorBridge = NeuTTSLocalEngine.makeNaturalBridgeFloor(
+                sampleCount: bridgeSamples,
+                referenceRMS: referenceChineseRMS,
+                seed: bridgeNoiseSeed
+            )
+
+            let combined: [Float]
+            if pendingTail.isEmpty {
+                combined = floorBridge
+            } else {
+                let fadeOutSamples = min(min((12 * sampleRate) / 1000, crossfadeSamples), min(pendingTail.count, floorBridge.count))
+                combined = NeuTTSLocalEngine.raisedCosineCrossfade(
+                    tail: pendingTail,
+                    head: floorBridge,
+                    overlapSamples: fadeOutSamples
+                )
                 pendingTail.removeAll(keepingCapacity: true)
             }
-            let silCount = (milliseconds * sampleRate) / 1000
-            if silCount > 0 {
-                deliverToCallback([Float](repeating: 0, count: silCount))
-                lastEndedWithSilence = true
+
+            let retainTail = min(crossfadeSamples, max((10 * sampleRate) / 1000, min(bridgeSamples, combined.count)))
+            if combined.count > retainTail {
+                let emitCount = combined.count - retainTail
+                deliverToCallback(Array(combined[0..<emitCount]))
+                pendingTail = Array(combined[emitCount..<combined.count])
+            } else {
+                pendingTail = combined
             }
         }
 
         func flushFinal() {
             guard !pendingTail.isEmpty else { return }
+            let fade = min((8 * sampleRate) / 1000, pendingTail.count)
+            if fade > 1 {
+                let start = pendingTail.count - fade
+                let denom = Float(fade - 1)
+                for k in 0..<fade {
+                    let w = 0.5 * (1.0 + cosf(Float.pi * Float(k) / denom))
+                    pendingTail[start + k] *= w
+                }
+            }
             deliverToCallback(pendingTail)
             pendingTail.removeAll(keepingCapacity: true)
         }

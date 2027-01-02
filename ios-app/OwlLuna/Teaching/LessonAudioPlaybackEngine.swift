@@ -402,7 +402,20 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
 
         switch activeBackend {
         case .standaloneAudioPlayer:
-            audioPlayer?.rate = Float(normalized)
+            let needsTimeStretch = !Self.shouldBypassTimePitch(for: normalized)
+            if let player = audioPlayer, player.enableRate == needsTimeStretch {
+                if needsTimeStretch {
+                    player.rate = Float(normalized)
+                }
+            } else if case .playing = state, let clip = activeClip {
+                // 在 0.97...1.03 直通绕过与变速声码器之间切换时，从当前进度平滑重启避免电音残留
+                let resumeAt = currentMediaTime
+                let expectedToken = playbackToken
+                Task { @MainActor [weak self] in
+                    guard let self, self.playbackToken == expectedToken else { return }
+                    try? await self.play(clip: clip, startAt: resumeAt)
+                }
+            }
         case .sharedRealtimePCM:
             sharedRealtimeEngine?.setManagedPlaybackRate(normalized)
         case .liveSystemSpeech:
@@ -806,8 +819,12 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
             }
         }
         player.delegate = proxy
-        player.enableRate = true
-        player.rate = Float(playbackRate)
+        // 0.97...1.03 区间彻底绕过 AVAudioPlayer 时间拉伸声码器，消除 1.0x 原速金属电音
+        let bypassTimePitch = Self.shouldBypassTimePitch(for: playbackRate)
+        player.enableRate = !bypassTimePitch
+        if !bypassTimePitch {
+            player.rate = Float(playbackRate)
+        }
         player.volume = isSoundEnabled ? 1.0 : 0.0
         player.currentTime = min(max(0, startAt), max(0, player.duration - 0.02))
         player.prepareToPlay()
@@ -834,6 +851,70 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         let globalUTF16Offset: Int
     }
 
+    /// 倍速在 `0.97...1.03` 区间内直接绕过时间拉伸声码器（`AVAudioUnitTimePitch` / `AVAudioPlayer.enableRate`），彻底消除电音。
+    nonisolated static func shouldBypassTimePitch(for playbackRate: Double) -> Bool {
+        abs(playbackRate - 1.0) <= 0.03
+    }
+
+    /// 优选支持中英自然混读的 `zh-CN` 系统声线（严格按 `premium > enhanced > default` 排序，排除机械 Eloquence 声线）。
+    static func preferredBilingualChineseVoice(
+        explicitVoice: AVSpeechSynthesisVoice?,
+        descriptor: LocalSpeechVoiceDescriptor?
+    ) -> AVSpeechSynthesisVoice? {
+        if let explicitVoice { return explicitVoice }
+        if let descriptor, let resolved = AVSpeechSynthesisVoice(identifier: descriptor.identifier) {
+            return resolved
+        }
+        let zhVoices = AVSpeechSynthesisVoice.speechVoices()
+            .filter { voice in
+                let lang = voice.language.lowercased()
+                let id = voice.identifier.lowercased()
+                return (lang == "zh-cn" || lang.hasPrefix("zh-hans")) && !id.contains("eloquence")
+            }
+        let ranked = zhVoices.sorted { lhs, rhs in
+            let lScore = voiceQualityRank(lhs)
+            let rScore = voiceQualityRank(rhs)
+            if lScore != rScore { return lScore > rScore }
+            return lhs.identifier < rhs.identifier
+        }
+        return ranked.first ?? AVSpeechSynthesisVoice(language: "zh-CN")
+    }
+
+    private static func preferredNaturalEnglishVoice() -> AVSpeechSynthesisVoice? {
+        let enVoices = AVSpeechSynthesisVoice.speechVoices()
+            .filter { voice in
+                let lang = voice.language.lowercased()
+                let id = voice.identifier.lowercased()
+                return lang == "en-us" && !id.contains("eloquence")
+            }
+        let ranked = enVoices.sorted { lhs, rhs in
+            let lScore = voiceQualityRank(lhs)
+            let rScore = voiceQualityRank(rhs)
+            if lScore != rScore { return lScore > rScore }
+            return lhs.identifier < rhs.identifier
+        }
+        return ranked.first ?? AVSpeechSynthesisVoice(language: "en-US")
+    }
+
+    private static func voiceQualityRank(_ voice: AVSpeechSynthesisVoice) -> Int {
+        let lowerID = voice.identifier.lowercased()
+        var score: Int
+        switch voice.quality {
+        case .premium: score = 3_000
+        case .enhanced: score = 2_000
+        default: score = 1_000
+        }
+        if lowerID.contains("gryphon") || lowerID.contains("siri") {
+            score += 500
+        }
+        if lowerID.contains("super-compact") {
+            score -= 200
+        } else if lowerID.contains("compact") {
+            score -= 100
+        }
+        return score
+    }
+
     static func buildLiveSystemSpeechItems(
         remainingText: String,
         startOffset: Int,
@@ -844,14 +925,32 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         isSoundEnabled: Bool
     ) -> [LiveSystemSpeechItem] {
         let runs = LessonSystemSpeechRun.split(remainingText)
-        let resolvedSpellingVoice = runs.contains(where: \.isSpelling)
-            ? (spellingVoice ?? AVSpeechSynthesisVoice(language: "en-US"))
-            : nil
+        let resolvedPrimaryVoice = preferredBilingualChineseVoice(explicitVoice: primaryVoice, descriptor: nil)
+        // 当主中文声线已达增强/优质/神经档位时，直接由同一 `zh-CN` 声线自然中英混读，避免硬切两套不同音色造成突兀跳跃；
+        // 仅当主声线缺失或为低质量默认档位且调用方未指定时，才回退优选高质量 `en-US` 声线拼读。
+        let primarySupportsNaturalBilingual: Bool = {
+            guard let voice = resolvedPrimaryVoice else { return false }
+            let lang = voice.language.lowercased()
+            let id = voice.identifier.lowercased()
+            let isZhCN = (lang == "zh-cn" || lang.hasPrefix("zh-hans"))
+            let isHighTier = voice.quality == .premium
+                || voice.quality == .enhanced
+                || id.contains("gryphon")
+                || id.contains("siri")
+            return isZhCN && isHighTier
+        }()
+        let resolvedSpellingVoice: AVSpeechSynthesisVoice? = {
+            guard runs.contains(where: \.isSpelling) else { return nil }
+            if let spellingVoice { return spellingVoice }
+            if primarySupportsNaturalBilingual { return nil }
+            return preferredNaturalEnglishVoice()
+        }()
         return runs.enumerated().map { index, run in
-            let utterance = run.makeUtterance(primaryVoice: primaryVoice, spellingVoice: resolvedSpellingVoice)
+            let utterance = run.makeUtterance(primaryVoice: resolvedPrimaryVoice, spellingVoice: resolvedSpellingVoice)
             let baseRate = run.isSpelling ? min(prosody.rate, LessonSystemSpeechRun.spellingBaseRate) : prosody.rate
             utterance.rate = utteranceRate(baseProsodyRate: baseRate, playbackRate: playbackRate)
-            utterance.pitchMultiplier = run.isSpelling ? 1.0 : prosody.pitchMultiplier
+            // 系统朗读强制原音高 1.0，杜绝人工变调引入的机械电音
+            utterance.pitchMultiplier = 1.0
             let delays = LessonSystemSpeechRun.utteranceDelays(at: index, in: runs)
             utterance.preUtteranceDelay = delays.pre
             utterance.postUtteranceDelay = delays.post
@@ -913,8 +1012,10 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         let tier = descriptor?.qualityTier ?? .standard
         let prosody = LocalSpeechProsody.recommended(for: tier)
 
-        let primaryVoice = descriptor.flatMap { AVSpeechSynthesisVoice(identifier: $0.identifier) }
-            ?? AVSpeechSynthesisVoice(language: "zh-CN")
+        let primaryVoice = Self.preferredBilingualChineseVoice(
+            explicitVoice: descriptor.flatMap { AVSpeechSynthesisVoice(identifier: $0.identifier) },
+            descriptor: descriptor
+        )
         let items = Self.buildLiveSystemSpeechItems(
             remainingText: remainingText,
             startOffset: startOffset,

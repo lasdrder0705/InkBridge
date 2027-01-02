@@ -1018,7 +1018,7 @@ final class EditorSession {
         deleteSelection()
     }
 
-    /// 适合页面：等比居中铺满页面安全区，同时通过画布联动变换图片上方的手写笔迹（同一 Undo 步骤）。
+    /// 适合页面：0 边距按真实（含裁剪后）宽高比等比放大居中填满整页宽或高，同时联动变换图片上方手写笔迹（同一 Undo 步骤）。
     func fitSelectedImageToPage() {
         guard selectedItem?.assetFile != nil, selectedItem?.isLocked != true else { return }
         if canvas?.fitSelectedImageToPageWithBoundInk() == true {
@@ -1027,11 +1027,22 @@ final class EditorSession {
         }
         guard let selection, let page = document.pages.first(where: { $0.id == selection.pageID }),
               let item = page.items.first(where: { $0.id == selection.itemID }) else { return }
-        let margin: CGFloat = 28
-        let maxW = max(60, page.size.width - margin * 2)
-        let maxH = max(60, page.size.height - margin * 2)
-        let ratio = min(maxW / max(item.size.width, 1), maxH / max(item.size.height, 1))
-        let newSize = CGSize(width: (item.size.width * ratio).rounded(), height: (item.size.height * ratio).rounded())
+        let aspect: CGFloat = {
+            if let file = item.assetFile,
+               let src = PageItemRenderer.image(file, assets: document.package.assetsDirectory, crop: item.crop, cached: true),
+               src.height > 0 {
+                return CGFloat(src.width) / CGFloat(src.height)
+            }
+            return item.size.width / max(item.size.height, 1)
+        }()
+        let maxW = max(60, page.size.width)
+        let maxH = max(60, page.size.height)
+        let newSize: CGSize
+        if maxW / maxH > aspect {
+            newSize = CGSize(width: maxH * aspect, height: maxH)
+        } else {
+            newSize = CGSize(width: maxW, height: maxW / max(aspect, 0.01))
+        }
         updateSelectedItem(actionName: "适合页面") { target in
             target.size = newSize
             target.center = CGPoint(x: page.size.width * 0.5, y: page.size.height * 0.5)
@@ -1080,65 +1091,303 @@ final class EditorSession {
         }
     }
 
-    /// 转换为墨印：去除白色纸底并保留深色清晰线条，生成透明背景墨印 PNG 替换当前图片（一步可撤销）。
+    /// 转换为墨印（图片转可擦除矢量笔迹）：将深色文字/线稿像素矢量化为该页坐标空间下的真实 `[PKStroke]`，
+    /// 写入目标页 `PKDrawing` 并移除原位图条目，整体纳入单次 Undo，支持局部橡皮擦与整笔橡皮擦完整擦除。
     func convertSelectedImageToInkStamp() {
         guard let selection, let item = selectedItem, let file = item.assetFile, !item.isLocked else { return }
         let assets = document.package.assetsDirectory
+        let capturedItem = item
         document.perform { [self] in
-            let pngData = await Task.detached(priority: .userInitiated) { () -> Data? in
-                guard let src = PageItemRenderer.image(file, assets: assets, crop: item.crop, cached: false) else { return nil }
-                let width = src.width, height = src.height
-                guard width > 0, height > 0 else { return nil }
-                let bytesPerPixel = 4
-                let bytesPerRow = width * bytesPerPixel
-                var pixels = [UInt8](repeating: 0, count: height * bytesPerRow)
-                guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-                      let ctx = CGContext(
-                        data: &pixels,
-                        width: width,
-                        height: height,
-                        bitsPerComponent: 8,
-                        bytesPerRow: bytesPerRow,
-                        space: space,
-                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                      ) else { return nil }
-                ctx.draw(src, in: CGRect(x: 0, y: 0, width: width, height: height))
-                for offset in stride(from: 0, to: pixels.count, by: 4) {
-                    let a = Int(pixels[offset + 3])
-                    if a == 0 { continue }
-                    let r = Float(pixels[offset]) / 255.0
-                    let g = Float(pixels[offset + 1]) / 255.0
-                    let b = Float(pixels[offset + 2]) / 255.0
-                    let luma = 0.299 * r + 0.587 * g + 0.114 * b
-                    // 亮背景转透明，深色线条增强为纯正墨印深蓝黑
-                    let darkness = max(0, min(1, (0.86 - luma) / 0.62))
-                    let outAlpha = UInt8(max(0, min(255, Int((darkness * Float(a)).rounded()))))
-                    if outAlpha < 12 {
-                        pixels[offset] = 0
-                        pixels[offset + 1] = 0
-                        pixels[offset + 2] = 0
-                        pixels[offset + 3] = 0
-                    } else {
-                        let af = Float(outAlpha) / 255.0
-                        pixels[offset] = UInt8(22.0 * af)
-                        pixels[offset + 1] = UInt8(30.0 * af)
-                        pixels[offset + 2] = UInt8(46.0 * af)
-                        pixels[offset + 3] = outAlpha
-                    }
+            let vectorStrokes = await Task.detached(priority: .userInitiated) { () -> [PKStroke] in
+                guard let src = PageItemRenderer.image(file, assets: assets, crop: capturedItem.crop, cached: false) else {
+                    return []
                 }
-                guard let outCG = ctx.makeImage() else { return nil }
-                return UIImage(cgImage: outCG).pngData()
+                return Self.vectorizeImageToPKStrokes(cgImage: src, in: capturedItem)
             }.value
-            guard let pngData else { return }
-            guard let newFile = try? await document.package.writeAsset(pngData, ext: "png") else { return }
-            document.updateItems(onPage: selection.pageID, actionName: "转换为墨印") { items in
-                guard let idx = items.firstIndex(where: { $0.id == selection.itemID }) else { return }
-                items[idx].content = .image(file: newFile)
-                items[idx].crop = nil
-                items[idx].isInkStamp = true
+            guard !vectorStrokes.isEmpty else { return }
+
+            let currentInk = await document.ink(selection.pageID)
+            guard document.pages.first(where: { $0.id == selection.pageID })?.items.contains(where: { $0.id == selection.itemID }) == true else {
+                return
             }
+            let mergedDrawing = PKDrawing(strokes: currentInk.strokes + vectorStrokes)
+
+            document.undoManager.beginUndoGrouping()
+            guard document.updateInk([selection.pageID: mergedDrawing], actionName: "转换为墨印") else {
+                document.undoManager.endUndoGrouping()
+                return
+            }
+            document.updateItems(onPage: selection.pageID, actionName: "转换为墨印") { items in
+                items.removeAll { $0.id == selection.itemID }
+            }
+            document.undoManager.endUndoGrouping()
+
+            self.selection = nil
+            self.selectionViewportRect = nil
             refreshUndoState()
         }
+    }
+
+    /// 将位图中的深色文字/线稿矢量化为页面坐标系下的真实 `PKStroke` 数组，保证橡皮擦可逐段/逐笔擦除。
+    nonisolated static func vectorizeImageToPKStrokes(cgImage src: CGImage, in item: PageItem) -> [PKStroke] {
+        let itemW = max(item.size.width, 1)
+        let itemH = max(item.size.height, 1)
+        let longItemSide = max(itemW, itemH)
+        let targetLongGrid = min(max(Int((longItemSide * 1.35).rounded()), 96), 340)
+        let aspect = itemW / itemH
+        let gridW: Int
+        let gridH: Int
+        if aspect >= 1 {
+            gridW = targetLongGrid
+            gridH = max(24, Int((CGFloat(targetLongGrid) / aspect).rounded()))
+        } else {
+            gridH = targetLongGrid
+            gridW = max(24, Int((CGFloat(targetLongGrid) * aspect).rounded()))
+        }
+
+        let bytesPerRow = gridW * 4
+        var pixels = [UInt8](repeating: 0, count: gridH * bytesPerRow)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: &pixels,
+                width: gridW,
+                height: gridH,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return [] }
+        ctx.interpolationQuality = .high
+        ctx.draw(src, in: CGRect(x: 0, y: 0, width: gridW, height: gridH))
+
+        // 自适应估计背景亮度（85 分位），兼容纯白底、米黄底与轻微偏灰拍照底图
+        var lumaHist = [Int](repeating: 0, count: 256)
+        var opaqueCount = 0
+        for off in stride(from: 0, to: pixels.count, by: 4) {
+            let a = pixels[off + 3]
+            guard a > 24 else { continue }
+            let invA = 255.0 / Float(a)
+            let r = min(255.0, Float(pixels[off]) * invA)
+            let g = min(255.0, Float(pixels[off + 1]) * invA)
+            let b = min(255.0, Float(pixels[off + 2]) * invA)
+            let l = Int(min(255, max(0, (0.299 * r + 0.587 * g + 0.114 * b).rounded())))
+            lumaHist[l] += 1
+            opaqueCount += 1
+        }
+        guard opaqueCount > 0 else { return [] }
+        let target85 = Int(Float(opaqueCount) * 0.85)
+        var acc = 0
+        var bgLuma: Float = 245
+        for bin in 0..<256 {
+            acc += lumaHist[bin]
+            if acc >= target85 {
+                bgLuma = Float(bin)
+                break
+            }
+        }
+        let darkThreshold = min(215.0, max(90.0, bgLuma - 34.0))
+
+        let cellW = itemW / CGFloat(gridW)
+        let cellH = itemH / CGFloat(gridH)
+        let cosR = cos(item.rotation)
+        let sinR = sin(item.rotation)
+
+        func pagePoint(gx: CGFloat, gy: CGFloat) -> CGPoint {
+            let lx = (gx / CGFloat(gridW) - 0.5) * itemW
+            let ly = (gy / CGFloat(gridH) - 0.5) * itemH
+            return CGPoint(
+                x: item.center.x + lx * cosR - ly * sinR,
+                y: item.center.y + lx * sinR + ly * cosR
+            )
+        }
+
+        // 构建每行深色像素掩码与均值颜色
+        var mask = [Bool](repeating: false, count: gridW * gridH)
+        for y in 0..<gridH {
+            let rowOff = y * bytesPerRow
+            for x in 0..<gridW {
+                let off = rowOff + x * 4
+                let a = pixels[off + 3]
+                guard a > 28 else { continue }
+                let invA = 255.0 / Float(a)
+                let r = min(255.0, Float(pixels[off]) * invA)
+                let g = min(255.0, Float(pixels[off + 1]) * invA)
+                let b = min(255.0, Float(pixels[off + 2]) * invA)
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                if luma < darkThreshold {
+                    mask[y * gridW + x] = true
+                }
+            }
+        }
+
+        func sampleColor(x0: Int, x1: Int, y: Int) -> UIColor {
+            var sr: CGFloat = 0, sg: CGFloat = 0, sb: CGFloat = 0, n: CGFloat = 0
+            let rowOff = y * bytesPerRow
+            for x in x0...x1 {
+                let off = rowOff + x * 4
+                let a = CGFloat(pixels[off + 3])
+                guard a > 28 else { continue }
+                let invA = 1.0 / a
+                sr += min(1, CGFloat(pixels[off]) * invA)
+                sg += min(1, CGFloat(pixels[off + 1]) * invA)
+                sb += min(1, CGFloat(pixels[off + 2]) * invA)
+                n += 1
+            }
+            guard n > 0 else { return UIColor(red: 0.09, green: 0.12, blue: 0.18, alpha: 1) }
+            // 适度加深以获得清晰墨印观感
+            return UIColor(red: sr / n * 0.85, green: sg / n * 0.85, blue: sb / n * 0.85, alpha: 1)
+        }
+
+        // 将连续细竖/斜笔段优先串连成竖向折线，宽横笔段输出为光滑横向笔段，兼顾高还原度与橡皮擦手感
+        struct ActiveChain {
+            var points: [(gx: CGFloat, gy: CGFloat)]
+            var lastX: CGFloat
+            var lastY: Int
+            var widthCells: CGFloat
+            var color: UIColor
+        }
+
+        var activeChains: [ActiveChain] = []
+        var finishedChains: [ActiveChain] = []
+        var horizontalRuns: [(y: Int, x0: Int, x1: Int, color: UIColor)] = []
+
+        for y in 0..<gridH {
+            var x = 0
+            var rowThinRuns: [(midX: CGFloat, width: CGFloat, color: UIColor)] = []
+            while x < gridW {
+                if !mask[y * gridW + x] {
+                    x += 1
+                    continue
+                }
+                let startX = x
+                while x + 1 < gridW && mask[y * gridW + x + 1] { x += 1 }
+                let endX = x
+                let runLen = endX - startX + 1
+                let col = sampleColor(x0: startX, x1: endX, y: y)
+                if runLen <= 4 {
+                    rowThinRuns.append((CGFloat(startX + endX) * 0.5 + 0.5, CGFloat(runLen), col))
+                } else {
+                    horizontalRuns.append((y, startX, endX, col))
+                }
+                x += 1
+            }
+
+            var usedChain = Set<Int>()
+            for run in rowThinRuns {
+                var bestIdx: Int?
+                var bestDist: CGFloat = 2.6
+                for idx in activeChains.indices where !usedChain.contains(idx) {
+                    if activeChains[idx].lastY == y - 1 {
+                        let dx = abs(activeChains[idx].lastX - run.midX)
+                        if dx <= bestDist {
+                            bestDist = dx
+                            bestIdx = idx
+                        }
+                    }
+                }
+                if let idx = bestIdx {
+                    usedChain.insert(idx)
+                    activeChains[idx].points.append((run.midX, CGFloat(y) + 0.5))
+                    activeChains[idx].lastX = run.midX
+                    activeChains[idx].lastY = y
+                    activeChains[idx].widthCells = (activeChains[idx].widthCells + run.width) * 0.5
+                } else {
+                    activeChains.append(
+                        ActiveChain(
+                            points: [(run.midX, CGFloat(y) + 0.5)],
+                            lastX: run.midX,
+                            lastY: y,
+                            widthCells: run.width,
+                            color: run.color
+                        )
+                    )
+                }
+            }
+
+            var stillActive: [ActiveChain] = []
+            for chain in activeChains {
+                if chain.lastY == y {
+                    stillActive.append(chain)
+                } else {
+                    finishedChains.append(chain)
+                }
+            }
+            activeChains = stillActive
+        }
+        finishedChains.append(contentsOf: activeChains)
+
+        // 若笔段极多（如满幅深色照片），自动隔行采样以保证 PencilKit 渲染与保存流畅
+        let maxStrokeBudget = 2800
+        let totalCandidates = finishedChains.count + horizontalRuns.count
+        let runStride = totalCandidates > maxStrokeBudget ? max(2, Int(ceil(Double(horizontalRuns.count) / Double(max(600, maxStrokeBudget - min(finishedChains.count, 1600)))))) : 1
+
+        let creationDate = Date()
+        var strokes: [PKStroke] = []
+        strokes.reserveCapacity(min(totalCandidates, maxStrokeBudget))
+
+        func makeStroke(pts: [CGPoint], width: CGFloat, color: UIColor) -> PKStroke? {
+            guard !pts.isEmpty else { return nil }
+            let w = min(max(width, 1.15), 14.0)
+            let size = CGSize(width: w, height: w)
+            var strokePts: [PKStrokePoint] = []
+            if pts.count == 1 {
+                let p = pts[0]
+                strokePts = [
+                    PKStrokePoint(location: p, timeOffset: 0, size: size, opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2),
+                    PKStrokePoint(location: CGPoint(x: p.x + 0.35, y: p.y + 0.35), timeOffset: 0.01, size: size, opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+                ]
+            } else {
+                strokePts.reserveCapacity(pts.count)
+                for (i, p) in pts.enumerated() {
+                    strokePts.append(
+                        PKStrokePoint(
+                            location: p,
+                            timeOffset: TimeInterval(i) * 0.004,
+                            size: size,
+                            opacity: 1,
+                            force: 1,
+                            azimuth: 0,
+                            altitude: .pi / 2
+                        )
+                    )
+                }
+            }
+            return PKStroke(
+                ink: PKInk(.monoline, color: color),
+                path: PKStrokePath(controlPoints: strokePts, creationDate: creationDate)
+            )
+        }
+
+        for chain in finishedChains {
+            if strokes.count >= maxStrokeBudget { break }
+            let pts = chain.points.map { pagePoint(gx: $0.gx, gy: $0.gy) }
+            let strokeWidth = max(cellW * chain.widthCells * 1.12, cellH * 1.12)
+            if let s = makeStroke(pts: pts, width: strokeWidth, color: chain.color) {
+                strokes.append(s)
+            }
+        }
+
+        for (idx, run) in horizontalRuns.enumerated() {
+            if idx % runStride != 0 { continue }
+            if strokes.count >= maxStrokeBudget { break }
+            let yCoord = CGFloat(run.y) + 0.5
+            let startPt = pagePoint(gx: CGFloat(run.x0) + 0.5, gy: yCoord)
+            let endPt = pagePoint(gx: CGFloat(run.x1) + 0.5, gy: yCoord)
+            let dist = hypot(endPt.x - startPt.x, endPt.y - startPt.y)
+            let segCount = max(1, Int((dist / 5.0).rounded(.up)))
+            var pts: [CGPoint] = []
+            pts.reserveCapacity(segCount + 1)
+            for k in 0...segCount {
+                let t = CGFloat(k) / CGFloat(segCount)
+                pts.append(CGPoint(x: startPt.x + (endPt.x - startPt.x) * t, y: startPt.y + (endPt.y - startPt.y) * t))
+            }
+            let strokeWidth = cellH * CGFloat(runStride) * 1.24
+            if let s = makeStroke(pts: pts, width: strokeWidth, color: run.color) {
+                strokes.append(s)
+            }
+        }
+
+        return strokes
     }
 
     /// 切换方角 / 圆角。

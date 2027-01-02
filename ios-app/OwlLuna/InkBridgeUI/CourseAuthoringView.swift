@@ -726,6 +726,8 @@ final class CourseAuthoringPresenter {
     init(workspaceURL: URL? = nil, tasks: CourseAuthoringTasks? = nil) {
         self.workspaceURL = workspaceURL
         self.tasks = tasks ?? CourseAuthoringTasks()
+        CourseAuthoringVoiceInputService.installIfNeeded()
+        CourseAuthoringMediaDecoderService.installIfNeeded()
     }
 
     func refreshStaged() async {
@@ -1053,6 +1055,8 @@ final class CourseEditorContainer: UIViewController, CourseEditorParentContainer
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        CourseAuthoringVoiceInputService.installIfNeeded()
+        CourseAuthoringMediaDecoderService.installIfNeeded()
         view.backgroundColor = .systemBackground
         if let previous = editor.parent as? any CourseEditorParentContainer, previous !== self {
             previous.detachHostedEditor()
@@ -1132,6 +1136,8 @@ final class CourseSplitEditorContainer: UIViewController, CourseEditorParentCont
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        CourseAuthoringVoiceInputService.installIfNeeded()
+        CourseAuthoringMediaDecoderService.installIfNeeded()
         view.backgroundColor = .systemBackground
         if let previous = editor.parent as? any CourseEditorParentContainer, previous !== self {
             previous.detachHostedEditor()

@@ -3742,13 +3742,13 @@ private struct IBCreateAndImportPopoverCard: View {
                 .font(IBFont.subheadSemibold)
                 .foregroundStyle(IBColor.textPrimary)
 
-            // ① 本地文件夹 / 系统文件（PDF / HTML / ZIP / OwlLuna）
+            // ① 本地文件夹 / 系统文件（PDF / Word / Excel / PPT / MD / HTML / ZIP / OwlLuna）
             Button {
                 onImportLocalFiles(targetSubjectID)
             } label: {
                 importSourceRow(
                     title: "本地文件夹 / 系统文件",
-                    subtitle: "支持 PDF、HTML 课件、ZIP 课件包与 OwlLuna 笔记包"
+                    subtitle: "支持 PDF / Word / Excel / PPT / MD / HTML / ZIP / OwlLuna"
                 ) {
                     InkBridgeIcon(.importDoc, size: 17, color: IBColor.accent)
                 }
@@ -3771,7 +3771,7 @@ private struct IBCreateAndImportPopoverCard: View {
 
                 if showingShareGuide {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("1. 在微信或第三方应用中打开 PDF / HTML / ZIP 文件，点击右上角「用其他应用打开」并选择「墨页」即可自动导入。")
+                        Text("1. 在微信或第三方应用中打开 PDF / Word / Excel / PPT / MD / HTML / ZIP 文件，点击右上角「用其他应用打开」并选择「墨页」即可自动导入。")
                             .font(IBFont.caption)
                             .foregroundStyle(IBColor.textSecondary)
                         Text("2. 也可复制网页链接或 HTML 代码后，点下方按钮直接导入。")

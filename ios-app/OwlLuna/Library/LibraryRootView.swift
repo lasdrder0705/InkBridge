@@ -334,10 +334,10 @@ struct LibraryRootView: View {
                 .presentationSizing(.page)
         }
         .background {
-            // 统一文件导入器：支持 HTML / ZIP 互动课件、PDF 讲义与 OwlLuna 笔记包
+            // 统一文件导入器：支持 PDF / Word / Excel / PPT / Markdown / TXT / CSV / RTF / HTML / ZIP / 图片与 OwlLuna 笔记包
             Color.clear.fileImporter(
                 isPresented: $importingCoursewareFiles,
-                allowedContentTypes: [.html, .zip, .pdf] + NotebookFile.importContentTypes,
+                allowedContentTypes: OfficeAndMarkdownImporter.supportedImportContentTypes,
                 allowsMultipleSelection: true
             ) { result in
                 let targetSubject = pendingImportSubjectID
@@ -450,7 +450,7 @@ struct LibraryRootView: View {
     /// Files or dropped on the app's icon, waits the same way to be asked where it goes.
     private func follow(_ url: URL) {
         let ext = url.pathExtension.lowercased()
-        if ext == "html" || ext == "htm" || ext == "zip" {
+        if ext == "html" || ext == "htm" || ext == "zip" || OfficeAndMarkdownImporter.isConvertibleToPDF(url) {
             importExternalCoursewareURLs([url])
             return
         }

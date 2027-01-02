@@ -329,4 +329,55 @@ final class SkydiveDeferredBargeInTests: XCTestCase {
             XCTFail("主动静音结算应抢救短突发语音，实际结果：\(String(describing: flushed))")
         }
     }
+
+    // MARK: 6. NeuTTS 英文柔化去齿音、柔和 RMS 夹紧、22ms 升余弦交叉淡变与无 0.0 空气底噪桥接
+
+    func testNeuTTSEnglishTimbreSofteningRMSClampAndNaturalCrossfadeBridge() {
+        XCTAssertTrue((20...24).contains(NeuTTSLocalEngine.crossfadeDurationMs))
+        XCTAssertTrue((35...50).contains(NeuTTSLocalEngine.distinctInterLetterPauseMs))
+        XCTAssertTrue((35...50).contains(NeuTTSLocalEngine.letterBoundaryPauseMs))
+        XCTAssertEqual(NeuTTSLocalEngine.englishRMSGainRange.lowerBound, 0.82, accuracy: 1e-5)
+        XCTAssertEqual(NeuTTSLocalEngine.englishRMSGainRange.upperBound, 1.15, accuracy: 1e-5)
+
+        // 1) RMS 夹紧验证：极弱英文不会被暴拉超 1.15x，极响英文不会被过度压低低于 0.82x
+        let quiet = [Float](repeating: 0.02, count: 480)
+        let alignedUp = NeuTTSLocalEngine.alignEnglishRMS(quiet, referenceChineseRMS: 0.20)
+        XCTAssertEqual(alignedUp[0] / quiet[0], 1.15, accuracy: 0.02)
+
+        let loud = [Float](repeating: 0.20, count: 480)
+        let alignedDown = NeuTTSLocalEngine.alignEnglishRMS(loud, referenceChineseRMS: 0.05)
+        XCTAssertEqual(alignedDown[0] / loud[0], 0.82, accuracy: 0.02)
+
+        // 2) 高频去齿音柔化：衰减 9kHz 金属刺耳正弦，但基本保留 1kHz 人声基频
+        let sr = Double(NeuTTSLocalEngine.outputSampleRate)
+        let lowFreq = (0..<1200).map { Float(0.3 * sin(2.0 * .pi * 1_000.0 * Double($0) / sr)) }
+        let highFreq = (0..<1200).map { Float(0.3 * sin(2.0 * .pi * 9_000.0 * Double($0) / sr)) }
+        let lowSoft = NeuTTSLocalEngine.softenEnglishTimbre(lowFreq)
+        let highSoft = NeuTTSLocalEngine.softenEnglishTimbre(highFreq)
+        func rms(_ x: [Float]) -> Float {
+            sqrt(x.reduce(0) { $0 + $1 * $1 } / Float(max(1, x.count)))
+        }
+        let lowRatio = rms(lowSoft) / rms(lowFreq)
+        let highRatio = rms(highSoft) / rms(highFreq)
+        XCTAssertGreaterThan(lowRatio, 0.94, "1kHz 人声基频应几乎无损保留")
+        XCTAssertLessThan(highRatio, lowRatio - 0.08, "9kHz 金属高频应受到明显柔化衰减")
+
+        // 3) 空气底噪桥接：非死寂全 0.0，且振幅极低（<= 0.0004）
+        let bridge = NeuTTSLocalEngine.makeNaturalBridgeFloor(sampleCount: 960, referenceRMS: 0.08)
+        XCTAssertEqual(bridge.count, 960)
+        XCTAssertTrue(bridge.contains(where: { abs($0) > 1e-7 }), "过渡桥接不得为死寂数字 0.0 硬切")
+        let maxAmp = bridge.map { abs($0) }.max() ?? 0
+        XCTAssertLessThanOrEqual(maxAmp, 0.0004, "自然空气底噪振幅必须保持极低不可闻嘶声")
+
+        // 4) 升余弦交叉淡变：从 +0.5 到 -0.5 跨接无突变跳阶
+        let tail = [Float](repeating: 0.5, count: 600)
+        let head = [Float](repeating: -0.5, count: 600)
+        let xfade = NeuTTSLocalEngine.raisedCosineCrossfade(tail: tail, head: head, overlapSamples: 528)
+        XCTAssertEqual(xfade.count, 600 + 600 - 528)
+        var maxStep: Float = 0
+        for i in 1..<xfade.count {
+            maxStep = max(maxStep, abs(xfade[i] - xfade[i - 1]))
+        }
+        XCTAssertLessThan(maxStep, 0.01, "22ms 升余弦交叉淡变相邻采样最大跳变必须平滑极小")
+    }
 }

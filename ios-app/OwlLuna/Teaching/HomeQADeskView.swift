@@ -112,11 +112,7 @@ struct HomeQADeskView: View {
     }
 
     private static var supportedImportTypes: [UTType] {
-        var types: [UTType] = [.pdf, .image, .plainText, .html]
-        if let markdown = UTType(filenameExtension: "md") {
-            types.append(markdown)
-        }
-        return types
+        OfficeAndMarkdownImporter.qaSupportedImportContentTypes
     }
 
     private var hasActiveBoardOrDraft: Bool {
@@ -404,7 +400,7 @@ struct HomeQADeskView: View {
             Menu {
                 Button("拍照拍题") { openCameraSafely() }
                 Button("从相册选取题图") { showingPhotoPicker = true }
-                Button("导入文件（PDF / 图片 / 文本 / HTML）") { showingFileImporter = true }
+                Button("导入文件（PDF / Word / Excel / PPT / MD / 图片）") { showingFileImporter = true }
                 Button("临时手写草稿板") { showingScratchpad = true }
                 Button("粘贴剪贴板图片") { pasteImageFromClipboard() }
                 Divider()
@@ -526,7 +522,7 @@ struct HomeQADeskView: View {
                         icon: .importDoc,
                         tint: IBColor.textPrimary,
                         title: "导入文件",
-                        detail: "PDF 选页 · 图片 · 文本 · HTML",
+                        detail: "PDF · Word · Excel · PPT · MD · 图片",
                         id: "homeQA.fileButton"
                     ) { showingFileImporter = true }
 
@@ -906,12 +902,12 @@ struct HomeQADeskView: View {
     private func handleImportedFile(at url: URL) {
         photoImport?.cancel()
         let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
         let ext = url.pathExtension.lowercased()
         let fileName = url.deletingPathExtension().lastPathComponent
 
         if ext == "pdf" {
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             guard let pdfDoc = PDFDocument(url: url), pdfDoc.pageCount > 0 else {
                 showStatus("PDF 文件无法打开或为空。", isError: true)
                 return
@@ -924,7 +920,8 @@ struct HomeQADeskView: View {
             return
         }
 
-        if ["png", "jpg", "jpeg", "heic", "webp", "bmp", "tiff", "gif"].contains(ext) {
+        if OfficeAndMarkdownImporter.isImageFile(url) {
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             guard let data = try? Data(contentsOf: url), let image = UIImage(data: data) else {
                 showStatus("无法读取该图片文件。", isError: true)
                 return
@@ -933,11 +930,84 @@ struct HomeQADeskView: View {
             return
         }
 
-        // 纯文本 / Markdown / HTML 文件
-        guard let rawData = try? Data(contentsOf: url),
-              let rawString = String(data: rawData, encoding: .utf8) ?? String(data: rawData, encoding: .unicode) else {
-            showStatus("无法以文本格式读取该文件。", isError: true)
+        // Word / Excel / PPT / RTF 文档：先安全拷贝到临时文件后异步转换为 PDF（支持多页选页或直接解析正文送答疑）
+        if OfficeAndMarkdownImporter.wordExtensions.contains(ext)
+            || OfficeAndMarkdownImporter.excelExtensions.contains(ext)
+            || OfficeAndMarkdownImporter.pptExtensions.contains(ext) {
+            let tempCopy = FileManager.default.temporaryDirectory
+                .appendingPathComponent("homeqa-office-\(UUID().uuidString).\(ext)")
+            let copiedOK: Bool
+            do {
+                let rawData = try Data(contentsOf: url)
+                try rawData.write(to: tempCopy, options: .atomic)
+                copiedOK = true
+            } catch {
+                copiedOK = false
+            }
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            guard copiedOK else {
+                showStatus("无法读取文档「\(url.lastPathComponent)」。", isError: true)
+                return
+            }
+
+            showStatus("正在离线解析「\(fileName)」…", isError: false)
+            photoImport = Task { @MainActor in
+                defer { try? FileManager.default.removeItem(at: tempCopy) }
+                do {
+                    let converted = try await OfficeAndMarkdownImporter.convertToPDF(
+                        sourceURL: tempCopy,
+                        title: fileName
+                    )
+                    defer { converted.cleanup() }
+                    guard !Task.isCancelled else { return }
+                    if let pdfData = try? Data(contentsOf: converted.pdfURL),
+                       let pdfDoc = PDFDocument(data: pdfData),
+                       pdfDoc.pageCount > 0 {
+                        statusMessage = nil
+                        if pdfDoc.pageCount == 1 {
+                            renderAndPreparePDFPage(document: pdfDoc, pageIndex: 0, fileName: fileName)
+                        } else {
+                            pendingPDF = PendingPDFDocument(fileName: fileName, document: pdfDoc)
+                        }
+                        return
+                    }
+                    let fallbackText = String(converted.extractedText.prefix(6_000))
+                    if !fallbackText.isEmpty {
+                        statusMessage = nil
+                        preparePlainTextMaterial(fileName: fileName, text: fallbackText)
+                    } else {
+                        showStatus("未能从该文档提取有效内容。", isError: true)
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    let fallbackText = await OfficeAndMarkdownImporter.extractReadableText(from: tempCopy)
+                    let bounded = String(fallbackText.prefix(6_000))
+                    if !bounded.isEmpty {
+                        statusMessage = nil
+                        preparePlainTextMaterial(fileName: fileName, text: bounded)
+                    } else {
+                        showStatus("导入文档失败：\(error.localizedDescription)", isError: true)
+                    }
+                }
+            }
             return
+        }
+
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        // 纯文本 / Markdown / HTML 文件
+        guard let rawData = try? Data(contentsOf: url) else {
+            showStatus("无法读取该文件。", isError: true)
+            return
+        }
+        let rawString: String
+        if let utf8 = String(data: rawData, encoding: .utf8) {
+            rawString = utf8
+        } else if let utf16 = String(data: rawData, encoding: .unicode) {
+            rawString = utf16
+        } else {
+            let gbEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+            rawString = String(data: rawData, encoding: gbEncoding) ?? String(decoding: rawData, as: UTF8.self)
         }
         let cleanedText = ext == "html" || ext == "htm"
             ? Self.stripHTMLToPlainText(rawString)
@@ -948,15 +1018,19 @@ struct HomeQADeskView: View {
             return
         }
 
+        preparePlainTextMaterial(fileName: fileName, text: bounded)
+    }
+
+    private func preparePlainTextMaterial(fileName: String, text: String) {
         let source = LessonSource(
             kind: .fileAttachment,
             summary: fileName,
-            ocrText: bounded,
+            ocrText: text,
             isReadOnly: true
         )
         let draft = LessonMaterialDraft(
             source: source,
-            existingSummary: bounded,
+            existingSummary: text,
             initialQuestion: "请结合这份材料帮我讲解重点题目。"
         )
         controller.prepare(material: draft, skipConfirmation: !store.bindings.teaching.confirmMaterialBeforeSend)

@@ -4,7 +4,7 @@ import {addImage,assetToken} from './project.js';
 import {publicLink} from './sources.js';
 import {limit} from './edits.js';
 
-const attachmentName=t=>({point:'点选',lasso:'圈选',image:'图片',page:'网页',code:'源码',link:'链接'}[t]||'引用');
+const attachmentName=t=>({point:'点选',lasso:'圈选',image:'图片',page:'网页',code:'源码',link:'链接',file:'文件'}[t]||'引用');
 export function createAttachments(api) {
   let items=[],picking='',serial=0;
   const draw=()=>api.changed();
@@ -26,6 +26,22 @@ export function createAttachments(api) {
     items=items.filter(item=>['page','link'].includes(item.type)||item.type==='image'&&item.bytes);
     stopPick().catch(showError);draw();
   }
+  function attachFiles(entries){
+    if(!Array.isArray(entries)||!entries.length)return;
+    const normalized=entries.map(e=>({
+      type:'file',
+      label:limit(e.name||e.path||'工程文件',64),
+      path:e.path||e.name||'',
+      name:e.name||e.path||'',
+      mime:e.mime||'',
+      category:e.category||'document',
+      summary:limit(e.summary||'',220),
+      excerpt:limit(e.excerpt||'',3200),
+      ...(e.token?{token:e.token}:{})
+    }));
+    const space=Math.max(0,12-items.length);
+    if(space>0)append(normalized.slice(0,space));
+  }
   function remove(item){items=items.filter(i=>item!==i);draw()}
   function inspect(item) {
     const nodes=[];
@@ -34,6 +50,7 @@ export function createAttachments(api) {
       img.alt=item.label;img.src=item.thumbnail;nodes.push(img);
     }
     nodes.push(el('p','dialog-text',item.label));
+    if(item.summary)nodes.push(el('p','tiny',item.summary));
     if(item.elements?.length)for(const part of item.elements){
       nodes.push(box('two-lines',el('code','',limit(part.selector,260)),el('span','tiny',limit(part.text,240))));
     }
@@ -56,7 +73,7 @@ export function createAttachments(api) {
       if(item.thumbnail){
         const img=el('img','chip-image');
         img.src=item.thumbnail;img.alt='';b.append(img);
-      }else b.append(icon(({page:'globe',link:'link',code:'code'})[item.type]||'document'));
+      }else b.append(icon(({page:'globe',link:'link',code:'code',file:'folder'})[item.type]||'document'));
       b.append(el('span','',limit(item.label,32)));
       const cross=btn('',()=>remove(item),'icon-button chip-remove','close');
       cross.title='移除 '+item.label;cross.setAttribute('aria-label',cross.title);
@@ -210,6 +227,6 @@ export function createAttachments(api) {
     return {doc,data,images};
   }
   return {detachProject,get items(){return items},get picking(){return picking},get latest(){return items.findLast(r=>r.type==='point'||r.type==='lasso')},
-    clear,render,select,stopPick,quoteCode,linkDialog,quotePage,choose,listen,mention,prepare,
+    clear,render,select,stopPick,quoteCode,linkDialog,quotePage,choose,listen,mention,attachFiles,prepare,
     removeLast:()=>{items.pop();draw()}};
 }

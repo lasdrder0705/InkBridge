@@ -7,6 +7,14 @@ import UIKit
 
 // MARK: - 实时语音看屏协同会话总控（连接音频、激光视觉融合、传输引擎与原生无冲突 PencilKit 提交）
 
+/// Skydive 语音输入交互模式：默认微信式「按住说话，松手直接发送」，可随时切换为持续开麦「自由对话」。
+enum SkydiveVoiceInputMode: String, Equatable, Sendable {
+    /// 按住说话，松手直接发送（未按住时 100% 关闭静音屏蔽环境音）。
+    case pushToTalk
+    /// 持续开麦自由对话。
+    case freeHands
+}
+
 /// 墨页实时语音协同（Skydive 风格低延迟交互）总控制器：
 /// - 统一编排 `RealtimeAudioEngine`（VPIO 全双工 + Barge-In）、`LaserVisionFusionCoordinator`（激光笔圈选 + 画面融合）、
 ///   `RealtimeSessionTransport`（Gemini Live / OpenAI Realtime / 通用流式兜底）与 `ConflictFreeInkCommitter`（原生可编辑 `PKStroke` 零冲突写入）；
@@ -22,6 +30,12 @@ final class LiveVoiceSessionController {
     private(set) var isMuted: Bool = false
     private(set) var isSpeakerMuted: Bool = false
     private(set) var showSubtitles: Bool = true
+    /// 当前语音输入交互模式（默认 `.pushToTalk` 微信式按住说话，可随时切换 `.freeHands` 自由对话）。
+    private(set) var voiceInputMode: SkydiveVoiceInputMode = .pushToTalk
+    /// 微信式「按住说话」当前是否处于按住收音状态。
+    private(set) var isPushToTalkActive: Bool = false
+    /// 微信式「按住说话」手指上滑 >= 48pt 进入取消发送状态。
+    private(set) var isPushToTalkCancelling: Bool = false
     private(set) var micLevel: Double = 0
     private(set) var isSpeechDetected: Bool = false
     private(set) var userLiveTranscript: String = ""
@@ -131,6 +145,12 @@ final class LiveVoiceSessionController {
     @ObservationIgnored private var expectedDeferredInterruptEventsToIgnore: Int = 0
     /// 原生全双工通道本轮是否已收到通过有效校验的用户转写文字，防止环境噪音触发的空 `.interrupted` 误中止在途流水线。
     @ObservationIgnored private var hasValidUserTranscriptForActiveNativeTurn: Bool = false
+    /// 按住说话期间已产出的局部定稿片段（按住中不提前派发，待松手统一合并发送；上滑取消时全部丢弃）。
+    @ObservationIgnored private var pushToTalkAccumulatedFragments: [String] = []
+    @ObservationIgnored private var pushToTalkFlushFallbackTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingPushToTalkStartAfterActivation: Bool = false
+    @ObservationIgnored private var suppressNativeTranscriptAfterCancelledPTTUntil: CFTimeInterval = 0
+    @ObservationIgnored private static let voiceInputModeStorageKey = "inkbridge.liveVoice.inputMode.v1"
 
     /// 当前是否有正在执行的操作、思维/工具/落墨/流水线或在途扬声器播报。
     var isOperationCurrentlyExecuting: Bool {
@@ -197,6 +217,12 @@ final class LiveVoiceSessionController {
 
     init() {
         self.showSubtitles = UnifiedAIServiceStore.shared.bindings.realtimeVoice.showSubtitles
+        if let rawMode = UserDefaults.standard.string(forKey: Self.voiceInputModeStorageKey),
+           let savedMode = SkydiveVoiceInputMode(rawValue: rawMode) {
+            self.voiceInputMode = savedMode
+        } else {
+            self.voiceInputMode = .pushToTalk
+        }
         committer.onCrossPageCommitNotice = { [weak self] message in
             self?.showTransientActionHint(message, duration: 2.8)
         }
@@ -665,6 +691,13 @@ final class LiveVoiceSessionController {
         micLevel = 0
         isSpeechDetected = false
         isMuted = false
+        isPushToTalkActive = false
+        isPushToTalkCancelling = false
+        pendingPushToTalkStartAfterActivation = false
+        pushToTalkAccumulatedFragments.removeAll()
+        pushToTalkFlushFallbackTask?.cancel()
+        pushToTalkFlushFallbackTask = nil
+        suppressNativeTranscriptAfterCancelledPTTUntil = 0
         isTextOnlySession = false
         suppressOutputAudioUntilInterrupted = false
         recentAssistantSpokenText = ""
@@ -693,6 +726,149 @@ final class LiveVoiceSessionController {
             return
         }
         setMuted(!isMuted)
+    }
+
+    /// 切换 Skydive 语音输入交互模式（微信式「按住说话」 vs 持续开麦「自由对话」）。
+    func setVoiceInputMode(_ mode: SkydiveVoiceInputMode) {
+        guard voiceInputMode != mode else { return }
+        voiceInputMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.voiceInputModeStorageKey)
+        guard isActive, !isTextOnlySession else { return }
+        switch mode {
+        case .pushToTalk:
+            if isPushToTalkActive {
+                endPushToTalk(cancelled: true)
+            } else {
+                isSpeechDetected = false
+                isMuted = true
+                audioEngine.setMuted(true, flushPendingSpeech: false)
+            }
+            showTransientActionHint("已切至按住说话模式", duration: 1.6)
+        case .freeHands:
+            isPushToTalkActive = false
+            isPushToTalkCancelling = false
+            pendingPushToTalkStartAfterActivation = false
+            pushToTalkAccumulatedFragments.removeAll()
+            pushToTalkFlushFallbackTask?.cancel()
+            pushToTalkFlushFallbackTask = nil
+            setMuted(false)
+            showTransientActionHint("已切至自由对话模式", duration: 1.6)
+        }
+    }
+
+    func toggleVoiceInputMode() {
+        setVoiceInputMode(voiceInputMode == .pushToTalk ? .freeHands : .pushToTalk)
+    }
+
+    /// 微信式「按住说话」按下：立即开启麦克风收音（若尚未启动会话则自动建连并开启），绝不提前打断在途操作或播报。
+    func beginPushToTalk() {
+        guard !isSuspendedForTeaching else { return }
+        if voiceInputMode != .pushToTalk {
+            voiceInputMode = .pushToTalk
+            UserDefaults.standard.set(SkydiveVoiceInputMode.pushToTalk.rawValue, forKey: Self.voiceInputModeStorageKey)
+        }
+        lastError = nil
+        pushToTalkFlushFallbackTask?.cancel()
+        pushToTalkFlushFallbackTask = nil
+        pendingLocalFallbackTask?.cancel()
+        pendingLocalFallbackTask = nil
+        pushToTalkAccumulatedFragments.removeAll()
+        latestLocalSpeechPreview = ""
+        isPushToTalkActive = true
+        isPushToTalkCancelling = false
+
+        if !isActive || isTextOnlySession {
+            pendingPushToTalkStartAfterActivation = true
+            if isTextOnlySession {
+                stop()
+                isPushToTalkActive = true
+                isPushToTalkCancelling = false
+                pendingPushToTalkStartAfterActivation = true
+            }
+            if state != .connecting {
+                Task { @MainActor [weak self] in
+                    await self?.start()
+                }
+            }
+            return
+        }
+
+        isMuted = false
+        audioEngine.beginPushToTalkCapture()
+    }
+
+    /// 更新微信式「按住说话」手指上滑取消态（上滑距离 >= 48pt 为 `true`）。
+    func updatePushToTalkCancelling(_ cancelling: Bool) {
+        guard isPushToTalkActive, isPushToTalkCancelling != cancelling else { return }
+        isPushToTalkCancelling = cancelling
+    }
+
+    /// 微信式「按住说话」松手：
+    /// - `cancelled == true`（上滑取消）：立即关闭麦克风并丢弃本次音频缓冲，不发送、不打断当前任务；
+    /// - `cancelled == false`（松开发送）：立即关闭麦克风并冲刷完整按住音频转写后直接发送。
+    func endPushToTalk(cancelled: Bool) {
+        guard isPushToTalkActive || pendingPushToTalkStartAfterActivation else { return }
+        let shouldCancel = cancelled || isPushToTalkCancelling
+        isPushToTalkActive = false
+        isPushToTalkCancelling = false
+        pendingPushToTalkStartAfterActivation = false
+        pushToTalkFlushFallbackTask?.cancel()
+        pushToTalkFlushFallbackTask = nil
+
+        if shouldCancel {
+            pushToTalkAccumulatedFragments.removeAll()
+            pendingLocalFallbackTask?.cancel()
+            pendingLocalFallbackTask = nil
+            deepSeekASRTask?.cancel()
+            deepSeekASRTask = nil
+            latestLocalSpeechPreview = ""
+            userLiveTranscript = ""
+            isSpeechDetected = false
+            isMuted = true
+            suppressNativeTranscriptAfterCancelledPTTUntil = CACurrentMediaTime() + 1.2
+            audioEngine.endPushToTalkCapture(discard: true)
+            if activeActionHint == nil {
+                showTransientActionHint("已取消发送", duration: 1.2)
+            }
+            return
+        }
+
+        isSpeechDetected = false
+        isMuted = true
+        guard isActive, !isTextOnlySession else {
+            pushToTalkAccumulatedFragments.removeAll()
+            return
+        }
+
+        audioEngine.endPushToTalkCapture(discard: false)
+        if let activeTransport = transport, activeTransport.consumesRawAudioStream {
+            enqueueRawAudioTransportOp {
+                await activeTransport.finishAudioInputTurn()
+            }
+        }
+
+        // 若按住期间已有局部定稿片段累积，而松手瞬间已无剩余尾音可冲刷，则在短暂等待后自动合并发送，防丢句
+        if !pushToTalkAccumulatedFragments.isEmpty, let activeTransport = transport, !activeTransport.consumesRawAudioStream {
+            pushToTalkFlushFallbackTask = Task { @MainActor [weak self, weak activeTransport] in
+                try? await Task.sleep(for: .milliseconds(720))
+                guard !Task.isCancelled, let self, let activeTransport, self.isActive else { return }
+                let combined = self.consumePushToTalkCombinedText(appending: nil)
+                guard !combined.isEmpty else { return }
+                self.dispatchFinalUtteranceIfUnique(combined, to: activeTransport)
+            }
+        }
+    }
+
+    private func consumePushToTalkCombinedText(appending tail: String?) -> String {
+        var parts = pushToTalkAccumulatedFragments
+        pushToTalkAccumulatedFragments.removeAll()
+        if let tail {
+            let trimmedTail = tail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedTail.isEmpty, parts.last != trimmedTail {
+                parts.append(trimmedTail)
+            }
+        }
+        return parts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// 切换麦克风静音状态（未暂停/未结束会话）：
@@ -871,11 +1047,13 @@ final class LiveVoiceSessionController {
             && !deepSeekCloudASRDisabled
         audioEngine.captureUtteranceWAVForCloudASR = enableDeepSeekWAV
 
+        let startInPushToTalkStandby = (voiceInputMode == .pushToTalk && !isPushToTalkActive)
         try await audioEngine.start(
             inputSampleRate: activeTransport.preferredInputSampleRate,
             outputSampleRate: 24_000,
             enableBargeIn: config.enableBargeIn,
-            useFallbackSpeechRecognition: !activeTransport.consumesRawAudioStream
+            useFallbackSpeechRecognition: !activeTransport.consumesRawAudioStream,
+            startMuted: startInPushToTalkStandby
         )
         audioEngine.setSpeakerMuted(isSpeakerMuted)
         if config.enableVoicePlayback && !isSpeakerMuted {
@@ -884,8 +1062,19 @@ final class LiveVoiceSessionController {
         fusionCoordinator.startObservingLaser()
 
         isActive = true
-        isMuted = false
         isTextOnlySession = false
+        if voiceInputMode == .pushToTalk {
+            if pendingPushToTalkStartAfterActivation && isPushToTalkActive {
+                pendingPushToTalkStartAfterActivation = false
+                isMuted = false
+                audioEngine.beginPushToTalkCapture()
+            } else {
+                pendingPushToTalkStartAfterActivation = false
+                isMuted = true
+            }
+        } else {
+            isMuted = false
+        }
         state = .listening
 
         // 原生实时 WebSocket 模式立刻推首帧；流式极速模式延迟 200ms 在后台静默预缓存一帧 640px 轻量画面，
@@ -1173,21 +1362,41 @@ final class LiveVoiceSessionController {
                     recentAssistantSpokenText: self.recentAssistantSpokenText,
                     isWithinEchoWindow: self.isWithinSpeakerEchoWindow
                 ) {
-                    self.showUserTranscript(validPreview, autoClearAfter: nil)
+                    let previewText = self.pushToTalkAccumulatedFragments.isEmpty
+                        ? validPreview
+                        : (self.pushToTalkAccumulatedFragments + [validPreview]).joined(separator: " ")
+                    self.showUserTranscript(previewText, autoClearAfter: nil)
+                }
+                return
+            }
+            // 按住说话期间若因句中短停顿提前产出 final，暂存入按住缓冲，等待松手时统一发送（上滑取消则整段丢弃）
+            if self.isPushToTalkActive {
+                let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty, self.pushToTalkAccumulatedFragments.last != cleaned {
+                    self.pushToTalkAccumulatedFragments.append(cleaned)
+                }
+                let preview = self.pushToTalkAccumulatedFragments.joined(separator: " ")
+                if !preview.isEmpty {
+                    self.showUserTranscript(preview, autoClearAfter: nil)
                 }
                 return
             }
             self.isSpeechDetected = false
+            self.pushToTalkFlushFallbackTask?.cancel()
+            self.pushToTalkFlushFallbackTask = nil
+            let mergedText = self.pushToTalkAccumulatedFragments.isEmpty
+                ? text
+                : self.consumePushToTalkCombinedText(appending: text)
             if self.audioEngine.captureUtteranceWAVForCloudASR && !self.deepSeekCloudASRDisabled {
                 // DeepSeek 双轨识别：稍候云端 WAV 转写结果（900ms 兜底），避免端侧与云端双触发
                 self.pendingLocalFallbackTask?.cancel()
                 self.pendingLocalFallbackTask = Task { @MainActor [weak self, weak activeTransport] in
                     try? await Task.sleep(for: .milliseconds(900))
                     guard !Task.isCancelled, let self, let activeTransport, self.isActive else { return }
-                    self.dispatchFinalUtteranceIfUnique(text, to: activeTransport)
+                    self.dispatchFinalUtteranceIfUnique(mergedText, to: activeTransport)
                 }
             } else {
-                self.dispatchFinalUtteranceIfUnique(text, to: activeTransport)
+                self.dispatchFinalUtteranceIfUnique(mergedText, to: activeTransport)
             }
         }
 
@@ -1457,6 +1666,9 @@ final class LiveVoiceSessionController {
             }
 
         case .userTranscript(let text, let isFinal):
+            if CACurrentMediaTime() < suppressNativeTranscriptAfterCancelledPTTUntil {
+                return
+            }
             let operationActive = isOperationCurrentlyExecuting
             guard let validText = SkydiveTranscriptBargeInFilter.normalizedValidUtterance(
                 text,
@@ -1669,6 +1881,13 @@ final class LiveVoiceSessionController {
     ) {
         isActive = true
         self.isTextOnlySession = isTextOnlySession
+        self.voiceInputMode = .freeHands
+        self.isPushToTalkActive = false
+        self.isPushToTalkCancelling = false
+        self.pendingPushToTalkStartAfterActivation = false
+        self.pushToTalkAccumulatedFragments.removeAll()
+        self.pushToTalkFlushFallbackTask?.cancel()
+        self.pushToTalkFlushFallbackTask = nil
         isMuted = isTextOnlySession
         isFallbackStreamingMode = isFallbackStreaming
         state = utterance.isEmpty ? .listening : .thinking

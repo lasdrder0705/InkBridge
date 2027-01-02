@@ -50,6 +50,85 @@ extension PaperTemplate {
         default: 0
         }
     }
+
+    /// 是否支持方格/点阵/坐标纸柔和网格吸附。
+    var supportsGridSnap: Bool {
+        self == .grid || self == .dotted || self == .coordinate
+    }
+
+    /// 计算点在方格本、点阵本或坐标纸上的柔和吸附格点（与实际绘制间距和原点完全同源；超出柔和半径返回 nil）。
+    static func gridSnapPoint(
+        near point: CGPoint,
+        in pageSize: CGSize,
+        template: PaperTemplate,
+        radius: CGFloat = 6.0
+    ) -> CGPoint? {
+        guard pageSize.width > 0, pageSize.height > 0, radius > 0 else { return nil }
+        let unit = pageSize.width / 800
+        guard unit > 0 else { return nil }
+
+        switch template {
+        case .grid, .dotted:
+            let spacing = 26 * unit
+            guard spacing > 0 else { return nil }
+            let col = max(1, Int((point.x / spacing).rounded()))
+            let row = max(1, Int((point.y / spacing).rounded()))
+            var gx = CGFloat(col) * spacing
+            if gx >= pageSize.width { gx = max(spacing, CGFloat(col - 1) * spacing) }
+            var gy = CGFloat(row) * spacing
+            if gy >= pageSize.height { gy = max(spacing, CGFloat(row - 1) * spacing) }
+            guard gx < pageSize.width, gy < pageSize.height else { return nil }
+            return hypot(point.x - gx, point.y - gy) <= radius ? CGPoint(x: gx, y: gy) : nil
+
+        case .coordinate:
+            let step = 20 * unit
+            guard step > 0 else { return nil }
+            let originX = (pageSize.width * 0.5 / step).rounded() * step
+            let originY = (pageSize.height * 0.5 / step).rounded() * step
+            let gx = originX + ((point.x - originX) / step).rounded() * step
+            let gy = originY + ((point.y - originY) / step).rounded() * step
+            guard gx >= 0, gx <= pageSize.width, gy >= 0, gy <= pageSize.height else { return nil }
+            return hypot(point.x - gx, point.y - gy) <= radius ? CGPoint(x: gx, y: gy) : nil
+
+        default:
+            return nil
+        }
+    }
+
+    /// 对方格本、点阵本或坐标纸上的识别图形（直线、矩形/多边形、圆/椭圆、三点曲线）端点与控制点应用柔和格点吸附。
+    static func softSnapShape(
+        _ shape: SnappedShape,
+        in pageSize: CGSize,
+        template: PaperTemplate,
+        radius: CGFloat = 6.0
+    ) -> SnappedShape {
+        guard template.supportsGridSnap else { return shape }
+        func snap(_ p: CGPoint) -> CGPoint {
+            gridSnapPoint(near: p, in: pageSize, template: template, radius: radius) ?? p
+        }
+        switch shape {
+        case .line(let a, let b):
+            let sa = snap(a), sb = snap(b)
+            guard hypot(sb.x - sa.x, sb.y - sa.y) >= 8 else { return shape }
+            return .line(sa, sb)
+        case .arrow(let a, let b, let head):
+            let sa = snap(a), sb = snap(b)
+            guard hypot(sb.x - sa.x, sb.y - sa.y) >= 8 else { return shape }
+            return .arrow(sa, sb, head: head)
+        case .polygon(let corners):
+            let snapped = corners.map(snap)
+            return .polygon(snapped)
+        case .polyline(let pts):
+            return .polyline(pts.map(snap))
+        case .ellipse(let center, let radii, let rotation):
+            let sc = snap(center)
+            return .ellipse(center: sc, radii: radii, rotation: rotation)
+        case .curve(let start, let mid, let end):
+            let ss = snap(start), sm = snap(mid), se = snap(end)
+            guard hypot(se.x - ss.x, se.y - ss.y) >= 8 else { return shape }
+            return .curve(start: ss, mid: sm, end: se)
+        }
+    }
 }
 
 private extension PaperTemplate {

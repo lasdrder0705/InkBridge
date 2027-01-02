@@ -22,8 +22,16 @@ struct LiveVoicePillStatusPresentation: Equatable, Sendable {
         isMuted: Bool,
         isWritingInk: Bool,
         isSpeechDetected: Bool,
-        state: RealtimeConnectionState
+        state: RealtimeConnectionState,
+        isPushToTalkMode: Bool = false,
+        isPushToTalkActive: Bool = false,
+        isPushToTalkCancelling: Bool = false
     ) -> LiveVoicePillStatusPresentation {
+        if isPushToTalkActive {
+            return isPushToTalkCancelling
+                ? .init(label: "松开取消", tone: .danger, showsActiveMeter: false)
+                : .init(label: "松开发送", tone: .aiCyan, showsActiveMeter: true)
+        }
         if isTextOnlySession {
             if state == .thinking {
                 return .init(label: "思考中", tone: .accent, showsActiveMeter: true)
@@ -45,6 +53,9 @@ struct LiveVoicePillStatusPresentation: Equatable, Sendable {
         case .speaking:
             return .init(label: "播报中", tone: .aiCyan, showsActiveMeter: true)
         case .connected, .listening:
+            if isPushToTalkMode && isMuted {
+                return .init(label: "按住说话", tone: .neutral, showsActiveMeter: false)
+            }
             if isMuted {
                 return .init(label: "已静音", tone: .danger, showsActiveMeter: false)
             }
@@ -54,6 +65,61 @@ struct LiveVoicePillStatusPresentation: Equatable, Sendable {
         case .idle, .disconnected:
             return .init(label: "实时语音", tone: .neutral, showsActiveMeter: false)
         }
+    }
+}
+
+// MARK: - 微信式「按住说话，松手发送 / 上滑 >= 48pt 取消」纯函数状态机
+
+struct LiveVoicePushToTalkGestureStateMachine: Equatable, Sendable {
+    /// 上滑取消阈值（48pt）。
+    static let cancelSlideThreshold: CGFloat = 48.0
+    /// 闲置胶囊区分“轻点展开控制条”与“按住说话”的最小按住时长（秒）。
+    static let idleHoldMinDuration: TimeInterval = 0.16
+
+    enum ReleaseOutcome: Equatable, Sendable {
+        case none
+        case send
+        case cancel
+        case shortTap
+    }
+
+    private(set) var isPressing: Bool = false
+    private(set) var isCancelling: Bool = false
+    private(set) var startedAt: Date?
+
+    mutating func begin(now: Date = Date()) {
+        isPressing = true
+        isCancelling = false
+        startedAt = now
+    }
+
+    /// 根据垂直拖拽位移（向上为负值）实时更新取消态；返回是否跨越 48pt 阈值。
+    @discardableResult
+    mutating func updateVerticalTranslation(_ dy: CGFloat) -> Bool {
+        guard isPressing else { return false }
+        let nextCancelling = dy <= -Self.cancelSlideThreshold
+        let changed = (nextCancelling != isCancelling)
+        isCancelling = nextCancelling
+        return changed
+    }
+
+    mutating func finish(
+        allowShortTap: Bool = false,
+        now: Date = Date()
+    ) -> ReleaseOutcome {
+        guard isPressing else { return .none }
+        let wasCancelling = isCancelling
+        let elapsed = startedAt.map { now.timeIntervalSince($0) } ?? 0
+        isPressing = false
+        isCancelling = false
+        startedAt = nil
+        if wasCancelling {
+            return .cancel
+        }
+        if allowShortTap && elapsed < Self.idleHoldMinDuration {
+            return .shortTap
+        }
+        return .send
     }
 }
 
@@ -533,7 +599,7 @@ struct DraggableLiveVoicePillOverlay: View {
                         coordinateSpaceName: Self.stageCoordinateSpaceName,
                         longPressDuration: LiveVoicePillDragStateMachine.defaultLongPressDuration,
                         onLongPressActivated: {
-                            guard !dragMachine.isDragging else { return }
+                            guard !dragMachine.isDragging, !controller.isPushToTalkActive else { return }
                             let startOrigin = LiveVoicePillPlacementGeometry.resolvedOrigin(
                                 for: normalizedPosition,
                                 containerSize: containerSize,
@@ -650,6 +716,7 @@ struct LiveVoiceFloatingPill: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showQuickInput: Bool = false
     @State private var quickCommandText: String = ""
+    @State private var pttGestureMachine = LiveVoicePushToTalkGestureStateMachine()
     @FocusState private var isQuickInputFocused: Bool
     @GestureState private var isDragSequenceActive: Bool = false
 
@@ -681,6 +748,9 @@ struct LiveVoiceFloatingPill: View {
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.isActive)
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.state)
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.isMuted)
+        .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.voiceInputMode)
+        .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.isPushToTalkActive)
+        .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.isPushToTalkCancelling)
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.activeActionHint)
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.userLiveTranscript)
         .animation(IBMotion.adaptive(IBMotion.easeFast, reduceMotion: reduceMotion), value: controller.assistantLiveTranscript)
@@ -701,8 +771,12 @@ struct LiveVoiceFloatingPill: View {
         let slideEdge: Edge = expandsAuxiliaryBelow ? .top : .bottom
         let stripTransition = AnyTransition.opacity.combined(with: .move(edge: slideEdge))
 
-        // 1. 错误提示条始终展示（不受关闭字幕影响），附带一键重试与关闭
-        if let error = controller.lastError, !error.isEmpty {
+        // 0. 微信式「按住说话」声波液态玻璃浮层（最高优先显示，实时响应上滑 >= 48pt 切红警示态）
+        if controller.isPushToTalkActive {
+            pushToTalkWaveformOverlay
+                .transition(stripTransition)
+        } else if let error = controller.lastError, !error.isEmpty {
+            // 1. 错误提示条始终展示（不受关闭字幕影响），附带一键重试与关闭
             errorNoticeStrip(error)
                 .transition(stripTransition)
         } else if let pipelineText = controller.pipelineProgressText, !pipelineText.isEmpty {
@@ -858,33 +932,85 @@ struct LiveVoiceFloatingPill: View {
         )
     }
 
-    // MARK: - 闲置态内芯（融合极简快捷口令入口）
+    // MARK: - 闲置态内芯（默认支持微信式按住即说 + 短按展开控制条 + 快捷口令入口）
 
     private var idleCapsuleContent: some View {
         HStack(spacing: 0) {
-            Button {
-                performInteractiveAction {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    controller.toggleSession()
+            HStack(spacing: 6) {
+                LiveVoiceMicGlyph(
+                    isMuted: false,
+                    color: controller.isPushToTalkCancelling
+                        ? IBColor.danger
+                        : (controller.isPushToTalkActive ? IBColor.aiCyan : IBColor.textPrimary)
+                )
+                .frame(width: 15, height: 15)
+                if !compact {
+                    Text(
+                        controller.isPushToTalkActive
+                            ? (controller.isPushToTalkCancelling ? "松开取消" : "松开发送")
+                            : (controller.voiceInputMode == .pushToTalk ? "按住说话" : "实时语音")
+                    )
+                    .font(IBFont.caption)
+                    .foregroundStyle(
+                        controller.isPushToTalkCancelling
+                            ? IBColor.danger
+                            : (controller.isPushToTalkActive ? IBColor.aiCyan : IBColor.textPrimary)
+                    )
+                    .lineLimit(1)
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    LiveVoiceMicGlyph(isMuted: false, color: IBColor.textPrimary)
-                        .frame(width: 15, height: 15)
-                    if !compact {
-                        Text("实时语音")
-                            .font(IBFont.caption)
-                            .foregroundStyle(IBColor.textPrimary)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.leading, showsDragHandle ? 6 : (compact ? 10 : 12))
-                .padding(.trailing, compact ? 8 : 10)
-                .frame(height: 36)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("开启实时语音看屏协同")
+            .padding(.leading, showsDragHandle ? 6 : (compact ? 10 : 12))
+            .padding(.trailing, compact ? 10 : 12)
+            .frame(minWidth: compact ? 42 : 96)
+            .frame(height: 36)
+            .contentShape(Rectangle())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard !isBeingDragged else { return }
+                        if !pttGestureMachine.isPressing {
+                            pttGestureMachine.begin()
+                            if controller.voiceInputMode == .pushToTalk {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                controller.beginPushToTalk()
+                            }
+                        }
+                        if controller.voiceInputMode == .pushToTalk {
+                            let crossed = pttGestureMachine.updateVerticalTranslation(value.translation.height)
+                            if crossed {
+                                UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+                            }
+                            controller.updatePushToTalkCancelling(pttGestureMachine.isCancelling)
+                        }
+                    }
+                    .onEnded { _ in
+                        guard pttGestureMachine.isPressing else { return }
+                        let outcome = pttGestureMachine.finish(allowShortTap: true)
+                        if controller.voiceInputMode == .pushToTalk {
+                            switch outcome {
+                            case .shortTap:
+                                // 短按轻点：取消本次空录音，保持会话展开待命，便于用户切换模式或查看状态
+                                controller.endPushToTalk(cancelled: true)
+                                if !controller.isActive && controller.state != .connecting {
+                                    UISelectionFeedbackGenerator().selectionChanged()
+                                    controller.toggleSession()
+                                }
+                            case .cancel:
+                                controller.endPushToTalk(cancelled: true)
+                            case .send:
+                                controller.endPushToTalk(cancelled: false)
+                            case .none:
+                                break
+                            }
+                        } else if outcome != .none {
+                            performInteractiveAction {
+                                UISelectionFeedbackGenerator().selectionChanged()
+                                controller.toggleSession()
+                            }
+                        }
+                    }
+            )
+            .accessibilityLabel(controller.voiceInputMode == .pushToTalk ? "按住说话，松开发送；轻点展开语音控制" : "开启实时语音看屏协同")
 
             Rectangle()
                 .fill(IBColor.line)
@@ -908,40 +1034,106 @@ struct LiveVoiceFloatingPill: View {
         }
     }
 
-    // MARK: - 活跃态单行控制内芯
+    // MARK: - 活跃态单行控制内芯（微信式按住说话大热区 + 一键切自由对话）
 
     private var activeCapsuleContent: some View {
         let presentation = statusPresentation
+        let isPTTMode = (controller.voiceInputMode == .pushToTalk && !controller.isTextOnlySession)
         return HStack(spacing: 6) {
-            Button {
-                performInteractiveAction {
-                    if controller.state == .speaking {
-                        controller.interruptNow()
+            if isPTTMode {
+                // 微信式「按住说话」大热区按钮（按下即震动收音，松手发送，上滑 >= 48pt 取消）
+                pushToTalkHoldButton
+            } else {
+                Button {
+                    performInteractiveAction {
+                        if controller.state == .speaking {
+                            controller.interruptNow()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 7) {
+                        LiveVoiceMeterGlyph(
+                            level: (controller.isMuted && !presentation.showsActiveMeter) ? 0 : controller.micLevel,
+                            state: controller.state,
+                            isWriting: controller.isWritingInk,
+                            tint: statusTintColor
+                        )
+                        .frame(width: 18, height: 14)
+
+                        Text(presentation.label)
+                            .font(IBFont.caption)
+                            .foregroundStyle(IBColor.textPrimary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
-            } label: {
-                HStack(spacing: 7) {
-                    LiveVoiceMeterGlyph(
-                        level: (controller.isMuted && !presentation.showsActiveMeter) ? 0 : controller.micLevel,
-                        state: controller.state,
-                        isWriting: controller.isWritingInk,
-                        tint: statusTintColor
-                    )
-                    .frame(width: 18, height: 14)
-
-                    Text(presentation.label)
-                        .font(IBFont.caption)
-                        .foregroundStyle(IBColor.textPrimary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(controller.state == .speaking ? "轻点立即打断播报" : presentation.label)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(controller.state == .speaking ? "轻点立即打断播报" : presentation.label)
+
+            if isPTTMode && (controller.state == .thinking || controller.state == .speaking || controller.isWritingInk) {
+                Button {
+                    performInteractiveAction {
+                        if controller.state == .speaking {
+                            controller.interruptNow()
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        LiveVoiceMeterGlyph(
+                            level: controller.micLevel,
+                            state: controller.state,
+                            isWriting: controller.isWritingInk,
+                            tint: statusTintColor
+                        )
+                        .frame(width: 14, height: 12)
+                        Text(presentation.label)
+                            .font(IBFont.caption2)
+                            .foregroundStyle(statusTintColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: 24)
+                    .background(Capsule().fill(statusTintColor.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(controller.state == .speaking ? "轻点立即打断播报" : presentation.label)
+            }
 
             Rectangle()
                 .fill(IBColor.line)
                 .frame(width: 1, height: 14)
+
+            // 语音模式切换：微信式「按住说话」 <-> 「自由对话」
+            if !controller.isTextOnlySession {
+                Button {
+                    performInteractiveAction {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        controller.toggleVoiceInputMode()
+                    }
+                } label: {
+                    LiveVoiceInputModeGlyph(
+                        isPushToTalk: controller.voiceInputMode == .pushToTalk,
+                        color: controller.voiceInputMode == .pushToTalk ? IBColor.accent : IBColor.aiCyan
+                    )
+                    .frame(width: 15, height: 15)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle().fill(
+                            controller.voiceInputMode == .pushToTalk
+                                ? IBColor.accentSoft
+                                : IBColor.aiSoft
+                        )
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    controller.voiceInputMode == .pushToTalk
+                        ? "切换为自由对话模式"
+                        : "切换为按住说话模式"
+                )
+            }
 
             // 实时字幕开关（会话中一键开关并同步持久化）
             Button {
@@ -982,24 +1174,27 @@ struct LiveVoiceFloatingPill: View {
             .buttonStyle(.plain)
             .accessibilityLabel(showQuickInput ? "收起快捷口令输入" : "输入快捷口令")
 
-            Button {
-                performInteractiveAction {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    controller.toggleMute()
+            // 自由对话模式与纯文字模式保留原麦克风开关按钮；按住说话模式由左侧大热区按钮直接控制收音
+            if !isPTTMode {
+                Button {
+                    performInteractiveAction {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        controller.toggleMute()
+                    }
+                } label: {
+                    LiveVoiceMicGlyph(
+                        isMuted: controller.isMuted,
+                        color: controller.isMuted ? IBColor.danger : IBColor.textSecondary
+                    )
+                    .frame(width: 15, height: 15)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle().fill(controller.isMuted ? IBColor.dangerSoft : .clear)
+                    )
                 }
-            } label: {
-                LiveVoiceMicGlyph(
-                    isMuted: controller.isMuted,
-                    color: controller.isMuted ? IBColor.danger : IBColor.textSecondary
-                )
-                .frame(width: 15, height: 15)
-                .frame(width: 26, height: 26)
-                .background(
-                    Circle().fill(controller.isMuted ? IBColor.dangerSoft : .clear)
-                )
+                .buttonStyle(.plain)
+                .accessibilityLabel(controller.isMuted ? "开启麦克风" : "麦克风静音")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(controller.isMuted ? "开启麦克风" : "麦克风静音")
 
             Button {
                 performInteractiveAction {
@@ -1033,8 +1228,115 @@ struct LiveVoiceFloatingPill: View {
             .buttonStyle(.plain)
             .accessibilityLabel("结束实时语音协同")
         }
-        .padding(.leading, showsDragHandle ? 6 : 11)
+        .padding(.leading, showsDragHandle ? 6 : 8)
         .padding(.trailing, 6)
+    }
+
+    // MARK: - 微信式「按住说话」大热区按钮与液态玻璃声波浮层
+
+    private var pushToTalkHoldButton: some View {
+        let isHolding = controller.isPushToTalkActive
+        let isCancelling = controller.isPushToTalkCancelling
+        let bgColor: Color = isCancelling
+            ? IBColor.dangerSoft
+            : (isHolding ? IBColor.aiSoft : IBColor.surfaceSunken.opacity(0.65))
+        let fgColor: Color = isCancelling
+            ? IBColor.danger
+            : (isHolding ? IBColor.aiCyan : IBColor.textPrimary)
+        let borderColor: Color = isCancelling
+            ? IBColor.danger.opacity(0.55)
+            : (isHolding ? IBColor.aiCyan.opacity(0.55) : IBColor.lineHairline)
+
+        return HStack(spacing: 6) {
+            LiveVoiceMicGlyph(isMuted: false, color: fgColor)
+                .frame(width: 14, height: 14)
+            Text(isCancelling ? "松开取消" : (isHolding ? "松开发送" : "按住说话"))
+                .font(IBFont.caption)
+                .fontWeight(.medium)
+                .foregroundStyle(fgColor)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 12)
+        .frame(minWidth: 108)
+        .frame(height: 28)
+        .background(Capsule(style: .continuous).fill(bgColor))
+        .overlay(Capsule(style: .continuous).stroke(borderColor, lineWidth: 1))
+        .contentShape(Capsule())
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { value in
+                    guard !isBeingDragged else { return }
+                    if !pttGestureMachine.isPressing {
+                        pttGestureMachine.begin()
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        controller.beginPushToTalk()
+                    }
+                    let crossed = pttGestureMachine.updateVerticalTranslation(value.translation.height)
+                    if crossed {
+                        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+                    }
+                    controller.updatePushToTalkCancelling(pttGestureMachine.isCancelling)
+                }
+                .onEnded { _ in
+                    guard pttGestureMachine.isPressing else { return }
+                    let outcome = pttGestureMachine.finish(allowShortTap: false)
+                    controller.endPushToTalk(cancelled: outcome == .cancel)
+                }
+        )
+        .accessibilityLabel("按住说话，松开发送，上滑取消")
+    }
+
+    private var pushToTalkWaveformOverlay: some View {
+        let isCancelling = controller.isPushToTalkCancelling
+        let accentTint = isCancelling ? IBColor.danger : IBColor.aiCyan
+        let preview = controller.userLiveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 10) {
+                if isCancelling {
+                    LiveVoiceCancelSlideGlyph(color: IBColor.danger)
+                        .frame(width: 18, height: 18)
+                } else {
+                    LiveVoicePTTWaveformGlyph(level: controller.micLevel, tint: IBColor.aiCyan)
+                        .frame(width: 34, height: 18)
+                }
+
+                Text(isCancelling ? "松开手指，取消发送" : "松开发送 · 上滑取消")
+                    .font(IBFont.caption)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(isCancelling ? IBColor.danger : IBColor.textPrimary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                if !isCancelling {
+                    LiveVoiceSlideUpHintGlyph(color: IBColor.textTertiary)
+                        .frame(width: 12, height: 12)
+                }
+            }
+
+            if !preview.isEmpty && !isCancelling {
+                Text(preview)
+                    .font(IBFont.caption2)
+                    .foregroundStyle(IBColor.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(minWidth: 214, maxWidth: 340, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: IBRadius.lg, style: .continuous)
+                .fill(isCancelling ? IBColor.dangerSoft.opacity(0.45) : Color.clear)
+        )
+        .ibLiquidGlass(in: RoundedRectangle(cornerRadius: IBRadius.lg, style: .continuous), style: .regular, interactive: false)
+        .overlay(
+            RoundedRectangle(cornerRadius: IBRadius.lg, style: .continuous)
+                .stroke(accentTint.opacity(isCancelling ? 0.62 : 0.42), lineWidth: isCancelling ? 1.35 : 1.0)
+        )
+        .shadow(color: Color.black.opacity(0.12), radius: 12, x: 0, y: 4)
+        .allowsHitTesting(false)
     }
 
     // MARK: - 极简快捷口令输入条
@@ -1228,7 +1530,10 @@ struct LiveVoiceFloatingPill: View {
             isMuted: controller.isMuted,
             isWritingInk: controller.isWritingInk,
             isSpeechDetected: controller.isSpeechDetected,
-            state: controller.state
+            state: controller.state,
+            isPushToTalkMode: controller.voiceInputMode == .pushToTalk,
+            isPushToTalkActive: controller.isPushToTalkActive,
+            isPushToTalkCancelling: controller.isPushToTalkCancelling
         )
     }
 
@@ -1452,6 +1757,115 @@ private struct LiveVoiceSendGlyph: View {
             arrow.addLine(to: CGPoint(x: 12.0 * sx, y: 5.2 * sy))
             arrow.addLine(to: CGPoint(x: 17.5 * sx, y: 11.0 * sy))
             ctx.stroke(arrow, with: .color(color), style: stroke)
+        }
+    }
+}
+
+/// 定制 24×24 语音输入模式切换矢量图标（按住说话 PTT vs 自由对话，零 emoji）。
+private struct LiveVoiceInputModeGlyph: View {
+    let isPushToTalk: Bool
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let sx = size.width / 24.0
+            let sy = size.height / 24.0
+            let stroke = StrokeStyle(lineWidth: 1.8 * min(sx, sy), lineCap: .round, lineJoin: .round)
+
+            if isPushToTalk {
+                // 按压触控点 + 单向发射波弧（代表“按住说话”）
+                var outer = Path()
+                outer.addArc(
+                    center: CGPoint(x: 12 * sx, y: 12 * sy),
+                    radius: 7.4 * min(sx, sy),
+                    startAngle: .degrees(-145),
+                    endAngle: .degrees(-35),
+                    clockwise: false
+                )
+                ctx.stroke(outer, with: .color(color), style: stroke)
+
+                var ring = Path()
+                ring.addEllipse(in: CGRect(x: 8.2 * sx, y: 10.0 * sy, width: 7.6 * sx, height: 7.6 * sy))
+                ctx.stroke(ring, with: .color(color), style: stroke)
+
+                var dot = Path()
+                dot.addEllipse(in: CGRect(x: 10.6 * sx, y: 12.4 * sy, width: 2.8 * sx, height: 2.8 * sy))
+                ctx.fill(dot, with: .color(color))
+            } else {
+                // 对称连续声波（代表“自由对话”）
+                let bars: [(x: CGFloat, h: CGFloat)] = [
+                    (4.5, 5.0), (8.25, 11.0), (12.0, 15.0), (15.75, 11.0), (19.5, 5.0)
+                ]
+                var wave = Path()
+                for b in bars {
+                    wave.move(to: CGPoint(x: b.x * sx, y: (12.0 - b.h / 2.0) * sy))
+                    wave.addLine(to: CGPoint(x: b.x * sx, y: (12.0 + b.h / 2.0) * sy))
+                }
+                ctx.stroke(wave, with: .color(color), style: stroke)
+            }
+        }
+    }
+}
+
+/// 定制 7 柱液态声波条（按住说话实时音量反馈，零 emoji）。
+private struct LiveVoicePTTWaveformGlyph: View {
+    let level: Double
+    let tint: Color
+
+    var body: some View {
+        let clamped = min(max(level, 0.0), 1.0)
+        let weights: [Double] = [0.38, 0.68, 0.92, 1.0, 0.86, 0.62, 0.35]
+        HStack(alignment: .center, spacing: 2.4) {
+            ForEach(0..<weights.count, id: \.self) { idx in
+                let h = max(4.0, 17.0 * min(1.0, (0.28 + clamped * 0.72) * weights[idx]))
+                Capsule(style: .continuous)
+                    .fill(tint)
+                    .frame(width: 2.5, height: h)
+            }
+        }
+        .animation(.easeOut(duration: 0.09), value: clamped)
+    }
+}
+
+/// 定制 24×24 上滑取消警示矢量图标（圆环回退叉号，零 emoji）。
+private struct LiveVoiceCancelSlideGlyph: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let sx = size.width / 24.0
+            let sy = size.height / 24.0
+            let stroke = StrokeStyle(lineWidth: 2.0 * min(sx, sy), lineCap: .round, lineJoin: .round)
+
+            var ring = Path()
+            ring.addEllipse(in: CGRect(x: 3.0 * sx, y: 3.0 * sy, width: 18.0 * sx, height: 18.0 * sy))
+            ctx.stroke(ring, with: .color(color), style: stroke)
+
+            var cross = Path()
+            cross.move(to: CGPoint(x: 9.0 * sx, y: 9.0 * sy))
+            cross.addLine(to: CGPoint(x: 15.0 * sx, y: 15.0 * sy))
+            cross.move(to: CGPoint(x: 15.0 * sx, y: 9.0 * sy))
+            cross.addLine(to: CGPoint(x: 9.0 * sx, y: 15.0 * sy))
+            ctx.stroke(cross, with: .color(color), style: stroke)
+        }
+    }
+}
+
+/// 定制 24×24 轻微向上滑动提示箭头（零 emoji）。
+private struct LiveVoiceSlideUpHintGlyph: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let sx = size.width / 24.0
+            let sy = size.height / 24.0
+            let stroke = StrokeStyle(lineWidth: 2.1 * min(sx, sy), lineCap: .round, lineJoin: .round)
+
+            var chevron = Path()
+            chevron.move(to: CGPoint(x: 6.0 * sx, y: 14.5 * sy))
+            chevron.addLine(to: CGPoint(x: 12.0 * sx, y: 8.5 * sy))
+            chevron.addLine(to: CGPoint(x: 18.0 * sx, y: 14.5 * sy))
+            ctx.stroke(chevron, with: .color(color), style: stroke)
         }
     }
 }

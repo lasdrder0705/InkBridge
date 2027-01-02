@@ -975,14 +975,9 @@ public struct ToolStylePopoverView: View {
     private var lassoContent: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("套索模式")
-                        .font(IBFont.subheadSemibold)
-                        .foregroundStyle(IBColor.textPrimary)
-                    Text(lassoMode.hintText)
-                        .font(IBFont.caption2)
-                        .foregroundStyle(IBColor.textTertiary)
-                }
+                Text("套索模式")
+                    .font(IBFont.subheadSemibold)
+                    .foregroundStyle(IBColor.textPrimary)
                 Spacer()
             }
 
@@ -1007,16 +1002,9 @@ public struct ToolStylePopoverView: View {
                                     .fill(isSelected ? IBColor.accent.opacity(0.14) : IBColor.surfaceSunken)
                             )
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(mode.chineseLabel)
-                                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? IBColor.accent : IBColor.textPrimary)
-                                Text(mode.detailDescription)
-                                    .font(IBFont.caption2)
-                                    .foregroundStyle(IBColor.textTertiary)
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                            Text(mode.chineseLabel)
+                                .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? IBColor.accent : IBColor.textPrimary)
                             Spacer(minLength: 4)
                             if isSelected {
                                 InkBridgeIcon(.check, size: 14, color: IBColor.accent)

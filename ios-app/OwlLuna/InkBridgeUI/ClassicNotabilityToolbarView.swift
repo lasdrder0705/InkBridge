@@ -68,20 +68,6 @@ public enum IBLassoSelectionMode: String, Codable, CaseIterable, Hashable, Senda
         }
     }
 
-    public var hintText: String {
-        switch self {
-        case .freeform: return "圈选笔迹可移动、变色或算题"
-        case .rectangle: return "框选题目或区域，含背景与笔迹"
-        }
-    }
-
-    public var detailDescription: String {
-        switch self {
-        case .freeform: return "随手划圈选中手写笔迹，支持移动、旋转、变色与转公式"
-        case .rectangle: return "拖拽矩形框选底层 HTML / PDF 题目与笔迹，无笔迹也可发给 AI 或讲题"
-        }
-    }
-
     public var iconName: InkBridgeIconName {
         switch self {
         case .freeform: return .lasso

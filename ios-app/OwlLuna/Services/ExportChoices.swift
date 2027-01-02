@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// What an export asks before it starts: which pages, the paper, how fine, whether the handwriting can be searched, or for
-/// text whether it is Markdown.
+// MARK: - 导出选项面板（100% 纯中文 · Apple 液态玻璃高级风格）
+
+/// 导出前参数配置面板：页面范围拖拽选择、纸张底纹、画质压缩、手写文字可搜索及文本格式。
 struct ExportChoices: View {
     @Bindable var job: ExportJob
     let cancel: () -> Void
@@ -10,76 +11,161 @@ struct ExportChoices: View {
     var body: some View {
         VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: Space.x4) {
+                VStack(alignment: .leading, spacing: 18) {
                     if job.choosesPages, let package = job.package {
-                        ProofStrip(pages: job.pages, package: package, range: $job.range, current: job.currentPage)
-                    }
-                    if job.format == .text {
-                        PlatePair(title: "Text", selection: $job.options.markdown, first: (false, "Plain Text"), second: (true, "Markdown"),
-                                  identifier: "export.markdown")
-                        note("Markdown gives the notebook and each page a heading.")
-                    } else {
-                        PlatePair(title: "Paper", selection: $job.options.paper, first: (true, "Paper On"), second: (false, "No Paper"),
-                                  identifier: "export.paper")
-                        note(job.options.paper ? "Pages keep their colour and ruling." : "Leaves out the colour and ruling. Imported PDF pages and photos stay.")
-                    }
-                    if job.format == .svg {
-                        note("Each stroke is a shape of its own that other apps can edit. Everything else goes in as pictures.")
-                    }
-                    if job.format == .pdf {
-                        PlatePair(title: "Quality", selection: $job.options.quality, first: (.smaller, "Smaller File"), second: (.sharper, "Sharper Ink"),
-                                  identifier: "export.quality")
-                        note(job.options.quality == .smaller ? "Pencil, highlighter, photos and scans go in at screen sharpness."
-                                                             : "Pencil, highlighter, photos and scans go in as fine as they are.")
-                        Toggle(isOn: $job.options.searchable) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Searchable Handwriting").foregroundStyle(Color.ink)
-                                Text("Words read from your writing lie under it, so any PDF reader can find and select them.")
-                                    .font(.footnote)
-                                    .foregroundStyle(Color.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                        optionGroup(title: "选择页面范围") {
+                            ProofStrip(pages: job.pages, package: package, range: $job.range, current: job.currentPage)
                         }
-                        .toggleStyle(.owlLuna)
-                        .accessibilityIdentifier("export.searchable")
+                    }
+
+                    if job.format == .text {
+                        optionGroup(title: "文本格式") {
+                            PlatePair(
+                                title: "文本格式",
+                                selection: $job.options.markdown,
+                                first: (false, "纯文本"),
+                                second: (true, "Markdown"),
+                                identifier: "export.markdown"
+                            )
+                            optionNote("Markdown 格式会为笔记与每一页自动生成层级标题。")
+                        }
+                    } else {
+                        optionGroup(title: "纸张底纹") {
+                            PlatePair(
+                                title: "纸张底纹",
+                                selection: $job.options.paper,
+                                first: (true, "保留纸张底纹"),
+                                second: (false, "隐藏底纹"),
+                                identifier: "export.paper"
+                            )
+                            optionNote(
+                                job.options.paper
+                                    ? "保留当前纸张底色与横线、方格等底纹样式。"
+                                    : "仅保留纯净底面与笔迹，导入的 PDF 原页与插图保持不变。"
+                            )
+                        }
+                    }
+
+                    if job.format == .svg {
+                        optionNote("每条手写笔迹将导出为独立可编辑的矢量路径，其余内容保留为高清图像。")
+                            .padding(.horizontal, 4)
+                    }
+
+                    if job.format == .pdf {
+                        optionGroup(title: "画质与体积") {
+                            PlatePair(
+                                title: "画质与体积",
+                                selection: $job.options.quality,
+                                first: (.smaller, "轻量化压缩"),
+                                second: (.sharper, "超清笔迹"),
+                                identifier: "export.quality"
+                            )
+                            optionNote(
+                                job.options.quality == .smaller
+                                    ? "优化铅笔纹理、荧光笔与图片体积，兼顾清晰阅读与快速分享。"
+                                    : "以最高解析度保留铅笔笔触、荧光层与高分辨率插图细节。"
+                            )
+                        }
+
+                        optionGroup(title: "手写检索") {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("手写文字可搜索")
+                                        .font(IBFont.subheadMedium)
+                                        .foregroundStyle(IBColor.textPrimary)
+                                    Text("在 PDF 底层嵌入可检索的手写识别文本，方便在任意阅读器内搜索与选中复制。")
+                                        .font(IBFont.caption)
+                                        .foregroundStyle(IBColor.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 10)
+                                Toggle("手写文字可搜索", isOn: $job.options.searchable)
+                                    .labelsHidden()
+                                    .tint(IBColor.accent)
+                                    .accessibilityIdentifier("export.searchable")
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .ibLiquidGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), style: .regular, tint: nil, interactive: false)
+                        }
                     }
                 }
-                .padding(Space.x5)
-                .frame(maxWidth: 560)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 18)
+                .frame(maxWidth: 580)
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-            Rectangle().fill(Color.hairline).frame(height: 1)
-            HStack(spacing: Space.x3) {
-                Button("Cancel", role: .cancel) { cancel() }
-                    .buttonStyle(.owlLuna)
+
+            Rectangle()
+                .fill(IBColor.line)
+                .frame(height: 0.75)
+
+            HStack(spacing: 12) {
+                Button("取消", role: .cancel) {
+                    cancel()
+                }
+                .font(IBFont.subheadMedium)
+                .foregroundStyle(IBColor.textSecondary)
+                .padding(.horizontal, 18)
+                .frame(height: 42)
+                .ibLiquidGlass(in: Capsule(), style: .regular, tint: nil, interactive: true)
+                .buttonStyle(.plain)
+
                 Spacer(minLength: 0)
-                Button(startTitle) { job.start() }
-                    .buttonStyle(.owlLuna(.primary))
-                    .accessibilityIdentifier("export.start")
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    job.start()
+                } label: {
+                    HStack(spacing: 6) {
+                        InkBridgeIcon(.share, size: 15, color: IBColor.onAccent, strokeWidth: 2.0)
+                        Text(startTitle)
+                            .font(IBFont.subheadSemibold)
+                    }
+                    .foregroundStyle(IBColor.onAccent)
+                    .padding(.horizontal, 22)
+                    .frame(height: 42)
+                    .background(Capsule().fill(IBColor.accent))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("export.start")
             }
-            .padding(.horizontal, Space.x5)
-            .padding(.vertical, Space.x3)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
             .frame(maxWidth: 600)
+            .frame(maxWidth: .infinity)
+            .background(IBColor.surface.opacity(0.85))
         }
     }
 
-    private func note(_ text: LocalizedStringKey) -> some View {
+    private func optionGroup<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(IBFont.caption)
+                .foregroundStyle(IBColor.textTertiary)
+                .padding(.leading, 4)
+            content()
+        }
+    }
+
+    private func optionNote(_ text: String) -> some View {
         Text(text)
-            .font(.footnote)
-            .foregroundStyle(Color.textSecondary)
+            .font(IBFont.caption)
+            .foregroundStyle(IBColor.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, -Space.x2)
+            .padding(.horizontal, 4)
     }
 
     private var startTitle: String {
-        guard job.choosesPages else { return String(localized: "Export") }
+        guard job.choosesPages else { return "立即导出" }
         let count = job.range.count
-        return count == 1 ? String(localized: "Export Page \(job.range.lowerBound + 1)") : String(localized: "Export \(count) Pages")
+        return count == 1 ? "立即导出第 \(job.range.lowerBound + 1) 页" : "立即导出（共 \(count) 页）"
     }
 }
 
-/// Two choices side by side as plates, the chosen one in cloth. At the largest text sizes they stack.
+// MARK: - 双态液态玻璃分段选择胶囊
+
 struct PlatePair<Value: Hashable>: View {
     let title: LocalizedStringKey
     @Binding var selection: Value
@@ -89,26 +175,49 @@ struct PlatePair<Value: Hashable>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: Space.x2)) : AnyLayout(HStackLayout(spacing: Space.x2))
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 6))
+        let containerShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+
         layout {
             plate(first, tag: "first")
             plate(second, tag: "second")
         }
+        .padding(4)
+        .ibLiquidGlass(in: containerShape, style: .regular, tint: nil, interactive: false)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(title))
     }
 
     private func plate(_ choice: (Value, LocalizedStringKey), tag: String) -> some View {
         let chosen = selection == choice.0
-        return Button { selection = choice.0 } label: { Text(choice.1).frame(maxWidth: .infinity) }
-            .buttonStyle(.owlLuna(chosen ? .primary : .secondary))
-            .accessibilityAddTraits(chosen ? .isSelected : [])
-            .accessibilityIdentifier(identifier.map { "\($0).\(tag)" } ?? "", isEnabled: identifier != nil)
+        let itemShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(IBMotion.easeFast) {
+                selection = choice.0
+            }
+        } label: {
+            Text(choice.1)
+                .font(.system(size: 14, weight: chosen ? .semibold : .medium))
+                .foregroundStyle(chosen ? IBColor.onAccent : IBColor.textPrimary)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 38)
+                .padding(.horizontal, 10)
+                .background(
+                    itemShape.fill(chosen ? IBColor.accent : .clear)
+                )
+                .contentShape(itemShape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+        .accessibilityIdentifier(identifier.map { "\($0).\(tag)" } ?? "", isEnabled: identifier != nil)
     }
 }
 
-/// The notebook's pages in a row, the chosen run of them between two mustard ends. Drag an end, or tap a page to bring the
-/// nearer end to it.
+// MARK: - 页面缩略图范围拖拽选择条
+
 struct ProofStrip: View {
     let pages: [NotebookPage]
     let package: NotebookPackage
@@ -118,10 +227,11 @@ struct ProofStrip: View {
 
     private let cell = CGSize(width: 44, height: 60)
     private let gap: CGFloat = 6
-    private let inset = Space.x4
+    private let inset: CGFloat = 14
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.x2) {
+        let trayShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        VStack(alignment: .leading, spacing: 10) {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: gap) {
@@ -140,34 +250,53 @@ struct ProofStrip: View {
                 }
                 .onAppear { proxy.scrollTo(range.lowerBound, anchor: .center) }
             }
-            .background(Color.desk, in: RoundedRectangle.plate)
-            .overlay { RoundedRectangle.plate.strokeBorder(Color.hairline).allowsHitTesting(false) }
-            HStack(spacing: Space.x3) {
+            .ibLiquidGlass(in: trayShape, style: .regular, tint: nil, interactive: false)
+
+            HStack(spacing: 8) {
                 Text(summary)
-                    .font(.subheadline)
-                    .foregroundStyle(Color.textSecondary)
+                    .font(IBFont.footnoteSemibold)
+                    .foregroundStyle(IBColor.textSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityIdentifier("export.pages")
+
                 if let current, range != current...current {
-                    Button("This Page") { set(current...current) }
-                        .buttonStyle(.owlLuna(.secondary, compact: true))
-                        .accessibilityIdentifier("export.thisPage")
+                    Button("仅当前页") {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        set(current...current)
+                    }
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.accent)
+                    .padding(.horizontal, 11)
+                    .frame(height: 28)
+                    .background(Capsule().fill(IBColor.accentSoft))
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("export.thisPage")
                 }
+
                 if range != 0...(pages.count - 1) {
-                    Button("All Pages") { set(0...(pages.count - 1)) }
-                        .buttonStyle(.owlLuna(.secondary, compact: true))
-                        .accessibilityIdentifier("export.allPages")
+                    Button("全部页面") {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        set(0...(pages.count - 1))
+                    }
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.accent)
+                    .padding(.horizontal, 11)
+                    .frame(height: 28)
+                    .background(Capsule().fill(IBColor.accentSoft))
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("export.allPages")
                 }
             }
+            .padding(.horizontal, 2)
         }
     }
 
     private static let space = "proof-strip"
 
     private var summary: String {
-        if range.count == pages.count { return String(localized: "All \(pages.count) pages") }
-        if range.count == 1 { return String(localized: "Page \(range.lowerBound + 1) of \(pages.count)") }
-        return String(localized: "Pages \(range.lowerBound + 1)–\(range.upperBound + 1) of \(pages.count)")
+        if range.count == pages.count { return "全部 \(pages.count) 页" }
+        if range.count == 1 { return "第 \(range.lowerBound + 1) 页 · 共 \(pages.count) 页" }
+        return "第 \(range.lowerBound + 1)–\(range.upperBound + 1) 页 · 共 \(pages.count) 页"
     }
 
     private func x(of index: Int) -> CGFloat { inset + CGFloat(index) * (cell.width + gap) }
@@ -179,35 +308,40 @@ struct ProofStrip: View {
     private var bracket: some View {
         let left = x(of: range.lowerBound) - 4, right = x(of: range.upperBound) + cell.width + 4
         return ZStack(alignment: .topLeading) {
-            RoundedRectangle.plate
-                .strokeBorder(Color.mustard, lineWidth: 2)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(IBColor.accent, lineWidth: 2)
                 .frame(width: right - left, height: cell.height + 8)
                 .offset(x: left, y: inset - 4)
                 .allowsHitTesting(false)
             end(first: true).offset(x: left - 11, y: inset + cell.height / 2 - 18)
             end(first: false).offset(x: right - 11, y: inset + cell.height / 2 - 18)
         }
-        .animation(reduceMotion ? nil : Motion.quick, value: range)
+        .animation(reduceMotion ? nil : IBMotion.easeFast, value: range)
     }
 
-    /// A mustard tab on the frame's edge, dragged along the strip.
     private func end(first: Bool) -> some View {
-        Rectangle()
-            .fill(Color.mustard)
-            .frame(width: 10, height: 36)
+        Capsule()
+            .fill(IBColor.accent)
+            .frame(width: 10, height: 34)
             .overlay {
-                VStack(spacing: 3) { ForEach(0..<3, id: \.self) { _ in Rectangle().fill(Color.onMustard.opacity(0.6)).frame(width: 4, height: 1) } }
+                VStack(spacing: 3) {
+                    ForEach(0..<3, id: \.self) { _ in
+                        Capsule()
+                            .fill(IBColor.onAccent.opacity(0.75))
+                            .frame(width: 4, height: 1.2)
+                    }
+                }
             }
-            .clipShape(RoundedRectangle.thumb)
-            .frame(width: 22, height: 44)
+            .shadow(color: IBColor.accent.opacity(0.28), radius: 3, y: 1)
+            .frame(width: 24, height: 44)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.space)).onChanged { value in
                 let at = index(at: value.location.x)
                 range = first ? min(at, range.upperBound)...range.upperBound : range.lowerBound...max(at, range.lowerBound)
             })
             .accessibilityElement()
-            .accessibilityLabel(first ? Text("First page") : Text("Last page"))
-            .accessibilityValue(Text("Page \((first ? range.lowerBound : range.upperBound) + 1)"))
+            .accessibilityLabel(first ? Text("起始页") : Text("结束页"))
+            .accessibilityValue(Text("第 \((first ? range.lowerBound : range.upperBound) + 1) 页"))
             .accessibilityAdjustableAction { direction in
                 let step = direction == .increment ? 1 : -1
                 if first {
@@ -240,19 +374,23 @@ private struct ProofThumb: View {
     @State private var image: UIImage?
 
     var body: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 3) {
             ZStack {
                 Color.white
                 if let image { Image(uiImage: image).resizable().scaledToFill() }
             }
             .aspectRatio(page.shownSize.width / max(page.shownSize.height, 1), contentMode: .fit)
-            .clipShape(RoundedRectangle.thumb)
-            .overlay { RoundedRectangle.thumb.strokeBorder(Color.hairline.opacity(0.5)) }
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(IBColor.lineHairline, lineWidth: 0.75)
+            }
             .frame(maxHeight: .infinity)
-            .opacity(chosen ? 1 : 0.45)
-            Text(number, format: .number)
+            .opacity(chosen ? 1 : 0.42)
+
+            Text("\(number)")
                 .font(.caption2.weight(chosen ? .semibold : .regular).monospacedDigit())
-                .foregroundStyle(chosen ? Color.ink : Color.textSecondary)
+                .foregroundStyle(chosen ? IBColor.textPrimary : IBColor.textTertiary)
         }
         .task(id: "\(page.id)-\(page.inkHash ?? "")-\(page.appearanceKey)-\(night)-\(evenHighlights)") {
             if let document = DocumentRegistry.shared.document(for: package.id) {

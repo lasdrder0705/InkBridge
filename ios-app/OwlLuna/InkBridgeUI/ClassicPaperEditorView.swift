@@ -64,6 +64,9 @@ struct ClassicPaperEditorView: View {
     @State private var captionEditDraft = ""
     @State private var showImageMoreMenu = false
     @State private var showImageFormatSubmenu = false
+    @State private var showPageJumpPopover = false
+    @State private var pageJumpInput = ""
+    @FocusState private var isPageJumpFieldFocused: Bool
     @State private var showAudioRecorderPill = false
     @State private var isAudioRecordingActive = false
     @State private var showStudyTimerPill = false
@@ -78,6 +81,7 @@ struct ClassicPaperEditorView: View {
     @State private var importingPDF = false
     @State private var pdfImport: PDFImportRun?
     @State private var showingPhotoPicker = false
+    @State private var showingSystemCamera = false
     @State private var photoItem: PhotosPickerItem?
     @State private var exportJob: ExportJob?
     @State private var showingFormatExportSheet = false
@@ -262,6 +266,22 @@ struct ClassicPaperEditorView: View {
                     }
                 )
                 .presentationSizing(.page)
+            }
+            .fullScreenCover(isPresented: $showingSystemCamera) {
+                PhotoCamera(
+                    take: { data in
+                        document.perform {
+                            do {
+                                try await session.addPicture(data)
+                            } catch {
+                                errorMessage = error.localizedDescription
+                            }
+                        }
+                    },
+                    done: {
+                        showingSystemCamera = false
+                    }
+                )
             }
             .fullScreenCover(item: $fullScreenQADeskPayload) { payload in
                 HomeQADeskView(
@@ -738,6 +758,7 @@ struct ClassicPaperEditorView: View {
             projectionBubbleLayer
             radialPaletteLayer
             pageIndicatorLayer
+            pageJumpOverlayLayer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGSize.self) { proxy in
@@ -1942,18 +1963,22 @@ struct ClassicPaperEditorView: View {
                 showFormatSubmenu: $showImageFormatSubmenu,
                 onCrop: {
                     showImageMoreMenu = false
+                    showImageFormatSubmenu = false
                     session.canvas?.beginCrop()
                 },
                 onDuplicate: {
                     showImageMoreMenu = false
+                    showImageFormatSubmenu = false
                     session.duplicateSelection()
                 },
                 onCut: {
                     showImageMoreMenu = false
+                    showImageFormatSubmenu = false
                     session.cutSelectionToPasteboard()
                 },
                 onCopy: {
                     showImageMoreMenu = false
+                    showImageFormatSubmenu = false
                     session.copySelectionToPasteboard()
                     showSplitSavedNotice("已拷贝图片")
                 },
@@ -1968,46 +1993,8 @@ struct ClassicPaperEditorView: View {
                 },
                 onDelete: {
                     showImageMoreMenu = false
+                    showImageFormatSubmenu = false
                     session.deleteSelection()
-                },
-                onConvertToInkStamp: {
-                    showImageMoreMenu = false
-                    session.convertSelectedImageToInkStamp()
-                    showSplitSavedNotice("已转换为透明墨印")
-                },
-                onFlipHorizontal: {
-                    showImageMoreMenu = false
-                    session.flipSelectedImage(horizontal: true)
-                },
-                onFlipVertical: {
-                    showImageMoreMenu = false
-                    session.flipSelectedImage(horizontal: false)
-                },
-                onFitPage: {
-                    showImageMoreMenu = false
-                    session.fitSelectedImageToPage()
-                },
-                onSendToBack: {
-                    showImageMoreMenu = false
-                    session.moveSelectionToEdge(front: false)
-                },
-                onBringToFront: {
-                    showImageMoreMenu = false
-                    session.moveSelectionToEdge(front: true)
-                },
-                onToggleTextWrap: {
-                    session.toggleSelectedImageTextWrap()
-                },
-                onToggleRoundedCorners: {
-                    session.toggleSelectedImageRoundedCorners()
-                },
-                onToggleCaption: {
-                    let willEnable = !item.showsCaption
-                    session.toggleSelectedImageCaption()
-                    if willEnable {
-                        captionEditDraft = item.captionText.isEmpty ? "" : item.captionText
-                        showCaptionEditAlert = true
-                    }
                 }
             )
             .position(x: barCenterX, y: barCenterY)
@@ -2016,6 +2003,106 @@ struct ClassicPaperEditorView: View {
                 showImageFormatSubmenu = false
             }
             .zIndex(27)
+
+            // 将 ••• 更多菜单与「格式」二级子菜单提升至外层全屏 GeometryReader 覆层，确保 100% 落在可点击命中区内且贴边自动翻转
+            if showImageMoreMenu {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                        }
+                    }
+                    .zIndex(28)
+
+                GeometryReader { proxy in
+                    let containerW = max(proxy.size.width, 360)
+                    let containerH = max(proxy.size.height, 360)
+                    let mainW: CGFloat = 180
+                    let subW: CGFloat = 168
+                    let gap: CGFloat = 8
+                    let totalW: CGFloat = showImageFormatSubmenu ? (mainW + gap + subW) : mainW
+                    let menuH: CGFloat = 278
+                    let topLimit = max(activeTopChromeHeight + 14, 58)
+                    let preferredAboveY = barCenterY - 28 - menuH * 0.5
+                    let preferredBelowY = barCenterY + 28 + menuH * 0.5
+                    let rawY = (preferredAboveY - menuH * 0.5 >= topLimit) ? preferredAboveY : preferredBelowY
+                    let clampedY = min(
+                        max(rawY, topLimit + menuH * 0.5),
+                        max(topLimit + menuH * 0.5, containerH - 18 - menuH * 0.5)
+                    )
+                    let submenuOnLeft = (barCenterX + mainW * 0.5 + gap + subW > containerW - 14)
+                    let preferredX: CGFloat = {
+                        let baseRightX = barCenterX + 120
+                        if showImageFormatSubmenu {
+                            return submenuOnLeft ? (baseRightX - (subW + gap) * 0.5) : (baseRightX + (subW + gap) * 0.5)
+                        }
+                        return baseRightX
+                    }()
+                    let minX = totalW * 0.5 + 12
+                    let maxX = max(minX, containerW - totalW * 0.5 - 12)
+                    let clampedX = min(max(preferredX, minX), maxX)
+
+                    PDFImageMoreMenuOverlay(
+                        item: item,
+                        showFormatSubmenu: $showImageFormatSubmenu,
+                        submenuOnLeft: submenuOnLeft,
+                        onConvertToInkStamp: {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                            session.convertSelectedImageToInkStamp()
+                            showSplitSavedNotice("已转换为可擦除墨印")
+                        },
+                        onFlipHorizontal: {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                            session.flipSelectedImage(horizontal: true)
+                        },
+                        onFlipVertical: {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                            session.flipSelectedImage(horizontal: false)
+                        },
+                        onFitPage: {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                            session.fitSelectedImageToPage()
+                        },
+                        onSendToBack: {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                            session.moveSelectionToEdge(front: false)
+                        },
+                        onBringToFront: {
+                            showImageMoreMenu = false
+                            showImageFormatSubmenu = false
+                            session.moveSelectionToEdge(front: true)
+                        },
+                        onToggleTextWrap: {
+                            let next = !item.textWrapEnabled
+                            session.toggleSelectedImageTextWrap()
+                            showSplitSavedNotice(next ? "已启用文本绕排" : "已停用文本绕排")
+                        },
+                        onToggleRoundedCorners: {
+                            session.toggleSelectedImageRoundedCorners()
+                        },
+                        onToggleCaption: {
+                            let willEnable = !item.showsCaption
+                            session.toggleSelectedImageCaption()
+                            if willEnable {
+                                showImageMoreMenu = false
+                                showImageFormatSubmenu = false
+                                captionEditDraft = item.captionText.isEmpty ? "" : item.captionText
+                                showCaptionEditAlert = true
+                            }
+                        }
+                    )
+                    .position(x: clampedX, y: clampedY)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .bottom)))
+                }
+                .zIndex(29)
+            }
         }
     }
 
@@ -2177,8 +2264,12 @@ struct ClassicPaperEditorView: View {
                     session.step(1)
                 },
                 onTapPageBadge: {
+                    pageJumpInput = "\(session.currentPage + 1)"
                     withAnimation(IBMotion.adaptive(IBMotion.springBase, reduceMotion: reduceMotion)) {
-                        showPageDrawer.toggle()
+                        showPageJumpPopover = true
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        isPageJumpFieldFocused = true
                     }
                 }
             )
@@ -2187,6 +2278,131 @@ struct ClassicPaperEditorView: View {
             .padding(.bottom, 18)
             .zIndex(22)
         }
+    }
+
+    @ViewBuilder
+    private var pageJumpOverlayLayer: some View {
+        if showPageJumpPopover && !isCovered {
+            let totalPages = max(1, document.pages.count)
+            let parsedTarget = Int(pageJumpInput.trimmingCharacters(in: .whitespacesAndNewlines))
+            let canJump = parsedTarget.map { $0 >= 1 && $0 <= totalPages } ?? false
+
+            Color.black.opacity(0.18)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    dismissPageJumpPopover()
+                }
+                .zIndex(34)
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Text("跳转至页面")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundStyle(IBColor.textPrimary)
+                    Spacer()
+                    Text("共 \(totalPages) 页（1 ~ \(totalPages)）")
+                        .font(.system(size: 12, weight: .medium).monospacedDigit())
+                        .foregroundStyle(IBColor.textSecondary)
+                }
+
+                HStack(spacing: 10) {
+                    TextField("输入页码", text: $pageJumpInput)
+                        .keyboardType(.numberPad)
+                        .font(.system(size: 18, weight: .semibold).monospacedDigit())
+                        .multilineTextAlignment(.center)
+                        .focused($isPageJumpFieldFocused)
+                        .onSubmit {
+                            commitPageJump()
+                        }
+                        .onChange(of: pageJumpInput) { _, newValue in
+                            let filtered = newValue.filter(\.isNumber)
+                            if filtered != newValue {
+                                pageJumpInput = filtered
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 42)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(IBColor.surface.opacity(0.75))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(IBColor.accent.opacity(0.45), lineWidth: 1.2)
+                        )
+                        .accessibilityIdentifier("pdf.pageJump.input")
+
+                    Text("/ \(totalPages)")
+                        .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(IBColor.textSecondary)
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        dismissPageJumpPopover()
+                    } label: {
+                        Text("取消")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(IBColor.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(IBColor.surface.opacity(0.65))
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        commitPageJump()
+                    } label: {
+                        Text("跳转")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(canJump ? IBColor.accent : IBColor.accent.opacity(0.38))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canJump)
+                    .accessibilityIdentifier("pdf.pageJump.confirm")
+                }
+            }
+            .padding(18)
+            .frame(width: 280)
+            .ibLiquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), style: .regular, interactive: true)
+            .shadow(color: .black.opacity(0.22), radius: 22, y: 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .padding(.bottom, 64)
+            .accessibilityIdentifier("pdf.pageJump.popover")
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            .zIndex(35)
+        }
+    }
+
+    private func dismissPageJumpPopover() {
+        isPageJumpFieldFocused = false
+        withAnimation(IBMotion.easeFast) {
+            showPageJumpPopover = false
+        }
+    }
+
+    private func commitPageJump() {
+        let totalPages = max(1, document.pages.count)
+        let trimmed = pageJumpInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw = Int(trimmed), raw >= 1 else { return }
+        let clamped = min(max(raw, 1), totalPages)
+        dismissPageJumpPopover()
+        session.go(to: clamped - 1, animated: true)
+        InkBridgeDiagnosticLogger.shared.log(
+            .canvas,
+            action: "pdf.pageJump",
+            detail: "to=\(clamped)/\(totalPages)"
+        )
     }
 
     /// 外接投屏期间依然在 iPad 操作端左下角保留 Skydive（实时语音）入口；
@@ -2313,6 +2529,9 @@ struct ClassicPaperEditorView: View {
         Button("新增空白草稿页") { session.addPage(after: session.currentPage) }
         Button("新增自由无限白板") { session.addBoard(after: session.currentPage) }
         Button("插入图片到当前页") { showingPhotoPicker = true }
+        if PhotoCamera.isAvailable {
+            Button("拍照插入到当前页") { showingSystemCamera = true }
+        }
         Button("在当前页后导入 PDF 页面") { importingPDF = true }
         Button("新建文本框") { session.addText() }
         Button("新建复习胶带") { session.addTape(style: tapeState.style, bandWidth: tapeState.bandWidth) }
@@ -5299,7 +5518,7 @@ private struct TemplateMiniPreview: View {
     }
 }
 
-// MARK: - 图片选中浮动操作栏 + ••• 更多菜单（1:1 对标 2e379463.jpg & fa352d8b.jpg，零 Emoji 全矢量图标）
+// MARK: - 图片选中浮动操作栏 + 独立外层 ••• 更多菜单（1:1 对标 2e379463.jpg & fa352d8b.jpg，零 Emoji 全矢量图标）
 
 private struct PDFImageSelectionActionBar: View {
     let item: PageItem
@@ -5313,141 +5532,49 @@ private struct PDFImageSelectionActionBar: View {
     var onMoveForward: () -> Void
     var onMoveBackward: () -> Void
     var onDelete: () -> Void
-    var onConvertToInkStamp: () -> Void
-    var onFlipHorizontal: () -> Void
-    var onFlipVertical: () -> Void
-    var onFitPage: () -> Void
-    var onSendToBack: () -> Void
-    var onBringToFront: () -> Void
-    var onToggleTextWrap: () -> Void
-    var onToggleRoundedCorners: () -> Void
-    var onToggleCaption: () -> Void
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            // 主操作条（1:1 匹配 2e379463.jpg 9 枚矢量按钮）
-            HStack(spacing: 4) {
-                actionIconButton(label: "裁剪", disabled: item.isLocked, action: onCrop) {
-                    cropVectorIcon
-                }
-                actionIconButton(label: "复制副本", action: onDuplicate) {
-                    duplicatePlusVectorIcon
-                }
-                actionIconButton(label: "剪切", disabled: item.isLocked, action: onCut) {
-                    scissorsVectorIcon
-                }
-                actionIconButton(label: "拷贝", action: onCopy) {
-                    InkBridgeIcon(.copy, size: 15.5, color: .white)
-                }
-                actionIconButton(label: item.isLocked ? "解锁" : "锁定", highlighted: item.isLocked, action: onToggleLock) {
-                    lockVectorIcon(locked: item.isLocked)
-                }
-                actionIconButton(label: "上移一层", action: onMoveForward) {
-                    layerVectorIcon(up: true)
-                }
-                actionIconButton(label: "下移一层", action: onMoveBackward) {
-                    layerVectorIcon(up: false)
-                }
-                actionIconButton(label: "删除", tint: Color(red: 0.96, green: 0.36, blue: 0.36), disabled: item.isLocked, action: onDelete) {
-                    InkBridgeIcon(.trash, size: 15.5, color: Color(red: 0.96, green: 0.36, blue: 0.36))
-                }
-                actionIconButton(label: "更多", highlighted: showMoreMenu, action: {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showMoreMenu.toggle()
-                        if !showMoreMenu { showFormatSubmenu = false }
-                    }
-                }) {
-                    moreCircleOutlineVectorIcon
-                }
+        // 主操作条（1:1 匹配 2e379463.jpg 9 枚矢量按钮）
+        HStack(spacing: 4) {
+            actionIconButton(label: "裁剪", disabled: item.isLocked, action: onCrop) {
+                cropVectorIcon
             }
-            .padding(.horizontal, 8)
-            .frame(height: 42)
-            .background(Capsule().fill(Color(red: 0.14, green: 0.145, blue: 0.165).opacity(0.92)))
-            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.9))
-            .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
-
-            if showMoreMenu {
-                HStack(alignment: .bottom, spacing: 8) {
-                    // 左侧更多菜单（1:1 对标 fa352d8b.jpg）
-                    VStack(spacing: 0) {
-                        moreMenuRow(title: "转换为墨印", disabled: item.isLocked, action: onConvertToInkStamp) {
-                            stampVectorIcon
-                        }
-                        moreMenuRow(title: "水平翻转", disabled: item.isLocked, action: onFlipHorizontal) {
-                            flipVectorIcon(horizontal: true)
-                        }
-                        moreMenuRow(title: "垂直翻转", disabled: item.isLocked, action: onFlipVertical) {
-                            flipVectorIcon(horizontal: false)
-                        }
-                        moreMenuRow(title: "适合页面", disabled: item.isLocked, action: onFitPage) {
-                            fitPageVectorIcon
-                        }
-                        moreMenuRow(title: "置于底层", action: onSendToBack) {
-                            edgeLayerVectorIcon(front: false)
-                        }
-                        moreMenuRow(title: "置于顶层", action: onBringToFront) {
-                            edgeLayerVectorIcon(front: true)
-                        }
-                        Rectangle().fill(Color.white.opacity(0.14)).frame(height: 0.8).padding(.horizontal, 10)
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                showFormatSubmenu.toggle()
-                            }
-                        } label: {
-                            HStack {
-                                Text("格式")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(.white)
-                                Spacer()
-                                InkBridgeIcon(.chevronRight, size: 12, color: .white.opacity(0.75))
-                            }
-                            .padding(.horizontal, 14)
-                            .frame(height: 38)
-                            .background(showFormatSubmenu ? Color.white.opacity(0.14) : Color.clear)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .frame(width: 176)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(red: 0.27, green: 0.28, blue: 0.30).opacity(0.95)))
-                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.9))
-                    .shadow(color: .black.opacity(0.32), radius: 18, y: 8)
-
-                    if showFormatSubmenu {
-                        // 右侧「格式」二级子菜单（1:1 对标 fa352d8b.jpg）
-                        VStack(spacing: 0) {
-                            moreMenuRow(
-                                title: item.textWrapEnabled ? "停用文本绕排" : "启用文本绕排",
-                                action: onToggleTextWrap
-                            ) {
-                                textWrapVectorIcon
-                            }
-                            moreMenuRow(
-                                title: item.isRoundedCorners ? "方角" : "圆角",
-                                action: onToggleRoundedCorners
-                            ) {
-                                cornerStyleVectorIcon(rounded: !item.isRoundedCorners)
-                            }
-                            moreMenuRow(
-                                title: item.showsCaption ? "停用说明文字" : "启用说明文字",
-                                action: onToggleCaption
-                            ) {
-                                captionVectorIcon
-                            }
-                        }
-                        .frame(width: 166)
-                        .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(red: 0.27, green: 0.28, blue: 0.30).opacity(0.95)))
-                        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.9))
-                        .shadow(color: .black.opacity(0.32), radius: 18, y: 8)
-                        .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .leading)))
-                    }
-                }
-                .offset(x: showFormatSubmenu ? 162 : 0, y: -50)
-                .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .bottom)))
+            actionIconButton(label: "复制副本", action: onDuplicate) {
+                duplicatePlusVectorIcon
             }
+            actionIconButton(label: "剪切", disabled: item.isLocked, action: onCut) {
+                scissorsVectorIcon
+            }
+            actionIconButton(label: "拷贝", action: onCopy) {
+                InkBridgeIcon(.copy, size: 15.5, color: .white)
+            }
+            actionIconButton(label: item.isLocked ? "解锁" : "锁定", highlighted: item.isLocked, action: onToggleLock) {
+                lockVectorIcon(locked: item.isLocked)
+            }
+            actionIconButton(label: "上移一层", action: onMoveForward) {
+                layerVectorIcon(up: true)
+            }
+            actionIconButton(label: "下移一层", action: onMoveBackward) {
+                layerVectorIcon(up: false)
+            }
+            actionIconButton(label: "删除", tint: Color(red: 0.96, green: 0.36, blue: 0.36), disabled: item.isLocked, action: onDelete) {
+                InkBridgeIcon(.trash, size: 15.5, color: Color(red: 0.96, green: 0.36, blue: 0.36))
+            }
+            actionIconButton(label: "更多", highlighted: showMoreMenu, action: {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showMoreMenu.toggle()
+                    if !showMoreMenu { showFormatSubmenu = false }
+                }
+            }) {
+                moreCircleOutlineVectorIcon
+            }
+            .accessibilityIdentifier("pdf.image.moreButton")
         }
+        .padding(.horizontal, 8)
+        .frame(height: 42)
+        .background(Capsule().fill(Color(red: 0.14, green: 0.145, blue: 0.165).opacity(0.92)))
+        .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.9))
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
     }
 
     private func actionIconButton<Icon: View>(
@@ -5468,30 +5595,6 @@ private struct PDFImageSelectionActionBar: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .accessibilityLabel(label)
-    }
-
-    private func moreMenuRow<Icon: View>(
-        title: String,
-        disabled: Bool = false,
-        action: @escaping () -> Void,
-        @ViewBuilder icon: () -> Icon
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                icon().frame(width: 18, height: 18)
-                Text(title)
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .opacity(disabled ? 0.38 : 1.0)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
     }
 
     // 定制矢量图标（零 Emoji）
@@ -5575,6 +5678,148 @@ private struct PDFImageSelectionActionBar: View {
             }
         }
         .frame(width: 17, height: 17)
+    }
+}
+
+/// 独立外层覆层的图片 `•••` 更多菜单与「格式」二级子菜单，彻底避免在 42pt 胶囊条内 `.offset` 越界失焦。
+private struct PDFImageMoreMenuOverlay: View {
+    let item: PageItem
+    @Binding var showFormatSubmenu: Bool
+    let submenuOnLeft: Bool
+    var onConvertToInkStamp: () -> Void
+    var onFlipHorizontal: () -> Void
+    var onFlipVertical: () -> Void
+    var onFitPage: () -> Void
+    var onSendToBack: () -> Void
+    var onBringToFront: () -> Void
+    var onToggleTextWrap: () -> Void
+    var onToggleRoundedCorners: () -> Void
+    var onToggleCaption: () -> Void
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            if showFormatSubmenu && submenuOnLeft {
+                formatSubmenuCard
+                    .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .trailing)))
+            }
+            mainMoreMenuCard
+            if showFormatSubmenu && !submenuOnLeft {
+                formatSubmenuCard
+                    .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .leading)))
+            }
+        }
+    }
+
+    private var mainMoreMenuCard: some View {
+        VStack(spacing: 0) {
+            moreMenuRow(title: "转换为墨印", disabled: item.isLocked, action: onConvertToInkStamp) {
+                stampVectorIcon
+            }
+            moreMenuRow(title: "水平翻转", disabled: item.isLocked, action: onFlipHorizontal) {
+                flipVectorIcon(horizontal: true)
+            }
+            moreMenuRow(title: "垂直翻转", disabled: item.isLocked, action: onFlipVertical) {
+                flipVectorIcon(horizontal: false)
+            }
+            moreMenuRow(title: "适合页面", disabled: item.isLocked, action: onFitPage) {
+                fitPageVectorIcon
+            }
+            moreMenuRow(title: "置于底层", action: onSendToBack) {
+                edgeLayerVectorIcon(front: false)
+            }
+            moreMenuRow(title: "置于顶层", action: onBringToFront) {
+                edgeLayerVectorIcon(front: true)
+            }
+            Rectangle().fill(Color.white.opacity(0.14)).frame(height: 0.8).padding(.horizontal, 10)
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showFormatSubmenu.toggle()
+                }
+            } label: {
+                HStack {
+                    Text("格式")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    InkBridgeIcon(submenuOnLeft ? .chevronLeft : .chevronRight, size: 12, color: .white.opacity(0.78))
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 38)
+                .background(showFormatSubmenu ? Color.white.opacity(0.15) : Color.clear)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("pdf.image.formatButton")
+        }
+        .frame(width: 180)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(red: 0.22, green: 0.23, blue: 0.26).opacity(0.96)))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.9))
+        .shadow(color: .black.opacity(0.32), radius: 18, y: 8)
+    }
+
+    private var formatSubmenuCard: some View {
+        VStack(spacing: 0) {
+            moreMenuRow(
+                title: item.textWrapEnabled ? "停用文本绕排" : "启用文本绕排",
+                checked: item.textWrapEnabled,
+                action: onToggleTextWrap
+            ) {
+                textWrapVectorIcon
+            }
+            .accessibilityIdentifier("pdf.image.format.textWrap")
+
+            moreMenuRow(
+                title: item.isRoundedCorners ? "方角" : "圆角",
+                checked: item.isRoundedCorners,
+                action: onToggleRoundedCorners
+            ) {
+                cornerStyleVectorIcon(rounded: !item.isRoundedCorners)
+            }
+            .accessibilityIdentifier("pdf.image.format.corners")
+
+            moreMenuRow(
+                title: item.showsCaption ? "停用说明文字" : "启用说明文字",
+                checked: item.showsCaption,
+                action: onToggleCaption
+            ) {
+                captionVectorIcon
+            }
+            .accessibilityIdentifier("pdf.image.format.caption")
+        }
+        .frame(width: 168)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(red: 0.22, green: 0.23, blue: 0.26).opacity(0.96)))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.9))
+        .shadow(color: .black.opacity(0.32), radius: 18, y: 8)
+    }
+
+    private func moreMenuRow<Icon: View>(
+        title: String,
+        disabled: Bool = false,
+        checked: Bool = false,
+        action: @escaping () -> Void,
+        @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                icon().frame(width: 18, height: 18)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if checked {
+                    InkBridgeIcon(.check, size: 12, color: Color(red: 0.35, green: 0.65, blue: 1.0))
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .opacity(disabled ? 0.38 : 1.0)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
     }
 
     private var stampVectorIcon: some View {

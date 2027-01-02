@@ -4167,11 +4167,6 @@ private struct IBNotabilityAuxPropertiesStrip: View {
                     }
                 }
                 IBPropertyDivider(vertical: isVertical)
-                hint(
-                    lassoMode.hintText,
-                    vertical: lassoMode == .freeform ? "圈选\n笔迹" : "框选\n底图"
-                )
-                IBPropertyDivider(vertical: isVertical)
                 IBNotabilityInlineChip(title: "发给 AI", compactTitle: isVertical ? "发给\nAI" : nil, accent: true, action: onLassoSendToAI)
                 if let onClearCurrentLayer {
                     IBNotabilityInlineChip(title: "清空当前层", compactTitle: isVertical ? "清空\n本层" : nil, danger: true, action: onClearCurrentLayer)

@@ -1030,7 +1030,8 @@ final class CoursewareStore {
 
     // MARK: - 课件导入与局域网 URL 离线归档
 
-    /// 从本地文件（`.html` / `.htm` / `.zip` / `.pdf`）导入课件；若为 `.pdf` 且传入 `library` 则无缝转入 OwlLuna 书库。
+    /// 从本地文件（`.html` / `.htm` / `.zip` / `.pdf` 及 Word / Excel / PPT / Markdown / CSV / TXT / RTF / 图片）导入课件或笔记；
+    /// PDF 与 Office / Markdown 文档自动离线转为可手写批注的 PDF 笔记无缝入库书架。
     @discardableResult
     func importLocalFile(
         at sourceURL: URL,
@@ -1054,6 +1055,38 @@ final class CoursewareStore {
                 : sourceURL.deletingPathExtension().lastPathComponent
             onPDFNotebookImported?(notebookID, resolvedTitle)
             return .nativePDFNotebook(notebookID: notebookID, title: resolvedTitle)
+        }
+
+        // Word / Excel / PPT / Markdown / CSV / TXT / RTF / 图片 -> 离线双引擎转换为矢量 PDF 并入库书架
+        if OfficeAndMarkdownImporter.isConvertibleToPDF(sourceURL) {
+            guard let effectiveLibrary else {
+                throw CoursewareLANImportError.pdfLibraryUnavailable
+            }
+            let converted = try await OfficeAndMarkdownImporter.convertToPDF(
+                sourceURL: sourceURL,
+                title: title
+            )
+            defer { converted.cleanup() }
+            let folder = linkedFolder(forSubjectId: subjectId, in: effectiveLibrary)
+            let notebookID = try await effectiveLibrary.importPDF(
+                from: converted.pdfURL,
+                folder: folder,
+                password: nil,
+                progress: progress
+            )
+            if let record = effectiveLibrary.record(notebookID), record.title != converted.title {
+                effectiveLibrary.rename(record, to: converted.title)
+            }
+            if !converted.extractedText.isEmpty {
+                effectiveLibrary.updateSearchText(converted.extractedText, for: notebookID)
+            }
+            InkBridgeDiagnosticLogger.shared.log(
+                .shelf,
+                action: "import.officeToNotebook",
+                detail: "ext=\(ext) pages=\(converted.pageCount) engine=\(converted.engine.rawValue)"
+            )
+            onPDFNotebookImported?(notebookID, converted.title)
+            return .nativePDFNotebook(notebookID: notebookID, title: converted.title)
         }
 
         if ext != "pdf", isCatalogSaveSuspended {

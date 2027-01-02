@@ -1351,12 +1351,12 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
 
     private static let softPausePuncts: Set<Character> = ["、", "，", ",", "：", ":"]
     private static let strongPausePuncts: Set<Character> = ["。", "！", "？", ".", "!", "?", "；", ";"]
-    /// 字母紧随数字下标/编号之间的清晰气口（如 `B` → `2`、`C` → `₁`、`x` → `1`）。
-    public static let letterToDigitPauseMs: Int = 60
-    /// 复合编号点组之间的节奏停顿（如 `A₁` → `B₁`、`B2` → `C2`、`C₁` → `B₁`）。
-    public static let indexedPointGroupPauseMs: Int = 75
+    /// 字母紧随数字下标/编号之间的清晰自然气口（如 `B` → `2`、`C` → `₁`、`x` → `1`）。
+    public static let letterToDigitPauseMs: Int = 56
+    /// 复合编号点组之间的清晰节奏停顿（如 `A₁` → `B₁`、`B2` → `C2`、`C₁` → `B₁`）。
+    public static let indexedPointGroupPauseMs: Int = 72
     /// 编号数字收尾衔接普通中文正文时的柔和微气口（如 `B2在直线上` 中的 `2` → `在`）。
-    public static let digitToChinesePauseMs: Int = 30
+    public static let digitToChinesePauseMs: Int = 36
 
     private static func isSpeakableChineseScalar(_ ch: Character) -> Bool {
         if ch.isWhitespace { return false }
@@ -1366,8 +1366,8 @@ public enum NeuTTSMathSpeechNormalizer: Sendable {
     }
 
     private static func pauseDurationMs(forPunctuation ch: Character) -> Int {
-        if softPausePuncts.contains(ch) { return 95 }
-        if strongPausePuncts.contains(ch) { return 160 }
+        if softPausePuncts.contains(ch) { return 90 }
+        if strongPausePuncts.contains(ch) { return 150 }
         return 0
     }
 

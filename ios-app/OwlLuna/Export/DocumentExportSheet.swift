@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// 通用文档导出格式与进度弹窗（支持纸张/PDF 笔记、HTML 课件及书架菜单直达导出）。
-/// 零 emoji、克制纸墨风格，提供清晰的 PDF / HTML 选项、进度反馈、失败提示与系统分享/存储到「文件」。
+/// 通用文档导出格式与进度弹窗（100% 纯中文 · Apple 液态玻璃高级风格）：
+/// 支持纸张/PDF 笔记、HTML 课件及书架菜单直达导出，提供清晰进度环、文件体积反馈、打印与系统分享。
 struct DocumentExportSheet: View {
     enum Format: String, Identifiable {
         case pdf
@@ -14,7 +14,7 @@ struct DocumentExportSheet: View {
         var title: String {
             switch self {
             case .pdf: return "导出 PDF"
-            case .html: return "导出 HTML"
+            case .html: return "导出离线 HTML"
             case .snapshotPNG: return "导出当前画面图片"
             }
         }
@@ -31,7 +31,7 @@ struct DocumentExportSheet: View {
             switch self {
             case .pdf: return .importDoc
             case .html: return .note
-            case .snapshotPNG: return .pages
+            case .snapshotPNG: return .addImage
             }
         }
     }
@@ -79,20 +79,22 @@ struct DocumentExportSheet: View {
                 contentBody
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(IBColor.surface)
+            .background(IBColor.surfaceSunken.ignoresSafeArea())
             .navigationTitle(navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(isFinished ? "完成" : "关闭") {
+                    Button(isFinished ? "完成" : "取消") {
                         dismiss()
                     }
-                    .foregroundStyle(IBColor.textPrimary)
+                    .font(IBFont.subheadMedium)
+                    .foregroundStyle(isFinished ? IBColor.accent : IBColor.textSecondary)
                 }
             }
         }
         .presentationDetents([.medium])
-        .presentationCornerRadius(Radius.sheet)
+        .presentationCornerRadius(24)
+        .presentationBackground(.ultraThinMaterial)
         .onAppear {
             if let initialFormat, case .running = phase, runningTask == nil {
                 startExport(initialFormat)
@@ -108,7 +110,7 @@ struct DocumentExportSheet: View {
         .sheet(isPresented: $showingShareSheet) {
             if case .finished(_, let urls) = phase {
                 ShareSheet(items: urls)
-                    .presentationCornerRadius(Radius.sheet)
+                    .presentationCornerRadius(24)
             }
         }
     }
@@ -134,18 +136,20 @@ struct DocumentExportSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(availableFormats) { format in
+                        let rowShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
                         Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             startExport(format)
                         } label: {
                             HStack(spacing: 12) {
-                                InkBridgeIcon(format.icon, size: 18, color: format == .pdf ? IBColor.accent : IBColor.textPrimary)
-                                    .frame(width: 36, height: 36)
+                                InkBridgeIcon(format.icon, size: 19, color: format == .pdf ? IBColor.accent : IBColor.textPrimary)
+                                    .frame(width: 38, height: 38)
                                     .background(
-                                        RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
                                             .fill(format == .pdf ? IBColor.accentSoft : IBColor.surfaceSunken)
                                     )
 
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: 2.5) {
                                     Text(format.title)
                                         .font(IBFont.subheadSemibold)
                                         .foregroundStyle(IBColor.textPrimary)
@@ -161,38 +165,29 @@ struct DocumentExportSheet: View {
                             }
                             .padding(.horizontal, 14)
                             .padding(.vertical, 12)
-                            .background(
-                                RoundedRectangle(cornerRadius: IBRadius.lg, style: .continuous)
-                                    .fill(IBColor.surfaceRaised)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: IBRadius.lg, style: .continuous)
-                                    .stroke(IBColor.line, lineWidth: 1)
-                            )
+                            .ibLiquidGlass(in: rowShape, style: .regular, tint: nil, interactive: true)
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("documentExport.option.\(format.rawValue)")
                     }
 
                     if let onOpenAdvancedPDF {
+                        let advancedShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
                         Button {
                             dismiss()
                             onOpenAdvancedPDF()
                         } label: {
                             HStack(spacing: 8) {
-                                InkBridgeIcon(.settings, size: 15, color: IBColor.textSecondary)
-                                Text("自定义 PDF 页码、底纹与可搜索手写选项…")
-                                    .font(IBFont.footnote)
-                                    .foregroundStyle(IBColor.textSecondary)
+                                InkBridgeIcon(.settings, size: 15, color: IBColor.accent)
+                                Text("自定义 PDF 页码范围、纸张底纹与可搜索手写…")
+                                    .font(IBFont.footnoteSemibold)
+                                    .foregroundStyle(IBColor.textPrimary)
                                 Spacer()
                                 InkBridgeIcon(.chevronRight, size: 13, color: IBColor.textTertiary)
                             }
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .background(
-                                RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                                    .fill(IBColor.surfaceSunken)
-                            )
+                            .padding(.vertical, 12)
+                            .ibLiquidGlass(in: advancedShape, style: .regular, tint: nil, interactive: true)
                         }
                         .buttonStyle(.plain)
                         .padding(.top, 4)
@@ -203,17 +198,28 @@ struct DocumentExportSheet: View {
             }
 
         case .running(let format, let value):
-            VStack(spacing: 18) {
-                ProgressView(value: max(0.04, min(1.0, value)))
-                    .progressViewStyle(.linear)
-                    .tint(IBColor.accent)
-                    .frame(maxWidth: 320)
+            let clamped = max(0.04, min(1.0, value))
+            VStack(spacing: 20) {
+                ZStack {
+                    Circle()
+                        .stroke(IBColor.lineStrong.opacity(0.45), lineWidth: 5)
+                    Circle()
+                        .trim(from: 0, to: clamped)
+                        .stroke(IBColor.accent, style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .animation(IBMotion.easeBase, value: clamped)
 
-                Text("正在生成\(format == .pdf ? " PDF " : (format == .html ? "离线 HTML " : "图像"))… \(Int((max(0, min(1, value)) * 100).rounded()))%")
-                    .font(IBFont.footnoteSemibold.monospacedDigit())
-                    .foregroundStyle(IBColor.textSecondary)
+                    Text("\(Int((clamped * 100).rounded()))%")
+                        .font(IBFont.mono(18, weight: .semibold))
+                        .foregroundStyle(IBColor.textPrimary)
+                }
+                .frame(width: 82, height: 82)
 
-                Button("取消导出") {
+                Text("正在生成\(format == .pdf ? " PDF " : (format == .html ? "离线 HTML " : "高清图像"))…")
+                    .font(IBFont.subheadSemibold)
+                    .foregroundStyle(IBColor.textPrimary)
+
+                Button("取消") {
                     runningTask?.cancel()
                     runningTask = nil
                     if initialFormat != nil {
@@ -222,62 +228,74 @@ struct DocumentExportSheet: View {
                         phase = .choosing
                     }
                 }
-                .font(IBFont.footnote)
+                .font(IBFont.footnoteSemibold)
                 .foregroundStyle(IBColor.textSecondary)
-                .padding(.horizontal, 14)
-                .frame(height: 32)
-                .background(RoundedRectangle(cornerRadius: IBRadius.md).fill(IBColor.surfaceSunken))
+                .padding(.horizontal, 20)
+                .frame(height: 36)
+                .ibLiquidGlass(in: Capsule(), style: .regular, tint: nil, interactive: true)
                 .buttonStyle(.plain)
             }
             .padding(28)
 
         case .finished(let format, let urls):
             VStack(spacing: 18) {
-                InkBridgeIcon(.check, size: 22, color: IBColor.success)
-                    .frame(width: 44, height: 44)
-                    .background(Circle().fill(IBColor.success.opacity(0.14)))
+                ZStack {
+                    Circle()
+                        .fill(IBColor.successSoft)
+                        .frame(width: 54, height: 54)
+                    Circle()
+                        .strokeBorder(IBColor.success.opacity(0.28), lineWidth: 1)
+                        .frame(width: 54, height: 54)
+                    InkBridgeIcon(.check, size: 23, color: IBColor.success, strokeWidth: 2.2)
+                }
 
-                VStack(spacing: 4) {
+                VStack(spacing: 6) {
                     Text(format == .pdf ? "PDF 已准备就绪" : (format == .html ? "离线 HTML 已准备就绪" : "图像已准备就绪"))
-                        .font(IBFont.subheadSemibold)
+                        .font(IBFont.headline)
                         .foregroundStyle(IBColor.textPrimary)
                         .accessibilityIdentifier("documentExport.ready")
-                    if let first = urls.first {
-                        Text(first.lastPathComponent)
+                    if let summary = formattedFileSummary(urls: urls) {
+                        Text(summary)
                             .font(IBFont.caption)
                             .foregroundStyle(IBColor.textSecondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(IBColor.surfaceRaised))
+                            .overlay(Capsule().strokeBorder(IBColor.lineHairline, lineWidth: 0.8))
                     }
                 }
 
                 HStack(spacing: 10) {
                     Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         showingShareSheet = true
                     } label: {
                         HStack(spacing: 6) {
-                            InkBridgeIcon(.share, size: 15, color: IBColor.onAccent)
-                            Text("分享或存储到「文件」")
-                                .font(IBFont.footnoteSemibold)
+                            InkBridgeIcon(.share, size: 15, color: IBColor.onAccent, strokeWidth: 2.0)
+                            Text("分享文件")
+                                .font(IBFont.subheadSemibold)
                         }
                         .foregroundStyle(IBColor.onAccent)
-                        .padding(.horizontal, 18)
-                        .frame(height: 38)
-                        .background(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous).fill(IBColor.accent))
+                        .padding(.horizontal, 22)
+                        .frame(height: 42)
+                        .background(Capsule().fill(IBColor.accent))
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("documentExport.shareButton")
 
                     if format == .pdf, let first = urls.first {
                         Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             presentPrint(url: first)
                         } label: {
                             Text("打印")
-                                .font(IBFont.footnoteSemibold)
+                                .font(IBFont.subheadMedium)
                                 .foregroundStyle(IBColor.textPrimary)
-                                .padding(.horizontal, 14)
-                                .frame(height: 38)
-                                .background(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous).fill(IBColor.surfaceSunken))
+                                .padding(.horizontal, 18)
+                                .frame(height: 42)
+                                .ibLiquidGlass(in: Capsule(), style: .regular, tint: nil, interactive: true)
                         }
                         .buttonStyle(.plain)
                     }
@@ -288,7 +306,7 @@ struct DocumentExportSheet: View {
         case .failed(let format, let message):
             VStack(spacing: 16) {
                 Text("导出失败")
-                    .font(IBFont.subheadSemibold)
+                    .font(IBFont.headline)
                     .foregroundStyle(IBColor.danger)
 
                 Text(message)
@@ -302,11 +320,11 @@ struct DocumentExportSheet: View {
                         Button("返回选择") {
                             phase = .choosing
                         }
-                        .font(IBFont.footnote)
+                        .font(IBFont.footnoteSemibold)
                         .foregroundStyle(IBColor.textSecondary)
-                        .padding(.horizontal, 14)
-                        .frame(height: 34)
-                        .background(RoundedRectangle(cornerRadius: IBRadius.md).fill(IBColor.surfaceSunken))
+                        .padding(.horizontal, 16)
+                        .frame(height: 36)
+                        .ibLiquidGlass(in: Capsule(), style: .regular, tint: nil, interactive: true)
                         .buttonStyle(.plain)
                     }
 
@@ -315,14 +333,27 @@ struct DocumentExportSheet: View {
                     }
                     .font(IBFont.footnoteSemibold)
                     .foregroundStyle(IBColor.onAccent)
-                    .padding(.horizontal, 16)
-                    .frame(height: 34)
-                    .background(RoundedRectangle(cornerRadius: IBRadius.md).fill(IBColor.accent))
+                    .padding(.horizontal, 18)
+                    .frame(height: 36)
+                    .background(Capsule().fill(IBColor.accent))
                     .buttonStyle(.plain)
                 }
             }
             .padding(28)
         }
+    }
+
+    private func formattedFileSummary(urls: [URL]) -> String? {
+        guard let first = urls.first else { return nil }
+        let totalBytes = urls.reduce(Int64(0)) { acc, url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return acc + Int64(max(0, size))
+        }
+        let sizeText = totalBytes > 0 ? ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file) : nil
+        if urls.count == 1 {
+            return sizeText.map { "\(first.lastPathComponent) · \($0)" } ?? first.lastPathComponent
+        }
+        return sizeText.map { "共 \(urls.count) 个文件 · 总计 \($0)" } ?? "共 \(urls.count) 个文件"
     }
 
     private func startExport(_ format: Format) {

@@ -181,6 +181,8 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     private(set) var isExternalTTSPlaybackActive = false
     private(set) var isUsingOnDeviceSpeechRecognition = false
     private(set) var isUsingLocalSenseVoiceASR = false
+    /// 是否正处于微信式「按住说话（PTT）」按住收音阶段。
+    private(set) var isPushToTalkCaptureActive = false
     private(set) var micLevel: Double = 0
     /// 当前是否存在任意正在播放的扬声器输出（原生远端 PCM、本地 NeuTTS、系统回退人声或外部讲题播报）。
     var isPlayingAnyOutput: Bool {
@@ -239,6 +241,7 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     private enum LocalASRFeedItem: Sendable {
         case pcm([Float])
         case flushCurrentUtterance
+        case resetUtterance
     }
 
     private var localASRSession: LocalStreamingASRSession?
@@ -341,17 +344,26 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             lock.unlock()
         }
 
-        func setMuted(_ muted: Bool, flushLocalASR: Bool = false) {
-            var flushTarget: AsyncStream<LocalASRFeedItem>.Continuation?
+        func setMuted(_ muted: Bool, flushLocalASR: Bool = false, resetLocalASR: Bool = false) {
+            var target: AsyncStream<LocalASRFeedItem>.Continuation?
             lock.lock()
             self.muted = muted
-            if muted && flushLocalASR {
-                flushTarget = self.localASRContinuation
+            if flushLocalASR || resetLocalASR {
+                target = self.localASRContinuation
             }
             lock.unlock()
-            if let flushTarget {
-                flushTarget.yield(.flushCurrentUtterance)
+            if let target {
+                if resetLocalASR {
+                    target.yield(.resetUtterance)
+                } else if flushLocalASR {
+                    target.yield(.flushCurrentUtterance)
+                }
             }
+        }
+
+        func yieldLocalASRReset() {
+            let target = lock.withLock { self.localASRContinuation }
+            target?.yield(.resetUtterance)
         }
 
         /// 供测试路径按与真实音频线程完全一致的静音门控规则向本地 ASR 投递帧。
@@ -546,7 +558,8 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         inputSampleRate: Int = 16_000,
         outputSampleRate: Int = 24_000,
         enableBargeIn: Bool = true,
-        useFallbackSpeechRecognition: Bool = false
+        useFallbackSpeechRecognition: Bool = false,
+        startMuted: Bool = false
     ) async throws {
         try Task.checkCancellation()
         stop()
@@ -615,7 +628,8 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         self.canUseLocalSpeechRecognition = canUseLocalSpeech
         self.isUsingLocalSenseVoiceASR = willUseLocalSenseVoice
         self.usesHardwareVPIO = useDuplexVPIO
-        self.isMuted = false
+        self.isMuted = startMuted
+        self.isPushToTalkCaptureActive = false
         self.isFallbackSynthesizerSpeaking = false
         self.isLocalNeuTTSSpeaking = false
         self.isExternalTTSPlaybackActive = false
@@ -647,9 +661,14 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             installSessionObservers()
             isRunning = true
 
+            if startMuted {
+                // 按住说话待命模式：先原子锁死麦克风闸门，确保环境音 0 帧泄入 ASR / 远端通道
+                tapGate.setMuted(true, flushLocalASR: false)
+            }
+
             if useFallbackSpeechRecognition && willUseLocalSenseVoice {
                 startLocalSenseVoiceSession()
-            } else if useFallbackSpeechRecognition && canUseLocalSpeech {
+            } else if useFallbackSpeechRecognition && canUseLocalSpeech && !startMuted {
                 try startFallbackRecognitionTask()
             }
             armAudioFlowWatchdog()
@@ -663,6 +682,7 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     func stop() {
         isRunning = false
         isPausedBySystemInterruption = false
+        isPushToTalkCaptureActive = false
         playbackGeneration += 1
         routeRecoveryTask?.cancel()
         routeRecoveryTask = nil
@@ -1002,8 +1022,8 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             candidateBargeInSuspendTask = nil
         }
         if !usesHardwareVPIO {
-            // 延迟打断候选识别窗口开启期间暂不关死识别闸门，保证播音中用户真开口仍可转写为文字
-            let shouldSuspend = active && !isCandidateBargeInWindow
+            // 延迟打断候选识别窗口或按住说话收音期间暂不关死识别闸门，保证播音中用户真开口仍可转写为文字
+            let shouldSuspend = active && !isCandidateBargeInWindow && !isPushToTalkCaptureActive
             tapGate.setSuspendSpeechFeedForTTS(shouldSuspend, drainPreRoll: !shouldSuspend && drainPreRollOnUnsuspend)
         }
         if becameActive, isUsingLocalSenseVoiceASR, let session = localASRSession {
@@ -1187,6 +1207,78 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         fallbackLocalTTSPlaybackTask = orderedTask
     }
 
+    /// 微信式「按住说话」按下入口：清空旧残余缓冲并瞬时打开麦克风收音（绝不提前打断在途播报）。
+    func beginPushToTalkCapture() {
+        guard isRunning, !isPausedBySystemInterruption else { return }
+        isPushToTalkCaptureActive = true
+        endpointTimer?.cancel()
+        endpointTimer = nil
+        muteFlushFallbackTask?.cancel()
+        muteFlushFallbackTask = nil
+        candidateBargeInSuspendTask?.cancel()
+        candidateBargeInSuspendTask = nil
+        vad.reset()
+        utterancePCM.removeAll(keepingCapacity: true)
+        preRollPCM.removeAll(keepingCapacity: true)
+        speechCoordinator.beginNextGeneration()
+        if isUsingLocalSenseVoiceASR {
+            tapGate.yieldLocalASRReset()
+        }
+        if !usesHardwareVPIO {
+            isCandidateBargeInWindow = true
+            tapGate.setSuspendSpeechFeedForTTS(false, drainPreRoll: false)
+        }
+        setMuted(false)
+    }
+
+    /// 微信式「按住说话」松手入口：
+    /// - `discard == true`（上滑取消）：立即静音、丢弃本次全部音频缓冲与未提交识别，不触发转写、不打断在途播报；
+    /// - `discard == false`（松开发送）：立即静音并原子冲刷按住期间的完整音频缓冲给 ASR / 实时通道转写发送。
+    func endPushToTalkCapture(discard: Bool) {
+        isPushToTalkCaptureActive = false
+        isCandidateBargeInWindow = false
+        candidateBargeInSuspendTask?.cancel()
+        candidateBargeInSuspendTask = nil
+        guard isRunning else {
+            isMuted = true
+            micLevel = 0
+            return
+        }
+        if discard {
+            isSystemRecognitionDrainingForMute = false
+            endpointTimer?.cancel()
+            endpointTimer = nil
+            muteFlushFallbackTask?.cancel()
+            muteFlushFallbackTask = nil
+            recognitionRetryTask?.cancel()
+            recognitionRetryTask = nil
+            isMuted = true
+            vad.reset()
+            micLevel = 0
+            onMicLevelChanged?(0)
+            utterancePCM.removeAll(keepingCapacity: true)
+            preRollPCM.removeAll(keepingCapacity: true)
+            speechCoordinator.reset()
+            tapGate.setMuted(true, flushLocalASR: false, resetLocalASR: isUsingLocalSenseVoiceASR)
+            if usesFallbackSpeechRecognition && !isUsingLocalSenseVoiceASR {
+                stopFallbackRecognitionTask()
+            }
+            if !usesHardwareVPIO && !isSpeakerMuted && isPlayingAnyOutput {
+                tapGate.setSuspendSpeechFeedForTTS(true)
+            }
+        } else {
+            setMuted(true, flushPendingSpeech: true)
+            if !usesHardwareVPIO && !isSpeakerMuted && isPlayingAnyOutput {
+                tapGate.setSuspendSpeechFeedForTTS(true)
+            }
+        }
+    }
+
+    /// 倍速位于 `0.97...1.03` 时直接绕过 `AVAudioUnitTimePitch`，彻底消除时间拉伸声码器电音。
+    nonisolated static func shouldBypassTimePitch(for rate: Double) -> Bool {
+        abs(rate - 1.0) <= 0.03
+    }
+
     private func speakWithSystemSynthesizer(_ text: String, rawVoiceSelection: String?) {
         guard isRunning, !isSpeakerMuted else { return }
         let improved = NeuTTSMathSpeechNormalizer.normalizeForSystemVoice(text)
@@ -1223,7 +1315,7 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         let utterance = AVSpeechUtterance(string: normalized)
         utterance.voice = resolved.voice
         utterance.rate = prosody.rate
-        utterance.pitchMultiplier = prosody.pitchMultiplier
+        utterance.pitchMultiplier = 1.0
         utterance.preUtteranceDelay = prosody.preUtteranceDelay
         utterance.postUtteranceDelay = prosody.postUtteranceDelay
         utterance.volume = prosody.volume
@@ -1289,8 +1381,10 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         let clampedRate = min(2.0, max(0.5, playbackRate))
         managedPlaybackRate = clampedRate
         if let pitch = timePitchNode {
-            pitch.rate = Float(clampedRate)
-            pitch.bypass = abs(clampedRate - 1.0) < 0.01
+            let bypass = Self.shouldBypassTimePitch(for: clampedRate)
+            pitch.rate = bypass ? 1.0 : Float(clampedRate)
+            pitch.pitch = 0.0
+            pitch.bypass = bypass
         }
         player.volume = isSpeakerMuted ? 0.0 : 1.0
 
@@ -1326,8 +1420,10 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         let clamped = min(2.0, max(0.5, rate))
         managedPlaybackRate = clamped
         if let pitch = timePitchNode {
-            pitch.rate = Float(clamped)
-            pitch.bypass = abs(clamped - 1.0) < 0.01
+            let bypass = Self.shouldBypassTimePitch(for: clamped)
+            pitch.rate = bypass ? 1.0 : Float(clamped)
+            pitch.pitch = 0.0
+            pitch.bypass = bypass
         }
     }
 
@@ -1422,8 +1518,10 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             engine.attach(player)
             if !enableVPIO {
                 let pitch = AVAudioUnitTimePitch()
-                pitch.rate = Float(managedPlaybackRate)
-                pitch.bypass = abs(managedPlaybackRate - 1.0) < 0.01
+                let bypass = Self.shouldBypassTimePitch(for: managedPlaybackRate)
+                pitch.rate = bypass ? 1.0 : Float(managedPlaybackRate)
+                pitch.pitch = 0.0
+                pitch.bypass = bypass
                 engine.attach(pitch)
                 engine.connect(player, to: pitch, format: playFormat)
                 engine.connect(pitch, to: engine.mainMixerNode, format: playFormat)
@@ -1523,7 +1621,11 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
 
         // 维护 300ms Pre-Roll 与整句 16kHz PCM16 句段（供 DeepSeek 官方云端 ASR 快轨直传）
         if captureUtteranceWAVForCloudASR, sampleRate == 16_000, let pcmData, !pcmData.isEmpty {
-            if vadOut.isSpeaking {
+            if isPushToTalkCaptureActive {
+                if utterancePCM.count < maxUtteranceBytes {
+                    utterancePCM.append(pcmData)
+                }
+            } else if vadOut.isSpeaking {
                 if case .speechStarted = vadOut.event {
                     utterancePCM = preRollPCM
                     preRollPCM.removeAll(keepingCapacity: true)
@@ -1565,6 +1667,10 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             }
         case .speechEnded:
             onUserSpeechEnded?()
+            // 按住说话期间绝不在句中短停顿时提前提交 WAV 或启动自动断句计时器，严格等待松手统一冲刷
+            if isPushToTalkCaptureActive {
+                break
+            }
             if captureUtteranceWAVForCloudASR, utterancePCM.count >= minUtteranceBytes {
                 let wav = RealtimeWAVEncoder.encodePCM16ToWAV(pcm16Data: utterancePCM, sampleRate: 16_000, channels: 1)
                 utterancePCM.removeAll(keepingCapacity: true)
@@ -1682,6 +1788,9 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
                             self.speechCoordinator.beginNextGeneration()
                         }
                     }
+
+                case .resetUtterance:
+                    await session.reset()
                 }
             }
         }
@@ -2816,7 +2925,7 @@ final class RealtimeVoiceAuditionPlayer: NSObject, AudioSessionUser {
         let utterance = AVSpeechUtterance(string: normalized)
         utterance.voice = resolved.voice
         utterance.rate = prosody.rate
-        utterance.pitchMultiplier = prosody.pitchMultiplier
+        utterance.pitchMultiplier = 1.0
         utterance.preUtteranceDelay = prosody.preUtteranceDelay
         utterance.postUtteranceDelay = prosody.postUtteranceDelay
         utterance.volume = prosody.volume

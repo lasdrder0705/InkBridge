@@ -5261,6 +5261,360 @@ final class HTMLCanvasImageLayerView: UIView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        nil
+    }
+
+    /// 将选中 HTML 贴图中的深色文字与线稿矢量化为可被部分/整笔橡皮擦擦除的真实 `[PKStroke]`（输出位于当前可见内容坐标系，已含裁剪、翻转与旋转）。
+    static func vectorizeImageToPKStrokes(
+        source: UIImage,
+        item: HTMLCanvasImageItem,
+        displayedRect: CGRect
+    ) -> [PKStroke] {
+        guard displayedRect.width >= 4, displayedRect.height >= 4 else { return [] }
+        var plainItem = item
+        plainItem.isInkStamp = false
+        guard let prepared = HTMLRenderedImageCardView.processedImage(from: source, item: plainItem),
+              let cgImage = prepared.cgImage ?? HTMLRenderedImageCardView.normalizedCGImage(from: prepared) else {
+            return []
+        }
+
+        let maxDim = max(displayedRect.width, displayedRect.height)
+        let aspect = displayedRect.width / max(displayedRect.height, 1)
+        let targetLongEdge = min(340.0, max(120.0, maxDim * 1.15))
+
+        func extractStrokes(longEdge: CGFloat) -> [PKStroke] {
+            let gridW: Int
+            let gridH: Int
+            if aspect >= 1 {
+                gridW = max(32, Int(longEdge.rounded()))
+                gridH = max(24, Int((longEdge / aspect).rounded()))
+            } else {
+                gridH = max(32, Int(longEdge.rounded()))
+                gridW = max(24, Int((longEdge * aspect).rounded()))
+            }
+
+            let bytesPerPixel = 4
+            let bytesPerRow = gridW * bytesPerPixel
+            var pixels = [UInt8](repeating: 255, count: gridH * bytesPerRow)
+            guard let ctx = CGContext(
+                data: &pixels,
+                width: gridW,
+                height: gridH,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return [] }
+            ctx.setFillColor(UIColor.white.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: gridW, height: gridH))
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: gridW, height: gridH))
+
+            // 1. 统计亮度直方图并计算自适应 Otsu 阈值，兼容白底截图、灰底扫描件与彩笔标注
+            var hist = [Int](repeating: 0, count: 256)
+            var lumaGrid = [UInt8](repeating: 255, count: gridW * gridH)
+            let totalPixels = gridW * gridH
+            for i in 0..<totalPixels {
+                let off = i * 4
+                let a = Int(pixels[off + 3])
+                if a < 16 {
+                    lumaGrid[i] = 255
+                    hist[255] += 1
+                    continue
+                }
+                let r = Int(pixels[off])
+                let g = Int(pixels[off + 1])
+                let b = Int(pixels[off + 2])
+                let luma = min(255, max(0, (299 * r + 587 * g + 114 * b) / 1000))
+                lumaGrid[i] = UInt8(luma)
+                hist[luma] += 1
+            }
+
+            var cumulative = 0
+            var p5 = 0
+            var p85 = 255
+            var foundP5 = false
+            for level in 0..<256 {
+                cumulative += hist[level]
+                if !foundP5 && cumulative * 100 >= totalPixels * 5 {
+                    p5 = level
+                    foundP5 = true
+                }
+                if cumulative * 100 >= totalPixels * 85 {
+                    p85 = level
+                    break
+                }
+            }
+
+            var sumAll: Double = 0
+            for level in 0..<256 { sumAll += Double(level * hist[level]) }
+            var sumBg: Double = 0
+            var wBg = 0
+            var maxVar: Double = -1
+            var otsuThreshold = 180
+            for level in 0..<256 {
+                wBg += hist[level]
+                if wBg == 0 { continue }
+                let wFg = totalPixels - wBg
+                if wFg == 0 { break }
+                sumBg += Double(level * hist[level])
+                let mBg = sumBg / Double(wBg)
+                let mFg = (sumAll - sumBg) / Double(wFg)
+                let diff = mBg - mFg
+                let betweenVar = Double(wBg) * Double(wFg) * diff * diff
+                if betweenVar > maxVar {
+                    maxVar = betweenVar
+                    otsuThreshold = level
+                }
+            }
+
+            let contrast = p85 - p5
+            let threshold: Int
+            if contrast < 14 {
+                threshold = min(210, max(40, p85 - 12))
+            } else {
+                threshold = min(max(otsuThreshold, max(55, p5 + 14)), min(228, p85 - 20))
+            }
+
+            var dark = [Bool](repeating: false, count: totalPixels)
+            var darkCount = 0
+            for i in 0..<totalPixels {
+                if Int(lumaGrid[i]) <= threshold {
+                    dark[i] = true
+                    darkCount += 1
+                }
+            }
+            guard darkCount > 0 else { return [] }
+
+            // 2. 双通道扫描：纵向/斜向细笔画链合为连续平滑 PKStroke，横向长段与实心块切为等距多点横向 PKStroke（确保局部橡皮擦可精准切擦）
+            let cellW = displayedRect.width / CGFloat(gridW)
+            let cellH = displayedRect.height / CGFloat(gridH)
+            let cx = displayedRect.midX
+            let cy = displayedRect.midY
+            let cosA = cos(item.rotation)
+            let sinA = sin(item.rotation)
+            let now = Date()
+
+            func mapToContent(gx: CGFloat, gy: CGFloat) -> CGPoint {
+                let lx = (gx / CGFloat(gridW) - 0.5) * displayedRect.width
+                let ly = (gy / CGFloat(gridH) - 0.5) * displayedRect.height
+                return CGPoint(
+                    x: cx + lx * cosA - ly * sinA,
+                    y: cy + lx * sinA + ly * cosA
+                )
+            }
+
+            func sampleColor(x0: Int, x1: Int, y: Int) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+                var sr: CGFloat = 0, sg: CGFloat = 0, sb: CGFloat = 0
+                let count = max(1, x1 - x0 + 1)
+                let rowOff = y * gridW
+                for x in x0...x1 {
+                    let off = (rowOff + x) * 4
+                    sr += CGFloat(pixels[off]) / 255.0
+                    sg += CGFloat(pixels[off + 1]) / 255.0
+                    sb += CGFloat(pixels[off + 2]) / 255.0
+                }
+                return (sr / CGFloat(count), sg / CGFloat(count), sb / CGFloat(count))
+            }
+
+            func inkColor(r: CGFloat, g: CGFloat, b: CGFloat) -> UIColor {
+                let maxC = max(r, max(g, b))
+                let minC = min(r, min(g, b))
+                if maxC - minC < 0.08 {
+                    // 灰黑文字统一使用高清晰纸墨深蓝灰
+                    return UIColor(red: 0.095, green: 0.133, blue: 0.212, alpha: 1.0)
+                }
+                let darken: CGFloat = maxC > 0.78 ? 0.82 : 0.94
+                return UIColor(
+                    red: min(max(r * darken, 0.04), 0.92),
+                    green: min(max(g * darken, 0.04), 0.92),
+                    blue: min(max(b * darken, 0.04), 0.92),
+                    alpha: 1.0
+                )
+            }
+
+            struct ChainPoint {
+                let gx: CGFloat
+                let gy: CGFloat
+                let widthPt: CGFloat
+            }
+
+            struct ActiveChain {
+                var points: [ChainPoint]
+                var lastXMid: CGFloat
+                var lastRunW: Int
+                var lastRow: Int
+                var sumR: CGFloat
+                var sumG: CGFloat
+                var sumB: CGFloat
+                var colorSamples: Int
+            }
+
+            var strokes: [PKStroke] = []
+            strokes.reserveCapacity(512)
+            var activeChains: [ActiveChain] = []
+
+            func emitChain(_ chain: ActiveChain) {
+                let n = CGFloat(max(1, chain.colorSamples))
+                let color = inkColor(r: chain.sumR / n, g: chain.sumG / n, b: chain.sumB / n)
+                let ink = PKInk(.pen, color: color)
+                var controlPoints: [PKStrokePoint] = []
+                if chain.points.count == 1 {
+                    let p = chain.points[0]
+                    let p0 = mapToContent(gx: p.gx - 0.35, gy: p.gy)
+                    let p1 = mapToContent(gx: p.gx + 0.35, gy: p.gy)
+                    let w = max(1.15, p.widthPt)
+                    controlPoints.append(PKStrokePoint(location: p0, timeOffset: 0, size: CGSize(width: w, height: w), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2, secondaryScale: 1))
+                    controlPoints.append(PKStrokePoint(location: p1, timeOffset: 0.004, size: CGSize(width: w, height: w), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2, secondaryScale: 1))
+                } else {
+                    controlPoints.reserveCapacity(chain.points.count)
+                    for (idx, p) in chain.points.enumerated() {
+                        let loc = mapToContent(gx: p.gx, gy: p.gy)
+                        let w = max(1.15, p.widthPt)
+                        controlPoints.append(
+                            PKStrokePoint(
+                                location: loc,
+                                timeOffset: Double(idx) * 0.004,
+                                size: CGSize(width: w, height: w),
+                                opacity: 1,
+                                force: 1,
+                                azimuth: 0,
+                                altitude: .pi / 2,
+                                secondaryScale: 1
+                            )
+                        )
+                    }
+                }
+                let path = PKStrokePath(controlPoints: controlPoints, creationDate: now)
+                strokes.append(PKStroke(ink: ink, path: path))
+            }
+
+            func emitHorizontalRun(x0: Int, x1: Int, y: Int, rgb: (r: CGFloat, g: CGFloat, b: CGFloat)) {
+                let color = inkColor(r: rgb.r, g: rgb.g, b: rgb.b)
+                let ink = PKInk(.pen, color: color)
+                let startX = CGFloat(x0) + 0.2
+                let endX = CGFloat(x1) + 0.8
+                let gy = CGFloat(y) + 0.5
+                let spanPt = (endX - startX) * cellW
+                let segments = max(1, Int((spanPt / 4.0).rounded(.up)))
+                let w = max(1.15, cellH * 1.18)
+                var controlPoints: [PKStrokePoint] = []
+                controlPoints.reserveCapacity(segments + 1)
+                for step in 0...segments {
+                    let t = CGFloat(step) / CGFloat(segments)
+                    let loc = mapToContent(gx: startX + (endX - startX) * t, gy: gy)
+                    controlPoints.append(
+                        PKStrokePoint(
+                            location: loc,
+                            timeOffset: Double(step) * 0.004,
+                            size: CGSize(width: w, height: w),
+                            opacity: 1,
+                            force: 1,
+                            azimuth: 0,
+                            altitude: .pi / 2,
+                            secondaryScale: 1
+                        )
+                    )
+                }
+                let path = PKStrokePath(controlPoints: controlPoints, creationDate: now)
+                strokes.append(PKStroke(ink: ink, path: path))
+            }
+
+            for y in 0..<gridH {
+                let rowOff = y * gridW
+                var runs: [(x0: Int, x1: Int)] = []
+                var x = 0
+                while x < gridW {
+                    if dark[rowOff + x] {
+                        let start = x
+                        while x + 1 < gridW && dark[rowOff + x + 1] { x += 1 }
+                        runs.append((start, x))
+                    }
+                    x += 1
+                }
+
+                var usedChainIndices = Set<Int>()
+                var newlyStarted: [ActiveChain] = []
+
+                for run in runs {
+                    let runW = run.x1 - run.x0 + 1
+                    let midX = (CGFloat(run.x0) + CGFloat(run.x1) + 1.0) * 0.5
+                    let rgb = sampleColor(x0: run.x0, x1: run.x1, y: y)
+
+                    if runW <= 6 {
+                        var bestIdx: Int?
+                        var bestDist: CGFloat = .greatestFiniteMagnitude
+                        for (cIdx, chain) in activeChains.enumerated() where chain.lastRow == y - 1 && !usedChainIndices.contains(cIdx) {
+                            let maxGap = max(2.4, CGFloat(chain.lastRunW + runW) * 0.55)
+                            let dist = abs(chain.lastXMid - midX)
+                            let widthDiff = abs(chain.lastRunW - runW)
+                            if dist <= maxGap && widthDiff <= max(3, min(chain.lastRunW, runW)) && dist < bestDist {
+                                bestDist = dist
+                                bestIdx = cIdx
+                            }
+                        }
+                        if let bestIdx {
+                            usedChainIndices.insert(bestIdx)
+                            let widthPt = min(max(1.15, CGFloat(runW) * cellW * 1.05), max(6.5, cellW * 6.2))
+                            activeChains[bestIdx].points.append(ChainPoint(gx: midX, gy: CGFloat(y) + 0.5, widthPt: widthPt))
+                            activeChains[bestIdx].lastXMid = midX
+                            activeChains[bestIdx].lastRunW = runW
+                            activeChains[bestIdx].lastRow = y
+                            activeChains[bestIdx].sumR += rgb.r
+                            activeChains[bestIdx].sumG += rgb.g
+                            activeChains[bestIdx].sumB += rgb.b
+                            activeChains[bestIdx].colorSamples += 1
+                            continue
+                        }
+                        if runW <= 3 {
+                            let widthPt = min(max(1.15, CGFloat(runW) * cellW * 1.05), max(6.5, cellW * 6.2))
+                            newlyStarted.append(
+                                ActiveChain(
+                                    points: [ChainPoint(gx: midX, gy: CGFloat(y) + 0.5, widthPt: widthPt)],
+                                    lastXMid: midX,
+                                    lastRunW: runW,
+                                    lastRow: y,
+                                    sumR: rgb.r,
+                                    sumG: rgb.g,
+                                    sumB: rgb.b,
+                                    colorSamples: 1
+                                )
+                            )
+                            continue
+                        }
+                    }
+                    emitHorizontalRun(x0: run.x0, x1: run.x1, y: y, rgb: rgb)
+                }
+
+                // 结束本行未延续的链
+                var remaining: [ActiveChain] = []
+                remaining.reserveCapacity(activeChains.count + newlyStarted.count)
+                for chain in activeChains {
+                    if chain.lastRow == y {
+                        remaining.append(chain)
+                    } else {
+                        emitChain(chain)
+                    }
+                }
+                remaining.append(contentsOf: newlyStarted)
+                activeChains = remaining
+            }
+
+            for chain in activeChains {
+                emitChain(chain)
+            }
+            return strokes
+        }
+
+        let primary = extractStrokes(longEdge: targetLongEdge)
+        if primary.count > 2400 && targetLongEdge > 180 {
+            let reduced = extractStrokes(longEdge: max(160, targetLongEdge * 0.65))
+            return reduced.isEmpty ? primary : reduced
+        }
+        return primary
+    }
+
     func sync(
         items: [HTMLCanvasImageItem],
         scrollLayout: CoursewareScrollLayout,
@@ -5372,13 +5726,36 @@ final class HTMLCanvasImageLayerView: UIView {
             ctx.rotate(by: item.rotation)
             let localRect = CGRect(x: -shifted.width * 0.5, y: -shifted.height * 0.5, width: shifted.width, height: shifted.height)
             if item.isRoundedCorners {
-                UIBezierPath(roundedRect: localRect, cornerRadius: 12).addClip()
+                UIBezierPath(roundedRect: localRect, cornerRadius: 14).addClip()
             }
             if item.isInkStamp {
                 ctx.setBlendMode(.multiply)
             }
             rendered.draw(in: localRect)
             ctx.restoreGState()
+
+            if item.captionEnabled {
+                let captionText = item.captionText.isEmpty ? "图片说明" : item.captionText
+                ctx.saveGState()
+                ctx.translateBy(x: shifted.midX, y: shifted.midY)
+                ctx.rotate(by: item.rotation)
+                let capRect = CGRect(x: -shifted.width * 0.5 + 4, y: shifted.height * 0.5 + 4, width: max(40, shifted.width - 8), height: 24)
+                let pill = UIBezierPath(roundedRect: capRect, cornerRadius: 6)
+                UIColor.systemBackground.withAlphaComponent(0.88).setFill()
+                pill.fill()
+                let style = NSMutableParagraphStyle()
+                style.alignment = .center
+                style.lineBreakMode = .byTruncatingTail
+                (captionText as NSString).draw(
+                    in: capRect.insetBy(dx: 6, dy: 4),
+                    withAttributes: [
+                        .font: UIFont.systemFont(ofSize: 12, weight: .medium),
+                        .foregroundColor: UIColor.secondaryLabel,
+                        .paragraphStyle: style
+                    ]
+                )
+                ctx.restoreGState()
+            }
         }
     }
 }
@@ -5432,9 +5809,9 @@ private final class HTMLRenderedImageCardView: UIView {
     }
 
     func configure(item: HTMLCanvasImageItem, image: UIImage?) {
-        imageView.layer.cornerRadius = item.isRoundedCorners ? 12 : 0
-        imageView.layer.borderWidth = item.textWrapEnabled ? 1.0 : 0
-        imageView.layer.borderColor = item.textWrapEnabled ? InkColor.notabilityBlue.uiColor.withAlphaComponent(0.45).cgColor : nil
+        imageView.layer.cornerRadius = item.isRoundedCorners ? 14 : 0
+        imageView.layer.borderWidth = item.textWrapEnabled ? 1.5 : 0
+        imageView.layer.borderColor = item.textWrapEnabled ? InkColor.notabilityBlue.uiColor.withAlphaComponent(0.62).cgColor : nil
         imageView.alpha = item.isInkStamp ? 0.88 : 1.0
         lockBadge.isHidden = !item.isLocked
         captionLabel.isHidden = !item.captionEnabled
@@ -5480,7 +5857,7 @@ private final class HTMLRenderedImageCardView: UIView {
         }
     }
 
-    private static func normalizedCGImage(from image: UIImage) -> CGImage? {
+    static func normalizedCGImage(from image: UIImage) -> CGImage? {
         if image.imageOrientation == .up, let cg = image.cgImage {
             return cg
         }
@@ -5550,6 +5927,7 @@ private final class HTMLCanvasImageSelectionOverlayView: UIView, UIGestureRecogn
     private(set) var isCropping = false
     private(set) var currentRotation: CGFloat = 0
     private(set) var currentCropRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private(set) var pendingSubCropRect: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
 
     private let borderLayer = CAShapeLayer()
     private let cropMaskLayer = CAShapeLayer()
@@ -5630,11 +6008,21 @@ private final class HTMLCanvasImageSelectionOverlayView: UIView, UIGestureRecogn
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func resetPendingCrop() {
+        pendingSubCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        setNeedsLayout()
+    }
+
     func configure(screenRect: CGRect, rotation: CGFloat, isLocked: Bool, isCropping: Bool, cropRect: CGRect) {
+        let enteringCrop = !self.isCropping && isCropping
+        let exitingCrop = self.isCropping && !isCropping
         self.isLocked = isLocked
         self.isCropping = isCropping
         self.currentRotation = rotation
         self.currentCropRect = cropRect
+        if enteringCrop || exitingCrop {
+            self.pendingSubCropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
         UIView.performWithoutAnimation {
             transform = .identity
             bounds = CGRect(origin: .zero, size: screenRect.size)
@@ -5661,10 +6049,10 @@ private final class HTMLCanvasImageSelectionOverlayView: UIView, UIGestureRecogn
         let outward = LassoCornerGripView.outwardReach
         let activeRect: CGRect = isCropping
             ? CGRect(
-                x: currentCropRect.minX * bounds.width,
-                y: currentCropRect.minY * bounds.height,
-                width: currentCropRect.width * bounds.width,
-                height: currentCropRect.height * bounds.height
+                x: pendingSubCropRect.minX * bounds.width,
+                y: pendingSubCropRect.minY * bounds.height,
+                width: pendingSubCropRect.width * bounds.width,
+                height: pendingSubCropRect.height * bounds.height
             )
             : bounds
 
@@ -5759,14 +6147,18 @@ private final class HTMLCanvasImageSelectionOverlayView: UIView, UIGestureRecogn
             initialSize = bounds.size
             onResizeRect?(CGRect(x: center.x - initialSize.width * 0.5, y: center.y - initialSize.height * 0.5, width: initialSize.width, height: initialSize.height), .began)
         case .changed, .ended:
-            let aspect = max(0.15, initialSize.width / max(initialSize.height, 1))
+            let safeW = max(initialSize.width, 1)
+            let safeH = max(initialSize.height, 1)
             let sx: CGFloat = (grip.tag == 0 || grip.tag == 3) ? -1 : 1
             let sy: CGFloat = (grip.tag == 0 || grip.tag == 1) ? -1 : 1
-            let proposedW = max(56, initialSize.width + localDelta.x * sx)
-            let proposedH = max(56, initialSize.height + localDelta.y * sy)
-            let scale = max(proposedW / max(initialSize.width, 1), proposedH / max(initialSize.height, 1))
-            let newW = min(max(56, initialSize.width * scale), max(parent.bounds.width * 1.4, 1400))
-            let newH = max(56, newW / aspect)
+            let proposedW = max(24, initialSize.width + localDelta.x * sx)
+            let proposedH = max(24, initialSize.height + localDelta.y * sy)
+            let rawScale = max(proposedW / safeW, proposedH / safeH)
+            let minScale = max(48 / safeW, 48 / safeH)
+            let maxScale = min(max(parent.bounds.width * 1.4, 1400) / safeW, max(parent.bounds.height * 1.6, 1800) / safeH)
+            let clampedScale = min(max(rawScale, minScale), max(minScale, maxScale))
+            let newW = safeW * clampedScale
+            let newH = safeH * clampedScale
             let dW = (newW - initialSize.width) * 0.5 * sx
             let dH = (newH - initialSize.height) * 0.5 * sy
             let cosA = cos(currentRotation), sinA = sin(currentRotation)
@@ -5809,12 +6201,12 @@ private final class HTMLCanvasImageSelectionOverlayView: UIView, UIGestureRecogn
         switch recognizer.state {
         case .began:
             isInteracting = true
-            initialCrop = currentCropRect
+            initialCrop = pendingSubCropRect
         case .changed, .ended:
-            var minX = currentCropRect.minX
-            var minY = currentCropRect.minY
-            var maxX = currentCropRect.maxX
-            var maxY = currentCropRect.maxY
+            var minX = pendingSubCropRect.minX
+            var minY = pendingSubCropRect.minY
+            var maxX = pendingSubCropRect.maxX
+            var maxY = pendingSubCropRect.maxY
             switch cornerIndex {
             case 0: minX = min(nx, maxX - minSpan); minY = min(ny, maxY - minSpan)
             case 1: maxX = max(nx, minX + minSpan); minY = min(ny, maxY - minSpan)
@@ -5822,15 +6214,14 @@ private final class HTMLCanvasImageSelectionOverlayView: UIView, UIGestureRecogn
             case 3: minX = min(nx, maxX - minSpan); maxY = max(ny, minY + minSpan)
             default: break
             }
-            currentCropRect = CGRect(x: minX, y: minY, width: max(minSpan, maxX - minX), height: max(minSpan, maxY - minY))
+            pendingSubCropRect = CGRect(x: minX, y: minY, width: max(minSpan, maxX - minX), height: max(minSpan, maxY - minY))
             setNeedsLayout()
             if recognizer.state == .ended {
                 isInteracting = false
-                onCropRectChanged?(currentCropRect)
             }
         case .cancelled, .failed:
             isInteracting = false
-            currentCropRect = initialCrop
+            pendingSubCropRect = initialCrop
             setNeedsLayout()
         default:
             break
@@ -10473,6 +10864,14 @@ final class NotabilityOverlayView: UIView {
             }
         }
         updateLassoSelectionBoxFrame()
+    }
+
+    var pendingImageCropRect: CGRect {
+        imageSelectionOverlayView.pendingSubCropRect
+    }
+
+    func resetPendingImageCropRect() {
+        imageSelectionOverlayView.resetPendingCrop()
     }
 
     func syncSelectedImageOverlay(

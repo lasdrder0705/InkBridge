@@ -35,6 +35,7 @@ import { session, drawModel, settings, dismissSettings } from './session.js';
 import { showChanges, computeProjectDiffSummary, showAssets, showChecks, showPDFPanel, historyRows } from './panels.js';
 import * as codeWorkspaceMod from './code-workspace.js';
 import { createCodeWorkspace, highlightCodeToDOM, formatSourceCode } from './code-workspace.js';
+import { decodeProjectFile } from './file-decoders.js';
 import { WORKFLOW_MODES, buildSlashCatalog, createSlashMenu, parseLeadingSlashDirectives } from './slash-commands.js';
 import { publicLink } from './sources.js';
 import { createAttachments } from './attachments.js';
@@ -1933,12 +1934,15 @@ function contextMenu(){
         : [['放入书架','notePublish','tick']])
     : [];
   const choices=[
-    ['图片','attachImage','image'],['导入 PDF','importPDF','pdf'],['文件','open','folder'],['链接','attachLink','link'],['当前页','pin','eye'],
+    ['图片','attachImage','image'],['导入 PDF','importPDF','pdf'],['导入文件','importProjectFiles','folder'],['链接','attachLink','link'],
+    ['导入文件（Word / Excel / PPT / MD / PDF / 音视频）','importProjectFiles','folder'],
+    ['当前页','pin','eye'],
     ...canvasChoices,
     ...noteChoices,
     ['压缩上下文 (/compact)','compact','broom'],
     ['点选课件元素','pickElement','pick'],['圈选课件区域','circleElement','circle'],
     ['引用所选源码','quoteCode','code'],
+    ['打开 HTML / ZIP 课件','open','document'],
     ...(/iPad|iPhone/.test(navigator.userAgent)||navigator.maxTouchPoints>1?[['从照片图库选择','photos','image']]:[]),
     ['浏览器搜索','browser','globe'],
     [web.enabled?'关闭本轮联网':'允许本轮联网','webToggle','search'],
@@ -4534,9 +4538,88 @@ function notePublish(){
     restore:restorePrevious
   });
 }
+async function importProjectFiles({attachToChat=true}={}){
+  noBusy();
+  await fileOperation(async()=>{
+    const files=await pickFiles('projectFiles');
+    if(!files.length)return;
+    toast(`正在导入并解析 ${files.length} 个文件…`);
+    let doc=current();
+    let imported=0;
+    let firstPath='';
+    const summaries=[];
+    const failed=[];
+    const chatEntries=[];
+    for(const f of files){
+      try{
+        let added=null;
+        if(typeof projectMod.addProjectFile==='function'){
+          added=projectMod.addProjectFile(doc,{name:f.name,bytes:f.bytes,mime:f.mime});
+          doc=added.project;
+        }else{
+          const isText=/\.(?:html?|css|js|mjs|cjs|ts|tsx|jsx|json|md|markdown|txt|csv|tsv|svg|xml|py|ya?ml)$/i.test(f.name);
+          if(!isText)throw new Error('当前版本暂不支持该文件格式');
+          const text=new TextDecoder('utf-8',{fatal:false}).decode(f.bytes);
+          const nextFiles=doc.files?{...doc.files}:{'index.html':doc.source};
+          nextFiles[f.name]=text;
+          doc=updateProjectFiles(doc,nextFiles);
+          added={project:doc,kind:'text',path:f.name,name:f.name,mime:f.mime||'text/plain',category:'text'};
+        }
+        const path=added.path||f.name;
+        if(!firstPath)firstPath=path;
+        imported++;
+        let decoded=null;
+        try{
+          decoded=await decodeProjectFile({
+            name:f.name,
+            mime:added.mime||f.mime||'',
+            bytes:f.bytes,
+            nativeBridge:native
+          });
+        }catch(decErr){
+          decoded={ok:false,error:decErr?.message||'解析失败'};
+        }
+        const summary=decoded?.summary
+          ||(decoded?.ok
+            ? `${f.name} · 已解析${decoded.text?`（${decoded.text.length} 字）`:''}`
+            : `${f.name} · 已加入工程${decoded?.error?'（'+limit(decoded.error,60)+'）':''}`);
+        summaries.push(summary);
+        const excerptParts=[];
+        if(decoded?.ok&&decoded.text)excerptParts.push(decoded.text);
+        else if(decoded?.transcript)excerptParts.push(decoded.transcript);
+        else if(decoded?.error)excerptParts.push('解析说明：'+decoded.error);
+        chatEntries.push({
+          name:f.name,
+          path,
+          mime:added.mime||f.mime||'',
+          category:added.category||decoded?.kind||'document',
+          summary,
+          excerpt:limit(excerptParts.join('\n\n'),3200),
+          ...(added.token?{token:added.token}:{})
+        });
+      }catch(err){
+        failed.push(`${f.name}（${limit(err?.message||'导入失败',60)}）`);
+      }
+    }
+    if(imported>0){
+      staged(doc,`导入 ${imported} 个工程文件`);
+      codeWorkspace?.refresh?.();
+      if(attachToChat&&chatEntries.length){
+        attachments.attachFiles(chatEntries);
+      }
+      if(tab==='source'&&firstPath)codeWorkspace?.openFile?.(firstPath);
+      const brief=summaries.slice(0,2).join('；')+(summaries.length>2?` 等 ${summaries.length} 项`:'');
+      const failNote=failed.length?`；失败 ${failed.length} 项：${failed.slice(0,2).join('、')}`:'';
+      toast(`已导入 ${imported} 个文件（${brief}），AI 可直接读取${failNote}`,failed.length>0);
+      if(attachToChat)$('prompt')?.focus();
+    }else if(failed.length){
+      toast(`导入失败：${failed.join('；')}`,true);
+    }
+  },true);
+}
 const commands={
   searchChat:()=>sidebar(true),tools:toolsPanel,detail,dockSide,returnChat,showPreview:()=>showWork('preview'),showCode:()=>showWork('source'),showPDF:()=>showWork('pdf'),
-  importPDF:()=>pdfAPI.importPDF(),htmlToPDF:()=>pdfAPI.htmlToPDF(),exportPDF:()=>pdfAPI.exportPDF(),savePDFToShelf:()=>pdfAPI.savePDFToShelf(),
+  importPDF:()=>pdfAPI.importPDF(),importProjectFiles:()=>importProjectFiles({attachToChat:true}),htmlToPDF:()=>pdfAPI.htmlToPDF(),exportPDF:()=>pdfAPI.exportPDF(),savePDFToShelf:()=>pdfAPI.savePDFToShelf(),
   harness:()=>setupHarness('general'),agents:()=>setupHarness('agent'),plugins:()=>setupHarness('plugins'),skills:()=>setupHarness('skills'),
   noteBack,notePublish,saveAsCopy,compact:()=>runManualCompact(''),codeIndex,permissions:options.permissionPanel,
   scrollBottom:()=>threadFollow.pinToBottom({smooth:true}),
@@ -4801,40 +4884,7 @@ async function init(){
           toast('已将选中代码填入输入框，补充修改要求后发送即可。');
         }
       },
-      onImportProjectFiles:async()=>{
-        noBusy();
-        await fileOperation(async()=>{
-          const files=await pickFiles('projectFiles');
-          if(!files.length)return;
-          let doc=current();
-          let imported=0;
-          let firstPath='';
-          for(const f of files){
-            if(typeof projectMod.addProjectFile==='function'){
-              const res=projectMod.addProjectFile(doc,{name:f.name,bytes:f.bytes,mime:f.mime});
-              doc=res.project;
-              if(!firstPath)firstPath=res.path||f.name;
-              imported++;
-            }else{
-              const isText=/\.(?:html?|css|js|mjs|cjs|ts|tsx|jsx|json|md|markdown|txt|csv|tsv|svg|xml|py|ya?ml)$/i.test(f.name);
-              if(isText){
-                const text=new TextDecoder('utf-8',{fatal:false}).decode(f.bytes);
-                const nextFiles=doc.files?{...doc.files}:{'index.html':doc.source};
-                nextFiles[f.name]=text;
-                doc=updateProjectFiles(doc,nextFiles);
-                if(!firstPath)firstPath=f.name;
-                imported++;
-              }
-            }
-          }
-          if(imported>0){
-            staged(doc,`导入 ${imported} 个工程文件`);
-            codeWorkspace?.refresh?.();
-            if(firstPath)codeWorkspace?.openFile?.(firstPath);
-            toast(`已导入 ${imported} 个文件到当前工程，AI 可直接解码读取。`);
-          }
-        },true);
-      },
+      onImportProjectFiles:()=>importProjectFiles({attachToChat:true}),
       decodeFileBridge,
       onPreview:()=>switchTab('preview'),
       getTheme:()=>document.documentElement.dataset.theme||'light'

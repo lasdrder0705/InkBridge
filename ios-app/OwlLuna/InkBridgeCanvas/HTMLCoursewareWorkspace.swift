@@ -1131,6 +1131,19 @@ enum HTMLCoursewareNativeZoomResolver {
 /// - Layer 1：`UnifiedInkCanvasView`（单引擎同源 Retina 离屏矢量渲染层，保留 100% `PKDrawing` 数据格式兼容，`isUserInteractionEnabled = false`）
 /// - Layer 2：`NotabilityOverlayView`（精准穿透 `hitTest`，120Hz 预测预览、吸附、擦除、套索、胶带、激光、直尺、悬停）
 /// - 容器手势：`PencilCaptureGestureRecognizer` + `SmartPalmRejectionRecognizer` + `PencilProHardwareController`
+/// 透明空白区 100% 穿透给底层 `WKWebView` 的笔迹下方复合容器，仅在命中明确需要交互的子视图（如固定 AI 卡片）时拦截。
+private final class PassthroughOverlayContainerView: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        for subview in subviews.reversed() where !subview.isHidden && subview.isUserInteractionEnabled && subview.alpha > 0.01 {
+            let local = convert(point, to: subview)
+            if let hit = subview.hitTest(local, with: event) {
+                return hit
+            }
+        }
+        return nil
+    }
+}
+
 final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate, UIGestureRecognizerDelegate, ExternalDisplayOwner {
 
     let controller: HTMLCoursewareWorkspaceController
@@ -1170,7 +1183,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         window.addEventListener('pageshow', e => { if (e.persisted) register(); });
     })();
     """
-    private let underInkOverlayContainerView = UIView()
+    private let underInkOverlayContainerView = PassthroughOverlayContainerView()
     private let pinnedCardLayerView = PinnedAICardLayerView()
     private let imageLayerView = HTMLCanvasImageLayerView()
     private let canvasClipContainerView = UIView()
@@ -1741,6 +1754,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         workspaceContainerView.addSubview(underInkOverlayContainerView)
 
         imageLayerView.frame = underInkOverlayContainerView.bounds
+        imageLayerView.isUserInteractionEnabled = false
         underInkOverlayContainerView.addSubview(imageLayerView)
 
         pinnedCardLayerView.frame = underInkOverlayContainerView.bounds
@@ -1982,12 +1996,14 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         shapeHold.minimumPressDuration = 0.45
         shapeHold.allowableMovement = 8
         shapeHold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        shapeHold.cancelsTouchesInView = false
         shapeHold.delegate = self
         workspaceContainerView.addGestureRecognizer(shapeHold)
 
         blankAreaFingerLongPress.minimumPressDuration = 0.55
         blankAreaFingerLongPress.allowableMovement = 10
         blankAreaFingerLongPress.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        blankAreaFingerLongPress.cancelsTouchesInView = false
         blankAreaFingerLongPress.delegate = self
         workspaceContainerView.addGestureRecognizer(blankAreaFingerLongPress)
 
@@ -2386,9 +2402,26 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        // Apple Pencil 独占手势绝不与 WKWebView 的滚动/点击手势同时触发
+        // Apple Pencil 独占手势与掌压拦截手势绝不与 WKWebView 的滚动/点击手势同时触发
         if gestureRecognizer === pencilCaptureRecognizer || otherGestureRecognizer === pencilCaptureRecognizer {
             return false
+        }
+        if gestureRecognizer === palmRejectionRecognizer || otherGestureRecognizer === palmRejectionRecognizer {
+            return false
+        }
+        // 辅助手指手势（长按空白粘贴、单击选中贴图、长按图形编辑）必须与 WKWebView / UIScrollView 原生滚动/缩放/点击同时放行，绝不阻塞页面手指交互
+        let aux: [UIGestureRecognizer] = [blankAreaFingerLongPress, imageSelectTapRecognizer, shapeHold]
+        let isAuxFirst = aux.contains { $0 === gestureRecognizer }
+        let isAuxSecond = aux.contains { $0 === otherGestureRecognizer }
+        if isAuxFirst || isAuxSecond {
+            let other = isAuxFirst ? otherGestureRecognizer : gestureRecognizer
+            if let otherView = other.view,
+               otherView === webView || otherView.isDescendant(of: webView) || otherView is UIScrollView {
+                return true
+            }
+            if isAuxFirst && isAuxSecond {
+                return true
+            }
         }
         return false
     }
@@ -2443,6 +2476,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             guard touch.type == .direct, !pencilCaptureRecognizer.isPencilTouching else { return false }
             let pt = touch.location(in: overlayView)
             return !overlayView.isPointOnInteractiveAnnotation(pt)
+                && hitTestCanvasImage(atScreenPoint: pt) == nil
                 && !pinnedCardLayerView.isPointOnCardInteractiveChrome(touch.location(in: pinnedCardLayerView))
         }
         if gestureRecognizer === imageSelectTapRecognizer {
@@ -5612,6 +5646,15 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
     func deselectImage() {
         guard selectedImageID != nil || isCroppingSelectedImage else { return }
+        if isCroppingSelectedImage, let id = selectedImageID {
+            let pending = overlayView.pendingImageCropRect
+            isCroppingSelectedImage = false
+            let isModified = abs(pending.minX) > 0.002 || abs(pending.minY) > 0.002
+                || abs(pending.width - 1) > 0.002 || abs(pending.height - 1) > 0.002
+            if isModified {
+                commitSelectedImageCrop(id: id, cropRect: pending)
+            }
+        }
         selectedImageID = nil
         isCroppingSelectedImage = false
         syncSelectedImageOverlayAndController()
@@ -5651,8 +5694,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         } else {
             maxW = min(360, max(180, viewport.width * 0.42 / max(hypot(transform.contentToScreen.a, transform.contentToScreen.b), 0.1)))
         }
-        let targetW = maxW
-        let targetH = min(maxW / aspect, 420)
+        var targetW = maxW
+        var targetH = targetW / aspect
+        if targetH > 420 {
+            targetH = 420
+            targetW = targetH * aspect
+        }
         let displayedRect = CGRect(
             x: anchorContentPoint.x - targetW * 0.5,
             y: anchorContentPoint.y - targetH * 0.5,
@@ -5747,22 +5794,111 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     }
 
     func toggleSelectedImageCropping() {
-        guard selectedImageID != nil else { return }
-        isCroppingSelectedImage.toggle()
+        guard let id = selectedImageID else { return }
+        if isCroppingSelectedImage {
+            let pending = overlayView.pendingImageCropRect
+            isCroppingSelectedImage = false
+            let isModified = abs(pending.minX) > 0.002 || abs(pending.minY) > 0.002
+                || abs(pending.width - 1) > 0.002 || abs(pending.height - 1) > 0.002
+            if isModified {
+                commitSelectedImageCrop(id: id, cropRect: pending)
+                return
+            }
+        } else {
+            isCroppingSelectedImage = true
+            overlayView.resetPendingImageCropRect()
+        }
         syncSelectedImageOverlayAndController()
         pushObservedStateToController()
     }
 
     func resetSelectedImageCrop() {
-        mutateSelectedImage(actionName: "重置图片裁剪") { item in
-            item.cropRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard let id = selectedImageID,
+              let item = currentCanvasImages.first(where: { $0.id == id }) else { return }
+        overlayView.resetPendingImageCropRect()
+        let fullCrop = CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard item.cropRect != fullCrop else {
+            syncSelectedImageOverlayAndController()
+            return
+        }
+        let oldDisplayed = scrollLayout.displayed(item.rect, id: id)
+        let restoredAspect: CGFloat = {
+            if let raw = resolveUIImage(for: item) {
+                return max(0.05, raw.size.width / max(raw.size.height, 1))
+            }
+            let safeW = oldDisplayed.width / max(item.cropRect.width, 0.05)
+            let safeH = oldDisplayed.height / max(item.cropRect.height, 0.05)
+            return max(0.05, safeW / max(safeH, 1))
+        }()
+        let restoredW = max(oldDisplayed.width, oldDisplayed.width / max(item.cropRect.width, 0.12))
+        let transform = effectiveAnchorTransform()
+        let viewport = workspaceContainerView.bounds.isEmpty ? view.bounds : workspaceContainerView.bounds
+        let maxArea = scrollLayout.region(at: CGPoint(x: oldDisplayed.midX, y: oldDisplayed.midY), tolerance: 6)?.containerRect
+            ?? viewport.applying(transform.screenToContent)
+        var nextW = min(restoredW, max(120, maxArea.width))
+        var nextH = nextW / restoredAspect
+        if nextH > max(120, maxArea.height) {
+            nextH = max(120, maxArea.height)
+            nextW = nextH * restoredAspect
+        }
+        let restoredDisplayed = CGRect(
+            x: oldDisplayed.midX - nextW * 0.5,
+            y: oldDisplayed.midY - nextH * 0.5,
+            width: nextW,
+            height: nextH
+        )
+        let restoredStored = scrollLayout.stored(restoredDisplayed, id: id)
+        mutateSelectedImage(actionName: "重置图片裁剪") { target in
+            target.cropRect = fullCrop
+            target.rect = restoredStored
         }
     }
 
-    private func commitSelectedImageCrop(id: UUID, cropRect: CGRect) {
+    private func commitSelectedImageCrop(id: UUID, cropRect subCrop: CGRect) {
         guard let idx = currentCanvasImages.firstIndex(where: { $0.id == id }) else { return }
+        let clampedX = min(max(subCrop.minX, 0), 0.92)
+        let clampedY = min(max(subCrop.minY, 0), 0.92)
+        let clampedSub = CGRect(
+            x: clampedX,
+            y: clampedY,
+            width: max(0.08, min(1 - clampedX, subCrop.width)),
+            height: max(0.08, min(1 - clampedY, subCrop.height))
+        )
         var updated = currentCanvasImages
-        updated[idx].cropRect = cropRect
+        let item = updated[idx]
+        let oldCrop = item.cropRect
+
+        // 将用户当前视觉子选区按水平/垂直翻转状态映射回原图归一化坐标，并与已有 cropRect 组合
+        let ux0 = item.flipHorizontal ? (1 - clampedSub.maxX) : clampedSub.minX
+        let ux1 = item.flipHorizontal ? (1 - clampedSub.minX) : clampedSub.maxX
+        let uy0 = item.flipVertical ? (1 - clampedSub.maxY) : clampedSub.minY
+        let uy1 = item.flipVertical ? (1 - clampedSub.minY) : clampedSub.maxY
+        let nextCrop = CGRect(
+            x: min(max(oldCrop.minX + ux0 * oldCrop.width, 0), 0.95),
+            y: min(max(oldCrop.minY + uy0 * oldCrop.height, 0), 0.95),
+            width: max(0.04, min(1, (ux1 - ux0) * oldCrop.width)),
+            height: max(0.04, min(1, (uy1 - uy0) * oldCrop.height))
+        )
+
+        // 按裁剪子区 1:1 等比缩小并原地重定位 rect，彻底消除裁剪后的比例拉伸变形
+        let oldDisplayed = scrollLayout.displayed(item.rect, id: id)
+        let localDx = (clampedSub.midX - 0.5) * oldDisplayed.width
+        let localDy = (clampedSub.midY - 0.5) * oldDisplayed.height
+        let cosA = cos(item.rotation)
+        let sinA = sin(item.rotation)
+        let worldDx = localDx * cosA - localDy * sinA
+        let worldDy = localDx * sinA + localDy * cosA
+        let newW = max(24, oldDisplayed.width * clampedSub.width)
+        let newH = max(24, oldDisplayed.height * clampedSub.height)
+        let newDisplayed = CGRect(
+            x: oldDisplayed.midX + worldDx - newW * 0.5,
+            y: oldDisplayed.midY + worldDy - newH * 0.5,
+            width: newW,
+            height: newH
+        )
+
+        updated[idx].cropRect = nextCrop
+        updated[idx].rect = scrollLayout.stored(newDisplayed, id: id)
         updated[idx].updatedAt = Date()
         applyCanvasImageMutation(nextImages: updated, actionName: "裁剪图片", selectAfter: id)
     }
@@ -5856,7 +5992,46 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     }
 
     func toggleSelectedImageInkStamp() {
-        mutateSelectedImage(actionName: "转换图片墨印") { $0.isInkStamp.toggle() }
+        guard let id = selectedImageID,
+              let item = currentCanvasImages.first(where: { $0.id == id }),
+              let rawImage = resolveUIImage(for: item) else { return }
+        let displayed = scrollLayout.displayed(item.rect, id: id)
+        let generatedStrokes = HTMLCanvasImageLayerView.vectorizeImageToPKStrokes(
+            source: rawImage,
+            item: item,
+            displayedRect: displayed
+        )
+        guard !generatedStrokes.isEmpty else {
+            // 极端纯白空图时保留原位图并切换标记，不静默清空用户素材
+            mutateSelectedImage(actionName: "转换图片墨印") { $0.isInkStamp.toggle() }
+            return
+        }
+
+        let prevStrokeAnchors = scrollLayout.strokeAnchorSnapshot
+        let itemAnchor = scrollLayout.itemAnchor(for: id)
+        scrollLayout.assignStrokes(generatedStrokes, to: itemAnchor)
+        let nextProjected = PKDrawing(strokes: projectedDrawing.strokes + generatedStrokes)
+        let nextStoredDrawing = scrollLayout.stored(nextProjected)
+        let nextStrokeAnchors = scrollLayout.strokeAnchorSnapshot
+        scrollLayout.restoreStrokeAnchors(prevStrokeAnchors)
+
+        let nextImages = currentCanvasImages.filter { $0.id != id }
+        isCroppingSelectedImage = false
+        selectedImageID = nil
+
+        applyCanvasImageMutation(
+            nextImages: nextImages,
+            anchorOverrides: [id: nil],
+            nextDrawing: nextStoredDrawing,
+            nextStrokeAnchors: nextStrokeAnchors,
+            actionName: "转换为墨印",
+            selectAfter: nil
+        )
+        InkBridgeDiagnosticLogger.shared.log(
+            .canvas,
+            action: "html_image_vectorize_ink_stamp",
+            detail: "strokes=\(generatedStrokes.count) container=\(itemAnchor?.containerId ?? "root")"
+        )
     }
 
     func flipSelectedImageHorizontal() {
@@ -5874,19 +6049,27 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         let viewport = workspaceContainerView.bounds.isEmpty ? view.bounds : workspaceContainerView.bounds
         let displayed = scrollLayout.displayed(item.rect, id: id)
         let center = CGPoint(x: displayed.midX, y: displayed.midY)
+        // 0 边距填满当前所属滚动容器或整页可视区，确保至少一对对边 100% 贴边零留白
         let targetArea: CGRect
-        if let pane = scrollLayout.region(at: center, tolerance: 6) {
-            targetArea = pane.containerRect.insetBy(dx: 14, dy: 14)
+        if let pane = scrollLayout.region(at: center, tolerance: 6),
+           pane.containerRect.width > 1, pane.containerRect.height > 1 {
+            targetArea = pane.containerRect
         } else {
-            let contentViewport = viewport.applying(transform.screenToContent)
-            targetArea = contentViewport.insetBy(dx: 28, dy: 44)
+            targetArea = viewport.applying(transform.screenToContent)
         }
-        let aspect = max(0.15, displayed.width / max(displayed.height, 1))
-        var nextW = max(80, targetArea.width)
-        var nextH = nextW / aspect
-        if nextH > targetArea.height && targetArea.height > 80 {
+        let trueAspect: CGFloat = {
+            if let raw = resolveUIImage(for: item) {
+                let pixelW = max(1, raw.size.width * max(item.cropRect.width, 0.01))
+                let pixelH = max(1, raw.size.height * max(item.cropRect.height, 0.01))
+                return max(0.05, pixelW / pixelH)
+            }
+            return max(0.05, displayed.width / max(displayed.height, 1))
+        }()
+        var nextW = targetArea.width
+        var nextH = nextW / trueAspect
+        if nextH > targetArea.height && targetArea.height > 1 {
             nextH = targetArea.height
-            nextW = nextH * aspect
+            nextW = nextH * trueAspect
         }
         let fittedDisplayed = CGRect(
             x: targetArea.midX - nextW * 0.5,

@@ -1146,6 +1146,41 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         }
     }
 
+    private static let projectImportContentTypes: [UTType] = {
+        let explicitIDs = [
+            "org.openxmlformats.wordprocessingml.document",      // .docx
+            "com.microsoft.word.doc",                            // .doc
+            "org.openxmlformats.spreadsheetml.sheet",            // .xlsx
+            "com.microsoft.excel.xls",                           // .xls
+            "org.openxmlformats.presentationml.presentation",    // .pptx
+            "com.microsoft.powerpoint.ppt",                      // .ppt
+            "net.daringfireball.markdown"                        // .md
+        ].compactMap { UTType($0) }
+        let extTypes = [
+            "docx", "doc", "rtf",
+            "xlsx", "xls", "csv", "tsv",
+            "pptx", "ppt",
+            "md", "markdown", "txt", "html", "htm", "css", "js", "mjs", "ts", "tsx", "jsx", "json", "svg", "xml", "py", "yaml", "yml",
+            "pdf",
+            "mp3", "wav", "m4a", "flac", "aac", "ogg",
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif",
+            "mp4", "mov", "webm", "m4v"
+        ].compactMap { UTType(filenameExtension: $0) }
+        let base: [UTType] = [
+            .pdf, .html, .plainText, .rtf, .commaSeparatedText, .tabSeparatedText,
+            .json, .svg, .image, .audio, .movie, .spreadsheet, .presentation, .zip,
+            .content, .data, .item
+        ]
+        var seen = Set<String>()
+        var result: [UTType] = []
+        for t in base + explicitIDs + extTypes {
+            if seen.insert(t.identifier).inserted {
+                result.append(t)
+            }
+        }
+        return result
+    }()
+
     private func open(kind: String) async throws -> [[String: String]] {
         guard !presentingFileDialog else { throw LabError("请先完成当前文件操作。") }
         #if !os(macOS)
@@ -1156,17 +1191,8 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         case "course": types = [.html, .zip]
         case "pdf", "pdfs": types = [.pdf]
         case "extension": types = [.json, .plainText] + [UTType(filenameExtension:"md")].compactMap { $0 }
-        case "browserFile": types = [.html, .plainText, .json, .svg, .pdf] + [UTType(filenameExtension: "htm"), UTType(filenameExtension: "md"), UTType(filenameExtension: "markdown")].compactMap { $0 }
-        case "projectFiles", "files", "any":
-            let extTypes = [
-                "xlsx", "xls", "csv", "tsv",
-                "docx", "doc", "pptx", "ppt",
-                "md", "markdown", "txt", "html", "htm", "css", "js", "mjs", "ts", "tsx", "jsx", "json", "svg", "xml", "py", "yaml", "yml",
-                "mp3", "wav", "m4a", "flac", "aac", "ogg",
-                "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "avif",
-                "mp4", "mov", "webm", "m4v"
-            ].compactMap { UTType(filenameExtension: $0) }
-            types = [.pdf, .html, .plainText, .json, .svg, .image, .audio, .movie, .spreadsheet, .presentation] + extTypes
+        case "browserFile": types = Self.projectImportContentTypes
+        case "projectFiles", "files", "any": types = Self.projectImportContentTypes
         case "image", "images", "photos": types = [.png,.jpeg,.gif,.webP,.bmp,.heic,.heif] + [UTType(filenameExtension:"avif")].compactMap { $0 }
         default: throw LabError("不支持这种文件。")
         }
@@ -1195,25 +1221,43 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
             var left = maxBudget
             var result: [[String:String]] = []
             for url in urls {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 let properties = try url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey, .isSymbolicLinkKey])
                 guard properties.isRegularFile == true, properties.isSymbolicLink != true,
                       let size = properties.fileSize, size > 0, size <= left else {
-                    throw LabError("请选择合计不超过 \(maxBudget / (1024 * 1024)) MB 的非空普通文件。")
+                    throw LabError("文件「\(url.lastPathComponent)」为空或超过合计 \(maxBudget / (1024 * 1024)) MB 上限。")
                 }
                 let data = try Data(contentsOf:url, options:.mappedIfSafe)
-                guard data.count <= left else { throw LabError("文件过大。") }
+                guard data.count <= left else { throw LabError("文件「\(url.lastPathComponent)」体积超出上限。") }
                 left -= data.count
                 let ext = url.pathExtension.lowercased()
                 if ["heic","heif"].contains(ext) {
                     let jpeg=try WorkshopImage.jpeg(data,maxSide:3200,maxBytes:8*1024*1024)
                     result.append(["name":url.deletingPathExtension().lastPathComponent+".jpg","mime":"image/jpeg","data":jpeg.base64EncodedString()])
                 }else{
-                    let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+                    let mime = Self.resolvedMimeType(forExtension: ext)
                     result.append(["name":url.lastPathComponent, "mime":mime, "data":data.base64EncodedString()])
                 }
             }
             return result
         }.value
+    }
+
+    private nonisolated static func resolvedMimeType(forExtension ext: String) -> String {
+        switch ext {
+        case "docx": return "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "doc": return "application/msword"
+        case "xlsx": return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "xls": return "application/vnd.ms-excel"
+        case "pptx": return "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "ppt": return "application/vnd.ms-powerpoint"
+        case "md", "markdown": return "text/markdown"
+        case "csv": return "text/csv"
+        case "tsv": return "text/tab-separated-values"
+        case "rtf": return "application/rtf"
+        default: return UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+        }
     }
 
     private func decodeFile(_ args: [String: Any]) async throws -> [String: Any] {
@@ -1258,14 +1302,114 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         case "video":
             return await decodeVideoFile(data: data, ext: ext.isEmpty ? "mp4" : ext, maxFrames: maxFrames)
         default:
-            let text = String(decoding: data.prefix(256 * 1024), as: UTF8.self)
+            return await Task.detached(priority: .userInitiated) {
+                Self.decodeRichDocumentOrText(data: data, name: name, ext: ext, resolvedKind: resolvedKind)
+            }.value
+        }
+    }
+
+    private nonisolated static func decodeRichDocumentOrText(
+        data: Data,
+        name: String,
+        ext: String,
+        resolvedKind: String
+    ) -> [String: Any] {
+        if ext == "rtf" {
+            if let attr = try? NSAttributedString(
+                data: data,
+                options: [.documentType: NSAttributedString.DocumentType.rtf],
+                documentAttributes: nil
+            ) {
+                let text = String(attr.string.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64_000))
+                return [
+                    "ok": true,
+                    "kind": "document",
+                    "text": text,
+                    "summary": "\(name) · RTF 文档（\(text.count) 字）",
+                    "metadata": ["bytes": data.count, "format": "rtf", "engine": "FoundationRTF"]
+                ]
+            }
+        }
+        if ext == "doc" || ext == "ppt" {
+            // 旧版二进制 .doc / .ppt 兜底提取可见 UTF-16LE / UTF-8 连续文本片段
+            let extracted = extractReadableLegacyOfficeText(from: data)
+            if !extracted.isEmpty {
+                return [
+                    "ok": true,
+                    "kind": "document",
+                    "text": extracted,
+                    "summary": "\(name) · 旧版 Office 文本提取（\(extracted.count) 字）",
+                    "metadata": ["bytes": data.count, "format": ext, "engine": "LegacyBinaryText"]
+                ]
+            }
             return [
-                "ok": true,
-                "kind": resolvedKind,
-                "text": text,
-                "metadata": ["bytes": data.count]
+                "ok": false,
+                "kind": "document",
+                "error": "旧版二进制 .\(ext) 建议另存为 .\(ext)x 或 PDF 后导入以获得完整排版与表格。"
             ]
         }
+        // 纯文本 / Markdown / CSV / 代码：优先 UTF-8，回退 GB18030
+        let prefix = data.prefix(512 * 1024)
+        let text: String
+        if let utf8 = String(data: prefix, encoding: .utf8) {
+            text = utf8
+        } else {
+            let gb = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
+            text = String(data: prefix, encoding: String.Encoding(rawValue: gb))
+                ?? String(decoding: prefix, as: UTF8.self)
+        }
+        let lineCount = text.components(separatedBy: .newlines).count
+        return [
+            "ok": true,
+            "kind": resolvedKind,
+            "text": String(text.prefix(64_000)),
+            "summary": "\(name) · \(lineCount) 行 · \(text.count) 字符",
+            "metadata": ["bytes": data.count, "lines": lineCount, "format": ext.isEmpty ? "text" : ext]
+        ]
+    }
+
+    private nonisolated static func extractReadableLegacyOfficeText(from data: Data) -> String {
+        var chunks: [String] = []
+        var utf16Run: [UInt16] = []
+        func flushRun() {
+            if utf16Run.count >= 6 {
+                let s = String(utf16CodeUnits: utf16Run, count: utf16Run.count)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if s.count >= 4 { chunks.append(s) }
+            }
+            utf16Run.removeAll(keepingCapacity: true)
+        }
+        let limit = min(data.count, 1_048_576)
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var i = 0
+            while i + 1 < limit {
+                let u = UInt16(ptr[i]) | (UInt16(ptr[i + 1]) << 8)
+                let isReadable = (u >= 0x4E00 && u <= 0x9FFF)
+                    || (u >= 0x3000 && u <= 0x303F)
+                    || (u >= 0xFF00 && u <= 0xFFEF)
+                    || (u >= 0x0020 && u <= 0x007E)
+                    || u == 0x000A || u == 0x000D || u == 0x0009
+                if isReadable {
+                    utf16Run.append(u)
+                    if utf16Run.count >= 4096 { flushRun() }
+                } else {
+                    flushRun()
+                }
+                i += 2
+            }
+            flushRun()
+        }
+        var seen = Set<String>()
+        var result = ""
+        for chunk in chunks {
+            if seen.insert(chunk).inserted {
+                if !result.isEmpty { result += "\n" }
+                result += chunk
+                if result.count >= 24_000 { break }
+            }
+        }
+        return String(result.prefix(24_000))
     }
 
     private nonisolated static func recognizeText(in cgImage: CGImage) -> String {
@@ -1514,11 +1658,18 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
             let audioURL = dir.appendingPathComponent("extracted-audio.m4a")
             var transcribeTarget = videoURL
             if let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) {
-                export.outputURL = audioURL
-                export.outputFileType = .m4a
-                await export.export()
-                if export.status == .completed && FileManager.default.fileExists(atPath: audioURL.path) {
-                    transcribeTarget = audioURL
+                if #available(iOS 18.0, macOS 15.0, *) {
+                    try? await export.export(to: audioURL, as: .m4a)
+                    if FileManager.default.fileExists(atPath: audioURL.path) {
+                        transcribeTarget = audioURL
+                    }
+                } else {
+                    export.outputURL = audioURL
+                    export.outputFileType = .m4a
+                    await export.export()
+                    if export.status == .completed && FileManager.default.fileExists(atPath: audioURL.path) {
+                        transcribeTarget = audioURL
+                    }
                 }
             }
             let asr = await transcribeTempAudioFile(at: transcribeTarget)
@@ -1709,12 +1860,15 @@ extension LabHost: UIScrollViewDelegate, UIDocumentPickerDelegate, UIAdaptivePre
         picker.dismiss(animated:true){continuation?.resume(returning:results)}
     }
     private func show(_ picker: UIDocumentPickerViewController) async -> [URL] {
-        guard let presenter, presenter.presentedViewController == nil else { return [] }
+        guard var hostVC = presenter else { return [] }
+        while let next = hostVC.presentedViewController, !next.isBeingDismissed {
+            hostVC = next
+        }
         return await withCheckedContinuation { continuation in
             fileResult = continuation
             picker.delegate = self
             picker.presentationController?.delegate = self
-            presenter.present(picker, animated:true)
+            hostVC.present(picker, animated:true)
         }
     }
     private func finish(_ urls: [URL]) {
