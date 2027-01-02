@@ -684,6 +684,8 @@ public struct LessonSource: Codable, Hashable, Sendable {
     public var secondaryImageDataRef: String?
     public var sourceImagePosition: LessonRect?
     public var photoLayout: LessonPhotoLayout?
+    /// 新拍题只使用视觉模型给出的题干与底图。旧记录未保存本字段，仍可按旧规则回放。
+    public var directPhoto: Bool?
     /// 在已转正的原图中的归一化范围。sourceUV 始终相对于画板上实际显示的图。
     public var photoFigureUV: LessonRect?
     public var photoProblemUV: LessonRect?
@@ -1387,6 +1389,25 @@ public enum LessonDrawOp: Codable, Hashable, Sendable {
     case rotate(groupID: String?, targetIDs: [String], center: LessonPointExpr, angleDeg: Double, copy: Bool)
     case scale(groupID: String?, targetIDs: [String], center: LessonPointExpr, factor: Double, copy: Bool)
 
+    var referencedPointNames: [String] {
+        switch self {
+        case .define(_, let p), .point(_, let p, _, _, _), .text(let p, _, _, _),
+             .arc(let p, _, _, _, _, _), .ring(let p, _, _, _, _), .rect(let p, _, _, _, _),
+             .rotate(_, _, let p, _, _), .scale(_, _, let p, _, _):
+            return p.referencedNames
+        case .line(let a, let b, _, _), .arrow(let a, let b, _, _):
+            return a.referencedNames + b.referencedNames
+        case .poly(let points, _, _), .chain(let points, _, _):
+            return points.flatMap(\.referencedNames)
+        case .circle(let c, let radius, _, _):
+            if case .through(let p) = radius { return c.referencedNames + p.referencedNames }
+            return c.referencedNames
+        case .rightAngle(let a, let v, let b, _, _):
+            return a.referencedNames + v.referencedNames + b.referencedNames
+        default: return []
+        }
+    }
+
     public var kind: LessonOpKind {
         switch self {
         case .define: return .let
@@ -1517,6 +1538,8 @@ public struct LessonStep: Codable, Hashable, Sendable {
     public var syncActions: [LessonSyncBeatAction]
     public var pauseAfterMs: Int
     public var problemText: String?
+    /// 只有看过原图的模型能声明是否需要底图。缺省代表未声明，兼容旧记录。
+    public var hasFigure: Bool?
     public var gradeLevel: LessonGradeLevel?
     public var canvasTheme: LessonCanvasTheme?
     public var formulaDockText: String?
@@ -1545,6 +1568,7 @@ public struct LessonStep: Codable, Hashable, Sendable {
         syncActions: [LessonSyncBeatAction] = [],
         pauseAfterMs: Int = 0,
         problemText: String? = nil,
+        hasFigure: Bool? = nil,
         gradeLevel: LessonGradeLevel? = nil,
         canvasTheme: LessonCanvasTheme? = nil,
         formulaDockText: String? = nil
@@ -1570,6 +1594,7 @@ public struct LessonStep: Codable, Hashable, Sendable {
         self.syncActions = syncActions
         self.pauseAfterMs = min(max(pauseAfterMs, 0), 3000)
         self.problemText = problemText
+        self.hasFigure = hasFigure
         self.gradeLevel = gradeLevel
         self.canvasTheme = canvasTheme
         self.formulaDockText = formulaDockText

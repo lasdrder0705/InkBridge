@@ -6,6 +6,18 @@ import WebKit
 @MainActor
 public final class InkAuthoringViewController: UIViewController {
     public static weak var sharedModelProvider: (any InkAuthoringModelProvider)?
+    public static weak var sharedVoiceInputProvider: (any InkAuthoringVoiceInputProvider)?
+
+    /// 用于没有打包离线排版引擎的本地旧课件。新课件自带运行时，脚本会直接退出。
+    public static let localCourseMathScript: String? = {
+        #if SWIFT_PACKAGE
+        let bundle = Bundle.module
+        #else
+        let bundle = Bundle.main
+        #endif
+        guard let url = bundle.url(forResource: "reader-math", withExtension: "js") else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }()
 
     public static func readLegacyKeychainConnection() -> [String: Any]? {
         WorkshopConnection.readLegacyKeychainConnection()

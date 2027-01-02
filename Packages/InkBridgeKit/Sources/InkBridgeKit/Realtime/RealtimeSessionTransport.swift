@@ -281,6 +281,10 @@ public protocol RealtimeSessionTransport: AnyObject, Sendable {
     func sendToolResult(callID: String, outputJSON: String) async
     /// 向模型回传流水线执行回执与最新视觉观察帧，驱动多轮 Observe-Act-Verify 循环。
     func sendObservationTurn(text: String, visualFrame: RealtimeVisualFrame?) async
+    /// 通知传输层用户已主动静音麦克风（会话未暂停/未结束）：
+    /// 原生全双工通道按协议告知服务端结束本轮语音输入并触发思考（如 Gemini `audioStreamEnd` / OpenAI `input_audio_buffer.commit`），
+    /// 严禁取消或中断已在途的思考、工具调用与多步流水线。
+    func finishAudioInputTurn() async
     func interrupt() async
     func disconnect() async
 }
@@ -292,6 +296,8 @@ public extension RealtimeSessionTransport {
         }
         await sendTextUtterance(text)
     }
+
+    func finishAudioInputTurn() async {}
 }
 
 /// 实时传输层工厂：根据 `UnifiedAIServiceStore` 自动组装最优传输引擎。

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { sourceFiles, validFileName, updateProjectFiles } from './project.js';
+import { sourceFiles, materializeOffline, validFileName, updateProjectFiles } from './project.js';
 import { normalizeVirtualPath, fileExt } from './compiler.js';
 import {
   applyEdits,
@@ -11,6 +11,81 @@ import {
   searchFiles,
   searchSource
 } from './edits.js';
+
+// 仅当 WebKit 指出转义错误时，在对应行内找可供 edit_file 核对的起点。
+// 成对反斜杠和合法的 Unicode/十六进制转义无需改动。多个候选时只报行号。
+function escapeCandidate(line) {
+  let result = -1;
+  for (const match of line.matchAll(/\\+/g)) {
+    if (match[0].length % 2 === 0) continue;
+    const end = match.index + match[0].length;
+    if (line[end] !== 'u' && line[end] !== 'x') continue;
+    const escape = line.slice(end);
+    if (/^(?:u[\da-fA-F]{4}|x[\da-fA-F]{2})/.test(escape)) continue;
+    const code = /^u\{([\da-fA-F]+)\}/.exec(escape);
+    if (code && parseInt(code[1], 16) <= 0x10ffff) continue;
+    if (result >= 0) return -1;
+    result = end - 1;
+  }
+  return result;
+}
+
+// WebKit 返回的是已注入离线样式、运行时的预览行号。按同一脚本的原文映射，
+// 不猜固定差值，不执行课件，也不把打包后的代码或报错行全文回传给模型。
+export function withScriptDiagnostics(project, report, renderedHTML) {
+  const pattern = /^脚本错误（第 (\d+) 行）[：:]/;
+  const errors = report?.errors;
+  if (!Array.isArray(errors) || !errors.some(e => typeof e === 'string' && pattern.test(e))) return report;
+  const original = project?.files ? project.files['index.html'] : project?.source;
+  if (!original) return report;
+  const preview = renderedHTML ?? materializeOffline(project, {onlyIfNeeded:true});
+  const scripts = text => sourceFiles(text).files.filter(f => f.tag === 'script');
+  const before = scripts(original), after = preview === original ? before : scripts(preview);
+  // 只保存错误所涉行的范围，不把整个离线包逐行拆成字符串。
+  const targets = new Set(errors.map(e => Number(pattern.exec(e)?.[1])).filter(Boolean));
+  const ranges = new Map();
+  let row = 1, start = 0;
+  for (const br of preview.matchAll(/\r\n?|\n/g)) {
+    if (targets.has(row)) ranges.set(row, [start, br.index]);
+    if (ranges.size === targets.size) break;
+    row++;
+    start = br.index + br[0].length;
+  }
+  if (!ranges.has(row) && targets.has(row)) ranges.set(row, [start, preview.length]);
+  const lineAt = (text, offset) => {
+    let line = 1;
+    for (let i = 0; i < offset; i++) if (text.charCodeAt(i) === 10) line++;
+    return line;
+  };
+  const mapped = errors.map(error => {
+    const range = ranges.get(Number(pattern.exec(error)?.[1]));
+    if (!range) return error;
+    const [from, to] = range;
+    const blocks = after.filter(f => f.start < to && f.end > from);
+    if (blocks.length !== 1) return error;
+    const block = blocks[0];
+    const slots = before.filter(f => f.path === block.path);
+    if (slots.length !== 1) return error;
+    const file = slots[0], code = original.slice(file.start, file.end);
+    if (code !== preview.slice(block.start, block.end)) return error;
+    const offset = Math.max(from - block.start, 0);
+    const sourceLine = lineAt(original, file.start + offset);
+    const address = project.files ? 'index.html 第 ' + sourceLine + ' 行'
+      : file.path + ' 第 ' + lineAt(code, offset) + ' 行（index.html 第 ' + sourceLine + ' 行）';
+    const candidate = /\\[ux]|unicode|escape|转义/i.test(error)
+      ? escapeCandidate(code.slice(offset, to - block.start)) : -1;
+    let hint = '';
+    if (candidate >= 0) {
+      const text = project.files ? original : code;
+      const index = (project.files ? file.start : 0) + offset + candidate;
+      const column = index - text.lastIndexOf('\n', index - 1);
+      hint = '，疑似转义第 ' + column + ' 列，edit_file index=' + index +
+        '。若为普通 JS 字符串中的公式，源码用双反斜杠，工具 JSON 中写四个';
+    }
+    return '【源码 ' + address + hint + '】' + error;
+  });
+  return {...report, errors: mapped};
+}
 
 function sliceLines(text, startLine, endLine) {
   const lines = text.split('\n');
@@ -175,7 +250,7 @@ export function codeTools({
   const tools = {
     list_files: define(
       'list_files',
-      '列文件与 revision（可选 prefix）。',
+      '列文件与 revision。',
       {
         start: offset.optional(),
         prefix: z.string().max(120).optional()
@@ -195,7 +270,7 @@ export function codeTools({
     ),
     read_file: define(
       'read_file',
-      '读文件（行号/偏移/query）。',
+      '读文件。',
       {
         path: pathSchema,
         startLine: z.number().int().min(1).optional(),
@@ -241,12 +316,14 @@ export function codeTools({
       '查代码差异。',
       { start: offset.optional(), path: pathSchema.optional() },
       ({ start = 0, path }) => {
-        const oldText = path
-          ? (base.files?.[path] ?? '')
-          : base.source;
-        const newText = path
-          ? (draft().files?.[path] ?? '')
-          : draft().source;
+        const textFor = project => {
+          if (!path) return project.source;
+          if (project.files) return Object.hasOwn(project.files, path) ? project.files[path] : '';
+          const file = sourceFiles(project.source).files.find(f => f.path === path);
+          return file ? project.source.slice(file.start, file.end) : '';
+        };
+        const oldText = textFor(base);
+        const newText = textFor(draft());
         const { added, removed, segments, clipped } = differences(oldText, newText);
         const rows = [];
         let room = 5400;
@@ -264,7 +341,7 @@ export function codeTools({
   if (extendedReadOnly || (extended && !readOnly)) {
     tools.search_files = define(
       'search_files',
-      '跨文件搜索（regex/pathPattern）。',
+      '跨文件搜索。',
       {
         query: z.string().min(1).max(460),
         regex: z.boolean().optional(),
@@ -283,7 +360,7 @@ export function codeTools({
 
   tools.edit_file = define(
     'edit_file',
-    '批量改文件（before/after 或 startLine/endLine）。',
+    '批量改文件（before/after或行号）。',
     {
       path: pathSchema,
       revision: offset,
@@ -321,7 +398,7 @@ export function codeTools({
 
   tools.write_file = define(
     'write_file',
-    '写文件（多文件覆盖需 overwrite:true，分段传 mode；单文件 index.html 改用 edit_file/replace_lines）。',
+    '写文件（覆盖需overwrite:true，分段传mode；单文件index.html用edit_file/replace_lines）。',
     {
       path: pathSchema,
       revision: offset,
@@ -330,9 +407,13 @@ export function codeTools({
       mode: z.enum(['write', 'append', 'prepend']).optional()
     },
     args => {
-      const rawPath = String(args.path || '').trim();
+      const requestedPath = String(args.path || '').trim();
+      // list_files 中的 inline/script-1.js 是 index.html 的可编辑切片。
+      // 先匹配已有切片，否则路径中的斜杠会让覆盖操作另建一个未被引用的文件。
+      const file = hasVirtualFiles() ? null : lookupSingle(normalizeVirtualPath(requestedPath), false);
+      const rawPath = file?.path || requestedPath;
       const mode = args.mode || 'write';
-      const useVirtual = hasVirtualFiles() || isMultiFilePath(rawPath);
+      const useVirtual = hasVirtualFiles() || (!file && isMultiFilePath(rawPath));
 
       if (useVirtual) {
         const clean = normalizeVirtualPath(rawPath);
@@ -373,7 +454,6 @@ export function codeTools({
 
       // 向下兼容：单文件模式下写平级 theme.css / app.js 仍内联写入 HTML
       verifyRevision(args.revision, rawPath);
-      const file = lookupSingle(rawPath, false);
       if (file) {
         if (mode === 'append' || mode === 'prepend') {
           if (!file.tag) throw new Error('单文件 index.html 分段修改请用 edit_file 或 replace_lines，或转为多文件工程。');
@@ -444,7 +524,7 @@ export function codeTools({
   if (extended) {
     tools.replace_in_files = define(
       'replace_in_files',
-      '跨多文件批量替换（支持 pathPattern/dryRun）。',
+      '多文件批量替换。',
       {
         revision: offset,
         query: z.string().min(1).max(460),
@@ -492,7 +572,7 @@ export function codeTools({
 
     tools.replace_lines = define(
       'replace_lines',
-      '按行号替换/删除或 insert 插入。',
+      '按行替换或插入。',
       {
         path: pathSchema,
         revision: offset,

@@ -4,7 +4,8 @@ import InkBridgeKit
 /// 原题保留完整几何，入场进度由播放时钟提供。不能沿用备图完成时缓存的终点。
 enum LessonVectorBoardGeometry {
     /// 将题图上独立的坐标文字交给同一套实测排版。原始图元仍用于保存、取景和命中测试。
-    static func arrangingCoordinates(in snapshot: LessonPresentationSnapshot) -> LessonPresentationSnapshot {
+    static func arrangingCoordinates(in input: LessonPresentationSnapshot) -> LessonPresentationSnapshot {
+        let snapshot = LessonDiagramMark.preparing(input)
         guard snapshot.photoLayout == .vectorBoard else { return snapshot }
         var tags: [LessonActiveSyncVisual] = []
         var moved = Set<String>()
@@ -104,6 +105,28 @@ struct LessonVectorBadgeRequest: Equatable {
     let points: [CGPoint]
     let isArea: Bool
     var measurement: LessonAxisMeasurement?
+    var arc: LessonVectorAngle?
+}
+
+/// 画弧、避让和引线使用同一个屏幕坐标系，投屏和分屏时不依赖固定的字号比例。
+struct LessonVectorAngle: Equatable {
+    let center: CGPoint
+    let radius: CGFloat
+    let start: Double
+    let sweep: Double
+
+    init?(_ mark: LessonDiagramMark?, scale: CGFloat, map: (LessonPoint) -> CGPoint) {
+        guard case .angle(let arc) = mark?.shape else { return nil }
+        center = map(arc.vertex)
+        radius = scale * arc.radius
+        start = arc.start
+        sweep = arc.sweep
+    }
+
+    func point(_ fraction: Double, offset: CGFloat = 0) -> CGPoint {
+        let angle = start + fraction * sweep
+        return CGPoint(x: center.x + cos(angle) * (radius + offset), y: center.y + sin(angle) * (radius + offset))
+    }
 }
 
 struct LessonVectorBadgeFrame {
@@ -150,9 +173,12 @@ final class LessonVectorBadgeLayoutCache {
         var solver = LessonVectorBadgePlacement(snapshot: snapshot, canvasSize: canvasSize, scale: scale, origin: origin)
         for request in requests {
             if let guide = request.measurement { solver.reserve(guide) }
+            if let arc = request.arc { solver.reserve(arc) }
         }
         // 角标先占角内的小块空白，面积和较长的根式优先于容易挪动的单字母。
         let ordered = requests.sorted { a, b in
+            if (a.arc != nil) != (b.arc != nil) { return a.arc != nil }
+            if let l = a.arc, let r = b.arc, abs(l.sweep) != abs(r.sweep) { return abs(l.sweep) < abs(r.sweep) }
             if (a.points.count == 2) != (b.points.count == 2) { return a.points.count == 2 }
             if a.isArea != b.isArea { return a.isArea }
             return a.size.width > b.size.width
@@ -227,6 +253,12 @@ struct LessonVectorBadgePlacement {
         segments.append((dimension.start, dimension.end))
     }
 
+    mutating func reserve(_ arc: LessonVectorAngle) {
+        // 这里只计算文字碰撞，屏幕实际描边走原生圆弧。
+        let curve = (0...16).map { arc.point(Double($0) / 16) }
+        segments.append(contentsOf: zip(curve, curve.dropFirst()))
+    }
+
     mutating func arrange(_ badge: LessonVectorBadgeRequest) -> LessonVectorBadgeFrame {
         let width = min(badge.size.width, bounds.width)
         let height = min(badge.size.height, bounds.height)
@@ -253,7 +285,7 @@ struct LessonVectorBadgePlacement {
             let end = CGPoint(x: min(max(source.x, box.minX), box.maxX),
                               y: min(max(source.y, box.minY), box.maxY))
             let distance = hypot(source.x - end.x, source.y - end.y)
-            let draw = leader && distance > (badge.isArea || width > 48 ? 7 : 12)
+            let draw = leader && distance > (badge.arc != nil || badge.isArea || width > 48 ? 7 : 12)
             if draw && occupied.contains(where: { !$0.contains(source) && Self.crosses(source, end, $0) }) {
                 score += 500
             }
@@ -264,7 +296,21 @@ struct LessonVectorBadgePlacement {
         }
 
         var focus = preferred
-        if badge.points.count == 3 {
+        if let arc = badge.arc {
+            // 先沿角平分线贴住弧，再沿弧和径向让开其它线。窄角放不下时，
+            // 退到弧附近并指回该弧，不能把同一顶点的多个角全部指向顶点。
+            focus = arc.point(0.5)
+            for fraction in [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8] {
+                let angle = arc.start + fraction * arc.sweep
+                let projection = (abs(cos(angle)) * width + abs(sin(angle)) * height) / 2
+                let source = arc.point(fraction)
+                let shift = abs(fraction - 0.5) * abs(arc.sweep) * arc.radius
+                for extra: CGFloat in [0, 6, 12, 20, 30, 42, 56, 72, 90] {
+                    consider(arc.point(fraction, offset: projection + 5 + extra), source: source, cost: shift + extra)
+                }
+                if bestCost == 0 { break }
+            }
+        } else if badge.points.count == 3 {
             let a = badge.measurement?.start ?? badge.points[1]
             let b = badge.measurement?.end ?? badge.points[2]
             focus = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)

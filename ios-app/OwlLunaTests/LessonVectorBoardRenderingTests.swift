@@ -350,4 +350,245 @@ final class LessonVectorBoardRenderingTests: XCTestCase {
         let blank = try color(275, 250)
         XCTAssertTrue(blank.prefix(3).allSatisfy { $0 > 240 }, "闭合高亮不能填充内部或透出旧底图")
     }
+
+    func testSameVertexAnglesRenderDistinctColorsPointLeadersToArcsAndMatchProjection() throws {
+        let size = CGSize(width: 550, height: 550)
+        let b = LessonPoint(x: 340, y: 270)
+        let n = LessonPoint(x: 500, y: 270)
+        let d = LessonPoint(x: 470, y: 215)
+        let a = LessonPoint(x: 300, y: 90)
+        let lines: [LessonObject] = [
+            .init(objectID: "MN", origin: .problem, kind: .line,
+                  geometry: .init(points: [.init(x: 60, y: 270), n]), visibleFraction: 1, status: .completed),
+            .init(objectID: "BD", origin: .problem, kind: .line,
+                  geometry: .init(points: [b, d]), visibleFraction: 1, status: .completed),
+            .init(objectID: "BA", origin: .problem, kind: .line,
+                  geometry: .init(points: [b, a]), visibleFraction: 1, status: .completed)
+        ]
+        let small = LessonActiveSyncVisual(
+            id: "small", beatID: 1, stepIndex: 0, op: .badgeTag, zone: .zoneVisual,
+            points: [.init(x: 382, y: 256), b, d, n], targetText: "∠DBN", contentText: "x"
+        )
+        let large = LessonActiveSyncVisual(
+            id: "large", beatID: 2, stepIndex: 0, op: .badgeTag, zone: .zoneVisual,
+            points: [.init(x: 375, y: 225), b, a, n], targetText: "∠ABN", contentText: "5x"
+        )
+        let snapshot = LessonPresentationSnapshot(
+            lessonID: UUID(), sceneRevision: 1, photoLayout: .vectorBoard,
+            visibleObjects: lines, activeSyncVisuals: [small, large]
+        )
+
+        // 1. 验证窄角引线指向该角弧而非顶点，且两角采用不同同心弧与不同色
+        let marks = LessonDiagramMark.resolve([small, large])
+        XCTAssertEqual(marks["small"]?.ink, .orange)
+        XCTAssertEqual(marks["large"]?.ink, .teal)
+        let smallArc = try XCTUnwrap(LessonVectorAngle(marks["small"], scale: 1, map: { CGPoint(x: $0.x, y: $0.y) }))
+        let largeArc = try XCTUnwrap(LessonVectorAngle(marks["large"], scale: 1, map: { CGPoint(x: $0.x, y: $0.y) }))
+        XCTAssertGreaterThan(largeArc.radius, smallArc.radius)
+        let frames = LessonVectorBadgeLayoutCache().resolve([
+            .init(id: "small", size: CGSize(width: 44, height: 26),
+                  points: small.points.map { CGPoint(x: $0.x, y: $0.y) }, isArea: false, arc: smallArc),
+            .init(id: "large", size: CGSize(width: 52, height: 26),
+                  points: large.points.map { CGPoint(x: $0.x, y: $0.y) }, isArea: false, arc: largeArc)
+        ], snapshot: snapshot, canvasSize: size, scale: 1, origin: .zero)
+        let smallFrame = try XCTUnwrap(frames["small"])
+        let largeFrame = try XCTUnwrap(frames["large"])
+        XCTAssertFalse(smallFrame.box.intersects(largeFrame.box))
+        XCTAssertEqual(
+            hypot(smallFrame.anchor.x - smallArc.center.x, smallFrame.anchor.y - smallArc.center.y),
+            smallArc.radius, accuracy: 0.5, "窄角标注锚点与引线必须指向角弧而非顶点"
+        )
+        XCTAssertEqual(
+            hypot(largeFrame.anchor.x - largeArc.center.x, largeFrame.anchor.y - largeArc.center.y),
+            largeArc.radius, accuracy: 0.5, "外层大角标注锚点必须指向外层角弧"
+        )
+
+        // 2. 验证 iPad 板书视图（LessonDiagramSurface）与外接投屏视图（LessonProjectedDiagram）逐像素同源一致，且两角弧呈橙/青双色
+        let layout = LessonDiagramLayout(size: size, snapshot: snapshot, imageRect: nil)
+        let ipadView = LessonDiagramSurface(snapshot: snapshot, backdrop: nil, layout: layout, theme: .warmIvory)
+            .frame(width: size.width, height: size.height).background(Color.white)
+        let projectedView = LessonProjectedDiagram(snapshot: snapshot, backdrop: nil, imageRect: nil, theme: .warmIvory)
+            .frame(width: size.width, height: size.height).background(Color.white)
+
+        func renderBytes(_ view: some View) throws -> [UInt8] {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            let cg = try XCTUnwrap(renderer.cgImage)
+            var data = [UInt8](repeating: 0, count: cg.width * cg.height * 4)
+            try data.withUnsafeMutableBytes { buf in
+                let ctx = try XCTUnwrap(CGContext(
+                    data: buf.baseAddress, width: cg.width, height: cg.height,
+                    bitsPerComponent: 8, bytesPerRow: cg.width * 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ))
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+            }
+            return data
+        }
+
+        let ipadBytes = try renderBytes(ipadView)
+        let projectedBytes = try renderBytes(projectedView)
+        XCTAssertEqual(ipadBytes, projectedBytes, "iPad 板书与外接投屏的矢量标角渲染应完全一致")
+
+        let scale = layout.boardFrame.width / 550
+        func sampleRGB(near boardPoint: LessonPoint) -> (r: Int, g: Int, b: Int) {
+            let cx = Int(round(layout.boardFrame.minX + boardPoint.x * scale))
+            let cy = Int(round(layout.boardFrame.minY + boardPoint.y * scale))
+            var best = (r: 255, g: 255, b: 255)
+            var lowestLuma = 255 * 3
+            for dy in -2...2 {
+                for dx in -2...2 {
+                    let x = max(0, min(Int(size.width) - 1, cx + dx))
+                    let y = max(0, min(Int(size.height) - 1, cy + dy))
+                    let offset = (y * Int(size.width) + x) * 4
+                    let r = Int(projectedBytes[offset]), g = Int(projectedBytes[offset + 1]), b = Int(projectedBytes[offset + 2])
+                    if r + g + b < lowestLuma {
+                        lowestLuma = r + g + b
+                        best = (r, g, b)
+                    }
+                }
+            }
+            return best
+        }
+
+        guard case .angle(let innerMark) = marks["small"]?.shape,
+              case .angle(let outerMark) = marks["large"]?.shape else {
+            return XCTFail("角弧标记缺失")
+        }
+        let innerRGB = sampleRGB(near: innerMark.point(0.5))
+        let outerRGB = sampleRGB(near: outerMark.point(0.5))
+        XCTAssertGreaterThan(innerRGB.r, innerRGB.b + 40, "内层小角弧应为橙色而非默认蓝色")
+        XCTAssertGreaterThan(outerRGB.g, outerRGB.r + 20, "外层大角弧应为青绿色以区分同顶点小角")
+    }
+
+    func testDriftedOrangeChainsAreHiddenInRenderedBoardAndProjectionWhileParallelArrowsRemain() throws {
+        // 还原真机历史 F8911F44 在顶点 B(345,285) 处残留两条橙色折线（op10/op11）的场景
+        let size = CGSize(width: 550, height: 550)
+        let a = LessonPoint(x: 300, y: 70), b = LessonPoint(x: 345, y: 285), c = LessonPoint(x: 185, y: 470)
+        let d = LessonPoint(x: 485, y: 200), e = LessonPoint(x: 95, y: 420)
+        let m = LessonPoint(x: 35, y: 285), n = LessonPoint(x: 505, y: 285)
+        let p = LessonPoint(x: 35, y: 470), q = LessonPoint(x: 505, y: 470)
+
+        let op2 = LessonObject(
+            objectID: "op2", origin: .problem, kind: .chain,
+            geometry: .init(points: [.init(x: 115, y: 280), .init(x: 125, y: 285), .init(x: 115, y: 290)]),
+            style: .init(colorHex: "#101727"), visibleFraction: 1, status: .completed
+        )
+        let op10 = LessonObject(
+            objectID: "op10", origin: .problem, kind: .chain,
+            geometry: .init(points: [.init(x: 335, y: 254), .init(x: 348, y: 258), .init(x: 361, y: 265), .init(x: 367, y: 276)]),
+            style: .init(colorHex: "#E9652B"), visibleFraction: 1, status: .completed
+        )
+        let op11 = LessonObject(
+            objectID: "op11", origin: .problem, kind: .chain,
+            geometry: .init(points: [.init(x: 369, y: 280), .init(x: 375, y: 271), .init(x: 382, y: 265), .init(x: 391, y: 260)]),
+            style: .init(colorHex: "#E9652B"), visibleFraction: 1, status: .completed
+        )
+        let op13 = LessonObject(
+            objectID: "op13", origin: .problem, kind: .chain,
+            geometry: .init(points: [.init(x: 117, y: 411), .init(x: 114, y: 419), .init(x: 117, y: 429)]),
+            style: .init(colorHex: "#DF4438"), visibleFraction: 1, status: .completed
+        )
+        let op14 = LessonObject(
+            objectID: "op14", origin: .problem, kind: .chain,
+            geometry: .init(points: [.init(x: 122, y: 413), .init(x: 119, y: 420), .init(x: 122, y: 427)]),
+            style: .init(colorHex: "#DF4438"), visibleFraction: 1, status: .completed
+        )
+        let objects: [LessonObject] = [
+            .init(objectID: "MN", origin: .problem, kind: .line, geometry: .init(points: [m, n], vertexNames: ["M", "N"]), visibleFraction: 1, status: .completed),
+            .init(objectID: "PQ", origin: .problem, kind: .line, geometry: .init(points: [p, q], vertexNames: ["P", "Q"]), visibleFraction: 1, status: .completed),
+            .init(objectID: "AB", origin: .problem, kind: .line, geometry: .init(points: [a, b], vertexNames: ["A", "B"]), visibleFraction: 1, status: .completed),
+            .init(objectID: "AC", origin: .problem, kind: .line, geometry: .init(points: [a, c], vertexNames: ["A", "C"]), visibleFraction: 1, status: .completed),
+            .init(objectID: "ED", origin: .problem, kind: .line, geometry: .init(points: [e, d], vertexNames: ["E", "D"]), visibleFraction: 1, status: .completed),
+            .init(objectID: "EC", origin: .problem, kind: .line, geometry: .init(points: [e, c], vertexNames: ["E", "C"]), visibleFraction: 1, status: .completed),
+            op2, op10, op11, op13, op14
+        ]
+        let badges: [LessonActiveSyncVisual] = [
+            .init(id: "dbn", beatID: 1, stepIndex: 2, op: .badgeTag, zone: .zoneVisual,
+                  points: [.init(x: 384, y: 274), b, d, n], targetText: "∠DBN", contentText: "x"),
+            .init(id: "abn", beatID: 2, stepIndex: 4, op: .badgeTag, zone: .zoneVisual,
+                  points: [.init(x: 374, y: 244), b, a, n], targetText: "∠ABN", contentText: "5x"),
+            .init(id: "bec", beatID: 3, stepIndex: 9, op: .badgeTag, zone: .zoneVisual,
+                  points: [.init(x: 136, y: 420), e, b, c], targetText: "∠BEC", contentText: "46°")
+        ]
+        let snapshot = LessonPresentationSnapshot(
+            lessonID: UUID(), sceneRevision: 12, photoLayout: .vectorBoard,
+            visibleObjects: objects, activeSyncVisuals: badges
+        )
+
+        let arranged = LessonVectorBoardGeometry.arrangingCoordinates(in: snapshot)
+        let ids = Set(arranged.visibleObjects.map(\.objectID))
+        XCTAssertFalse(ids.contains("op10"))
+        XCTAssertFalse(ids.contains("op11"))
+        XCTAssertFalse(ids.contains("op13"))
+        XCTAssertFalse(ids.contains("op14"))
+        XCTAssertTrue(ids.contains("op2"))
+
+        // 验证渲染后的画板上，原 op11 外飘末端 (391, 260) 处已彻底无橙色折线残留，且 iPad 与投屏完全一致
+        let layout = LessonDiagramLayout(size: size, snapshot: snapshot, imageRect: nil)
+        let ipadView = GeometryReader { geo in
+            let stageLayout = LessonDiagramLayout(size: geo.size, snapshot: snapshot, imageRect: nil)
+            ZStack(alignment: .topLeading) {
+                LessonDiagramSurface(snapshot: snapshot, backdrop: nil, layout: stageLayout, theme: .warmIvory)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .background(Color.white)
+        let projectedView = LessonProjectedDiagram(snapshot: snapshot, backdrop: nil, imageRect: nil, theme: .warmIvory)
+            .frame(width: size.width, height: size.height)
+            .background(Color.white)
+
+        func bitmapBytes(_ view: some View) throws -> (width: Int, height: Int, bytes: [UInt8]) {
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            renderer.proposedSize = .init(size)
+            let cg = try XCTUnwrap(renderer.cgImage)
+            var bytes = [UInt8](repeating: 0, count: cg.width * cg.height * 4)
+            try bytes.withUnsafeMutableBytes { buf in
+                let ctx = try XCTUnwrap(CGContext(
+                    data: buf.baseAddress, width: cg.width, height: cg.height,
+                    bitsPerComponent: 8, bytesPerRow: cg.width * 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ))
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+            }
+            return (cg.width, cg.height, bytes)
+        }
+
+        let ipad = try bitmapBytes(ipadView)
+        let projected = try bitmapBytes(projectedView)
+        XCTAssertEqual(ipad.width, projected.width)
+        XCTAssertEqual(ipad.height, projected.height)
+        var diffPixels = 0
+        var maxChannelDelta = 0
+        var firstDiff = ""
+        let pixelCount = min(ipad.bytes.count, projected.bytes.count) / 4
+        for idx in 0..<pixelCount {
+            let o = idx * 4
+            let d = max(
+                abs(Int(ipad.bytes[o]) - Int(projected.bytes[o])),
+                abs(Int(ipad.bytes[o + 1]) - Int(projected.bytes[o + 1])),
+                abs(Int(ipad.bytes[o + 2]) - Int(projected.bytes[o + 2])),
+                abs(Int(ipad.bytes[o + 3]) - Int(projected.bytes[o + 3]))
+            )
+            if d > 2 {
+                diffPixels += 1
+                if firstDiff.isEmpty {
+                    let x = idx % max(1, projected.width)
+                    let y = idx / max(1, projected.width)
+                    firstDiff = "(\(x),\(y)) ipad=\(Array(ipad.bytes[o..<(o + 4)])) proj=\(Array(projected.bytes[o..<(o + 4)]))"
+                }
+            }
+            if d > maxChannelDelta { maxChannelDelta = d }
+        }
+        XCTAssertEqual(diffPixels, 0, "iPad 与投屏像素不一致（允许 ≤2 抗锯齿舍入）：diffPixels=\(diffPixels) maxDelta=\(maxChannelDelta) first=\(firstDiff)")
+        XCTAssertLessThanOrEqual(maxChannelDelta, 2, "抗锯齿最大通道差不应超过 2（实际 \(maxChannelDelta)）")
+
+        let scale = layout.boardFrame.width / 550
+        let driftedX = Int(round(layout.boardFrame.minX + 391 * scale))
+        let driftedY = Int(round(layout.boardFrame.minY + 260 * scale))
+        let offset = (driftedY * projected.width + driftedX) * 4
+        let r = Int(projected.bytes[offset]), g = Int(projected.bytes[offset + 1]), bVal = Int(projected.bytes[offset + 2])
+        XCTAssertFalse(r > 200 && g < 140 && bVal < 90, "op11 外飘橙色折线末端不应再残留橙色像素")
+    }
 }

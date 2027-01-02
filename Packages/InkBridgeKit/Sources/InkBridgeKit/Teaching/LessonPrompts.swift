@@ -308,6 +308,7 @@ public enum LessonPrompts {
         ]
 
         var properties: [String: Any] = [
+            "has_figure": ["type": "boolean", "description": "拍题首步可标明所选题目是否包含需要绘制的图。"],
             "say": [
                 "type": "string",
                 "description": "直接朗读的中文短句。动作和对象放在句首。",
@@ -661,7 +662,7 @@ public enum LessonPromptBuilder {
         }
 
         let sourceImg: LessonContextSourceImage?
-        if let pos = source.sourceImagePosition {
+        if !(source.kind == .photoAttachment && source.photoLayout == .vectorBoard), let pos = source.sourceImagePosition {
             let confirmedLocations = source.anchors
                 .filter { !$0.needsUserConfirmation }
                 .prefix(32)
@@ -677,7 +678,7 @@ public enum LessonPromptBuilder {
             sourceImg = nil
         }
 
-        return LessonContextPayload(
+        let payload = LessonContextPayload(
             schemaVersion: 1,
             mode: teachingStyle.modeWireValue,
             material: sanitizeDataText(source.summary, limit: maxMaterialChars),
@@ -697,6 +698,37 @@ public enum LessonPromptBuilder {
             previous: trimmedPrevious,
             question: sanitizeDataText(question, limit: maxQuestionChars)
         )
+        return originalPhotoContext(payload, source: source)
+    }
+
+    /// 旧拍题记录可能曾把本地识别结果复制到 summary 和点表。
+    /// 保留手写补充、模型抄录、已确认的题图点和已经讲到的辅助点。
+    static func originalPhotoContext(_ payload: LessonContextPayload, source: LessonSource) -> LessonContextPayload {
+        guard source.kind == .photoAttachment, source.photoLayout == .vectorBoard else { return payload }
+        var context = payload
+        context.sourceImage = nil
+        if let ocr = source.ocrText, !ocr.isEmpty {
+            let material = sanitizeDataText(context.material, limit: maxMaterialChars).filter { !$0.isWhitespace }
+            if material == sanitizeDataText(ocr, limit: maxMaterialChars).filter({ !$0.isWhitespace }) {
+                context.material = ""
+            }
+        }
+        var rejected = Set<String>()
+        var confirmed = Set<String>()
+        for point in source.anchors {
+            if point.origin == .ocr || point.needsUserConfirmation {
+                rejected.insert(point.name)
+            } else {
+                confirmed.insert(point.name)
+            }
+        }
+        rejected.subtract(confirmed)
+        if !rejected.isEmpty {
+            context.originalPoints = context.originalPoints.filter { !rejected.contains($0.key) }
+            context.visiblePoints = context.visiblePoints.filter { !rejected.contains($0.key) }
+            context.pointingAt.removeAll { rejected.contains($0) }
+        }
+        return context
     }
 
     /// 将上下文序列化为带数据隔离边界的用户消息，彻底防止题目/OCR/网页文本劫持系统指令。

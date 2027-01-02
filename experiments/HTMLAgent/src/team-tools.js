@@ -2,6 +2,15 @@ import { z } from 'zod';
 import { allAgents, resolveAgentID } from './harness.js';
 import { askPeer, askPeersParallel, listPeers } from './dsh-go/team.js';
 
+// delegate 的外层消息发送成功并不表示子任务内容通过了校验。
+function unwrapPeer(reply) {
+  if (!reply.ok && reply.error) return reply;
+  let report;
+  try { report = JSON.parse(reply.text); } catch { return reply; }
+  if (report?.ok !== false) return reply;
+  return { ...reply, ok: false, error: String(report.error || '子任务未完成，请主助手接手。').slice(0, 640) };
+}
+
 // The host, never the model, chooses a recipient's preset and available tools.
 export function installTeam({ tools, define, rules, harness, config, goal, signal, delegate }) {
   if (harness?.team !== true || config?.isSubagent || typeof delegate !== 'function') return;
@@ -34,13 +43,13 @@ export function installTeam({ tools, define, rules, harness, config, goal, signa
       const agent = byID.get(to);
       if (!agent || to === currentID) throw new Error('请选择 peers 列出的其他助手。');
       // 角色 prompt 由子代理系统指令（applyHarness）注入，此处传空串避免长自定义提示挤占任务正文或拼入 undefined。
-      return askPeer({
+      return unwrapPeer(await askPeer({
         agent: { id: agent.id, name: agent.name, prompt: '' },
         message,
         goal,
         signal,
         run: (requestText, childSignal) => delegate({ agent, requestText, signal: childSignal })
-      });
+      }));
     }
   );
 
@@ -68,7 +77,9 @@ export function installTeam({ tools, define, rules, harness, config, goal, signa
           run: ({ agent, requestText, signal: childSignal }) =>
             delegate({ agent: byID.get(agent.id), requestText, signal: childSignal })
         });
-        return { results };
+        const reports = results.map(unwrapPeer);
+        const errors = reports.filter(r => r.ok === false).map(r => r.name + ' ' + r.error);
+        return errors.length ? { results: reports, ok: false, error: errors.join(' / ') } : { results: reports };
       }
     );
   }

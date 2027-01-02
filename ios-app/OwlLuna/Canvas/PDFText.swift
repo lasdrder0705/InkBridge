@@ -11,6 +11,63 @@ struct PDFFillBlankSlot: Sendable, Equatable {
     let baselineY: CGFloat
 }
 
+/// 文字选区只能给出等号和字框。横线常由 PDF 路径绘制，长度和高度都不在文字层里。
+/// 在原页灰度图上只查候选空格附近的连续横线，避免把页眉分隔线或分数线误当成空格。
+private struct PDFBlankRules {
+    private let image: CGContext
+    private let sx: CGFloat
+    private let sy: CGFloat
+
+    init?(page: PDFPage, size: CGSize) {
+        guard let sheet = page.pageRef, size.width > 0, size.height > 0 else { return nil }
+        let scale = 2048 / max(size.width, size.height)
+        let w = Int((size.width * scale).rounded()), h = Int((size.height * scale).rounded())
+        guard w > 0, h > 0, let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else { return nil }
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.concatenate(NotebookFind.transform(of: page, to: CGSize(width: w, height: h)))
+        ctx.drawPDFPage(sheet)
+        image = ctx
+        sx = CGFloat(w) / size.width
+        sy = CGFloat(h) / size.height
+    }
+
+    func measured(_ slot: PDFFillBlankSlot) -> PDFFillBlankSlot? {
+        guard let pixels = image.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let start = max(1, Int((slot.rect.minX - 13) * sx))
+        let limit = min(image.width, Int((slot.rect.minX + 16) * sx))
+        let band = min(10, slot.rect.height * 0.3)
+        let top = max(0, Int((slot.baselineY - band) * sy))
+        let bottom = min(image.height, Int(ceil((slot.baselineY + band) * sy)))
+        guard start < limit, top < bottom else { return nil }
+        let minimum = Int(24 * sx)
+        var best: (x: Int, y: Int, length: Int)?
+        for y in top..<bottom {
+            let row = pixels.advanced(by: y * image.bytesPerRow)
+            var x = start
+            while x < limit {
+                if row[x] > 216 || row[x - 1] <= 216 { x += 1; continue }
+                let left = x
+                while x < image.width && row[x] <= 216 { x += 1 }
+                let length = x - left
+                if length >= minimum, length > (best?.length ?? 0) {
+                    best = (left, y, length)
+                }
+            }
+        }
+        guard let best else { return nil }
+        let base = (CGFloat(best.y) + 0.5) / sy
+        let height = min(slot.rect.height, base)
+        let box = CGRect(x: CGFloat(best.x) / sx, y: base - height, width: CGFloat(best.length) / sx, height: height)
+        return PDFFillBlankSlot(lineText: slot.lineText, slotIndexInLine: slot.slotIndexInLine, rect: box, baselineY: base)
+    }
+}
+
 /// What is selected of a PDF page's own text: the words, and a rectangle for each line of them, in page points.
 struct TextSelection: Sendable, Equatable {
     let text: String
@@ -288,6 +345,7 @@ actor PDFTextReader {
     private var lines: (key: String, rects: [CGRect])?
     private var pictures: [String: PictureText] = [:]
     private var printed: Set<String> = []
+    private var blankPages: [(file: URL, index: Int, size: CGSize, slots: [PDFFillBlankSlot])] = []
 
     private func lines(of page: PDFPage, file: URL, index: Int, pageSize: CGSize) -> [CGRect] {
         let key = "\(file.lastPathComponent)#\(index)|\(pageSize)"
@@ -338,22 +396,29 @@ actor PDFTextReader {
     /// - 支持「一行多空」等号分段（如 `5. cos 2α = ___ = ___ = ___` 即使横线是矢量路径而非文字，也能按每个 `=` 后的真实空白间隙切分出 3 个独立空格，并向右留安全边距彻底避免压住 `=` 号！）；
     /// - 支持空括号 `（    ）` / `(    )`。
     func fillBlankLandmarks(file: URL, index: Int, pageSize: CGSize) -> [PDFFillBlankSlot] {
+        if let hit = blankPages.first(where: { $0.file == file && $0.index == index && $0.size == pageSize }) {
+            return hit.slots
+        }
         guard let page = page(file, index),
               let fullSelection = page.selection(for: page.bounds(for: .cropBox)) else { return [] }
         let transform = NotebookFind.transform(of: page, to: pageSize)
+        let fullPageNS = page.string as NSString?
+        let markers = CharacterSet(charactersIn: "=＝_＿—―(（")
+        lazy var rules = PDFBlankRules(page: page, size: pageSize)
         var slots: [PDFFillBlankSlot] = []
 
         for line in fullSelection.selectionsByLine() {
             guard let rawString = line.string else { continue }
             let trimmedLine = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedLine.isEmpty else { continue }
+            guard trimmedLine.rangeOfCharacter(from: markers) != nil else { continue }
             let lineRect = line.bounds(for: page).applying(transform).standardized
-            guard lineRect.width >= 16, lineRect.height >= 6 else { continue }
+            guard lineRect.width > 0, lineRect.height >= 6 else { continue }
 
-            // 采集本行所有文字段中每个字符的精确页内包围盒（依赖 PDFPage.characterBounds）
+            // NSRange 包含 PDFKit 插入的空格和换行，不能作为 characterBounds 的字形索引。
+            // 必须用同一套文本选区取几何，否则后面的等号甚至可能读到下一题。
             var charEntries: [(char: Character, rect: CGRect)] = []
             let rangeCount = line.numberOfTextRanges(on: page)
-            if let fullPageNS = page.string as NSString?, rangeCount > 0 {
+            if let fullPageNS, rangeCount > 0 {
                 for rIdx in 0..<rangeCount {
                     let nsRange = line.range(at: rIdx, on: page)
                     guard nsRange.location != NSNotFound, nsRange.length > 0,
@@ -363,10 +428,11 @@ actor PDFTextReader {
                         let unit = fullPageNS.character(at: idx)
                         guard let scalar = UnicodeScalar(unit) else { continue }
                         let ch = Character(scalar)
-                        let cb = page.characterBounds(at: idx).applying(transform).standardized
-                        if cb.width > 0.1 || cb.height > 0.1 {
-                            charEntries.append((ch, cb))
-                        }
+                        guard !ch.isWhitespace,
+                              let glyph = page.selection(for: NSRange(location: idx, length: 1)) else { continue }
+                        let cb = glyph.bounds(for: page).applying(transform).standardized
+                        guard !cb.isEmpty, cb.intersects(lineRect) else { continue }
+                        charEntries.append((ch, cb))
                     }
                 }
             }
@@ -377,12 +443,34 @@ actor PDFTextReader {
                 charEntries: charEntries,
                 pageSize: pageSize
             )
-            slots.append(contentsOf: detected)
-            if slots.count >= 32 {
-                return Array(slots.prefix(32))
+            for slot in detected {
+                if let measured = rules?.measured(slot) {
+                    slots.append(measured)
+                } else if lineRect.width >= 16 {
+                    slots.append(slot)
+                }
             }
         }
-        return slots
+        // 同一题的多个等号可能各自是一个 PDFSelection。按印刷行排序并统一编号。
+        let sorted = slots.sorted { $0.baselineY < $1.baselineY }
+        var ordered: [PDFFillBlankSlot] = []
+        var start = 0
+        while start < sorted.count {
+            let first = sorted[start]
+            var end = start + 1
+            while end < sorted.count, sorted[end].baselineY - first.baselineY <= 2 { end += 1 }
+            let row = sorted[start..<end].sorted { $0.rect.minX < $1.rect.minX }
+            let lineText = row.map(\.lineText).max { $0.count < $1.count } ?? first.lineText
+            for (i, slot) in row.enumerated() {
+                ordered.append(PDFFillBlankSlot(lineText: lineText, slotIndexInLine: i + 1,
+                                                rect: slot.rect, baselineY: slot.baselineY))
+            }
+            start = end
+        }
+        // 只缓存页内几何，缩放或滚动时按新视口投影，灰度图随本次读取释放。
+        if blankPages.count >= 4 { blankPages.removeFirst() }
+        blankPages.append((file, index, pageSize, ordered))
+        return ordered
     }
 
     /// 纯算法行内填空槽切分器（不依赖 PDFKit 渲染环境，便于精确复用与回归测试）。
@@ -392,7 +480,7 @@ actor PDFTextReader {
         charEntries: [(char: Character, rect: CGRect)],
         pageSize: CGSize
     ) -> [PDFFillBlankSlot] {
-        guard !lineText.isEmpty, lineRect.width >= 16, lineRect.height >= 6 else { return [] }
+        guard !lineText.isEmpty, lineRect.width > 0, lineRect.height >= 6 else { return [] }
         let baselineY = lineRect.maxY
         let slotHeight = max(lineRect.height * 1.45, 22.0)
         let slotTopY = max(4.0, baselineY - slotHeight)

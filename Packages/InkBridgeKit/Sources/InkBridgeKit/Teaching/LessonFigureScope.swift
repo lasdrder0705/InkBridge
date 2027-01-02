@@ -113,9 +113,13 @@ extension LessonActiveSyncVisual {
                 return (prior.points[1] == visual.points[1] && prior.points[2] == visual.points[2]) ||
                     (prior.points[1] == visual.points[2] && prior.points[2] == visual.points[1])
             }
+            if let a = LessonAngleMark(prior), let b = LessonAngleMark(visual) { return a.coincides(with: b) }
             return prior.points.first == visual.points.first &&
                 (prior.targetText == visual.targetText || prior.contentText == visual.contentText)
         }) {
+            // 只有弧线而没有数值的动作不能擦掉已经讲出的答案。
+            if visual.op == .badgeTag, visual.contentText?.isEmpty != false,
+               list[existing].contentText?.isEmpty == false { return }
             // 例如先写出 b=8、a=10，稍后推导用 b、a=5k 代称，不让代号抹去已知数值。
             if visual.op == .badgeTag, let old = list[existing].contentText, let new = visual.contentText,
                old != new, old.contains(where: \.isNumber) {

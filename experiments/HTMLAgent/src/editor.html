@@ -83,17 +83,20 @@
           <div class="composer">
             <div class="cited">
               <button id="reference" class="reference" data-do="unpin" title="移除引用" hidden><span id="reference-text"></span><i data-icon="close"></i></button>
+              <div id="mode-chips" class="mode-chips" role="group" aria-label="已选模式与工具" hidden></div>
               <div id="attachments" role="group" aria-label="附件与引用" hidden></div>
             </div>
             <div class="composer-rows">
               <button data-do="addContext" class="icon-button" title="添加附件与工具" aria-label="添加附件与工具"><i data-icon="plus"></i></button>
-              <textarea id="prompt" rows="1" maxlength="6000" placeholder="给助手发消息…" aria-label="给编程助手的任务"></textarea>
+              <textarea id="prompt" rows="1" maxlength="6000" placeholder="给助手发消息，输入 / 选择命令…" aria-label="给编程助手的任务"></textarea>
               <div class="dock-tools">
+                <button data-do="slashMenu" title="斜杠命令与工作流模式"><i data-icon="slash"></i>命令</button>
                 <button data-do="plan" aria-pressed="false" title="计划模式"><i data-icon="plan"></i>计划</button>
                 <button data-do="webToggle" aria-pressed="false" title="联网"><i data-icon="globe"></i>联网</button>
                 <button data-do="context" title="上下文用量"><i data-icon="context"></i><span id="context-meter">上下文</span></button>
               </div>
               <div class="composer-end">
+                <button id="mic-btn" class="icon-button mic-btn" data-do="voiceInput" aria-pressed="false" title="语音输入（神经语音转文字）" aria-label="语音输入"><i data-icon="mic"></i></button>
                 <button id="stop-run" class="icon-button stop-compact" data-do="stopRun" title="停止当前任务" aria-label="停止当前任务" hidden><i data-icon="stop"></i></button>
                 <button id="send" class="icon-button primary" data-do="send" title="发送任务" aria-label="发送任务"><i data-icon="arrowUp"></i></button>
               </div>
@@ -136,6 +139,7 @@
         <div class="tabs" id="tabs" role="group" aria-label="工作区视图">
           <button data-tab="preview"><i data-icon="eye"></i>预览</button>
           <button data-tab="source"><i data-icon="code"></i>代码</button>
+          <button data-tab="pdf"><i data-icon="pdf"></i>PDF<span class="counter" id="pdf-count"></span></button>
           <button data-tab="assets"><i data-icon="image"></i>素材<span class="counter" id="asset-count"></span></button>
           <button data-tab="changes"><i data-icon="diff"></i>改动<span id="changes-dot"></span></button>
           <button data-tab="checks"><i data-icon="check"></i>检查<span id="issue-dot"></span></button>
@@ -178,12 +182,15 @@
           <button class="icon-button" data-do="nextMatch" title="下一处" aria-label="下一处"><i data-icon="down"></i></button>
           <div class="spacer"></div>
           <label class="check-label"><input id="wrap" type="checkbox" checked>换行</label>
+          <button data-do="formatCode" class="quiet" title="格式化当前源码" aria-label="格式化代码"><i data-icon="format"></i><span>格式化</span></button>
           <button data-do="quoteCode" class="quiet" title="把选中的代码引用到对话" aria-label="引用所选代码"><i data-icon="quote"></i><span>引用所选</span></button>
           <button data-do="previewCode" class="primary">预览修改</button>
         </div>
-        <textarea id="code" spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" aria-label="HTML 源码"></textarea>
+        <div id="code-workspace" class="code-workspace"></div>
+        <textarea id="code" class="code-sync-host" spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" aria-label="HTML 源码"></textarea>
         <div class="status-strip"><span id="cursor"></span><div class="spacer"></div><span>图片显示为短标记，导出时自动还原</span></div>
       </section>
+      <section class="panel pdf-pane" data-panel="pdf" id="pdf-panel" hidden></section>
       <section class="panel scroll" data-panel="assets" id="assets" hidden></section>
       <section class="panel scroll" data-panel="changes" id="changes" hidden></section>
       <section class="panel scroll" data-panel="checks" id="checks" hidden></section>
@@ -193,6 +200,8 @@
           <button data-do="webForward" class="icon-button" title="前进" aria-label="前进"><i data-icon="arrow"></i></button>
           <button data-do="webReload" class="icon-button" title="重新载入网页" aria-label="重新载入网页"><i data-icon="refresh"></i></button>
           <div class="address"><i data-icon="globe"></i><input type="text" id="web-address" inputmode="search" enterkeyhint="go" spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off" placeholder="搜索或输入网址" aria-label="搜索或输入网址"><button data-do="webGo" class="icon-button" title="搜索或打开" aria-label="搜索或打开"><i data-icon="arrow"></i></button></div>
+          <button data-do="webOpenFile" class="quiet" title="打开工程或本机文件" aria-label="打开文件"><i data-icon="folder"></i><span>打开文件</span></button>
+          <button data-do="webAskAI" class="quiet" title="让 AI 操作当前浏览器页面" aria-label="让 AI 操作"><i data-icon="wand"></i><span>让 AI 操作</span></button>
           <button data-do="attachPage" class="quiet" title="把当前网页引用到对话" aria-label="引用网页"><i data-icon="quote"></i><span>引用网页</span></button>
         </div>
         <div id="web-paper"><div class="web-hint"><i data-icon="globe"></i><p>输入网址或关键词查资料</p><p>点“引用网页”可带入对话</p></div></div>

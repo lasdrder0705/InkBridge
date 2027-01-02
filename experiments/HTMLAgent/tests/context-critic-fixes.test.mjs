@@ -5,7 +5,7 @@ import {
   runTask,
   parseCriticVerdict,
   isQAVerdictRejected,
-  MAX_CRITIC_ROUNDS,
+  MAX_CRITIC_ATTEMPTS_PER_VERSION,
   CRITIC_STEP_BUDGET,
   CRITIC_BROWSER_BUDGET
 } from '../src/agent.js';
@@ -246,6 +246,7 @@ test('QA 验收官存在早期探索性脚本报错时，绝不吞掉完整 QA �
   assert.ok(fullQAReport.length > 2000, '测试报告需显著超过旧 1200 字上限');
 
   const reworkPrompts = [];
+  const buggyRuns = [];
   let builderStep = 0;
   let qaStep = 0;
   const tx = async (raw, _signal, agentName) => {
@@ -293,10 +294,12 @@ test('QA 验收官存在早期探索性脚本报错时，绝不吞掉完整 QA �
     transmit: tx,
     runTests: async (html, o) => {
       if (o.actions?.some(a => a.selector === '#buggy')) {
+        const fixed=html.includes('全修版');
+        buggyRuns.push(fixed);
         return {
-          ok: false, visualOk: true, width: o.width, height: o.height,
-          errors: ['NotFoundError: The object can not be found here.'], warnings: [],
-          checks: [{ op: 'click', ok: false, detail: 'NotFoundError' }]
+          ok: fixed, visualOk: true, width: o.width, height: o.height,
+          errors: fixed ? [] : ['NotFoundError: The object can not be found here.'], warnings: [],
+          checks: [{ op: 'click', ok: fixed, detail: fixed ? 'ok' : 'NotFoundError' }]
         };
       }
       return { ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [], screenshot: tinyPng };
@@ -306,6 +309,7 @@ test('QA 验收官存在早期探索性脚本报错时，绝不吞掉完整 QA �
   assert.equal(res.criticPassed, true);
   assert.equal(res.criticRounds, 2);
   assert.equal(reworkPrompts.length, 1);
+  assert.deepEqual(buggyRuns,[false,true],'QA 触发页面报错的动作必须在修复后实际复测通过');
   // 完整 5 项缺陷（含超过 1200 字之后的第 3、4、5 项）以及失败记录全部传达给了开发！
   assert.match(reworkPrompts[0], /TAG_BUG_3/);
   assert.match(reworkPrompts[0], /TAG_BUG_4/);
@@ -348,7 +352,8 @@ test('QA 自身探索性 script 报错后在干净检查中通过不误打回；
     transmit: txPass,
     runTests: async (html, o) => {
       if (o.actions?.some(a => a.op === 'script')) {
-        return { ok: false, visualOk: true, width: o.width, height: o.height, errors: ['脚本错误：Script error.'], warnings: [], checks: [{ op: 'script', ok: false, detail: '脚本错误' }] };
+        // 对齐 Preview.runScript 的协议。errors 只记录独立观察到的页面异常。
+        return { ok: false, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [{ op: 'script', ok: false, detail: '脚本执行失败', output: 'qa typo' }] };
       }
       return { ok: true, visualOk: true, width: o.width, height: o.height, errors: [], warnings: [], checks: [{ op: 'visible', ok: true, detail: 'ok' }], screenshot: tinyPng };
     }
@@ -586,7 +591,7 @@ test('跨返工 sessionState 满窗时可正常折叠前序 priorSteps 执行 Ep
 });
 
 test('防验收官失控硬上限：视觉(≤2次浏览器/≤5步)与交互(≤3次浏览器/≤6步)遇到连续刷屏 run_browser 时立刻截停收敛', async () => {
-  assert.equal(MAX_CRITIC_ROUNDS, 2);
+  assert.equal(MAX_CRITIC_ATTEMPTS_PER_VERSION, 2);
   assert.equal(CRITIC_BROWSER_BUDGET['visual-critic'], 2);
   assert.equal(CRITIC_BROWSER_BUDGET['qa-verifier'], 3);
 
@@ -774,7 +779,7 @@ test('三重铁护栏：同源码哈希去重（send/send_parallel 与自动门�
     assert.match((res.criticNotes || []).join('\n'), /截断/);
   }
 
-  // 3) 即使两轮都存在互异真实缺陷且 Builder 每轮都改了源码，严格在 MAX_CRITIC_ROUNDS (2 轮) 强制收束绝不跑第 3 轮
+  // 3) 返工只到第二版，之后没有产生新源码，不重复验收未改动版本。
   {
     let visualCalls = 0;
     let qaCalls = 0;
@@ -811,7 +816,8 @@ test('三重铁护栏：同源码哈希去重（send/send_parallel 与自动门�
     });
 
     assert.equal(res.criticRounds, 2);
-    assert.equal(visualCalls, 2, '单回合验收硬上限为 2 轮，第 2 轮结束后强制收敛交付');
+    assert.equal(visualCalls, 2, '不得反复验收未改动的第二版');
+    assert.equal(res.incomplete, true);
     assert.equal(res.criticPassed, false);
   }
 });

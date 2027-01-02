@@ -146,3 +146,36 @@ export const classroomChecks = [
     script:buildVisualAuditScript({ stickyLimit: 72 })
   }
 ];
+
+export const builtinCommunityChecks = Object.freeze({
+  'a11y-contrast': {
+    id: 'inkbridge-a11y-contrast-audit',
+    title: '无障碍对比度审计',
+    description: '检测正文/控件 WCAG 对比度、缺失可访问名称的按钮与无 alt 图片。',
+    script: `return (()=>{
+      const W=innerWidth,H=innerHeight,D=document,G=getComputedStyle,issues=[];
+      const parseRGB=s=>{const m=String(s||'').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?\\)/);return m?[+m[1],+m[2],+m[3],m[4]==null?1:+m[4]]:null};
+      const lum=([r,g,b])=>[r,g,b].map(v=>{v/=255;return v<=0.03928?v/12.92:Math.pow((v+0.055)/1.055,2.4)}).reduce((a,v,i)=>a+v*[0.2126,0.7152,0.0722][i],0);
+      const ratio=(a,b)=>{const l1=lum(a),l2=lum(b);return (Math.max(l1,l2)+0.05)/(Math.min(l1,l2)+0.05)};
+      const bgOf=e=>{for(let n=e;n;n=n.parentElement){const c=parseRGB(G(n).backgroundColor);if(c&&c[3]>0.2)return c}return[255,255,255,1]};
+      const vis=e=>{const r=e.getBoundingClientRect(),s=G(e);return r.width>1&&r.height>1&&r.bottom>0&&r.top<H&&r.right>0&&r.left<W&&s.visibility==='visible'&&+s.opacity>0&&!e.closest('[hidden],[aria-hidden="true"]')};
+      const sel=e=>e.id?'#'+e.id:(e.localName+(typeof e.className==='string'&&e.className.trim()?'.'+e.className.trim().split(/\\s+/)[0]:''));
+      for(const e of Array.from(D.querySelectorAll('h1,h2,h3,h4,p,li,a,button,label,span,td,th')).slice(0,220)){
+        if(!vis(e)||issues.length>=10)continue;
+        const txt=(e.textContent||'').trim();if(!txt)continue;
+        const s=G(e),fg=parseRGB(s.color),bg=bgOf(e);
+        if(fg&&bg){const cr=ratio(fg,bg),fs=parseFloat(s.fontSize)||14,min=fs>=18?3:4.5;if(cr<min)issues.push({id:sel(e),selector:sel(e),reason:['对比度偏低 '+cr.toFixed(2)+':1 (<'+min+':1)']})}
+      }
+      for(const b of Array.from(D.querySelectorAll('button,[role="button"]')).slice(0,120)){
+        if(!vis(b)||issues.length>=14)continue;
+        const name=(b.getAttribute('aria-label')||b.getAttribute('title')||b.textContent||'').trim();
+        if(!name)issues.push({id:sel(b),selector:sel(b),reason:['按钮缺少可访问名称(aria-label/文本)']});
+      }
+      for(const img of Array.from(D.querySelectorAll('img')).slice(0,80)){
+        if(!vis(img)||issues.length>=18)continue;
+        if(!img.hasAttribute('alt'))issues.push({id:sel(img),selector:sel(img),reason:['图片缺少 alt 属性']});
+      }
+      return {ok:issues.length===0,viewport:[W,H],issues};
+    })()`
+  }
+});

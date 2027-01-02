@@ -7,8 +7,13 @@
  */
 import {$,el,box,btn,field,input,select,icon} from './ui.js';
 import {newID} from './revisions.js';
-import {allAgents,allSkills,enabledSkills,activeAgent,parseSkill,validateSkill} from './harness.js';
-import {pluginCatalog,installPlugin,removePlugin,togglePlugin,pluginActions,invokePlugin,AUTO_COMPACT_PLUGIN_ID} from './dsh-plugins/index.js';
+import {allAgents,allSkills,enabledSkills,activeAgent,parseSkill,validateSkill,upsertLearnedRule,removeLearnedRule} from './harness.js';
+import {
+  pluginCatalog,installPlugin,removePlugin,togglePlugin,pluginActions,invokePlugin,
+  AUTO_COMPACT_PLUGIN_ID,BROWSER_USE_PLUGIN_ID,
+  communityPluginCatalog,searchPluginCommunity,createCustomPlugin,installPluginFromManifest
+} from './dsh-plugins/index.js';
+import {publicLink} from './sources.js';
 
 import {accents,themes,textSize,usageStats} from './dsh-go/preferences.js';
 import {permissions} from './development.js';
@@ -51,7 +56,7 @@ export function harnessPanel(api,section='general'){
   const book=typeof api.book==='function'?api.book():api.book;
   const workspace=book.workspace;
   const prefs=()=>options.prefs.harness;
-  let busy=false,editing=false,query='';
+  let busy=false,editing=false,query='',pluginTab='installed',pluginQuery='',pluginCategory='全部';
   const persist=async(changes,extra={})=>{
     if(busy)throw new Error('正在保存设置。');
     busy=true;
@@ -174,10 +179,10 @@ export function harnessPanel(api,section='general'){
       tile('model','模型','stars',()=>openForm(api.openSettings),conf?.model,'服务 API 模型列表'),
       tile('agent','Agent 与子代理','code',()=>show('agent'),activeAgent(h).name+(h.team?(h.strictReview?' · 自动验收':' · 子代理开'):' · 单代理'),'角色 代理 智能体 子代理 严格审查 视觉验收'),
       tile('permissions','权限','lock',()=>openForm(options.permissionPanel),permissions[policy.mode],'开发权限 自动授权 联网'),
-      tile('general','个性化','compose',()=>show('personal'),'提示词与协作','回复偏好 全局提示词 当前课件提示词 项目 思考内容 子代理 严格视觉审查 验收'));
+      tile('general','个性化','compose',()=>show('personal'),(h.learnedRules?.length?h.learnedRules.length+' 条已学经验':'提示词与协作'),'回复偏好 全局提示词 当前课件提示词 项目 思考内容 子代理 严格视觉审查 验收 已学经验 learn-me 记忆'));
     const abilities=group(4,'能力',
-      tile('skills','技能','presets',()=>show('skills'),enabledSkills(h).length+' 个已启用','Skills SKILL.md 导入 新建'),
-      tile('plugins','插件','context',()=>show('plugins'),h.plugins.filter(p=>p.enabled).length+' 个已启用','插件目录 插件清单 安装 导入 plugins'),
+      tile('skills','技能','presets',()=>show('skills'),enabledSkills(h).length+' 个已启用','Skills SKILL.md 导入 新建 make-skill'),
+      tile('plugins','插件社区','plug',()=>show('plugins'),h.plugins.filter(p=>p.enabled).length+' 个已启用','插件目录 插件社区 browser-use 浏览器操控 清单 安装 导入 制作 plugins'),
       tile('thinking','思考强度','thinking',()=>openForm(options.thinking),effortNames[conf?.effort||'auto'],'推理 模型'),
       tile('context','上下文与用量','chat',()=>openForm(options.context),'','历史 预算 轮数 tokens 图片 视觉输入'));
     const palette=tile('theme','主题','circle',()=>show('appearance'),accents[h.accent].name+' · '+themes[h.theme],'外观 配色 浅色 深色 跟随系统');
@@ -318,8 +323,28 @@ export function harnessPanel(api,section='general'){
       }
       show('general');
     };
+    const learnedList=box('h-list');
+    const learned=Array.isArray(h.learnedRules)?h.learnedRules:[];
+    if(learned.length){
+      for(const item of learned){
+        const r=row(item.title,item.category||'通用',excerpt(item.rule),
+          btn('编辑',()=>editLearnedRule(item),'quiet mini'),
+          remove('删除',async()=>{
+            await persist({learnedRules:removeLearnedRule(prefs().learnedRules,item.id)});
+            personal();
+          }));
+        r.dataset.learnedRule=item.id;
+        learnedList.append(r);
+      }
+    }else{
+      learnedList.append(el('p','h-memory-empty','还没有已学经验。在对话框输入 /learn-me 可让助手从对话自动总结并记住你的长期偏好，也可点右上角手动添加。'));
+    }
     page([
       title('关于你'),box('h-form',field('回复偏好',reply,'写下希望助理采用的表达方式或格式。')),
+      title('已学经验（Learn Me · '+learned.length+'）',
+        button('learned-ai','/learn-me 自动学习',()=>insert('/learn-me 请总结本轮偏好并记住：'),'quiet mini','brain'),
+        button('learned-new','新增经验',()=>editLearnedRule(),'secondary mini','plus')),
+      learnedList,
       title('提示词'),
       box('h-form',field('全局提示词',global,'所有课件共用'),field('当前课件提示词',project,'仅当前课件的这个分支')),
       caption('这些内容会随下一次任务发送给模型，请勿填写密钥或隐私信息。'),
@@ -327,6 +352,31 @@ export function harnessPanel(api,section='general'){
       box('h-form',field('思考内容',reasoning,'仅显示服务返回的思考内容或摘要。'),team,strictReview),
       caption('默认开启子代理协作与完成后自动多角色视觉/交互验收；可随时在此或 Agent 面板中开关，修改将在下一次发送消息时生效。')
     ],[btn('取消',()=>show('general')),button('harness-save','保存设置',save,'primary')]);
+  }
+  function editLearnedRule(item=null){
+    const titleInput=nameField('learned-title',item?.title||'','例如：几何图统一使用纸墨风格',80);
+    const catInput=nameField('learned-category',item?.category||'通用','例如：排版、教学、交互',24);
+    const ruleInput=area('learned-rule',item?.rule||'',1200,6,'写下希望助手在后续任务中持续遵循的具体规则。');
+    const save=async()=>{
+      const {rules:nextRules}=upsertLearnedRule(prefs().learnedRules,{
+        id:item?.id,
+        title:titleInput.value.trim(),
+        category:catInput.value.trim()||'通用',
+        rule:ruleInput.value.trim()
+      });
+      await persist({learnedRules:nextRules});
+      back();
+    };
+    const footer=[cancel(),button('learned-save','保存经验',save,'primary')];
+    if(item)footer.unshift(remove('删除',async()=>{
+      await persist({learnedRules:removeLearnedRule(prefs().learnedRules,item.id)});
+      back();
+    }));
+    edit([title(item?'编辑已学经验':'新增已学经验'),
+      field('经验标题',titleInput),
+      field('分类',catInput),
+      field('规则内容',ruleInput,'保存后将自动注入后续对话规则中（上限 48 条）。')
+    ],footer);
   }
   function agent(){
     const h=prefs(),all=allAgents(h);
@@ -454,81 +504,239 @@ export function harnessPanel(api,section='general'){
     edit([title(builtin?'内置技能':original?'编辑技能':'新建技能'),field('技能名',id,'可使用中文、英文、数字、短横线和下划线。'),
       field('说明',description),field('技能指令',body,'使用时正文会发送给模型。仅导入 Markdown 文本，不运行附带的安装脚本。')],footer);
   }
+  function pluginCapTags(p){
+    const caps=[];
+    if(p.id===BROWSER_USE_PLUGIN_ID||p.browserUse)caps.push('浏览器操控');
+    if(p.checks?.length)caps.push('预览检查 '+p.checks.length);
+    if(p.skills?.length)caps.push('技能 '+p.skills.length);
+    if(p.slashCommands?.length)caps.push('斜杠命令 '+p.slashCommands.length);
+    if(p.actions?.length)caps.push('快捷动作 '+p.actions.length);
+    if(p.packages?.length)caps.push('依赖提示');
+    if(Array.isArray(p.capabilities)){
+      for(const c of p.capabilities)if(typeof c==='string'&&!caps.includes(c))caps.push(c);
+    }
+    if(!caps.length)return null;
+    return box('h-cap-row',...caps.slice(0,6).map(c=>el('span','h-cap',c)));
+  }
   function plugins(){
     const h=prefs();
     const actions=pluginActions(h.plugins);
-    const available=pluginCatalog.filter(p=>!h.plugins.some(active=>active.id===p.id));
-    const list=box('h-list'),catalog=box('h-list');
-    for(const p of h.plugins){
-      const flip=async()=>{
-        const nextEnabled=!p.enabled;
-        const nextPlugins=togglePlugin(prefs().plugins,p.id,nextEnabled);
-        if(p.id===AUTO_COMPACT_PLUGIN_ID){
-          await persist({plugins:nextPlugins,autoCompact:nextEnabled},{autoCompact:nextEnabled});
-        }else{
-          await persist({plugins:nextPlugins});
-        }
-        plugins();
-      };
-      const record=row(p.title,p.enabled?'已启用':'已停用',p.description,btn(p.enabled?'停用':'启用',flip,'secondary mini'),
-        remove('卸载',async()=>{
-          const nextPlugins=removePlugin(prefs().plugins,p.id);
+    const tabBar=box('h-tabs');
+    tabBar.setAttribute('role','tablist');
+    const tabDefs=[
+      ['installed','已安装 ('+h.plugins.length+')'],
+      ['community','插件社区'],
+      ['url','从链接导入'],
+      ['create','新建插件']
+    ];
+    for(const [id,label] of tabDefs){
+      const b=btn(label,()=>{pluginTab=id;plugins()},'quiet');
+      b.setAttribute('role','tab');
+      b.setAttribute('aria-selected',String(pluginTab===id));
+      b.dataset.pluginTab=id;
+      tabBar.append(b);
+    }
+    const headerRow=title('插件社区',
+      button('plugin-ai-make','让 AI 制作插件',()=>insert('请帮我制作并安装一个自定义插件：'),'secondary mini','wand'),
+      button('plugin-import','导入 JSON',importPlugin,'quiet mini','plus')
+    );
+
+    const bodyNodes=[headerRow,tabBar];
+
+    if(pluginTab==='installed'){
+      const list=box('h-list');
+      for(const p of h.plugins){
+        const flip=async()=>{
+          const nextEnabled=!p.enabled;
+          const nextPlugins=togglePlugin(prefs().plugins,p.id,nextEnabled);
           if(p.id===AUTO_COMPACT_PLUGIN_ID){
-            await persist({plugins:nextPlugins,autoCompact:false},{autoCompact:false});
+            await persist({plugins:nextPlugins,autoCompact:nextEnabled},{autoCompact:nextEnabled});
           }else{
             await persist({plugins:nextPlugins});
           }
           plugins();
-        }));
-      record.dataset.plugin=p.id;
-      record.firstElementChild.append(el('span','tiny',p.id+' · '+p.version));
-      const commands=tools();
-      const feedback=el('span','tiny');
-      feedback.setAttribute('role','status');
-      for(const action of actions.filter(a=>a.plugin===p.id)){
-        const b=btn(action.label,async()=>{
-          const effect=invokePlugin(prefs().plugins,p.id,action.id,{draft:$('prompt').value,sessionId:workspace.activeChat});
-          if(effect.type==='insert')insert(effect.text);
-          else if(effect.type==='compact'){
-            close();
-            await api.compactChat?.(effect.focus||'');
-          }else feedback.textContent=effect.text;
-        },'quiet mini h-command','play');
-        b.dataset.pluginAction=action.id;
-        commands.append(b);
-      }
-      if(commands.children.length)record.firstElementChild.append(commands,feedback);
-      list.append(record);
-    }
-    for(const p of available){
-      const record=row(p.title,'可安装',p.description,btn('安装',async()=>{
-        const nextPlugins=installPlugin(prefs().plugins,p.id);
-        if(p.id===AUTO_COMPACT_PLUGIN_ID){
-          await persist({plugins:nextPlugins,autoCompact:true},{autoCompact:true});
-        }else{
-          await persist({plugins:nextPlugins});
+        };
+        const exportBtn=btn('导出 JSON',async()=>{
+          await api.copyText?.(JSON.stringify(p,null,2));
+        },'quiet mini');
+        const record=row(p.title,p.enabled?'已启用':'已停用',p.description,
+          btn(p.enabled?'停用':'启用',flip,'secondary mini'),
+          exportBtn,
+          remove('卸载',async()=>{
+            const nextPlugins=removePlugin(prefs().plugins,p.id);
+            if(p.id===AUTO_COMPACT_PLUGIN_ID){
+              await persist({plugins:nextPlugins,autoCompact:false},{autoCompact:false});
+            }else{
+              await persist({plugins:nextPlugins});
+            }
+            plugins();
+          }));
+        record.dataset.plugin=p.id;
+        record.firstElementChild.append(el('span','tiny',p.id+' · v'+(p.version||'1.0.0')+(p.category?' · '+p.category:'')));
+        const caps=pluginCapTags(p);
+        if(caps)record.firstElementChild.append(caps);
+        const commands=tools();
+        const feedback=el('span','tiny');
+        feedback.setAttribute('role','status');
+        for(const action of actions.filter(a=>a.plugin===p.id)){
+          const b=btn(action.label,async()=>{
+            const effect=invokePlugin(prefs().plugins,p.id,action.id,{draft:$('prompt').value,sessionId:workspace.activeChat});
+            if(effect.type==='insert')insert(effect.text);
+            else if(effect.type==='compact'){
+              close();
+              await api.compactChat?.(effect.focus||'');
+            }else feedback.textContent=effect.text;
+          },'quiet mini h-command','play');
+          b.dataset.pluginAction=action.id;
+          commands.append(b);
         }
+        if(commands.children.length)record.firstElementChild.append(commands,feedback);
+        list.append(record);
+      }
+      bodyNodes.push(
+        caption('支持浏览器操控（Browser-Use 默认开启）、斜杠命令、预览审计与技能注入；已启用插件可在输入框输入 / 调用。'),
+        h.plugins.length?list:box('h-form',caption('尚未安装任何插件，切换到「插件社区」浏览并一键安装。'))
+      );
+    }else if(pluginTab==='community'){
+      const catalogSource=Array.isArray(communityPluginCatalog)&&communityPluginCatalog.length?communityPluginCatalog:pluginCatalog;
+      const categories=['全部',...new Set(catalogSource.map(p=>p.category||'效率工具').filter(Boolean))];
+      const searchInput=tagged(input(pluginQuery,'搜索社区插件（如 浏览器 / Mermaid / 几何 / 图表）','search'),'plugin-community-search');
+      const searchWrap=box('h-search',icon('search'),searchInput);
+      const pills=box('h-pills');
+      const list=box('h-list');
+      const renderCatalog=()=>{
+        const results=typeof searchPluginCommunity==='function'
+          ? searchPluginCommunity(pluginQuery,prefs().plugins)
+          : catalogSource.map(p=>({...p,installed:prefs().plugins.some(x=>x.id===p.id)}));
+        const filtered=results.filter(p=>pluginCategory==='全部'||(p.category||'效率工具')===pluginCategory);
+        list.replaceChildren();
+        if(!filtered.length){
+          list.append(el('p','h-memory-empty','没有匹配的社区插件，可尝试其他关键词或切到「新建插件」定制。'));
+          return;
+        }
+        for(const p of filtered){
+          const isInstalled=!!p.installed||prefs().plugins.some(x=>x.id===p.id);
+          const actionBtn=isInstalled
+            ? btn('已安装',()=>{pluginTab='installed';plugins()},'quiet mini','tick')
+            : btn('安装',async()=>{
+                const nextPlugins=typeof installPluginFromManifest==='function'
+                  ? installPluginFromManifest(prefs().plugins,p.id)
+                  : installPlugin(prefs().plugins,p.id);
+                if(p.id===AUTO_COMPACT_PLUGIN_ID){
+                  await persist({plugins:nextPlugins,autoCompact:true},{autoCompact:true});
+                }else{
+                  await persist({plugins:nextPlugins});
+                }
+                renderCatalog();
+              },'secondary mini','plus');
+          const record=row(p.title,p.category||'社区',p.description,actionBtn);
+          record.dataset.available=p.id;
+          record.firstElementChild.append(el('span','tiny',p.id+(p.version?' · v'+p.version:'')+(p.author?' · '+p.author:'')));
+          const caps=pluginCapTags(p);
+          if(caps)record.firstElementChild.append(caps);
+          list.append(record);
+        }
+      };
+      for(const cat of categories){
+        const b=btn(cat,()=>{
+          pluginCategory=cat;
+          for(const child of pills.children)child.setAttribute('aria-pressed',String(child.textContent===cat));
+          renderCatalog();
+        },'quiet');
+        b.setAttribute('aria-pressed',String(pluginCategory===cat));
+        pills.append(b);
+      }
+      searchInput.oninput=()=>{pluginQuery=searchInput.value;renderCatalog()};
+      renderCatalog();
+      bodyNodes.push(searchWrap,pills,list);
+    }else if(pluginTab==='url'){
+      const urlInput=nameField('plugin-url','','https://raw.githubusercontent.com/.../plugin.json',512);
+      const rawJson=area('plugin-url-json','',65536,8,'也可直接粘贴 v1/v2 插件清单 JSON 或点「选择本地文件」');
+      rawJson.classList.add('h-code');
+      const fetchBtn=btn('下载清单并安装',async()=>{
+        const target=urlInput.value.trim();
+        let raw=rawJson.value.trim();
+        if(target){
+          const safe=publicLink(target);
+          if(typeof api.fetchPluginManifest!=='function')throw new Error('当前环境不支持直接拉取远程清单，请复制 JSON 粘贴到下方安装。');
+          raw=await api.fetchPluginManifest(safe);
+          rawJson.value=typeof raw==='string'?raw:JSON.stringify(raw,null,2);
+        }
+        if(!raw)throw new Error('请填写公开 HTTPS 清单链接或粘贴 JSON 清单。');
+        const next=installPluginFromManifest(prefs().plugins,raw,target?{sourceUrl:target}:{});
+        await persist({plugins:next});
+        pluginTab='installed';
         plugins();
-      },'secondary mini','plus'));
-      record.dataset.available=p.id;
-      catalog.append(record);
+      },'primary','plus');
+      const pickBtn=btn('选择本地 JSON',async()=>{
+        const text=await readFile(64*1024);
+        if(text!=null)rawJson.value=text;
+      },'secondary mini','folder');
+      bodyNodes.push(
+        box('h-form',
+          field('公开 HTTPS / GitHub Raw 清单链接',urlInput,'仅允许公开 HTTPS 链接，绝不附带凭据或执行远端不可信代码。'),
+          field('插件清单 JSON',rawJson),
+          tools(pickBtn,fetchBtn)
+        )
+      );
+    }else if(pluginTab==='create'){
+      const idInput=nameField('custom-plugin-id','','例如：physics-lab-helper',64);
+      const titleInput=nameField('custom-plugin-title','','例如：物理实验排版助手',64);
+      const catInput=nameField('custom-plugin-cat','效率工具','例如：数学与图表、教学辅助',32);
+      const descInput=area('custom-plugin-desc','',300,2,'简述插件用途与触发场景。');
+      const skillInput=area('custom-plugin-skill','',8000,4,'可选：注入给 AI 的专业指令正文（启用后自动生效）。');
+      const slashPrompt=area('custom-plugin-slash','',2000,3,'可选：输入框触发该插件斜杠命令时附带的指令模板。');
+      const buildSpec=()=>({
+        id:idInput.value.trim(),
+        title:titleInput.value.trim(),
+        category:catInput.value.trim()||'效率工具',
+        description:descInput.value.trim(),
+        ...(skillInput.value.trim()?{skills:[{id:idInput.value.trim(),description:descInput.value.trim(),body:skillInput.value.trim()}]}:{}),
+        ...(slashPrompt.value.trim()?{
+          actions:[{id:'insert',label:'插入模板',type:'insert',text:slashPrompt.value.trim()}],
+          slashCommands:[{id:idInput.value.trim(),title:titleInput.value.trim(),description:descInput.value.trim(),prompt:slashPrompt.value.trim()}]
+        }:{})
+      });
+      const createBtn=btn('创建并安装',async()=>{
+        const created=createCustomPlugin(buildSpec());
+        const next=installPluginFromManifest(prefs().plugins,created,{custom:true});
+        await persist({plugins:next});
+        pluginTab='installed';
+        plugins();
+      },'primary','plus');
+      const copyJsonBtn=btn('复制清单 JSON',async()=>{
+        const created=createCustomPlugin(buildSpec());
+        await api.copyText?.(JSON.stringify(created,null,2));
+      },'secondary mini','document');
+      bodyNodes.push(
+        box('h-form',
+          field('插件 ID',idInput,'仅含字母、数字、短横线或下划线。'),
+          field('插件名称',titleInput),
+          field('分类',catInput),
+          field('功能说明',descInput),
+          field('附带技能指令（可选）',skillInput),
+          field('斜杠命令模板（可选）',slashPrompt),
+          tools(copyJsonBtn,createBtn)
+        )
+      );
     }
-    page([title('已安装 · '+h.plugins.length,button('plugin-import','导入插件',importPlugin,'secondary mini','plus')),
-      caption('点插件动作可插入提示词或查看结果。已启用的课件检查插件也可由模型直接在预览中运行。'),
-      h.plugins.length?list:null,available.length?title('插件目录'):null,available.length?catalog:null]);
+
+    page(bodyNodes);
   }
   function importPlugin(){
-    const raw=area('plugin-json','',65536,12,'粘贴含 name、version 和 dshGo 的 package.json 内容');
+    const raw=area('plugin-json','',65536,12,'粘贴含 name/id、version 与 dshGo/inkbridge 清单的 JSON 内容');
     raw.classList.add('h-code');
     const pick=button('plugin-file','选择文件',async()=>{
       const text=await readFile(64*1024);
       if(text!=null)raw.value=text;
     },'secondary mini','folder');
     const install=button('plugin-install','安装并启用',async()=>{
-      const next=installPlugin(prefs().plugins,raw.value);
+      const next=typeof installPluginFromManifest==='function'
+        ? installPluginFromManifest(prefs().plugins,raw.value)
+        : installPlugin(prefs().plugins,raw.value);
       await persist({plugins:next});back();
     },'primary');
-    edit([title('导入插件',pick),field('DSH Go 插件清单',raw,'支持在输入框插入文字或显示提示的声明式插件。只读取清单，不加载第三方程序或依赖。')],[cancel(),install]);
+    edit([title('导入插件',pick),field('插件清单（支持 DSH Go v1 / InkBridge v2）',raw,'支持快捷动作、斜杠命令、预览检查与技能指令声明。只读取清单，不加载第三方不可信程序。')],[cancel(),install]);
   }
   show(Object.hasOwn(sections,section)?section:'general');
 }

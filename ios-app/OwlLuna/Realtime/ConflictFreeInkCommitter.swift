@@ -883,6 +883,7 @@ final class ConflictFreeInkCommitter {
         registeredItemOut: ((CommittedAIItem) -> Void)? = nil
     ) {
         guard !synthesized.isEmpty else { return }
+        stagingOverlayView.viewportSource = (controller as? HTMLCoursewareWorkspaceController)?.hostViewController?.htmlInkViewportView
         let stagingID = UUID()
         let hasVisibleOverlay = (stagingOverlayView.window != nil)
         let animDuration = hasVisibleOverlay

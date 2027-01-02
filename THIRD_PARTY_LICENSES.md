@@ -27,6 +27,7 @@
 | **ONNX Runtime** | 静态内嵌于 `sherpa-onnx` v2.0.4 XCFramework | 端侧 ONNX 神经网络推理引擎 | https://github.com/microsoft/onnxruntime | MIT |
 | **Silero VAD** | v5 int8（`silero_vad.int8.onnx`） | 本地实时语音活动检测与零等待断句（随 `InkBridgeKit` 内置） | https://github.com/snakers4/silero-vad | MIT |
 | **SenseVoice-Small** | `2024-07-17` int8（阿里 FunASR） | 本地离线抗口音普通话与中英混说语音识别模型权重（运行时按需下载） | https://github.com/FunAudioLLM/SenseVoice · https://huggingface.co/FunAudioLLM/SenseVoiceSmall | FunASR Model License v1.1（允许商用） |
+| **pdf-lib**（含 `@pdf-lib/standard-fonts`、`@pdf-lib/upng`、`pako`、`tslib`） | v1.17.1 | 课件工坊（`experiments/HTMLAgent/`）离线 PDF 制作、页面增删重排旋转、合并拆分、页眉页脚、水印印章、图文叠加与表单填写引擎（离线打包入 `native/Packed/editor.html`） | https://github.com/Hopding/pdf-lib | MIT（依赖含 MIT / Zlib / 0BSD） |
 
 ---
 
@@ -432,3 +433,40 @@ THE SOFTWARE.
   - `model.int8.onnx`（239,233,841 bytes，SHA-256: `c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51`）
   - `tokens.txt`（315,894 bytes，SHA-256: `f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc`）
 - 授权说明：基于阿里通义实验室 FunASR Model License v1.1 开源协议发布，允许学术研究与商业用途（包含分发与集成部署），须保留上游版权与协议归属声明；严禁用于违法违规用途，模型按“现状（AS IS）”提供且不附带明示或默示担保。
+
+---
+
+### 16. pdf-lib v1.17.1 及离线打包依赖（MIT / Zlib / 0BSD）
+
+- 官方仓库：https://github.com/Hopding/pdf-lib
+- 引入位置：`experiments/HTMLAgent/package.json`（经 `experiments/HTMLAgent/scripts/bundle.mjs` 离线打入 `experiments/HTMLAgent/native/Packed/editor.html`，完整协议同步生成于 `experiments/HTMLAgent/native/Packed/THIRD_PARTY.txt`）
+- 包含子模块与许可：
+  - `pdf-lib` v1.17.1 — MIT License（Copyright (c) 2019 Andrew Dillon）
+  - `@pdf-lib/standard-fonts` v1.0.0 — MIT License（Copyright (c) 2018 Andrew Dillon）
+  - `@pdf-lib/upng` v1.0.1 — MIT License（Copyright (c) 2017 Photopea）
+  - `pako` v1.0.11 — MIT License / Zlib License（Copyright (C) 2014-2017 Vitaly Puzrin and Andrei Tuputcyn）
+  - `tslib` v2.9.1 — 0BSD License（Copyright (c) Microsoft Corporation；npm 声明依赖，Safari 17 目标打包时由 esbuild tree-shaking 移除）
+
+```text
+MIT License
+
+Copyright (c) 2019 Andrew Dillon
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

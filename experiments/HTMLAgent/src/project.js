@@ -5,12 +5,14 @@ import { bundleVirtualFiles, injectOfflineAutoMath, normalizeVirtualPath } from 
 const MiB = 1024 * 1024;
 const MAX_HTML = 20 * MiB;
 const MAX_IMAGE = 8 * MiB;
+const MAX_PDF = 16 * MiB;
 const MAX_FILES = 512;
 const TOKEN = 'inkasset://';
 const encoder = new TextEncoder();
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const sizeError = '课件或还原后的 HTML 超过 20 MB，请精简资源后重试。';
 const imageError = '单张图片不能超过 8 MB。';
+const pdfError = '单个 PDF 文档不能超过 16 MB。';
 const missingPrefix = '尚未嵌入的本地图片';
 const imageTypes = new Map(Object.entries({
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
@@ -23,6 +25,7 @@ const fontTypes = new Map(Object.entries({
 }));
 const extensions = new Map([...imageTypes, ...fontTypes].map(([ext, mime]) => [mime, ext]));
 extensions.set('image/jpeg', 'jpg');
+extensions.set('application/pdf', 'pdf');
 
 function check(ok, message) {
   if (!ok) throw new Error(message);
@@ -123,9 +126,9 @@ export function materialize(project) {
   return validate(project, true);
 }
 
-// 供预览与离线导出使用：在还原素材的基础上幂等注入 100% 离线 KaTeX + window.InkBridgeMath 运行时。
+// AI 验收、手动检查、预览、书架同步和导出共用此入口。在还原素材的基础上幂等注入 100% 离线 KaTeX + window.InkBridgeMath 运行时。
 // 不改动 materialize() 的逐字节无损契约。
-export function materializeOffline(project, options = {}) {
+export function materializeOffline(project, options = { onlyIfNeeded: true }) {
   const html = materialize(project);
   return injectOfflineAutoMath(html, options);
 }
@@ -210,13 +213,49 @@ export function canWriteDocumentPolicy(project, options = {}) {
   };
 }
 
-function dataURL(mime, bytes) {
-  // Use chunks divisible by three so no padding appears between Base64 blocks.
+export function encodeBytesBase64(bytes) {
+  check(bytes instanceof Uint8Array, '需要有效的二进制字节数组。');
   const blocks = [];
   for (let i = 0; i < bytes.length; i += 24576) {
     blocks.push(btoa(String.fromCharCode(...bytes.subarray(i, i + 24576))));
   }
-  return 'data:' + mime + ';base64,' + blocks.join('');
+  return blocks.join('');
+}
+
+export function decodeBase64Bytes(base64) {
+  const clean = String(base64 || '').replace(/\s+/g, '');
+  check(clean.length > 0, 'Base64 数据为空。');
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function decodeDataURLBytes(url) {
+  const comma = String(url || '').indexOf(',');
+  check(comma > 0, '内嵌资源数据地址格式无效。');
+  return decodeBase64Bytes(url.slice(comma + 1));
+}
+
+function dataURL(mime, bytes) {
+  // Use chunks divisible by three so no padding appears between Base64 blocks.
+  return 'data:' + mime + ';base64,' + encodeBytesBase64(bytes);
+}
+
+export function hasPDFHeader(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 5) return false;
+  const limit = Math.min(bytes.length - 4, 1024);
+  for (let i = 0; i < limit; i++) {
+    if (bytes[i] === 0x25 && bytes[i + 1] === 0x50 && bytes[i + 2] === 0x44 && bytes[i + 3] === 0x46 && bytes[i + 4] === 0x2d) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pdfFileName(name) {
+  const leaf = basename(name).replace(/\.pdf$/i, '').replace(/[/\\:*?"<>|\r\n]+/g, ' ').trim();
+  return (leaf || '文档').slice(0, 96) + '.pdf';
 }
 
 function imageData(name, bytes) {
@@ -247,6 +286,66 @@ export function addImage(project, name, bytes, replaceId = null) {
   if (replaceId !== null) check(assets[index].mime.startsWith('image/'), '只能用图片替换图片资源。');
   assets[index] = { id, ...imageData(name, bytes) };
   return { project: assertProject({ ...project, assets }), id, token: assetToken(id) };
+}
+
+export function addPDF(project, name, bytes, replaceId = null) {
+  assertProject(project);
+  check(bytes instanceof Uint8Array && bytes.length > 0, '请提供有效的 PDF 二进制数据。');
+  check(bytes.length <= MAX_PDF, pdfError);
+  check(hasPDFHeader(bytes), '文件内容不是有效的 PDF 文档（缺少 %PDF- 文件头）。');
+  const id = replaceId ?? 'a' + nextNumber(project.assets);
+  const assets = project.assets.slice();
+  const index = replaceId === null ? assets.length : assets.findIndex(a => a.id === replaceId);
+  check(index >= 0, '找不到要替换的 PDF 资源。');
+  if (replaceId !== null) check(assets[index].mime.toLowerCase() === 'application/pdf', '只能用 PDF 替换 PDF 资源。');
+  const finalName = pdfFileName(name || (replaceId !== null ? assets[index].name : '文档.pdf'));
+  assets[index] = { id, name: finalName, mime: 'application/pdf', url: dataURL('application/pdf', bytes) };
+  const nextProject = assertProject({ ...project, assets });
+  if (project[localImages]) nextProject[localImages] = project[localImages];
+  return { project: nextProject, id, token: assetToken(id), name: finalName, byteLength: bytes.length };
+}
+
+export function listPDFs(project) {
+  if (!project || !Array.isArray(project.assets)) return [];
+  return project.assets
+    .filter(a => a && typeof a.mime === 'string' && a.mime.toLowerCase() === 'application/pdf')
+    .map(a => {
+      const comma = a.url.indexOf(',');
+      const b64Len = comma >= 0 ? a.url.length - comma - 1 : 0;
+      const pad = a.url.endsWith('==') ? 2 : a.url.endsWith('=') ? 1 : 0;
+      const byteLength = Math.max(0, Math.floor(b64Len * 3 / 4) - pad);
+      return { id: a.id, token: assetToken(a.id), name: a.name, mime: a.mime, byteLength };
+    });
+}
+
+export function resolveProjectAsset(project, ref, { mimePrefix = '' } = {}) {
+  assertProject(project);
+  const prefix = String(mimePrefix || '').toLowerCase();
+  const candidates = project.assets.filter(a => !prefix || a.mime.toLowerCase().startsWith(prefix));
+  if (!candidates.length) return null;
+  const query = String(ref || '').trim();
+  if (!query) return candidates.at(-1) || null;
+  const stripped = query.startsWith(TOKEN) ? query.slice(TOKEN.length) : query;
+  const lower = stripped.toLowerCase();
+  return (
+    candidates.find(a => a.id === stripped) ||
+    candidates.find(a => a.name === stripped) ||
+    candidates.find(a => a.name.toLowerCase() === lower) ||
+    candidates.find(a => a.name.replace(/\.pdf$/i, '').toLowerCase() === lower) ||
+    null
+  );
+}
+
+export function removeAsset(project, id) {
+  assertProject(project);
+  const idx = project.assets.findIndex(a => a.id === id);
+  check(idx >= 0, '找不到要移除的资源。');
+  const token = assetToken(id);
+  check(!new RegExp(token + '(?![0-9])').test(project.source), '该资源正在 HTML 源码中被引用，请先移除引用后再删除。');
+  const assets = project.assets.filter(a => a.id !== id);
+  const nextProject = assertProject({ ...project, assets });
+  if (project[localImages]) nextProject[localImages] = project[localImages];
+  return nextProject;
 }
 
 function assetLibrary(previous = []) {

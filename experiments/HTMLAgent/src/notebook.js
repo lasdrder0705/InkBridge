@@ -1,6 +1,6 @@
 import { native } from './bridge.js';
 import { $, btn, el, field, input, toast } from './ui.js';
-import { fromHTML, materialize, missingImages, linkPackageImages } from './project.js';
+import { fromHTML, materialize, materializeOffline, missingImages, linkPackageImages } from './project.js';
 import { active, accept, decodeBook, newBook, stage } from './revisions.js';
 import { blankHTML } from './example.js';
 
@@ -78,13 +78,19 @@ export function notebookSource(source) {
   return /<meta\b[^>]*\bcharset\s*=\s*["']?utf-?8\b/i.test(header)?source:'\ufeff'+source;
 }
 
+// 旧版同步的是未加运行时的源码。只因升级而多出的离线资源不算用户编辑，
+// 也不能因此把整个打包结果作为外部修改倒灌回项目。
+export function matchesNotebookHTML(doc, html) {
+  return materialize(doc) === html || materializeOffline(doc) === html;
+}
+
 export function updatePublishButton(ink, book, doc = null) {
   const publish = $('note-publish');
   if (!publish || !ink) return;
   const bound = linkedTo(ink, book);
   if (bound) {
     const currentDoc = doc || (book ? active(book) : null);
-    const changed = !currentDoc || !ink.note?.html || materialize(currentDoc) !== ink.note.html || book?.buffer != null;
+    const changed = !currentDoc || !ink.note?.html || !matchesNotebookHTML(currentDoc, ink.note.html) || book?.buffer != null;
     publish.textContent = changed ? '更新原 HTML' : '已同步原 HTML';
     publish.title = changed
       ? '直接原位覆盖更新原 HTML 笔记（保留笔迹与历史备份）'
@@ -99,8 +105,7 @@ export function updatePublishButton(ink, book, doc = null) {
 
 function syncExternalHTMLIntoBook(next, note, images = null, externalChange = note?.externalChange) {
   if (!externalChange || !note?.html) return false;
-  const currentHTML = materialize(active(next));
-  if (currentHTML === note.html) return false;
+  if (matchesNotebookHTML(active(next), note.html)) return false;
   const doc = fromHTML(next.name || ((titleOf(note.name) || '课件') + '.html'), note.html);
   if (images?.size) linkPackageImages(doc, images);
   stage(next, doc, '同步书架最新 HTML');
@@ -399,7 +404,7 @@ export function saveAsCopyDialog({ book, doc, issues, modal, close, commitCopy }
 // 保留兼容导出：按绑定状态路由至对应原位更新或暂存晋升弹窗
 export function publishDialog({ink,book,doc,issues,running=false,modal,close,commit,restore,original,saveAsCopy}) {
   const note=linkedTo(ink,book)?ink.note:null;
-  const html=materialize(doc);
+  const html=materializeOffline(doc);
   if(!note){
     return promoteStagingDialog({
       book, doc, issues, modal, close,

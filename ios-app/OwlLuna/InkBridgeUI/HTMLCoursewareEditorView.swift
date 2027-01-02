@@ -63,12 +63,16 @@ struct HTMLCoursewareEditorView: View {
     @State private var pdfImport: PDFImportRun?
     @State private var importedPDFMessage: String?
     @State private var showInsertActionMenu = false
+    @State private var showingExportSheet = false
     @State private var shareImageItems: [Any]?
     @State private var archiveFeedback: String?
     @State private var archiveFeedbackIsError = false
     @State private var formulaReplacementFailed = false
     @State private var didCopyLassoSnapshot = false
     @State private var lassoFloatingBarWidth: CGFloat = 0
+    @State private var rulerAngleDraftText: String = ""
+    @State private var rulerAngleInputError: String?
+    @FocusState private var isRulerAngleFieldFocused: Bool
     private var authoring: CourseAuthoringPresenter { editorOwner.authoring }
     @State private var htmlCanvasProvider: HTMLCoursewareCanvasProvider?
     private var liveVoice: LiveVoiceSessionController { editorOwner.liveVoice }
@@ -152,7 +156,7 @@ struct HTMLCoursewareEditorView: View {
                     isProjecting: isAnyProjectionOrSharingActive,
                     isPageDrawerOpen: showPageDrawer,
                     onBackToLibrary: { requestLeave(.library) },
-                    onShare: exportCompositeSnapshot,
+                    onShare: { openExportSheet() },
                     onUndo: { controller.undo() },
                     onRedo: { controller.redo() },
                     onSelectTool: handleToolbarToolTap,
@@ -301,6 +305,13 @@ struct HTMLCoursewareEditorView: View {
                 if let req = controller.contextMenuRequest {
                     blankAreaContextBubble(req)
                         .zIndex(26)
+                }
+
+                // 7b. 双击直尺角度徽标弹出的精确角度输入浮层
+                if controller.isRulerAngleInputPresented && controller.isRulerVisible {
+                    rulerExactAngleInputOverlay
+                        .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                        .zIndex(36)
                 }
 
                 // 8. 离线 KaTeX / function-plot AI 结果悬浮卡与可抽拉「本笔记对话」管理抽屉
@@ -541,20 +552,29 @@ struct HTMLCoursewareEditorView: View {
                     closeAICard()
                 }
             }
+            .onChange(of: controller.isRulerAngleInputPresented) { _, presented in
+                if presented {
+                    rulerAngleDraftText = InteractiveRulerView.editableAngleString(for: controller.rulerAngleDegrees)
+                    rulerAngleInputError = nil
+                    DispatchQueue.main.async {
+                        isRulerAngleFieldFocused = true
+                    }
+                } else {
+                    isRulerAngleFieldFocused = false
+                    rulerAngleInputError = nil
+                }
+            }
             .projectorViewport(projectedCanvasSize)
         }
         .background(IBColor.bgCanvas.ignoresSafeArea())
-        // 实时语音看屏协同微囊（Skydive 入口）：置于 projectorViewport 之外的 iPad 操作端左下角，
-        // 无论是否处于外接投屏模式均稳定可见可用，且绝不被截取或投射到外接观众屏。
-        .overlay(alignment: .bottomLeading) {
+        // 实时语音看屏协同微囊（Skydive 入口）：置于 projectorViewport 之外的 iPad 操作端，
+        // 支持长按自由拖动换位避免遮挡 HTML 按钮，无论是否外接投屏均稳定可见可用，且绝不泄露到外接观众屏。
+        .overlay {
             if Self.shouldShowLiveVoicePill(isProjecting: projectedCanvasSize != nil) {
-                LiveVoiceFloatingPill(
+                DraggableLiveVoicePillOverlay(
                     controller: liveVoice,
                     compact: stageWidth < 540
                 )
-                .background(LiveVoiceEntryMountProbe(controller: liveVoice))
-                .padding(.leading, 16)
-                .padding(.bottom, 16)
                 .accessibilityIdentifier("editor.liveVoice.pill")
             }
         }
@@ -764,6 +784,16 @@ struct HTMLCoursewareEditorView: View {
                 .appModels()
                 .presentationSizing(.page)
         }
+        .sheet(isPresented: $showingExportSheet) {
+            DocumentExportSheet(
+                documentTitle: controller.item.title,
+                availableFormats: [.pdf, .html, .snapshotPNG],
+                performExport: { format, progress in
+                    try await performHTMLCoursewareExport(format: format, progress: progress)
+                }
+            )
+            .appModels()
+        }
         .sheet(isPresented: Binding(get: { shareImageItems != nil }, set: { if !$0 { shareImageItems = nil } })) {
             if let items = shareImageItems {
                 ShareSheet(items: items)
@@ -917,7 +947,7 @@ struct HTMLCoursewareEditorView: View {
                     showProjectionBubble.toggle()
                 }
             },
-            onShare: exportCompositeSnapshot,
+            onShare: { openExportSheet() },
             onInsert: {
                 openStylePopoverTool = nil
                 showProjectionBubble = false
@@ -1429,7 +1459,7 @@ struct HTMLCoursewareEditorView: View {
                 if lasso.isRegionSelection {
                     HStack(spacing: 5) {
                         InkBridgeIcon(.lassoRect, size: 12.5, color: IBColor.accent)
-                        Text(lasso.hasSelectedStrokes ? "框选 · \(lasso.count) 笔" : "已框选区域")
+                        Text(rectLassoStatusTitle(lasso))
                             .font(IBFont.caption.monospacedDigit())
                             .foregroundStyle(IBColor.textSecondary)
                             .lineLimit(1)
@@ -1494,12 +1524,30 @@ struct HTMLCoursewareEditorView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(IBColor.aiCyan)
                         .buttonStyle(.plain)
-
-                        Button("删笔迹") { controller.deleteLassoSelection() }
-                            .font(IBFont.caption)
-                            .foregroundStyle(IBColor.danger)
-                            .buttonStyle(.plain)
                     }
+
+                    Rectangle().fill(IBColor.line).frame(width: 1, height: 16)
+
+                    Button {
+                        controller.deleteLassoSelection()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            InkBridgeIcon(
+                                .trash,
+                                size: 12.5,
+                                color: lasso.hasDeletableContent ? IBColor.danger : IBColor.textDisabled
+                            )
+                            Text("删除")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(lasso.hasDeletableContent ? IBColor.danger : IBColor.textDisabled)
+                                .lineLimit(1)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!lasso.hasDeletableContent)
+                    .help(lasso.hasDeletableContent ? "删除框内选中的手写笔迹与批注" : "框内暂无可删除的手写内容")
+                    .accessibilityLabel(lasso.hasDeletableContent ? "删除框内手写内容" : "删除（框内暂无手写内容）")
+                    .accessibilityIdentifier("html.lasso.rect.delete")
 
                     Button {
                         controller.clearLassoSelection()
@@ -1634,6 +1682,140 @@ struct HTMLCoursewareEditorView: View {
         }
     }
 
+    private func rectLassoStatusTitle(_ lasso: CanvasLassoSelectionSnapshot) -> String {
+        if lasso.hasSelectedStrokes && lasso.selectedAnnotationCount > 0 {
+            return "框选 · \(lasso.count) 笔 · \(lasso.selectedAnnotationCount) 批注"
+        }
+        if lasso.hasSelectedStrokes {
+            return "框选 · \(lasso.count) 笔"
+        }
+        if lasso.selectedAnnotationCount > 0 {
+            return "框选 · \(lasso.selectedAnnotationCount) 批注"
+        }
+        return "已框选区域"
+    }
+
+    private static let rulerAnglePresets: [Double] = [0, 30, 45, 60, 90, 120, 135, 150]
+
+    private var rulerExactAngleInputOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.14)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    controller.dismissRulerAngleInput()
+                }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    InkBridgeIcon(.ruler, size: 15, color: IBColor.accent)
+                    Text("设置直尺角度")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(IBColor.textPrimary)
+                    Spacer()
+                    Button {
+                        controller.dismissRulerAngleInput()
+                    } label: {
+                        InkBridgeIcon(.close, size: 13, color: IBColor.textTertiary)
+                            .frame(width: 26, height: 26)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭角度输入")
+                }
+
+                HStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        TextField("输入角度（如 22.5）", text: $rulerAngleDraftText)
+                            .font(.system(size: 15, weight: .medium).monospacedDigit())
+                            .foregroundStyle(IBColor.textPrimary)
+                            .keyboardType(.decimalPad)
+                            .submitLabel(.done)
+                            .focused($isRulerAngleFieldFocused)
+                            .onSubmit { commitRulerAngleInput() }
+                            .accessibilityIdentifier("html.ruler.angle.input")
+                        Text("°")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(IBColor.textSecondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(IBColor.bgCanvas.opacity(0.85))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(rulerAngleInputError == nil ? IBColor.line : IBColor.danger, lineWidth: 1)
+                            )
+                    )
+
+                    Button("确定") {
+                        commitRulerAngleInput()
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(IBColor.accent))
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("html.ruler.angle.confirm")
+                }
+
+                if let error = rulerAngleInputError {
+                    Text(error)
+                        .font(IBFont.caption)
+                        .foregroundStyle(IBColor.danger)
+                }
+
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
+                    ForEach(Self.rulerAnglePresets, id: \.self) { preset in
+                        let isActive = abs(InteractiveRulerView.normalizedDegrees(controller.rulerAngleDegrees) - preset) < 0.15
+                        Button {
+                            controller.setRulerAngleDegrees(preset)
+                            controller.dismissRulerAngleInput()
+                        } label: {
+                            Text("\(Int(preset))°")
+                                .font(.system(size: 12.5, weight: isActive ? .semibold : .medium).monospacedDigit())
+                                .foregroundStyle(isActive ? Color.white : IBColor.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isActive ? IBColor.accent : IBColor.bgCanvas.opacity(0.7))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .stroke(isActive ? IBColor.accent : IBColor.line, lineWidth: 0.75)
+                                        )
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("html.ruler.angle.preset.\(Int(preset))")
+                    }
+                }
+            }
+            .padding(14)
+            .frame(width: 296)
+            .ibLiquidGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .accessibilityIdentifier("html.ruler.angle.popover")
+        }
+    }
+
+    private func commitRulerAngleInput() {
+        let cleaned = rulerAngleDraftText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "°", with: "")
+            .replacingOccurrences(of: "。", with: ".")
+            .replacingOccurrences(of: "，", with: ".")
+            .replacingOccurrences(of: "－", with: "-")
+            .replacingOccurrences(of: "−", with: "-")
+        guard let value = Double(cleaned), value.isFinite else {
+            rulerAngleInputError = "请输入有效数字角度（如 30、22.5 或 -45）"
+            return
+        }
+        rulerAngleInputError = nil
+        controller.setRulerAngleDegrees(value)
+        controller.dismissRulerAngleInput()
+    }
+
     // MARK: - 工具交互与操作逻辑
 
     private func toggleFullscreenMode() {
@@ -1739,14 +1921,60 @@ struct HTMLCoursewareEditorView: View {
             .replacingOccurrences(of: "nav:", with: "")
     }
 
-    private func exportCompositeSnapshot() {
-        guard let host = controller.hostViewController, let view = host.view else { return }
-        if let pngData = AIInkCaptureCoordinator.compositeNativeViewSnapshot(
-            sourceView: view,
-            captureViewportRect: view.bounds,
-            scale: 2.0
-        ), let image = UIImage(data: pngData) {
-            shareImageItems = [image]
+    private func openExportSheet() {
+        openStylePopoverTool = nil
+        showProjectionBubble = false
+        showingExportSheet = true
+    }
+
+    @MainActor
+    private func performHTMLCoursewareExport(
+        format: DocumentExportSheet.Format,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> [URL] {
+        switch format {
+        case .pdf:
+            let ctx = controller.captureExportContext()
+            let url = try await HTMLCoursewareExporter.exportPDF(
+                item: controller.item,
+                store: coursewareStore,
+                liveWebView: ctx?.webView,
+                liveDocument: ctx?.document,
+                activeDrawingOverride: ctx?.activeDrawing,
+                activeSceneKeyOverride: ctx?.activeSceneKey,
+                scrollLayout: ctx?.scrollLayout,
+                progress: progress
+            )
+            return [url]
+        case .html:
+            let ctx = controller.captureExportContext()
+            let url = try await HTMLCoursewareExporter.exportHTML(
+                item: controller.item,
+                store: coursewareStore,
+                liveWebView: ctx?.webView,
+                liveDocument: ctx?.document,
+                activeDrawingOverride: ctx?.activeDrawing,
+                activeSceneKeyOverride: ctx?.activeSceneKey,
+                progress: progress
+            )
+            return [url]
+        case .snapshotPNG:
+            await progress(0.3)
+            guard let host = controller.hostViewController, let view = host.view,
+                  let pngData = AIInkCaptureCoordinator.compositeNativeViewSnapshot(
+                      sourceView: view,
+                      captureViewportRect: view.bounds,
+                      scale: 2.0
+                  ) else {
+                throw HTMLCoursewareExportError.pdfGenerationFailed("未能截取当前画面，请稍后重试。")
+            }
+            let url = try ExportFolder.make(.export) { directory in
+                let file = directory.appending(path: NotebookExporter.fileName(controller.item.title, extension: "png"))
+                try pngData.write(to: file, options: .atomic)
+                return file
+            }
+            await progress(1.0)
+            return [url]
         }
     }
 

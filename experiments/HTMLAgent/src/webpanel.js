@@ -3,6 +3,28 @@ import { native } from './bridge.js';
 import { makeSources, publicLink, readableText } from './sources.js';
 import { installPackageIntoFiles, downloadOpenSourceProject } from './packages.js';
 
+function escapeHTMLText(raw) {
+  return String(raw || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function wrapProjectContentAsHTML(path, content) {
+  const name = String(path || 'index.html');
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  const text = String(content || '');
+  if (ext === 'html' || ext === 'htm') return { html: text, mime: 'text/html' };
+  if (ext === 'svg') {
+    return {
+      html: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHTMLText(name)}</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#faf9f5;padding:24px;box-sizing:border-box}svg{max-width:100%;height:auto}</style></head><body>${text}</body></html>`,
+      mime: 'image/svg+xml'
+    };
+  }
+  const body = `<pre style="margin:0;white-space:pre-wrap;word-break:break-word;font:14px/1.68 ui-monospace,SFMono-Regular,Menlo,monospace;color:#1d222b">${escapeHTMLText(text)}</pre>`;
+  return {
+    html: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHTMLText(name)}</title><style>body{margin:0;padding:24px clamp(16px,5vw,48px);background:#faf9f5;color:#1d222b;max-width:900px;margin-inline:auto;font:15px/1.7 -apple-system,"PingFang SC",sans-serif}h1{font-size:18px;margin:0 0 14px;padding-bottom:8px;border-bottom:1px solid #e5e2d9}</style></head><body><h1>${escapeHTMLText(name)}</h1>${body}</body></html>`,
+    mime: ext === 'md' ? 'text/markdown' : 'text/plain'
+  };
+}
+
 export function createWebPanel(api) {
   let state = {}, open = false, override = null, counter = 0, permission = null;
   const address = $('web-address'), area = $('web-paper');
@@ -11,14 +33,17 @@ export function createWebPanel(api) {
   function render(value = state) {
     const enabled = allowed();
     state = value || {};
-    if (document.activeElement !== address && state.url) address.value = state.url;
-    $('web-status').textContent = state.notice || (!open ? '浏览器和课件相互独立。输入网址或搜索词。' :
-      state.loading ? '正在载入…' : state.title || '浏览器');
+    if (document.activeElement !== address && (state.url || state.localName)) {
+      address.value = state.url || state.localName || '';
+    }
+    $('web-status').textContent = state.notice || (!open ? '浏览器和课件相互独立。输入网址、搜索词或打开工程/本机文件。' :
+      state.loading ? '正在载入…' : state.title || state.localName || '浏览器');
+    const hasContent = open && !state.loading && (state.url || state.localName || state.localTitle) && !state.notice;
     for (const [action, active] of Object.entries({
       webBack: state.back,
       webForward: state.forward,
       webReload: open,
-      attachPage: open && !state.loading && state.url && !state.notice
+      attachPage: hasContent
     })) {
       const b = document.querySelector('[data-do="' + action + '"]');
       if (b) {
@@ -210,12 +235,149 @@ export function createWebPanel(api) {
     };
   }
 
+  async function openContent({ html, title, mime = 'text/html', sourceName = '' }) {
+    if (api.busy() === 'file') api.noBusy();
+    const serial = ++counter;
+    const old = open;
+    api.show();
+    open = true;
+    render({ loading: true, title: title || sourceName || '本地文档' });
+    await api.layout();
+    if (counter !== serial) return null;
+    try {
+      const r = await native('web', {
+        action: 'openContent',
+        html: String(html || ''),
+        title: String(title || sourceName || '本地文档'),
+        mime: String(mime || 'text/html'),
+        sourceName: String(sourceName || title || '')
+      });
+      if (counter !== serial) return null;
+      render(r || { title: title || sourceName, localName: sourceName || title, loading: false });
+      return r;
+    } catch (e) {
+      open = old;
+      await api.layout();
+      throw e;
+    }
+  }
+
+  async function openProjectFile(path, content) {
+    const wrapped = wrapProjectContentAsHTML(path, content);
+    return openContent({ html: wrapped.html, title: path, mime: wrapped.mime, sourceName: path });
+  }
+
+  async function openLocalFile() {
+    if (api.busy() === 'file') api.noBusy();
+    const serial = ++counter;
+    const old = open;
+    api.show();
+    open = true;
+    render({ loading: true, title: '正在打开本地文件…' });
+    await api.layout();
+    if (counter !== serial) return null;
+    try {
+      const r = await native('web', { action: 'openLocalFile' });
+      if (counter !== serial) return null;
+      if (!r || r.cancelled) {
+        open = old;
+        render(state);
+        await api.layout();
+        return null;
+      }
+      render(r);
+      return r;
+    } catch (e) {
+      open = old;
+      await api.layout();
+      throw e;
+    }
+  }
+
+  function browserUseBridge(signal, isVisible = () => true) {
+    const checkAborted = () => {
+      if (signal?.aborted) throw new Error('已停止。');
+    };
+    return {
+      async open(url) {
+        checkAborted();
+        const safe = publicLink(url);
+        open = true;
+        if (isVisible()) {
+          api.show?.();
+          render({ loading: true, url: safe });
+          await api.layout?.();
+        }
+        const res = await native('web', { action: 'open', value: safe }, { signal });
+        if (isVisible()) render(res);
+        return res;
+      },
+      async openProjectFile(path, project) {
+        checkAborted();
+        const clean = String(path || '').trim();
+        let content = null;
+        if (project?.files && Object.hasOwn(project.files, clean)) {
+          content = project.files[clean];
+        } else if (!clean || clean === 'index.html' || clean === project?.name) {
+          content = project?.source || '';
+        }
+        if (content == null) throw new Error('当前工程中找不到文件：' + clean);
+        const wrapped = wrapProjectContentAsHTML(clean || project?.name || 'index.html', content);
+        open = true;
+        if (isVisible()) {
+          api.show?.();
+          render({ loading: true, title: clean || project?.name });
+          await api.layout?.();
+        }
+        const res = await native('web', {
+          action: 'openContent',
+          html: wrapped.html,
+          title: clean || project?.name || 'index.html',
+          mime: wrapped.mime,
+          sourceName: clean || project?.name || 'index.html'
+        }, { signal });
+        if (isVisible()) render(res || { title: clean, localName: clean, loading: false });
+        return res;
+      },
+      async openLocalFile() {
+        checkAborted();
+        return openLocalFile();
+      },
+      async snapshot({ includeScreenshot = false } = {}) {
+        checkAborted();
+        const res = await native('web', { action: 'snapshot', includeScreenshot: !!includeScreenshot }, { signal });
+        if (res && isVisible()) render({ ...state, url: res.url || state.url, title: res.title || state.title, loading: false });
+        return res;
+      },
+      async interact(steps, { includeScreenshot = false } = {}) {
+        checkAborted();
+        const res = await native('web', { action: 'interact', steps, includeScreenshot: !!includeScreenshot }, { signal });
+        if (res && isVisible()) render({ ...state, url: res.url || state.url, title: res.title || state.title, loading: false });
+        return res;
+      },
+      async navigate(action) {
+        checkAborted();
+        const res = await native('web', { action }, { signal });
+        if (res && isVisible()) render(res);
+        return res;
+      },
+      currentInfo() {
+        return { open, url: state.url || '', title: state.title || state.localName || '' };
+      }
+    };
+  }
+
   return {
     get opened() { return open; },
     get enabled() { return allowed(); },
+    currentInfo: () => ({ open, url: state.url || '', title: state.title || state.localName || '' }),
     listen,
     render,
     navigate,
+    openContent,
+    openProjectFile,
+    openLocalFile,
+    browserUseBridge,
     toggle,
     clear,
     research,

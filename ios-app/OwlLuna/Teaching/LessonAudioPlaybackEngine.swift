@@ -257,8 +257,7 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
     // 链路 2（默认免费本机朗读）：AVSpeechSynthesizer.speak + willSpeakRange 逐词锁步
     private var synthesizer: AVSpeechSynthesizer?
     private var synthesizerDelegateProxy: SpeechDelegateProxy?
-    private var activeUtteranceID: ObjectIdentifier?
-    private var liveSpeechStartUTF16Offset: Int = 0
+    private var liveSpeechOffsets: [ObjectIdentifier: Int] = [:]
     private var liveSpeechStartWatchdogTask: Task<Void, Never>?
     private var liveSpeechFinishWatchdogTask: Task<Void, Never>?
 
@@ -829,6 +828,42 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
 
     // MARK: - 链路 2：墨页内置 AVSpeechSynthesizer.speak（实时逐词回调 + didFinish 100% 自动推进）
 
+    struct LiveSystemSpeechItem {
+        let utterance: AVSpeechUtterance
+        let run: LessonSystemSpeechRun
+        let globalUTF16Offset: Int
+    }
+
+    static func buildLiveSystemSpeechItems(
+        remainingText: String,
+        startOffset: Int,
+        primaryVoice: AVSpeechSynthesisVoice?,
+        spellingVoice: AVSpeechSynthesisVoice?,
+        prosody: LocalSpeechProsody,
+        playbackRate: Double,
+        isSoundEnabled: Bool
+    ) -> [LiveSystemSpeechItem] {
+        let runs = LessonSystemSpeechRun.split(remainingText)
+        let resolvedSpellingVoice = runs.contains(where: \.isSpelling)
+            ? (spellingVoice ?? AVSpeechSynthesisVoice(language: "en-US"))
+            : nil
+        return runs.enumerated().map { index, run in
+            let utterance = run.makeUtterance(primaryVoice: primaryVoice, spellingVoice: resolvedSpellingVoice)
+            let baseRate = run.isSpelling ? min(prosody.rate, LessonSystemSpeechRun.spellingBaseRate) : prosody.rate
+            utterance.rate = utteranceRate(baseProsodyRate: baseRate, playbackRate: playbackRate)
+            utterance.pitchMultiplier = run.isSpelling ? 1.0 : prosody.pitchMultiplier
+            let delays = LessonSystemSpeechRun.utteranceDelays(at: index, in: runs)
+            utterance.preUtteranceDelay = delays.pre
+            utterance.postUtteranceDelay = delays.post
+            utterance.volume = isSoundEnabled ? prosody.volume : 0.0
+            return LiveSystemSpeechItem(
+                utterance: utterance,
+                run: run,
+                globalUTF16Offset: startOffset + run.utf16Offset
+            )
+        }
+    }
+
     private func startLiveSystemSpeechPlayback(
         clip: LessonAudioClip, startAt: Double, descriptor: LocalSpeechVoiceDescriptor?
     ) {
@@ -878,25 +913,34 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         let tier = descriptor?.qualityTier ?? .standard
         let prosody = LocalSpeechProsody.recommended(for: tier)
 
-        let utterance = AVSpeechUtterance(string: remainingText)
-        utterance.voice = descriptor.flatMap { AVSpeechSynthesisVoice(identifier: $0.identifier) }
+        let primaryVoice = descriptor.flatMap { AVSpeechSynthesisVoice(identifier: $0.identifier) }
             ?? AVSpeechSynthesisVoice(language: "zh-CN")
-        utterance.rate = Self.utteranceRate(baseProsodyRate: prosody.rate, playbackRate: playbackRate)
-        utterance.pitchMultiplier = prosody.pitchMultiplier
-        utterance.preUtteranceDelay = 0.01
-        utterance.postUtteranceDelay = 0.04
-        utterance.volume = isSoundEnabled ? prosody.volume : 0.0
-
-        let utteranceID = ObjectIdentifier(utterance)
-        self.activeUtteranceID = utteranceID
-        self.liveSpeechStartUTF16Offset = startOffset
+        let items = Self.buildLiveSystemSpeechItems(
+            remainingText: remainingText,
+            startOffset: startOffset,
+            primaryVoice: primaryVoice,
+            spellingVoice: nil,
+            prosody: prosody,
+            playbackRate: playbackRate,
+            isSoundEnabled: isSoundEnabled
+        )
+        liveSpeechOffsets.removeAll(keepingCapacity: true)
+        let utterances = items.map { item -> AVSpeechUtterance in
+            liveSpeechOffsets[ObjectIdentifier(item.utterance)] = item.globalUTF16Offset
+            return item.utterance
+        }
+        guard let last = utterances.last else {
+            finishPlaybackNaturally(clip: clip)
+            return
+        }
+        let lastID = ObjectIdentifier(last)
 
         let proxy = SpeechDelegateProxy(
             onStart: { [weak self] startedID in
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.playbackToken == expectedToken,
-                          self.activeUtteranceID == startedID else { return }
+                          self.liveSpeechOffsets[startedID] != nil else { return }
                     self.clock.start(at: CACurrentMediaTime())
                     self.liveSpeechStartWatchdogTask?.cancel()
                     self.liveSpeechStartWatchdogTask = nil
@@ -907,12 +951,12 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.playbackToken == expectedToken,
-                          self.activeUtteranceID == spokenID,
+                          let offset = self.liveSpeechOffsets[spokenID],
                           let active = self.activeClip,
                           active.clipID == clipID else { return }
                     self.handleLiveSpeechWordCallback(
                         clip: active,
-                        localLocation: location,
+                        globalStart: offset + max(0, location),
                         length: length,
                         expectedToken: expectedToken
                     )
@@ -922,7 +966,8 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.playbackToken == expectedToken,
-                          self.activeUtteranceID == finishedID,
+                          self.liveSpeechOffsets.removeValue(forKey: finishedID) != nil,
+                          finishedID == lastID,
                           let active = self.activeClip,
                           active.clipID == clipID else { return }
                     self.finishAudiblePlayback(clip: active)
@@ -932,7 +977,7 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.playbackToken == expectedToken,
-                          self.activeUtteranceID == cancelledID,
+                          self.liveSpeechOffsets[cancelledID] != nil,
                           case .playing = self.state,
                           !self.wasPausedBySystemInterruption else { return }
                     // 仅当并非由我方 pause/stop/interrupt 触发的意外系统取消（如路由突变）时，从当前位置自动继续！
@@ -953,13 +998,14 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
 
         // 起播护盾：极少数系统语音守护进程无响应时，2.5 秒自动无缝切入静音时钟，绝不卡死步骤 1
         armLiveSpeechStartWatchdog(expectedToken: expectedToken, clipID: clipID)
-        synth.speak(utterance)
+        // 让系统排队衔接中英文，只在最后一段播完后推进教学步骤。
+        for utterance in utterances { synth.speak(utterance) }
     }
 
     /// 收到 `willSpeakRangeOfSpeechString` 实时逐词回调：把计划时间轴锁步到真实正在念出的词，驱动画笔与板书严丝合缝。
     private func handleLiveSpeechWordCallback(
         clip: LessonAudioClip,
-        localLocation: Int,
+        globalStart: Int,
         length: Int,
         expectedToken: UInt64
     ) {
@@ -967,7 +1013,6 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         liveSpeechStartWatchdogTask = nil
 
         let now = CACurrentMediaTime()
-        let globalStart = liveSpeechStartUTF16Offset + max(0, localLocation)
         let globalEnd = globalStart + max(1, length)
         let mapped = Self.plannedMediaTimeRange(
             utf16Start: globalStart,
@@ -1113,7 +1158,7 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         }
         finishingBoard = (clip.clipID, currentMediaTime)
         clearLiveSpeechWatchdogs()
-        activeUtteranceID = nil
+        liveSpeechOffsets.removeAll()
         audioPlayer?.delegate = nil
         audioPlayer = nil
         audioPlayerDelegateProxy = nil
@@ -1128,7 +1173,7 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
         routeAutoResumeTask = nil
         stopDisplayLink()
         clearLiveSpeechWatchdogs()
-        activeUtteranceID = nil
+        liveSpeechOffsets.removeAll()
         audioPlayer?.delegate = nil
         audioPlayer = nil
         audioPlayerDelegateProxy = nil
@@ -1169,7 +1214,7 @@ final class LessonAudioPlaybackEngine: NSObject, AudioSessionUser {
 
     private func stopCurrentBackendOnly() {
         clearLiveSpeechWatchdogs()
-        activeUtteranceID = nil
+        liveSpeechOffsets.removeAll()
 
         if let player = audioPlayer {
             player.delegate = nil

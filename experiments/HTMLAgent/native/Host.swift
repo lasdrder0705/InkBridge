@@ -98,6 +98,7 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
     private let bridge = Bridge()
     private var loadingBundle = false
     private var presentingFileDialog = false
+    private var ownsActiveVoiceInput = false
     #if LAB_QA
     var testFile: URL?
     var exportedForTest: String?
@@ -250,6 +251,10 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
             notebook?.onReload?()
             activeModelID=nil
             cancelWindowTasks()
+            if ownsActiveVoiceInput {
+                ownsActiveVoiceInput = false
+                AuthoringBridgeHub.activeVoiceInputProvider?.cancelVoiceInput()
+            }
             if notebook == nil { gateway.clear() }
             clearBrowser()
             resetPreview()
@@ -588,10 +593,133 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         return ["ok": true, "command": command, "strategy": "unknown"]
     }
 
+    private func pushVoiceInputEvent(_ event: InkAuthoringVoiceInputEvent) {
+        guard shellReady else { return }
+        shell.callAsyncJavaScript(
+            "window.labVoiceInput?.(data)",
+            arguments: ["data": event.dictionary],
+            in: nil,
+            in: .page,
+            completionHandler: nil
+        )
+    }
+
+    private func handleVoiceInput(_ args: [String: Any]) async throws -> [String: Any] {
+        let action = (args["action"] as? String ?? "status")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard let provider = AuthoringBridgeHub.activeVoiceInputProvider else {
+            let unavailable = InkAuthoringVoiceInputEvent(
+                recording: false,
+                text: "",
+                isFinal: false,
+                level: 0,
+                engine: "unavailable",
+                error: action == "start" ? "当前环境未接入语音转文字引擎。" : nil
+            )
+            if action == "start" {
+                pushVoiceInputEvent(unavailable)
+            }
+            return unavailable.dictionary
+        }
+        switch action {
+        case "start":
+            let rawLocale = (args["locale"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let locale = (rawLocale?.isEmpty == false) ? rawLocale! : "zh-CN"
+            ownsActiveVoiceInput = true
+            do {
+                let event = try await provider.startVoiceInput(locale: locale) { [weak self] update in
+                    guard let self else { return }
+                    if !update.recording {
+                        self.ownsActiveVoiceInput = false
+                    }
+                    self.pushVoiceInputEvent(update)
+                }
+                if !event.recording {
+                    ownsActiveVoiceInput = false
+                }
+                pushVoiceInputEvent(event)
+                return event.dictionary
+            } catch {
+                ownsActiveVoiceInput = false
+                let failed = InkAuthoringVoiceInputEvent(
+                    recording: false,
+                    text: "",
+                    isFinal: false,
+                    level: 0,
+                    engine: "unavailable",
+                    error: error.localizedDescription
+                )
+                pushVoiceInputEvent(failed)
+                return failed.dictionary
+            }
+        case "stop":
+            ownsActiveVoiceInput = false
+            let event = await provider.stopVoiceInput()
+            pushVoiceInputEvent(event)
+            return event.dictionary
+        case "cancel":
+            ownsActiveVoiceInput = false
+            provider.cancelVoiceInput()
+            let current = await provider.voiceInputStatus()
+            let cancelled = InkAuthoringVoiceInputEvent(
+                recording: false,
+                text: "",
+                isFinal: false,
+                level: 0,
+                engine: current.engine
+            )
+            pushVoiceInputEvent(cancelled)
+            return cancelled.dictionary
+        case "status":
+            let status = await provider.voiceInputStatus()
+            return status.dictionary
+        default:
+            throw LabError("不支持的语音输入操作。")
+        }
+    }
+
+    private func openLocalFileInBrowser() async throws -> [String: Any] {
+        let files = try await open(kind: "browserFile")
+        guard let first = files.first,
+              let name = first["name"],
+              let b64 = first["data"],
+              let data = Data(base64Encoded: b64) else {
+            var current = try await webBrowser().act("status", args: [:])
+            current["cancelled"] = true
+            return current
+        }
+        let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+        let title = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent
+        let mime: String
+        switch ext {
+        case "html", "htm": mime = "text/html"
+        case "md", "markdown": mime = "text/markdown"
+        case "svg": mime = "image/svg+xml"
+        case "json": mime = "application/json"
+        case "pdf": mime = "application/pdf"
+        default: mime = "text/plain"
+        }
+        if mime == "application/pdf" {
+            let excerpt: String = await Task.detached(priority: .userInitiated) {
+                guard let info = try? PDFEngine.inspect(pdfData: data, includeText: true, maxTextCharsPerPage: 1000, maxPages: 6),
+                      let pages = info["pages"] as? [[String: Any]] else { return "" }
+                return pages.compactMap { $0["text"] as? String }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            }.value
+            return try await webBrowser().openLocalPDF(data: data, title: title, sourceName: name, excerpt: excerpt)
+        }
+        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        return try await webBrowser().openContent(html: text, title: title, mime: mime, sourceName: name)
+    }
+
     func shutDown() {
         bridge.owner=nil
         activeModelID=nil
         cancelWindowTasks()
+        if ownsActiveVoiceInput {
+            ownsActiveVoiceInput = false
+            AuthoringBridgeHub.activeVoiceInputProvider?.cancelVoiceInput()
+        }
         if notebook == nil {gateway.stopDiscovery()}
         shell.stopLoading()
         shell.navigationDelegate=nil
@@ -839,9 +967,12 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         case "reference": return try await preview.reference()
         case "pick": return try await preview.pick(mode:string("mode"))
         case "web":
-            let action=try string("action")
-            if action=="clear" {clearBrowser();return [:] as [String:Any]}
-            return try await webBrowser().act(action,value:args["value"] as? String ?? "")
+            let action = try string("action")
+            if action == "clear" { clearBrowser(); return [:] as [String: Any] }
+            if action == "openLocalFile" { return try await openLocalFileInBrowser() }
+            return try await webBrowser().act(action, args: args)
+        case "voiceInput":
+            return try await handleVoiceInput(args)
         case "research": return try await (runID.flatMap {running[$0]} ?? reader).read(action:string("action"),value:string("value"))
         case "downloadPackage": return try await (runID.flatMap {running[$0]} ?? reader).fetchPackage(urlString:string("url"))
         case "downloadArchive": return try await (runID.flatMap {running[$0]} ?? reader).fetchArchive(urlString:string("url"))
@@ -908,9 +1039,13 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
             if let requestID, !requestID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 requestParams["requestID"] = requestID
             }
-            return try await service.request(requestParams,
-                                             display:display,showThoughts:args["showThoughts"] as? Bool == true,
-                                             showAnswer:args["showAnswer"] as? Bool == true,progress:progress)
+            do {
+                return try await service.request(requestParams,
+                                                 display:display,showThoughts:args["showThoughts"] as? Bool == true,
+                                                 showAnswer:args["showAnswer"] as? Bool == true,progress:progress)
+            } catch ModelGatewayError.timeout(let phase) {
+                return phase.bridgeResponse
+            }
         case "forget":
             if let notebook { try notebook.connection.forget() }
             else { gateway.clear() }
@@ -938,6 +1073,56 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
                 return "data:image/jpeg;base64,"+(try WorkshopImage.jpeg(data)).base64EncodedString()
             }.value
         case "export": return try await exportHTML(html:string("html"), name:string("name"))
+        case "pdfInspect":
+            let raw = try string("data")
+            let includeText = (args["includeText"] as? Bool) ?? true
+            let maxPages = (args["maxPages"] as? Int) ?? 40
+            let maxChars = (args["maxCharsPerPage"] as? Int) ?? 2400
+            return try await Task.detached(priority: .userInitiated) {
+                let data = try PDFEngine.decodePDFBase64(raw)
+                return try PDFEngine.inspect(
+                    pdfData: data,
+                    includeText: includeText,
+                    maxTextCharsPerPage: maxChars,
+                    maxPages: maxPages
+                )
+            }.value
+        case "pdfRenderPage":
+            let raw = try string("data")
+            let pageIndex = (args["pageIndex"] as? Int) ?? 0
+            let maxSide = (args["maxSide"] as? Int) ?? 1400
+            let quality = (args["quality"] as? Double) ?? 0.86
+            return try await Task.detached(priority: .userInitiated) {
+                let data = try PDFEngine.decodePDFBase64(raw)
+                return try PDFEngine.renderPage(
+                    pdfData: data,
+                    pageIndex: pageIndex,
+                    maxSide: maxSide,
+                    quality: quality
+                )
+            }.value
+        case "pdfFromHTML":
+            let html = try string("html")
+            let options = args["options"] as? [String: Any] ?? [:]
+            return try await PDFEngine.renderHTMLToPDF(html: html, options: options)
+        case "exportPDF":
+            let data = try PDFEngine.decodePDFBase64(try string("data"))
+            return try await exportPDF(data: data, name: try string("name"))
+        case "savePDFToShelf":
+            let data = try PDFEngine.decodePDFBase64(try string("data"))
+            let title = (args["name"] as? String ?? "新建文档")
+            if let notebook {
+                let res = try await notebook.savePDFToShelf(
+                    title: title,
+                    data: data,
+                    subjectID: args["subjectID"] as? String
+                )
+                if res["saved"] as? Bool == true {
+                    return res
+                }
+            }
+            let exported = try await shareOrExportPDF(data: data, name: title)
+            return ["saved": exported, "mode": "shareSheet", "title": title] as [String: Any]
         case "gitDigest":
             // Git's loose object and index identifiers. No archive access to host files.
             let raw=try string("data")
@@ -963,7 +1148,9 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         let types: [UTType]
         switch kind {
         case "course": types = [.html, .zip]
+        case "pdf", "pdfs": types = [.pdf]
         case "extension": types = [.json, .plainText] + [UTType(filenameExtension:"md")].compactMap { $0 }
+        case "browserFile": types = [.html, .plainText, .json, .svg, .pdf] + [UTType(filenameExtension: "htm"), UTType(filenameExtension: "md"), UTType(filenameExtension: "markdown")].compactMap { $0 }
         case "image", "images", "photos": types = [.png,.jpeg,.gif,.webP,.bmp,.heic,.heif] + [UTType(filenameExtension:"avif")].compactMap { $0 }
         default: throw LabError("不支持这种文件。")
         }
@@ -977,13 +1164,13 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = types
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = kind == "images" || kind=="photos"
-        panel.prompt = kind == "course" ? "打开副本" : "导入"
+        panel.allowsMultipleSelection = kind == "images" || kind == "photos" || kind == "pdfs"
+        panel.prompt = kind == "course" ? "打开副本" : (kind == "pdf" || kind == "pdfs" ? "导入 PDF" : "导入")
         guard let window, await panel.beginSheetModal(for:window) == .OK else { return [] }
         urls = panel.urls
         #else
         let picker = UIDocumentPickerViewController(forOpeningContentTypes:types, asCopy:true)
-        picker.allowsMultipleSelection = kind == "images"
+        picker.allowsMultipleSelection = kind == "images" || kind == "pdfs"
         urls = await show(picker)
         #endif
         guard urls.count <= 32 else { throw LabError("一次最多选择 32 个文件。") }
@@ -1042,6 +1229,71 @@ final class LabHost: LabPlatformView, WKNavigationDelegate {
         try data.write(to:url, options:.atomic)
         let urls = await show(UIDocumentPickerViewController(forExporting:[url],asCopy:true))
         return !urls.isEmpty
+        #endif
+    }
+
+    private func exportPDF(data: Data, name: String) async throws -> Bool {
+        guard !presentingFileDialog else { throw LabError("请先完成当前文件操作。") }
+        let leaf = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent
+        let cleanLeaf = leaf.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outputName = String((cleanLeaf.isEmpty ? "文档" : cleanLeaf).prefix(100)) + ".pdf"
+        presentingFileDialog = true
+        defer { presentingFileDialog = false }
+        #if LAB_QA
+        archiveForTest = data
+        return outputName.hasSuffix(".pdf")
+        #elseif os(macOS)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = outputName
+        panel.canCreateDirectories = true
+        panel.prompt = "导出 PDF"
+        guard let window, await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return false }
+        try data.write(to: url, options: .atomic)
+        return true
+        #else
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent(outputName)
+        try data.write(to: url, options: .atomic)
+        let urls = await show(UIDocumentPickerViewController(forExporting: [url], asCopy: true))
+        return !urls.isEmpty
+        #endif
+    }
+
+    private func shareOrExportPDF(data: Data, name: String) async throws -> Bool {
+        #if os(macOS) || LAB_QA
+        return try await exportPDF(data: data, name: name)
+        #else
+        guard !presentingFileDialog else { throw LabError("请先完成当前文件操作。") }
+        guard let presenter, presenter.presentedViewController == nil else { return false }
+        let leaf = URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent
+        let cleanLeaf = leaf.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outputName = String((cleanLeaf.isEmpty ? "文档" : cleanLeaf).prefix(100)) + ".pdf"
+        presentingFileDialog = true
+        defer { presentingFileDialog = false }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent(outputName)
+        try data.write(to: url, options: .atomic)
+        let completed: Bool = await withCheckedContinuation { continuation in
+            let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            if let pop = sheet.popoverPresentationController {
+                pop.sourceView = presenter.view
+                pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: 72, width: 1, height: 1)
+                pop.permittedArrowDirections = [.up]
+            }
+            var resumed = false
+            sheet.completionWithItemsHandler = { _, didComplete, _, _ in
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: didComplete)
+            }
+            presenter.present(sheet, animated: true)
+        }
+        return completed
         #endif
     }
 }

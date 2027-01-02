@@ -59,6 +59,13 @@ struct LibraryRootView: View {
     /// 墨页（InkBridge）HTML 课件与局域网接收状态
     @State private var coursewareStore = CoursewareStore.shared
     @State private var authoringTasks = CourseAuthoringTasks()
+    private struct ShelfExportRequest: Identifiable {
+        let id = UUID()
+        let document: UnifiedShelfDocument
+        let format: DocumentExportSheet.Format
+    }
+
+    @State private var shelfExportRequest: ShelfExportRequest?
     @State private var openHTMLCourseware: HTMLCoursewareItem?
     @State private var showingHomeQA = false
     @State private var pendingHomeQAOpenNotebookID: UUID?
@@ -111,7 +118,13 @@ struct LibraryRootView: View {
             onImportFiles: { importingCoursewareFiles = true },
             onOpenLANImport: { showingLANImport = true },
             onOpenHomeQA: { showingHomeQA = true },
-            onOpenSettings: { showingSettings = true }
+            onOpenSettings: { showingSettings = true },
+            onExportDocumentPDF: { doc in
+                shelfExportRequest = ShelfExportRequest(document: doc, format: .pdf)
+            },
+            onExportDocumentHTML: { doc in
+                shelfExportRequest = ShelfExportRequest(document: doc, format: .html)
+            }
         )
     }
 
@@ -257,6 +270,17 @@ struct LibraryRootView: View {
             .presentationSizing(.page)
             .appModels(app)
         }
+        .sheet(item: $shelfExportRequest) { request in
+            DocumentExportSheet(
+                documentTitle: request.document.title,
+                availableFormats: [.pdf, .html],
+                initialFormat: request.format,
+                performExport: { format, progress in
+                    try await performShelfExport(document: request.document, format: format, progress: progress)
+                }
+            )
+            .appModels(app)
+        }
         .sheet(isPresented: $showingSettings) {
             InkBridgeSettingsModalView()
                 .presentationCornerRadius(Radius.sheet)
@@ -325,7 +349,12 @@ struct LibraryRootView: View {
             rememberWindow()
         }
         .onChange(of: openHTMLCourseware) { _, newValue in
-            if newValue == nil && open == nil {
+            if newValue == nil && open == nil && !showingHomeQA {
+                ExternalDisplay.shared.ensureStandbyDisplayIfConnected()
+            }
+        }
+        .onChange(of: showingHomeQA) { _, isShowingQA in
+            if !isShowingQA && open == nil && openHTMLCourseware == nil {
                 ExternalDisplay.shared.ensureStandbyDisplayIfConnected()
             }
         }
@@ -387,6 +416,57 @@ struct LibraryRootView: View {
             Task { await perform(action) }
         } else {
             hold(action)
+        }
+    }
+
+    private enum ShelfExportError: LocalizedError {
+        case lockedNotebookUnavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .lockedNotebookUnavailable:
+                return "此笔记已锁定，当前设备未开启面容 ID、触控 ID 或密码，无法解锁导出。"
+            }
+        }
+    }
+
+    private func performShelfExport(
+        document doc: UnifiedShelfDocument,
+        format: DocumentExportSheet.Format,
+        progress: @escaping @Sendable (Double) async -> Void
+    ) async throws -> [URL] {
+        switch doc.source {
+        case .nativeNotebook(let notebookID):
+            if let record = store.record(notebookID), record.isLocked, !NotebookLock.shared.isUnlocked(notebookID) {
+                guard NotebookLock.shared.isAvailable else {
+                    throw ShelfExportError.lockedNotebookUnavailable
+                }
+                guard await NotebookLock.shared.unlock(notebookID, title: record.title.orUntitled) else {
+                    throw CancellationError()
+                }
+            }
+            let input = try await NotebookExporter.input(for: notebookID, root: store.root)
+            switch format {
+            case .pdf:
+                var opts = NotebookExporter.Options()
+                opts.evenHighlights = EvenHighlights.isOn
+                return [try await NotebookExporter.export(input, options: opts, progress: progress)]
+            case .html:
+                let opts = NotebookHTMLExporter.Options(paper: true, evenHighlights: EvenHighlights.isOn)
+                return [try await NotebookHTMLExporter.export(input, options: opts, progress: progress)]
+            case .snapshotPNG:
+                return try await NotebookExporter.exportImages(input, progress: progress)
+            }
+
+        case .htmlCourseware(let item):
+            switch format {
+            case .pdf:
+                return [try await HTMLCoursewareExporter.exportPDF(item: item, store: coursewareStore, progress: progress)]
+            case .html:
+                return [try await HTMLCoursewareExporter.exportHTML(item: item, store: coursewareStore, progress: progress)]
+            case .snapshotPNG:
+                return [try await HTMLCoursewareExporter.exportPDF(item: item, store: coursewareStore, progress: progress)]
+            }
         }
     }
 

@@ -112,7 +112,7 @@ test('compiler.js：bundleVirtualFiles 与 injectOfflineAutoMath 免疫 $& / $$ 
   assertAllScriptsParse(res4c, 'injectOfflineAutoMath(trailing comment containing </body>)');
 });
 
-test('打包产物 native/Packed/editor.html 实测：直接执行打包产物中的 insertBeforeTag 注入完整压缩版 InkBridgeMath（含 $&&$.closest）与真实 katex.min.js 零 SyntaxError', () => {
+test('打包产物 native/Packed/editor.html 实测：insertBeforeTag 原样注入压缩版 InkBridgeMath、$&&$.closest 与真实 katex.min.js', () => {
   assert.ok(fs.existsSync(PACKED_HTML), '必须存在已重新打包的 native/Packed/editor.html');
   const packed = fs.readFileSync(PACKED_HTML, 'utf8');
 
@@ -166,9 +166,10 @@ test('打包产物 native/Packed/editor.html 实测：直接执行打包产物�
 
   const minifiedRuntime = `(${mainScript.code.slice(runtimeFnNode.start, runtimeFnNode.end)})();`;
   const packedInsertBeforeTag = new Function(`return (${mainScript.code.slice(insertFnNode.start, insertFnNode.end)});`)();
-  // 确认压缩体里确实包含曾触发 P0 爆炸的 $& 与 $$ 模式
+  // esbuild 选择的局部变量名取决于全包字符频率。固定加入曾出错的语句，
+  // 无论本次压缩是否恰好选中 $，都验证 $& 与 $$ 未被解释成替换模板。
   assert.ok(minifiedRuntime.includes('$$'), '压缩后的 InkBridgeMath 应包含 $$ 定界符检查');
-  assert.ok(/\$&/.test(minifiedRuntime), '压缩后的 InkBridgeMath 应包含 $&（验证 esbuild 压短参数场景已被真实覆盖）');
+  const runtimeWithProbe = minifiedRuntime + '\n(function($){return $&&$.closest("math")})();';
 
   const katexPath = path.join(REPO_ROOT, 'vendor/katex/katex.min.js');
   assert.ok(fs.existsSync(katexPath), '仓库必须存在 vendor/katex/katex.min.js');
@@ -178,15 +179,19 @@ test('打包产物 native/Packed/editor.html 实测：直接执行打包产物�
   const sample = '<!doctype html>\n<html>\n<head><title>三角函数</title></head>\n<body>\n<h1>和差化积</h1>\n</body>\n</html>';
   const combined = `<script data-ink-runtime="katex">\n${katexCode}\n</script>\n<script data-ink-runtime="inkbridge-math">\n${minifiedRuntime}\n</script>`;
   const assembled = packedInsertBeforeTag(sample, 'body', combined, 'append');
+  assert.ok(assembled.includes(combined), '真实压缩产物与 KaTeX 必须逐字保留');
+  const probe = packedInsertBeforeTag(sample, 'body', '<script>' + runtimeWithProbe + '</script>', 'append');
+  assert.ok(probe.includes(runtimeWithProbe), '包含 $&&$.closest 的回归样本必须逐字保留');
+  assertAllScriptsParse(probe, '压缩版 InkBridgeMath 与替换模板回归样本');
   assert.equal((assembled.match(/<\/body>/gi) || []).length, 1, '打包产物 insertBeforeTag 注入后 </body> 必须严格等于 1 个');
   assert.ok(assembled.includes('$$'), '打包产物 insertBeforeTag 注入后 "$$" 必须完整保留');
-  assert.ok(assembled.includes('$&'), '打包产物 insertBeforeTag 注入后 "$&" 必须完整保留而非变为 </body>');
+  assert.equal((probe.match(/<\/body>/gi) || []).length, 1);
   assertAllScriptsParse(assembled, 'Packed/editor.html 真实 insertBeforeTag + 完整压缩版 InkBridgeMath + katex.min.js');
 
-  // 3. 同时将完整的 17KB 压缩版 InkBridgeMath 经由 bundleVirtualFiles 模块打包测试（确保完整体内的 $&&$.closest 与 $$ 全量通过）
+  // 3. 同样的压缩代码和固定回归语句再通过 bundleVirtualFiles 的模块打包路径。
   const bundled = bundleVirtualFiles({
     'index.html': '<!doctype html><html><head><title>和差化积</title></head><body><main id="app">$\\sin x$</main><script type="module" src="./scripts/app.js"></script></body></html>',
-    'scripts/app.js': `export const fullPackedRuntime = ${JSON.stringify(minifiedRuntime)};\nexport function runMinifiedCopy() {\n${minifiedRuntime}\n}\n`
+    'scripts/app.js': `export const fullPackedRuntime = ${JSON.stringify(runtimeWithProbe)};\nexport function runMinifiedCopy() {\n${runtimeWithProbe}\n}\n`
   });
   assert.equal((bundled.html.match(/<\/head>/gi) || []).length, 1);
   assert.equal((bundled.html.match(/<\/body>/gi) || []).length, 1);

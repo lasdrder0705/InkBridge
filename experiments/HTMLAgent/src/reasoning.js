@@ -42,12 +42,20 @@ function displayParts(result,config){
   if(protocol&&body&&typeof body==='object'){
     const {thinking}=decodeResponse(protocol,body);
     if(typeof thinking==='string'&&thinking.trim())return [{kind:summary?'summary':'text',text:thinking}];
-    if(protocol==='openai'&&typeof message?.reasoning==='string'&&message.reasoning.trim())
-      return [{kind:'text',text:message.reasoning}];
+    if(protocol==='openai'){
+      const extra=message?.reasoning_content||message?.reasoning||message?.thinking;
+      if(typeof extra==='string'&&extra.trim())return [{kind:'text',text:extra}];
+    }
   }
   // 非 DSH Go 网关协议（Cohere、Bedrock、Mistral 等）保留 SDK 已校验的文本段。
-  const parts=result.content.filter(p=>p.type==='reasoning'&&typeof p.text==='string'&&p.text.trim());
-  return parts.map(({text})=>({kind:summary?'summary':'text',text}));
+  const parts=Array.isArray(result.content)
+    ? result.content.filter(p=>p.type==='reasoning'&&typeof p.text==='string'&&p.text.trim())
+    : [];
+  if(parts.length)return parts.map(({text})=>({kind:summary?'summary':'text',text}));
+  if(typeof result.reasoningText==='string'&&result.reasoningText.trim()){
+    return [{kind:summary?'summary':'text',text:result.reasoningText}];
+  }
+  return [];
 }
 
 export function withReasoning(model,config){

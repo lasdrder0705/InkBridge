@@ -77,6 +77,22 @@ private struct LessonBoardCanvasPalette {
         Color(red: 1.0, green: 0.757, blue: 0.027, opacity: 0.35)
     }
 
+    /// 标记、引线和数值共用一支笔；暖纸用深色，黑板用高亮色。
+    func measurementInk(_ badge: LessonActiveSyncVisual, mark: LessonDiagramMark?) -> Color {
+        guard let mark else { return badge.colorRole == .highlighter ? strategy : color(for: badge.colorRole) }
+        switch mark.ink {
+        case .orange:
+            return isBlackboardDark ? Color(red: 1, green: 0.69, blue: 0.35) : Color(red: 0.77, green: 0.30, blue: 0.02)
+        case .teal:
+            return isBlackboardDark ? Color(red: 0.32, green: 0.89, blue: 0.76) : Color(red: 0, green: 0.44, blue: 0.35)
+        case .violet:
+            return isBlackboardDark ? Color(red: 0.79, green: 0.67, blue: 1) : Color(red: 0.44, green: 0.25, blue: 0.72)
+        case .rose:
+            return isBlackboardDark ? Color(red: 1, green: 0.56, blue: 0.71) : Color(red: 0.72, green: 0.12, blue: 0.32)
+        case .blue: return focus
+        }
+    }
+
     /// 当前拍柔和背景底色
     var activeStepHighlight: Color {
         focus.opacity(isBlackboardDark ? 0.14 : 0.09)
@@ -198,6 +214,7 @@ public struct LessonBoardView: View {
     @State private var shareSVGFileURL: URL?
     @State private var showingShareSheet = false
     @State private var dismissedToastID: String?
+    @State private var externalDisplay = ExternalDisplay.shared
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
@@ -223,9 +240,14 @@ public struct LessonBoardView: View {
             ZStack(alignment: .top) {
                 if controller.isConfirmingMaterial, controller.stagingDraft != nil {
                     LessonMaterialConfirmationView(controller: controller)
-                } else if controller.showingOriginalSourceOnly, let original = controller.originalQuestionImage {
-                    LessonOriginalQuestionView(image: original)
-                        .accessibilityIdentifier("lesson.originalQuestion")
+                } else if controller.showingOriginalSourceOnly, let original = controller.originalQuestionImage ?? controller.activeBackdropImage {
+                    LessonOriginalQuestionView(
+                        image: original,
+                        onViewportChange: { viewport in
+                            controller.originalQuestionNormalizedViewport = viewport
+                        }
+                    )
+                    .accessibilityIdentifier("lesson.originalQuestion")
                 } else {
                     whiteboardStage
                 }
@@ -251,6 +273,12 @@ public struct LessonBoardView: View {
         .background(IBColor.surface)
         .onChange(of: rawToastSignature) { _, _ in
             dismissedToastID = nil
+        }
+        .onAppear {
+            controller.syncExternalProjectionPreference()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .owlLunaExternalDisplayChanged)) { _ in
+            controller.syncExternalProjectionPreference()
         }
         .sheet(isPresented: $showingHistorySheet) {
             LessonHistoryDrawerSheet(controller: controller) {
@@ -405,6 +433,11 @@ public struct LessonBoardView: View {
                 sourceTogglePill(compact: false)
             }
 
+            // 外接显示器纯净投屏开关（仅连接外接屏时出现，克制零冗余 HUD）
+            if externalDisplay.isConnected && !controller.isConfirmingMaterial {
+                projectionTogglePill(compact: false)
+            }
+
             // 传图 / 拍照统一入口菜单
             Menu {
                 Button("拍照拍题", action: chrome.onPickCamera)
@@ -521,6 +554,10 @@ public struct LessonBoardView: View {
                 sourceTogglePill(compact: true)
             }
 
+            if externalDisplay.isConnected && !controller.isConfirmingMaterial {
+                projectionTogglePill(compact: true)
+            }
+
             if !controller.isConfirmingMaterial {
                 annotationTogglePill(compact: true)
             }
@@ -608,6 +645,35 @@ public struct LessonBoardView: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+
+    private func projectionTogglePill(compact: Bool) -> some View {
+        let isProjecting = controller.isExternalProjectionEnabled
+        return Button {
+            controller.toggleExternalProjection()
+        } label: {
+            HStack(spacing: 4) {
+                InkBridgeIcon(
+                    .projector,
+                    size: 13.5,
+                    color: isProjecting ? IBColor.onAccent : IBColor.textSecondary
+                )
+                Text(isProjecting ? "投屏中" : "投屏")
+                    .font(IBFont.caption)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(isProjecting ? IBColor.onAccent : IBColor.textSecondary)
+            .padding(.horizontal, compact ? 8 : 10)
+            .frame(height: compact ? 28 : 30)
+            .background(
+                RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                    .fill(isProjecting ? IBColor.accent : IBColor.surfaceSunken)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("lesson.projectionToggle")
+        .accessibilityLabel(isProjecting ? "停止 AI 讲题投屏" : "投屏 AI 讲题到外接显示器")
     }
 
     private func annotationTogglePill(compact: Bool) -> some View {
@@ -1403,6 +1469,8 @@ private struct LessonMaterialConfirmationView: View {
     @Bindable var controller: LessonSessionController
 
     var body: some View {
+        let isPhoto = controller.stagingDraft?.source.kind == .photoAttachment
+        let anchors = isPhoto ? [] : controller.stagingEditableAnchors
         ScrollView {
             VStack(alignment: .leading, spacing: IBSpacing.sp5) {
                 HStack {
@@ -1410,7 +1478,8 @@ private struct LessonMaterialConfirmationView: View {
                         Text("确认本次发送给 AI 老师的题目内容")
                             .font(IBFont.subheadSemibold)
                             .foregroundStyle(IBColor.textPrimary)
-                        Text("仅发送下方预览的题图与核对后的题面，不会自动改动原笔记")
+                        Text(isPhoto ? "发送下方预览的题图和你补充的条件，原笔记保持不变"
+                                     : "仅发送下方预览的题图与核对后的题面，不会自动改动原笔记")
                             .font(IBFont.caption)
                             .foregroundStyle(IBColor.textSecondary)
                     }
@@ -1461,7 +1530,7 @@ private struct LessonMaterialConfirmationView: View {
                                     .position(x: fitted.midX, y: fitted.midY)
 
                                 // 叠加 OCR 与几何锚点（低置信度标橙色支持拖拽校正与点击确认）
-                                ForEach(controller.stagingEditableAnchors) { anchor in
+                                ForEach(anchors) { anchor in
                                     let px = fitted.minX + anchor.sourceUV.x * fitted.width
                                     let py = fitted.minY + anchor.sourceUV.y * fitted.height
                                     anchorMarker(anchor)
@@ -1489,7 +1558,7 @@ private struct LessonMaterialConfirmationView: View {
                         )
 
                         HStack(spacing: 6) {
-                            if controller.isRecognizingAnchors {
+                            if !isPhoto && controller.isRecognizingAnchors {
                                 Text("识别锚点中…")
                                     .font(IBFont.caption2)
                                     .foregroundStyle(IBColor.textSecondary)
@@ -1510,19 +1579,20 @@ private struct LessonMaterialConfirmationView: View {
                         .padding(10)
                     }
 
-                    if !controller.stagingEditableAnchors.isEmpty {
-                        Text("已定位顶点：\(controller.stagingEditableAnchors.map(\.name).joined(separator: "、"))（橙色点可拖动微调至交点并自动吸附）")
+                    if !anchors.isEmpty {
+                        Text("已定位顶点：\(anchors.map(\.name).joined(separator: "、"))（橙色点可拖动微调至交点并自动吸附）")
                             .font(IBFont.caption)
                             .foregroundStyle(IBColor.textSecondary)
                     }
                 }
 
-                // 可编辑 OCR 题面摘要
+                // 拍题只提供可选的补充条件，其他材料保留题面校对。
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("题面文字与补充条件（可校对修改）")
+                    Text(isPhoto ? "补充条件（可选，AI 直接看图）" : "题面文字与补充条件（可校对修改）")
                         .font(IBFont.caption)
                         .foregroundStyle(IBColor.textSecondary)
-                    TextField("例如：已知 AB = AC，D 是 BC 中点，求证 AD 垂直 BC", text: $controller.stagingEditedSummary, axis: .vertical)
+                    TextField(isPhoto ? "例如，只讲第（2）问" : "例如：已知 AB = AC，D 是 BC 中点，求证 AD 垂直 BC",
+                              text: $controller.stagingEditedSummary, axis: .vertical)
                         .lineLimit(2...4)
                         .font(IBFont.subhead)
                         .padding(10)
@@ -1663,20 +1733,30 @@ struct LessonProjectedPhotoBoard: View {
     let backdrop: UIImage?
     let imageRect: LessonRect?
     let questionTextImage: UIImage?
+    var theme: LessonCanvasTheme = .warmIvory
+    var teacherAnnotation: PKDrawing = PKDrawing()
+    var geometrySnapshotImage: UIImage? = nil
 
     var body: some View {
-        let palette = LessonBoardCanvasPalette(isBlackboardDark: false)
+        let palette = LessonBoardCanvasPalette(isBlackboardDark: theme == .blackboardDark)
         GeometryReader { proxy in
             let horizontal = proxy.size.width >= 640
             let layout = horizontal ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
             layout {
-                if snapshot.photoLayout != .textOnly || LessonDiagramLayout.hasDrawing(snapshot) {
-                    LessonProjectedDiagram(snapshot: snapshot, backdrop: backdrop, imageRect: imageRect)
-                        .frame(width: horizontal ? proxy.size.width * 0.50 : nil,
-                               height: horizontal ? nil : proxy.size.height * 0.48)
+                if snapshot.photoLayout != .textOnly || LessonDiagramLayout.hasDrawing(snapshot) || !teacherAnnotation.strokes.isEmpty || geometrySnapshotImage != nil {
+                    LessonProjectedDiagram(
+                        snapshot: snapshot,
+                        backdrop: backdrop,
+                        imageRect: imageRect,
+                        theme: theme,
+                        teacherAnnotation: teacherAnnotation,
+                        geometrySnapshotImage: geometrySnapshotImage
+                    )
+                    .frame(width: horizontal ? proxy.size.width * 0.52 : nil,
+                           height: horizontal ? nil : proxy.size.height * 0.48)
                     Rectangle().fill(palette.divider).frame(width: horizontal ? 1 : nil, height: horizontal ? nil : 1)
                 }
-                LessonPhotoQuestionColumn(snapshot: snapshot, questionTextImage: questionTextImage, onExternalDisplay: true) {
+                LessonPhotoQuestionColumn(snapshot: snapshot, questionTextImage: questionTextImage, theme: theme, onExternalDisplay: true) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 14) {
                             ForEach(snapshot.revealedLines.filter { !$0.visibleText.isEmpty }, id: \.stepID) { line in
@@ -1703,16 +1783,297 @@ struct LessonProjectedPhotoBoard: View {
     }
 }
 
-/// 查看未裁切的完整原题，双指可放大，旋转屏幕时重新适配。
+/// 纯净观众版 AI 讲题全屏外接投屏视图：
+/// - 支持原题放大/平移实时同步、图文黄金比例双栏与纯文本大字号板书；
+/// - 统一使用标准数学排版组件（上下真分数、上下标、语义高亮），严禁裸露原始 ASCII 数学公式；
+/// - 实时叠绘教师手写批注（`PKDrawing`）、动态几何快照与激光提示；
+/// - 绝不包含任何 iPad 端按钮、历史抽屉、拍照入口、语音输入框或未揭晓步骤。
+struct LessonExternalAudienceBoardView: View {
+    let snapshot: LessonPresentationSnapshot
+    let backdrop: UIImage?
+    let imageRect: LessonRect?
+    let questionTextImage: UIImage?
+    let showSubtitles: Bool
+    let canvasTheme: LessonCanvasTheme
+    let boardLayoutMode: AITeachingBoardLayoutMode
+    let teacherAnnotationDrawing: PKDrawing
+    let showingOriginalSourceOnly: Bool
+    let originalQuestionImage: UIImage?
+    let originalQuestionNormalizedViewport: CGRect
+    let geometrySnapshotImage: UIImage?
+
+    private var palette: LessonBoardCanvasPalette {
+        LessonBoardCanvasPalette(isBlackboardDark: canvasTheme == .blackboardDark)
+    }
+
+    private var hasVisualStage: Bool {
+        if snapshot.photoLayout == .textOnly {
+            return LessonDiagramLayout.hasDrawing(snapshot)
+                || !teacherAnnotationDrawing.strokes.isEmpty
+                || geometrySnapshotImage != nil
+        }
+        return backdrop != nil
+            || !snapshot.visibleObjects.isEmpty
+            || !snapshot.activeHighlights.isEmpty
+            || !snapshot.visibleVertexLabels.isEmpty
+            || snapshot.activeSyncVisuals.contains { $0.zone == .zoneVisual && $0.opacity > 0.01 }
+            || !teacherAnnotationDrawing.strokes.isEmpty
+            || geometrySnapshotImage != nil
+    }
+
+    private var hasTextBoardContent: Bool {
+        let hasProblem = !snapshot.problemText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasLines = snapshot.revealedLines.contains { !$0.visibleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let hasDock = !snapshot.formulaDockItems.isEmpty
+        return questionTextImage != nil || hasProblem || hasLines || hasDock
+    }
+
+    private var cleanSubtitle: String? {
+        guard showSubtitles,
+              let raw = snapshot.publicSubtitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return LessonMathTextFormatter.formatPlainMath(raw)
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            palette.background
+
+            if showingOriginalSourceOnly, let original = originalQuestionImage {
+                originalQuestionStage(original)
+            } else if !hasVisualStage && !hasTextBoardContent {
+                standbyAudienceBoard
+            } else {
+                teachingAudienceStage
+            }
+
+            if let subtitle = cleanSubtitle {
+                Text(subtitle)
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(Color.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 10)
+                    .background(Color(white: 0.08, opacity: 0.86), in: Capsule(style: .continuous))
+                    .padding(.horizontal, 36)
+                    .padding(.bottom, 20)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(false)
+    }
+
+    private func originalQuestionStage(_ image: UIImage) -> some View {
+        GeometryReader { proxy in
+            let viewport = originalQuestionNormalizedViewport
+            let safeViewport = (viewport.width > 0.01 && viewport.height > 0.01 && viewport.minX.isFinite && viewport.minY.isFinite)
+                ? viewport
+                : CGRect(x: 0, y: 0, width: 1, height: 1)
+            let frame = PresentationStage.pageFrame(pageSize: image.size, viewport: safeViewport, in: proxy.size)
+            Image(uiImage: image)
+                .resizable()
+                .frame(width: max(1, frame.width), height: max(1, frame.height))
+                .position(x: frame.midX, y: frame.midY)
+        }
+        .clipped()
+    }
+
+    private var standbyAudienceBoard: some View {
+        ZStack {
+            draftingDotGrid
+            VStack(spacing: 12) {
+                Text("墨页 · AI 讲题")
+                    .font(.system(size: 28, weight: .semibold))
+                    .foregroundStyle(palette.defaultInk.opacity(0.76))
+                Text("板书与讲解画面将在此同步呈现")
+                    .font(.system(size: 17, weight: .regular))
+                    .foregroundStyle(palette.secondaryInk)
+            }
+        }
+    }
+
+    private var teachingAudienceStage: some View {
+        GeometryReader { proxy in
+            let useSideBySide: Bool = {
+                switch boardLayoutMode {
+                case .sideBySide: return true
+                case .stacked: return false
+                case .auto: return proxy.size.width >= 640
+                }
+            }()
+
+            if !hasVisualStage {
+                rightBoardColumn(wideFont: true)
+                    .frame(maxWidth: min(proxy.size.width, 1080), maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if !hasTextBoardContent {
+                visualStagePanel
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if useSideBySide {
+                HStack(spacing: 0) {
+                    visualStagePanel
+                        .frame(width: proxy.size.width * 0.52)
+                    Rectangle()
+                        .fill(palette.divider)
+                        .frame(width: 1)
+                    rightBoardColumn(wideFont: false)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    visualStagePanel
+                        .frame(height: proxy.size.height * 0.48)
+                    Rectangle()
+                        .fill(palette.divider)
+                        .frame(height: 1)
+                    rightBoardColumn(wideFont: false)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+    }
+
+    private var visualStagePanel: some View {
+        ZStack {
+            palette.background
+            draftingDotGrid
+            LessonProjectedDiagram(
+                snapshot: snapshot,
+                backdrop: backdrop,
+                imageRect: imageRect,
+                theme: canvasTheme,
+                teacherAnnotation: teacherAnnotationDrawing,
+                geometrySnapshotImage: geometrySnapshotImage
+            )
+            .padding(14)
+        }
+    }
+
+    private var draftingDotGrid: some View {
+        Canvas { ctx, size in
+            let step: CGFloat = 28
+            var dots = Path()
+            var y = step * 0.5
+            while y < size.height {
+                var x = step * 0.5
+                while x < size.width {
+                    dots.addEllipse(in: CGRect(x: x - 0.85, y: y - 0.85, width: 1.7, height: 1.7))
+                    x += step
+                }
+                y += step
+            }
+            ctx.fill(dots, with: .color(palette.dotGrid))
+        }
+    }
+
+    private func rightBoardColumn(wideFont: Bool) -> some View {
+        let revealed = snapshot.revealedLines.filter { !$0.visibleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let lineFontSize: CGFloat = wideFont ? 24 : 21
+        let bottomReserve: CGFloat = cleanSubtitle != nil ? 76 : 20
+
+        return LessonPhotoQuestionColumn(
+            snapshot: snapshot,
+            questionTextImage: questionTextImage,
+            theme: canvasTheme,
+            onExternalDisplay: true
+        ) {
+            VStack(spacing: 0) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if let title = snapshot.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !title.isEmpty,
+                           snapshot.problemText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(LessonMathTextFormatter.formatPlainMath(title))
+                                .font(.system(size: wideFont ? 24 : 21, weight: .semibold))
+                                .foregroundStyle(palette.defaultInk)
+                        }
+
+                        ForEach(revealed, id: \.stepID) { line in
+                            HStack(alignment: .top, spacing: 12) {
+                                Text("\(line.stepIndex + 1)")
+                                    .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(palette.focus)
+                                    .frame(width: 26, height: 26)
+                                    .background(palette.focus.opacity(palette.isBlackboardDark ? 0.20 : 0.12), in: Circle())
+                                    .padding(.top, 2)
+
+                                LessonMathRichLineView(
+                                    text: line.visibleText,
+                                    highlightRanges: line.highlightRanges,
+                                    baseInkColor: palette.defaultInk,
+                                    fontSize: lineFontSize
+                                )
+                                .equatable()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.vertical, 6)
+                            .padding(.horizontal, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(line.stepID == revealed.last?.stepID ? palette.activeStepHighlight : Color.clear)
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 16)
+                    .padding(.bottom, bottomReserve)
+                }
+                .defaultScrollAnchor(.bottom)
+                .defaultScrollAnchor(.top, for: .alignment)
+
+                if !snapshot.formulaDockItems.isEmpty {
+                    Rectangle().fill(palette.divider).frame(height: 1)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 12) {
+                            ForEach(Array(snapshot.formulaDockItems.enumerated()), id: \.offset) { _, formula in
+                                LessonMathRichLineView(
+                                    text: formula,
+                                    highlightRanges: [],
+                                    baseInkColor: palette.derivation,
+                                    fontSize: 17
+                                )
+                                .equatable()
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(palette.milestoneBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(palette.milestoneBorder, lineWidth: 1)
+                                )
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                    }
+                    .background(palette.secondarySurface)
+                }
+            }
+        }
+    }
+}
+
+/// 查看未裁切的完整原题，双指可放大，旋转屏幕时重新适配，并实时向外接屏同步当前缩放视口。
 private struct LessonOriginalQuestionView: UIViewRepresentable {
     let image: UIImage
+    var onViewportChange: ((CGRect) -> Void)? = nil
 
-    func makeUIView(context: Context) -> Viewer { Viewer(frame: .zero) }
-    func updateUIView(_ view: Viewer, context: Context) { view.display(image) }
+    func makeUIView(context: Context) -> Viewer {
+        let viewer = Viewer(frame: .zero)
+        viewer.onViewportChange = onViewportChange
+        return viewer
+    }
+
+    func updateUIView(_ view: Viewer, context: Context) {
+        view.onViewportChange = onViewportChange
+        view.display(image)
+    }
 
     final class Viewer: UIScrollView, UIScrollViewDelegate {
         private let photo = UIImageView()
         private var fittedSize = CGSize.zero
+        private var lastReportedViewport: CGRect = .zero
+        var onViewportChange: ((CGRect) -> Void)?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -1743,9 +2104,40 @@ private struct LessonOriginalQuestionView: UIViewRepresentable {
                 contentSize = photo.frame.size
             }
             photo.center = CGPoint(x: max(bounds.width, contentSize.width) / 2, y: max(bounds.height, contentSize.height) / 2)
+            reportCurrentViewport()
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { photo }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            reportCurrentViewport()
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            photo.center = CGPoint(x: max(bounds.width, contentSize.width) / 2, y: max(bounds.height, contentSize.height) / 2)
+            reportCurrentViewport()
+        }
+
+        private func reportCurrentViewport() {
+            let photoFrame = photo.frame
+            guard photoFrame.width > 1, photoFrame.height > 1, bounds.width > 1, bounds.height > 1 else { return }
+            let visible = CGRect(origin: contentOffset, size: bounds.size)
+            let clipped = visible.intersection(photoFrame)
+            guard !clipped.isNull, !clipped.isEmpty else { return }
+            let normalized = CGRect(
+                x: max(0, min(1, (clipped.minX - photoFrame.minX) / photoFrame.width)),
+                y: max(0, min(1, (clipped.minY - photoFrame.minY) / photoFrame.height)),
+                width: max(0.05, min(1, clipped.width / photoFrame.width)),
+                height: max(0.05, min(1, clipped.height / photoFrame.height))
+            )
+            if abs(normalized.minX - lastReportedViewport.minX) > 0.004
+                || abs(normalized.minY - lastReportedViewport.minY) > 0.004
+                || abs(normalized.width - lastReportedViewport.width) > 0.004
+                || abs(normalized.height - lastReportedViewport.height) > 0.004 {
+                lastReportedViewport = normalized
+                onViewportChange?(normalized)
+            }
+        }
     }
 }
 
@@ -2199,13 +2591,37 @@ struct LessonProjectedDiagram: View {
     let snapshot: LessonPresentationSnapshot
     let backdrop: UIImage?
     let imageRect: LessonRect?
+    var theme: LessonCanvasTheme = .warmIvory
+    var teacherAnnotation: PKDrawing = PKDrawing()
+    var geometrySnapshotImage: UIImage? = nil
 
     var body: some View {
         GeometryReader { geometry in
-            LessonDiagramSurface(
-                snapshot: snapshot, backdrop: backdrop,
-                layout: LessonDiagramLayout(size: geometry.size, snapshot: snapshot, imageRect: imageRect)
-            )
+            let layout = LessonDiagramLayout(size: geometry.size, snapshot: snapshot, imageRect: imageRect)
+            ZStack(alignment: .topLeading) {
+                if let geoImage = geometrySnapshotImage {
+                    Image(uiImage: geoImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: layout.boardFrame.width, height: layout.boardFrame.height)
+                        .position(x: layout.boardFrame.midX, y: layout.boardFrame.midY)
+                }
+                LessonDiagramSurface(
+                    snapshot: snapshot,
+                    backdrop: backdrop,
+                    layout: layout,
+                    theme: theme
+                )
+                if !teacherAnnotation.strokes.isEmpty {
+                    let boardRect = CGRect(origin: .zero, size: CGSize(width: LessonSize.board550.width, height: LessonSize.board550.height))
+                    let annotationImage = teacherAnnotation.image(from: boardRect, scale: 2.0)
+                    Image(uiImage: annotationImage)
+                        .resizable()
+                        .frame(width: layout.boardFrame.width, height: layout.boardFrame.height)
+                        .position(x: layout.boardFrame.midX, y: layout.boardFrame.midY)
+                        .allowsHitTesting(false)
+                }
+            }
         }
     }
 }
@@ -2330,6 +2746,7 @@ private struct LessonBoardSyncVisualCanvasView: View {
         }
         let vectorBoard = snapshot.photoLayout == .vectorBoard
         let badges = vectorBoard ? visuals.filter { $0.op == .badgeTag && $0.points.first?.isFinite == true } : []
+        let marks = LessonDiagramMark.resolve(badges)
         let laserPoint = photoLayer == nil || visuals.contains(where: { $0.op == .laserSweep }) ? snapshot.laserCursorPoint : nil
         let lassoOverlay: LessonLassoOverlay? = {
             guard photoLayer != true, let overlay = snapshot.activeLassoOverlay,
@@ -2358,7 +2775,9 @@ private struct LessonBoardSyncVisualCanvasView: View {
 
                 // Pass A：半透明荧光涂亮底层（highlighter_stroke）
                 for v in visuals where v.op == .highlighterStroke {
-                    drawHighlighter(v, in: &context, s: s, pt: pt, rect: rect)
+                    let mark = badges.first { $0.targetText != nil && $0.targetText == v.targetText }
+                        .flatMap { marks[$0.id] }
+                    drawHighlighter(v, mark: mark, in: &context, s: s, pt: pt, rect: rect)
                 }
 
                 // Pass B：持久态几何线段、虚线辅助线、对齐虚线、弧线括号标签与原地微标
@@ -2377,6 +2796,7 @@ private struct LessonBoardSyncVisualCanvasView: View {
 
                 if !badges.isEmpty {
                     let hasEllipse = snapshot.visibleObjects.contains { $0.kind == .ring && $0.visibleFraction > 0 }
+                    drawMeasurements(badges, marks: marks, hasEllipse: hasEllipse, in: &context, scale: s, pt: pt)
                     var requests: [LessonVectorBadgeRequest] = []
                     var symbols: [(LessonActiveSyncVisual, GraphicsContext.ResolvedSymbol, CGFloat)] = []
                     for badge in badges {
@@ -2390,7 +2810,8 @@ private struct LessonBoardSyncVisualCanvasView: View {
                             size: CGSize(width: label.size.width * factor, height: label.size.height * factor),
                             points: points,
                             isArea: badge.contentText?.hasPrefix("S=") == true,
-                            measurement: hasEllipse ? LessonAxisMeasurement(target: badge.targetText, points: points) : nil
+                            measurement: hasEllipse ? LessonAxisMeasurement(target: badge.targetText, points: points) : nil,
+                            arc: LessonVectorAngle(marks[badge.id], scale: s, map: pt)
                         ))
                         symbols.append((badge, label, factor))
                     }
@@ -2402,7 +2823,7 @@ private struct LessonBoardSyncVisualCanvasView: View {
                         guard let frame = frames[badge.id] else { continue }
                         var layer = context
                         layer.opacity = badge.opacity * min(1, badge.progress * 2)
-                        let ink = badge.colorRole == .highlighter ? palette.strategy : palette.color(for: badge.colorRole)
+                        let ink = palette.measurementInk(badge, mark: marks[badge.id])
                         if let measurement = request.measurement {
                             var scaleLine = Path()
                             scaleLine.move(to: measurement.start)
@@ -2466,7 +2887,7 @@ private struct LessonBoardSyncVisualCanvasView: View {
             } symbols: {
                 ForEach(badges) { badge in
                     if let label = badge.contentText?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
-                        let ink = badge.colorRole == .highlighter ? palette.strategy : palette.color(for: badge.colorRole)
+                        let ink = palette.measurementInk(badge, mark: marks[badge.id])
                         let scale = (boardFrame?.width ?? 550) / 550
                         LessonMathRichLineView(text: label, baseInkColor: ink, fontSize: min(18, max(13.5, 15.5 * scale)))
                             .equatable()
@@ -2476,6 +2897,44 @@ private struct LessonBoardSyncVisualCanvasView: View {
                             .background(palette.background.opacity(0.90), in: RoundedRectangle(cornerRadius: 4))
                             .tag(badge.id)
                     }
+                }
+            }
+        }
+    }
+
+    private func drawMeasurements(
+        _ badges: [LessonActiveSyncVisual], marks: [String: LessonDiagramMark], hasEllipse: Bool,
+        in context: inout GraphicsContext, scale: CGFloat, pt: (LessonPoint) -> CGPoint
+    ) {
+        // 先铺透明面积，再描线和角，最后由文字层写数值。每个标记和它的数值共享进度。
+        for areaPass in [true, false] {
+            for badge in badges {
+                guard let mark = marks[badge.id] else { continue }
+                let color = palette.measurementInk(badge, mark: mark).opacity(badge.opacity)
+                var path = Path()
+                let width = max(1.8, min(3.2, scale * 2.2))
+                let style = StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
+                switch mark.shape {
+                case .angle(let arc) where !areaPass:
+                    path.addArc(center: pt(arc.vertex), radius: arc.radius * scale,
+                                startAngle: .radians(arc.start), endAngle: .radians(arc.start + arc.sweep * badge.progress),
+                                clockwise: arc.sweep < 0)
+                    context.stroke(path, with: .color(color), style: style)
+                case .segment(let a, let b) where !areaPass:
+                    // 长半轴和焦距已有同色的尺寸线。
+                    if hasEllipse, badge.targetText == "a" || badge.targetText == "c" { continue }
+                    let inset = min(0.15, 4.5 / a.distance(to: b))
+                    path.move(to: pt(a + (b - a) * inset))
+                    path.addLine(to: pt(a + (b - a) * (inset + (1 - 2 * inset) * badge.progress)))
+                    context.stroke(path, with: .color(color), style: style)
+                case .region(let points) where areaPass:
+                    path.addLines(points.map(pt))
+                    path.closeSubpath()
+                    if badge.contentText?.hasPrefix("周长=") != true {
+                        context.fill(path, with: .color(color.opacity(0.12 * badge.progress)))
+                    }
+                    context.stroke(path, with: .color(color.opacity(0.78 * badge.progress)), style: style)
+                default: continue
                 }
             }
         }
@@ -2563,6 +3022,7 @@ private struct LessonBoardSyncVisualCanvasView: View {
 
     private func drawHighlighter(
         _ v: LessonActiveSyncVisual,
+        mark: LessonDiagramMark?,
         in context: inout GraphicsContext,
         s: CGFloat,
         pt: (LessonPoint) -> CGPoint,
@@ -2575,7 +3035,12 @@ private struct LessonBoardSyncVisualCanvasView: View {
                 return
             }
             let path: Path
-            if let ellipse = LessonVectorBoardGeometry.targetEllipse(v, in: snapshot.visibleObjects) {
+            if case .angle(let arc) = mark?.shape {
+                var traced = Path()
+                traced.addArc(center: pt(arc.vertex), radius: s * arc.radius, startAngle: .radians(arc.start),
+                              endAngle: .radians(arc.start + arc.sweep * v.progress), clockwise: arc.sweep < 0)
+                path = traced
+            } else if let ellipse = LessonVectorBoardGeometry.targetEllipse(v, in: snapshot.visibleObjects) {
                 let full = Path(ellipseIn: rect(ellipse))
                 path = v.progress >= 1 ? full : full.trimmedPath(from: 0, to: v.progress)
             } else {
@@ -2585,8 +3050,8 @@ private struct LessonBoardSyncVisualCanvasView: View {
                     line.addLines(points.map { pt(LessonPoint(x: $0.x, y: $0.y)) })
                 }
             }
-            let warm = v.colorRole == .highlighter || v.colorRole == .default
-            let ink = warm ? Color(red: 0.95, green: 0.47, blue: 0.04) : palette.color(for: v.colorRole)
+            let warm = mark == nil && (v.colorRole == .highlighter || v.colorRole == .default)
+            let ink = warm ? Color(red: 0.95, green: 0.47, blue: 0.04) : palette.measurementInk(v, mark: mark)
             let wash = warm ? palette.highlighter : ink.opacity(0.24)
             context.stroke(path, with: .color(wash.opacity(v.opacity)),
                            style: StrokeStyle(lineWidth: min(19, max(8, 13 * s)), lineCap: .round, lineJoin: .round))
@@ -3474,7 +3939,19 @@ struct LessonMathRichLineView: View, Equatable {
     }
 
     var body: some View {
-        let segments = LessonMathTextFormatter.tokenizeLine(text, highlights: highlightRanges, wrapProse: wrapProse)
+        if wrapProse && text.contains(where: \.isNewline) {
+            let rows = LessonMathTextFormatter.tokenizeProseRows(text, highlights: highlightRanges)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(rows.indices, id: \.self) { i in
+                    mathRow(rows[i])
+                }
+            }
+        } else {
+            mathRow(LessonMathTextFormatter.tokenizeLine(text, highlights: highlightRanges, wrapProse: wrapProse))
+        }
+    }
+
+    private func mathRow(_ segments: [LessonMathTextFormatter.Segment]) -> some View {
         LessonWrapFlowLayout(horizontalSpacing: 2, verticalSpacing: 6) {
             ForEach(segments) { segment in
                 switch segment {
@@ -3680,7 +4157,15 @@ public struct LessonBoardVectorCanvasView: View {
                 let dash: [CGFloat] = obj.style.dashed ? [8 * s, 6 * s] : []
                 let style = StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round, dash: dash)
 
-                if vectorBoard, let ellipse = LessonVectorBoardGeometry.completedEllipse(obj) {
+                if vectorBoard, obj.kind == .arc, let c = obj.geometry.points.first, c.isFinite,
+                   let r = obj.geometry.radius, r.isFinite, r > 0,
+                   let start = obj.geometry.startDeg, let end = obj.geometry.endDeg, start.isFinite, end.isFinite {
+                    var path = Path()
+                    path.addArc(center: pt(c), radius: r * s, startAngle: .degrees(start),
+                                endAngle: .degrees(start + (end - start) * obj.visibleFraction), clockwise: end < start)
+                    context.stroke(path, with: .color(color), style: style)
+                    if needsTip, let tip = path.currentPoint { drawTip(tip, color: color, in: &context) }
+                } else if vectorBoard, let ellipse = LessonVectorBoardGeometry.completedEllipse(obj) {
                     let bounds = CGRect(x: ox + ellipse.x * s, y: oy + ellipse.y * s,
                                         width: ellipse.width * s, height: ellipse.height * s)
                     context.stroke(Path(ellipseIn: bounds), with: .color(color), style: style)

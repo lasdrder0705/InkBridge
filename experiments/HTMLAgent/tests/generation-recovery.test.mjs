@@ -1,6 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {runTask} from '../src/agent.js';
+import {native} from '../src/bridge.js';
+import {ModelRequestTimeout} from '../src/model-timeout.js';
 import {blankHTML} from '../src/example.js';
 import {fromHTML} from '../src/project.js';
 import {chatCompletion,ChatResponseError} from '../src/dsh-go/chat-stream.js';
@@ -97,7 +99,7 @@ function sse(batch,number){
   const frames=[event({role:'assistant',reasoning_content:'本机协议样本'})];
   for(const [index,[name,args]] of tools.entries()){
     const full=JSON.stringify(args);
-    const data=cut?full.slice(0,-4):full;
+    const data=cut===true||cut===index?full.slice(0,-4):full;
     for(let i=0;i<data.length;i+=67){
       frames.push(event({tool_calls:[{index,type:'function',
         id:!i?'test_'+number+'_'+index:i%2?'':undefined,function:{name,arguments:data.slice(i,i+67)}}]}));
@@ -231,6 +233,410 @@ test('Ollama 结束异常、参数缺失或混合损坏工具时整批不执行'
   }
 });
 
+test('完整开发任务在复查修复时超时，同一工具循环接回原始报错与读文件结果，不重放写入',async()=>{
+  const writes=[],seen=[],steps=[],outputs=[],usage=[];
+  const batches=[
+    {tools:[['write_document',{html:firstPage}]]},
+    {text:'完成初稿'},
+    {tools:[['list_files',{}],['read_file',{path:'index.html'}]]},
+    {timeout:'stall'},
+    {text:'已修复完成'},
+    {tools:[['replace_text',{changes:[{before:'焦点和准线',after:'练习题'}]}]]},
+    {text:'修复完成'}
+  ];
+  const result=await runTask({
+    project:active(blank()),canWrite:true,automatic:true,autoRecoverArguments:true,autoRecoverTimeout:true,
+    prompt,config:{...configured({...connection,model:'k3.1-pro'},prefs),onModelOutput:o=>outputs.push(o),
+      onModelUsage:u=>usage.push(u)},harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async body=>{
+      const req=JSON.parse(body);
+      seen.push(req.messages);
+      const batch=batches[seen.length-1];
+      assert.ok(batch,'不能从头重复模型请求');
+      if(batch.timeout)throw new ModelRequestTimeout(batch.timeout);
+      return sse(batch,seen.length);
+    },raw,signal),
+    onChange:doc=>writes.push(doc.source),onStep:s=>steps.push({...s}),
+    runTests:async(html,options)=>{
+      const ok=html.includes('练习题');
+      return {...options,ok,visualOk:true,checks:[],errors:ok?[]:['首屏缺少练习题']};
+    }
+  });
+  assert.equal(result.stopped,false);
+  assert.equal(result.incomplete,false);
+  assert.ok(result.reports.length>0&&result.reports.every(r=>r.ok));
+  assert.deepEqual(writes,[firstPage,firstPage.replace('焦点和准线','练习题')]);
+  assert.equal(seen.length,7);
+  assert.deepEqual(seen[4].slice(0,-1),seen[3]);
+  assert.match(JSON.stringify(seen[4]),/首屏缺少练习题/);
+  assert.match(JSON.stringify(seen[4].at(-1)),/中途停止输出.*保留已成功/);
+  assert.doesNotMatch(JSON.stringify(seen[5]),/中途停止输出/);
+  assert.match(JSON.stringify(seen[5].at(-1)),/复查仍未通过/);
+  assert.equal(outputs.length,5);
+  assert.equal(usage.length,7);
+  assert.deepEqual(steps.filter(s=>s.name==='recover_timeout').map(s=>s.status),['busy','ok']);
+});
+
+const damagedQuiz = firstPage.replace('</body>',()=>"\n<script>\nconst items=[\n['$\\underbrace{x}$','$\\frac{1}{3}$'],\nconst ready=true;\n</script></body>");
+const fixedQuiz = damagedQuiz.replace('\\underbrace','\\\\underbrace').replace('\\frac','\\\\frac').replace('const ready','];\nconst ready');
+function quizProbe(html,options) {
+  const i=html.indexOf("'$\\underbrace");
+  const error='脚本错误（第 '+html.slice(0,i).split('\n').length+' 行）：SyntaxError: \\u can only be followed by a Unicode character sequence';
+  return {...options,ok:i<0,visualOk:true,errors:i<0?[]:[error],checks:[]};
+}
+
+test('完整权限下自动复测同一组操作，只有已通过的候选才更新稿件并告知模型新修订号', async()=>{
+  for (const resume of [false,true]) {
+    const requests=[],probes=[],writes=[];
+    const batches=resume ? [{text:'已检查'}] : [
+      {tools:[['write_document',{html:damagedQuiz}]]},
+      {tools:[['run_browser',{actions:[{op:'evaluate',code:'document.title'}]}]]},
+      {text:'已检查'}
+    ];
+    const result=await runTask({
+      project:resume?fromHTML('填空',damagedQuiz):active(blank()),canWrite:!resume,automatic:true,prompt,
+      config:{...configured(connection,prefs),resumeGeneration:resume,resumeSavedDraft:resume},harness:prefs.harness,
+      transmit:(raw,signal)=>chatCompletion(async body=>{
+        requests.push(JSON.parse(body).messages);
+        return sse(batches[requests.length-1],requests.length);
+      },raw,signal),
+      onChange:doc=>writes.push(doc.source),
+      runTests:async(html,options)=>{probes.push(options);return quizProbe(html,options)}
+    });
+    assert.equal(result.changed,true);
+    assert.equal(result.project.source,fixedQuiz);
+    assert.deepEqual(writes,resume?[fixedQuiz]:[damagedQuiz,fixedQuiz]);
+    assert.ok(result.reports.every(r=>r.ok));
+    assert.deepEqual(probes[0],probes[1]);
+    assert.match(JSON.stringify(requests.at(-1)),/已自动修正 2 处公式字符串转义并补齐数据数组结尾/);
+    assert.match(JSON.stringify(requests.at(-1)),/revision\\?":(1|2)/);
+    assert.equal(requests.length,batches.length);
+  }
+});
+
+test('不在浏览普通文档、计划、只读、手动审批、复测失败和取消时自动写入', async()=>{
+  for (const kind of ['ordinary','plan','readOnly','manual','visual','check','exception','abort']) {
+    const writes=[],requests=[],controller=new AbortController();
+    let probes=0;
+    const task=runTask({
+      project:fromHTML('填空',damagedQuiz),canWrite:false,automatic:kind!=='manual',prompt,
+      readOnly:kind==='readOnly',plan:kind==='plan',signal:controller.signal,
+      config:{...configured(connection,prefs),resumeGeneration:true,resumeSavedDraft:kind!=='ordinary'},harness:prefs.harness,
+      transmit:(raw,signal)=>chatCompletion(async body=>{
+        requests.push(JSON.parse(body).messages);
+        return sse({text:'已查看'},requests.length);
+      },raw,signal),
+      onChange:doc=>writes.push(doc.source),
+      runTests:async(html,options)=>{
+        probes++;
+        const report=quizProbe(html,options);
+        if(!report.ok)return report;
+        if(kind==='exception')throw new Error('复测失败');
+        if(kind==='abort')controller.abort();
+        if(kind==='visual')report.visualOk=false;
+        if(kind==='check')report.checks=[{ok:false,detail:'断言未通过'}];
+        return report;
+      }
+    });
+    if(kind==='abort')await assert.rejects(task,{name:'AbortError'});
+    else assert.equal((await task).project.source,damagedQuiz);
+    assert.deepEqual(writes,[]);
+    if(['visual','check','exception','abort'].includes(kind)) {
+      assert.equal(probes,2);
+      if(kind!=='abort')assert.match(JSON.stringify(requests[0]),/inline\/script-1.js 第 3 行/);
+    } else assert.equal(probes,0);
+  }
+});
+
+test('两次无效浏览器指令后独立检查现稿，把复测结果连同具体错误反馈给模型，再执行修正的交互测试',async()=>{
+  const batches=[
+    {tools:[['write_document',{html:damagedQuiz}]]},
+    {tools:[['run_browser',{actions:[{op:'evaluate'}]}]]},
+    {tools:[['run_browser',{actions:[{op:'evaluate',caption:'无效脚本字段'}]}]]},
+    {tools:[['run_browser',{actions:[{op:'assert',code:'document.title.length>0'}]}]]},
+    {text:'已验证'}
+  ];
+  const requests=[],probes=[],writes=[];
+  const result=await runTask({
+    project:active(blank()),canWrite:true,automatic:true,prompt,autoRecoverArguments:true,
+    config:configured(connection,prefs),harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async body=>{
+      requests.push(JSON.parse(body).messages);
+      return sse(batches[requests.length-1],requests.length);
+    },raw,signal),
+    onChange:doc=>writes.push(doc.source),
+    runTests:async(html,options)=>{probes.push(options.actions);return quizProbe(html,options)}
+  });
+  assert.deepEqual(writes,[damagedQuiz,fixedQuiz]);
+  assert.deepEqual(probes,[[],[],[{op:'assert',code:'document.title.length>0'}]]);
+  const last=JSON.stringify(requests[3].at(-1));
+  assert.match(last,/actions\[0\]\.code/);
+  assert.match(last,/已自动修正 2 处公式字符串/);
+  assert.doesNotMatch(last,/无效脚本字段/);
+  assert.equal(result.incomplete,false);
+});
+
+test('原生超时标记仅对模型接口生效，主动取消、非全权限和普通错误不补发',async()=>{
+  const original=globalThis.window;
+  const message={modelError:'timeout',phase:'first'};
+  globalThis.window={webkit:{messageHandlers:{lab:{postMessage:async()=>message}}}};
+  try{
+    for(const phase of ['first','stall','duration','transport']){
+      message.phase=phase;
+      await assert.rejects(native('model'),e=>e instanceof ModelRequestTimeout&&e.phase===phase);
+      assert.deepEqual(await native('check'),message);
+    }
+  }finally{
+    if(original===undefined)delete globalThis.window;
+    else globalThis.window=original;
+  }
+  for(const options of [{automatic:false},{plan:true},{readOnly:true},{autoRecoverTimeout:false},{stop:true},{http:true}]){
+    let count=0;
+    const c=new AbortController();
+    await assert.rejects(runTask({
+      project:active(blank()),canWrite:true,automatic:true,autoRecoverTimeout:true,autoRecoverArguments:true,prompt,
+      config:configured(connection,prefs),harness:prefs.harness,signal:c.signal,...options,
+      transmit:async()=>{
+        count++;
+        if(options.http)throw new Error('模拟非网关超时');
+        throw new ModelRequestTimeout('first');
+      },
+      onStep:s=>{if(options.stop&&s.name==='recover_timeout')c.abort()},
+      onChange:()=>assert.fail('不应写入')
+    }),e=>options.stop?e.name==='AbortError':options.http?e.message==='模拟非网关超时':e instanceof ModelRequestTimeout);
+    assert.equal(count,1);
+  }
+});
+
+test('evaluate 缺少 code 后遇到超时，补发仍保留具体参数说明，同批写入不提前生效',async()=>{
+  const seen=[],writes=[],checks=[];
+  const batches=[
+    {tools:[['write_document',{html:firstPage}],['run_browser',{actions:[{op:'read'},{op:'evaluate',caption:'非法字段内容'}]}]]},
+    {timeout:'duration'},
+    {tools:[['write_document',{html:firstPage}]]},
+    {tools:[['run_browser',{actions:[{op:'evaluate',code:'document.title'}]}]]},
+    {text:'写入完成'}
+  ];
+  const result=await runTask({
+    project:active(blank()),canWrite:true,automatic:true,autoRecoverTimeout:true,autoRecoverArguments:true,prompt,
+    config:configured(connection,prefs),harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async body=>{
+      seen.push(JSON.parse(body).messages);
+      const batch=batches[seen.length-1];
+      if(batch.timeout)throw new ModelRequestTimeout(batch.timeout);
+      return sse(batch,seen.length);
+    },raw,signal),
+    onChange:doc=>writes.push([seen.length,doc.source]),
+    runTests:async(html,options)=>{checks.push(options.actions);return {...options,ok:true,visualOk:true,checks:[]}}
+  });
+  assert.deepEqual(writes,[[3,firstPage]]);
+  assert.equal(result.incomplete,false);
+  for(const ix of [1,2]){
+    assert.match(JSON.stringify(seen[ix].at(-1)),/第 2 个工具 run_browser，参数 actions\[1\]\.code.*document.title/);
+    assert.doesNotMatch(JSON.stringify(seen[ix]),/非法字段内容/);
+  }
+  assert.ok(checks.some(list=>list?.[0]?.code==='document.title'));
+});
+
+test('写入后耗尽单步重试，换一步接管，再无进展则暂停，最后一份工作副本只写一次',async()=>{
+  let count=0;
+  const writes=[];
+  await assert.rejects(runTask({
+    project:active(blank()),canWrite:true,automatic:true,autoRecoverTimeout:true,autoRecoverArguments:true,prompt,
+    config:configured(connection,prefs),harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async()=>{
+      count++;
+      if(count===1)return sse({tools:[['write_document',{html:firstPage}]]},1);
+      throw new ModelRequestTimeout('transport');
+    },raw,signal),
+    onChange:doc=>writes.push(doc.source),
+    runTests:async(html,options)=>({...options,ok:true,visualOk:true,checks:[]})
+  }),e=>e instanceof ModelRequestTimeout&&e.recoveries===2&&e.budgetReached);
+  assert.equal(count,7);
+  assert.deepEqual(writes,[firstPage]);
+});
+
+test('全权限下工具参数损坏只重请当前一步，保留已写的公式和工具结果，最终检查完整工作副本',async()=>{
+  const book=blank(),task=editingTask(book),seen=[],writes=[],checks=[],steps=[];
+  const page=firstPage.replace('焦点和准线','公式填空');
+  const formula=String.raw`<p>椭圆 $\frac{x^2}{a^2}+\frac{y^2}{b^2}=1$</p>`;
+  const patch=after=>['replace_text',{changes:[{before:'</main>',after:after+'</main>'}]}];
+  const batches=[
+    {tools:[['write_document',{html:page}]]},
+    {tools:[patch('<p>三角函数</p>')]},
+    {tools:[patch('<p>不得执行的半批</p>'),patch('禁止回传的残片')],cut:1,used:1400},
+    {tools:[patch(formula)]},
+    {text:'完成'}
+  ];
+  const result=await runTask({
+    project:active(book),canWrite:true,automatic:true,autoRecoverArguments:true,prompt:'制作高中公式填空，包括椭圆',
+    config:configured({...connection,model:'k3.1-pro',effort:'high'},prefs),harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async body=>{
+      const req=JSON.parse(body),index=seen.length;
+      seen.push(req);
+      assert.ok(batches[index],'不可重复执行已完成的工具');
+      return sse(batches[index],index);
+    },raw,signal),
+    onStep:s=>steps.push(s),
+    onChange:doc=>{writes.push(doc.source);task.write(doc,'本机填空测试')},
+    runTests:async(html,options)=>{checks.push(html);return {...options,ok:true,visualOk:true,checks:[]}}
+  });
+  const expected=page.replace('</main>','<p>三角函数</p>'+formula+'</main>');
+  assert.equal(seen.length,5);
+  assert.equal(writes.length,3);
+  assert.equal(result.project.source,expected);
+  assert.equal(result.changed,true);
+  assert.equal(result.incomplete,false);
+  assert.equal(result.stopped,false);
+  assert.equal(result.inputTokens,5*3500);
+  assert.equal(result.outputTokens,4*128+1400);
+  assert.deepEqual(seen[3].messages.slice(0,-1),seen[2].messages);
+  const correction=JSON.stringify(seen[3].messages.at(-1));
+  assert.match(correction,/参数.*JSON/);
+  assert.match(correction,/第 2 个工具 replace_text，参数 changes\[0\]\.after，第 1 行第 \d+ 列.*缺少结束双引号/);
+  assert.match(correction,/重新提交修正后的完整工具调用/);
+  assert.doesNotMatch(JSON.stringify([steps,seen,result.sessionState,writes]),/不得执行的半批|禁止回传的残片/);
+  assert.equal(steps.filter(s=>s.name==='recover_arguments'&&s.status==='ok').length,1);
+  assert.ok(checks.length>0&&checks.every(html=>html.includes('三角函数')&&html.includes('椭圆')));
+  task.complete(true);
+  assert.equal(active(reopen(book)).source,expected);
+});
+
+test('同一步连续纠正两次，写入成功后另一步残缺还能纠正，错误提示不累积',async()=>{
+  const seen=[],writes=[],steps=[],usage=[];
+  const patch=['replace_text',{changes:[{before:'抛物线',after:'椭圆'}]}];
+  const create=['write_document',{html:firstPage}];
+  const batches=[
+    {tools:[create],cut:true,end:null},
+    {tools:[create],cut:true},
+    {tools:[create]},
+    {tools:[patch],cut:true},
+    {tools:[patch]},
+    {text:'完成'}
+  ];
+  const res=await runTask({
+    project:active(blank()),canWrite:true,automatic:false,autoRecoverArguments:true,prompt,
+    config:{...configured(connection,prefs),onModelUsage:u=>usage.push(u)},harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async body=>{
+      seen.push(JSON.parse(body).messages);
+      return sse(batches[seen.length-1],seen.length);
+    },raw,signal),
+    onChange:doc=>writes.push(doc.source),onStep:s=>steps.push({...s}),
+    runTests:async(html,options)=>({...options,ok:true,visualOk:true,checks:[]})
+  });
+  assert.deepEqual(writes,[firstPage,firstPage.replace('抛物线','椭圆')]);
+  assert.equal(res.steps,6);
+  assert.equal(res.inputTokens,6*3500);
+  assert.equal(res.outputTokens,6*128);
+  assert.equal(usage.length,6);
+  assert.equal(steps.filter(s=>s.name==='recover_arguments'&&s.status==='ok').length,2);
+  assert.deepEqual(seen[1].slice(0,-1),seen[0]);
+  assert.deepEqual(seen[2].slice(0,-1),seen[0]);
+  assert.match(JSON.stringify(seen[1].at(-1)),/第 1 次错误.*write_document，参数 html/);
+  assert.match(JSON.stringify(seen[2].at(-1)),/第 2 次错误.*进一步缩小/);
+  assert.doesNotMatch(JSON.stringify(seen[3]),/本步骤第/);
+  assert.match(JSON.stringify(seen[4].at(-1)),/第 1 次错误.*replace_text/);
+  assert.doesNotMatch(JSON.stringify(seen[5]),/本步骤第/);
+});
+
+test('参数是合法 JSON 但缺少必填字段时，整批退回，模型修正后才执行',async()=>{
+  const seen=[],writes=[];
+  const batches=[
+    {tools:[['write_document',{html:firstPage}],['replace_text',{changes:[
+      {before:'不应回传的词',after:'无效批次'},{before:'抛物线'}
+    ]}]]},
+    {tools:[['write_document',{html:firstPage.replace('抛物线','椭圆')}]]},
+    {text:'完成'}
+  ];
+  const result=await runTask({
+    project:active(blank()),canWrite:true,automatic:true,autoRecoverArguments:true,prompt,
+    config:configured(connection,prefs),harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async body=>{
+      seen.push(JSON.parse(body).messages);
+      return sse(batches[seen.length-1],seen.length);
+    },raw,signal),
+    onChange:doc=>writes.push(doc.source),
+    runTests:async(html,options)=>({...options,ok:true,visualOk:true,checks:[]})
+  });
+  assert.equal(writes.length,1);
+  assert.equal(writes[0],firstPage.replace('抛物线','椭圆'));
+  assert.match(JSON.stringify(seen[1].at(-1)),/第 2 个工具 replace_text，参数 changes\[1\]\.after.*缺少必填字段.*字符串/);
+  assert.doesNotMatch(JSON.stringify(seen),/不应回传的词|无效批次/);
+  assert.equal(result.incomplete,false);
+  assert.equal(result.outputTokens,3*128);
+});
+
+test('纠正时仅口头宣告完成不能替代实际调用，未通过校验的答复不会写入对话',async()=>{
+  const seen=[],outputs=[],writes=[];
+  const batches=[
+    {tools:[['write_document',{}]],text:'错误调用的说明'},
+    {text:'还未调用就声称完成'},
+    {tools:[['write_document',{html:firstPage}]]},
+    {text:'已写入'}
+  ];
+  const res=await runTask({
+    project:active(blank()),canWrite:true,automatic:true,autoRecoverArguments:true,prompt,
+    config:{...configured(connection,prefs),onModelOutput:o=>outputs.push(o)},harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async body=>{
+      seen.push(JSON.parse(body).messages);
+      return sse(batches[seen.length-1],seen.length);
+    },raw,signal),
+    onChange:doc=>writes.push(doc.source),
+    runTests:async(html,options)=>({...options,ok:true,visualOk:true,checks:[]})
+  });
+  assert.deepEqual(writes,[firstPage]);
+  assert.match(JSON.stringify(seen[2].at(-1)),/未收到修正后的工具调用.*write_document，参数 html/);
+  assert.doesNotMatch(JSON.stringify([outputs,seen,res.sessionState]),/还未调用就声称完成|错误调用的说明/);
+  assert.deepEqual(outputs.map(o=>o.hasTools),[true,false]);
+});
+
+test('文本兼容模式只对可识别的损坏指令要求完整重发，保持文本协议',async()=>{
+  const seen=[],usage=[],writes=[];
+  const batches=[
+    {text:'{"tool":"write_document","args":{"html":"私有残片'},
+    {text:JSON.stringify({tool:'write_document',args:{html:firstPage}})},
+    {text:JSON.stringify({answer:'完成'})}
+  ];
+  const res=await runTask({
+    project:active(blank()),canWrite:true,automatic:false,autoRecoverArguments:true,prompt,
+    config:{...configured(connection,prefs),mode:'text',onModelUsage:u=>usage.push(u)},harness:prefs.harness,
+    transmit:(raw,signal)=>chatCompletion(async body=>{
+      const r=JSON.parse(body);
+      assert.equal(r.tools,undefined);
+      seen.push(r.messages);
+      return sse(batches[seen.length-1],seen.length);
+    },raw,signal),
+    onChange:doc=>writes.push(doc.source),
+    runTests:async(html,options)=>({...options,ok:true,visualOk:true,checks:[]})
+  });
+  assert.deepEqual(writes,[firstPage]);
+  assert.equal(usage.length,3);
+  assert.equal(res.inputTokens,3*3500);
+  assert.match(JSON.stringify(seen[1].at(-1)),/write_document，参数 args\.html.*双引号.*文本兼容模式/);
+  assert.doesNotMatch(JSON.stringify(seen),/私有残片/);
+});
+
+test('只限制同一步连续纠正，关闭自动恢复、只读、计划和取消时都不补发',async()=>{
+  for(const [options,expected] of [
+    [{},3],[{autoRecoverArguments:false},1],[{automatic:false},3],[{readOnly:true},1],[{plan:true},1],[{cancel:true},1]
+  ]){
+    const controller=new AbortController();
+    let attempts=0;
+    await assert.rejects(runTask({
+      project:active(blank()),canWrite:true,automatic:true,autoRecoverArguments:true,prompt,
+      config:configured(connection,prefs),harness:prefs.harness,signal:controller.signal,...options,
+      transmit:(raw,signal)=>chatCompletion(async()=>{
+        attempts++;
+        if(options.cancel)controller.abort();
+        return sse({tools:[['write_document',{html:firstPage}]],cut:true},attempts);
+      },raw,signal),
+      onChange:()=>assert.fail('无效参数不能写入')
+    }),e=>options.cancel?e.name==='AbortError':e instanceof ChatResponseError&&e.reason==='arguments'&&
+      (expected===1||e.argumentRepairs===2&&e.toolIssue.includes('参数 html')));
+    assert.equal(attempts,expected);
+  }
+});
+
 test('autoRecoverLimit 遇到 length 截断时自动降档思考强度与升档额度，保留已写进度并严格限制最多重试 2 次',async()=>{
   const maxPrefs={...defaultPreferences(),efforts:[{key:preferenceKey(connection),value:'max'}]};
   const maxConfig=configured({...connection,output:32768},maxPrefs);
@@ -276,6 +682,7 @@ test('autoRecoverLimit 遇到 length 截断时自动降档思考强度与升档�
     ]);
     assert.match(seen[2].lastUser,/第 1 次降档/);
     assert.match(seen[2].lastUser,/保留已有成果/);
+    assert.match(seen[2].lastUser,/第 1 个工具 replace_text，参数 changes\[0\]\.after/);
     assert.match(seen[3].lastUser,/第 2 次降档/);
     const recoverySteps=steps.filter(s=>s.name==='recover_limit');
     assert.equal(recoverySteps.length,2);

@@ -43,6 +43,11 @@ final class LiveVoiceSessionController {
     var isWritingInk: Bool { activeActionHint != nil }
     var canRetry: Bool { lastError != nil }
     var pipelineProgressText: String? { pipelineState.progressBadgeText }
+    /// 当前是否绑定在 HTML 互动课件画布上。
+    var isAttachedToHTMLSurface: Bool {
+        if case .html = surface { return true }
+        return false
+    }
 
     /// 当普通语音助手收到明确口令“讲这道题”时，先冻结普通助手再通知当前窗口进入讲题模式。
     @ObservationIgnored var onRequestEnterTeachingMode: ((_ utterance: String, _ laserRect: CGRect?) -> Void)?
@@ -89,6 +94,8 @@ final class LiveVoiceSessionController {
     @ObservationIgnored private var surface: AttachedSurface = .none
     @ObservationIgnored private var transport: (any RealtimeSessionTransport)?
     @ObservationIgnored private var eventLoopTask: Task<Void, Never>?
+    /// 原生全双工音频上行与静音收口 `finishAudioInputTurn()` 的严格 FIFO 串行链，防止尾包 PCM 与收口帧乱序超车。
+    @ObservationIgnored private var rawAudioUploadTailTask: Task<Void, Never>?
     @ObservationIgnored private var subtitleClearTask: Task<Void, Never>?
     @ObservationIgnored private var userTranscriptClearTask: Task<Void, Never>?
     @ObservationIgnored private var actionHintClearTask: Task<Void, Never>?
@@ -209,14 +216,7 @@ final class LiveVoiceSessionController {
                 let lines = await stack.visiblePDFTextLines()
                 if sig == self.resolvePaperGeometrySignature(for: session) { self.pdfLandmarks = (sig, lines) }
             }
-            if let sig = self.resolvePaperGeometrySignature(for: session),
-               sig != self.cachedBlankSlots?.signature,
-               let slotsProvider = self.visiblePDFBlankSlotsProvider {
-                let providerSlots = await slotsProvider()
-                if sig == self.resolvePaperGeometrySignature(for: session) && !providerSlots.isEmpty {
-                    self.cachedBlankSlots = (sig, providerSlots)
-                }
-            }
+            await self.refreshPaperBlanksIfNeeded(session)
             let landmarks = self.resolvePaperPageLandmarks(for: session, viewportBounds: vp)
             guard !landmarks.isEmpty,
                   let data = try? JSONSerialization.data(
@@ -279,7 +279,7 @@ final class LiveVoiceSessionController {
     ) {
         surface = .html(controller: WeakBox(controller))
 
-        committer.stagingOverlayView.viewportSource = nil
+        committer.stagingOverlayView.viewportSource = controller.hostViewController?.htmlInkViewportView
         fusionCoordinator.viewportBoundsProvider = { [weak controller] in
             guard let controller else { return nil }
             return HTMLLiveInkCommitRegistry.shared.delegate(for: controller)?.htmlViewportBounds
@@ -573,6 +573,8 @@ final class LiveVoiceSessionController {
         isActive = false
         eventLoopTask?.cancel()
         eventLoopTask = nil
+        rawAudioUploadTailTask?.cancel()
+        rawAudioUploadTailTask = nil
         subtitleClearTask?.cancel()
         subtitleClearTask = nil
         userTranscriptClearTask?.cancel()
@@ -646,10 +648,28 @@ final class LiveVoiceSessionController {
             }
             return
         }
-        isMuted.toggle()
-        audioEngine.setMuted(isMuted)
-        if isMuted {
+        setMuted(!isMuted)
+    }
+
+    /// 切换麦克风静音状态（未暂停/未结束会话）：
+    /// - 关闭麦克风瞬间立刻结算尚未提交的末段语音（端侧 SenseVoice / SFSpeech / 云端 WAV 冲刷；
+    ///   原生全双工通道按协议发送 `audioStreamEnd` / `input_audio_buffer.commit` 提示服务端开始思考）；
+    /// - 绝不中断、取消或阻滞在途思考、工具执行、落墨提交、语音播报、快捷文本输入与 `SkydivePipelineEngine` 多步流水线；
+    /// - 仅屏蔽静音后的后续新麦克风输入，取消静音后无缝恢复收音。
+    func setMuted(_ muted: Bool) {
+        guard isActive, !isTextOnlySession else { return }
+        guard isMuted != muted else { return }
+        isMuted = muted
+        if muted {
             isSpeechDetected = false
+            audioEngine.setMuted(true, flushPendingSpeech: true)
+            if let activeTransport = transport, activeTransport.consumesRawAudioStream {
+                enqueueRawAudioTransportOp {
+                    await activeTransport.finishAudioInputTurn()
+                }
+            }
+        } else {
+            audioEngine.setMuted(false)
         }
     }
 
@@ -672,6 +692,8 @@ final class LiveVoiceSessionController {
         isTurnRequestInFlight = false
         turnInFlightSafetyTask?.cancel()
         turnInFlightSafetyTask = nil
+        rawAudioUploadTailTask?.cancel()
+        rawAudioUploadTailTask = nil
         audioEngine.flushPlaybackImmediately()
         if let transport {
             suppressOutputAudioUntilInterrupted = true
@@ -855,6 +877,8 @@ final class LiveVoiceSessionController {
         audioEngine.stop()
         eventLoopTask?.cancel()
         eventLoopTask = nil
+        rawAudioUploadTailTask?.cancel()
+        rawAudioUploadTailTask = nil
 
         let streamingTransport = StreamingVoiceFallbackTransport(
             config: fallbackConfig,
@@ -1001,12 +1025,21 @@ final class LiveVoiceSessionController {
         )
     }
 
+    private func enqueueRawAudioTransportOp(_ operation: @escaping @Sendable () async -> Void) {
+        let previous = rawAudioUploadTailTask
+        rawAudioUploadTailTask = Task {
+            _ = await previous?.value
+            guard !Task.isCancelled else { return }
+            await operation()
+        }
+    }
+
     // MARK: - 音频回调与事件循环
 
     private func configureAudioCallbacks(for activeTransport: any RealtimeSessionTransport) {
-        audioEngine.onPCMChunk = { [weak activeTransport] pcm16, sampleRate in
-            guard let activeTransport, activeTransport.consumesRawAudioStream else { return }
-            Task {
+        audioEngine.onPCMChunk = { [weak self, weak activeTransport] pcm16, sampleRate in
+            guard let self, let activeTransport, activeTransport.consumesRawAudioStream else { return }
+            self.enqueueRawAudioTransportOp {
                 await activeTransport.sendAudioPCM(pcm16, sampleRate: sampleRate)
             }
         }
@@ -1483,16 +1516,19 @@ final class LiveVoiceSessionController {
 
     // MARK: - 测试注入与多步动作队列入口（供自动化回归验证完整事件循环与导航屏障）
 
-    /// 绑定受控测试传输层并启动真实串行事件循环（不依赖麦克风或真实网络），供单元测试验证多步连续指令全链路。
+    /// 绑定受控测试传输层并启动真实串行事件循环（不依赖麦克风或真实网络），供单元测试验证多步连续指令与静音不中断全链路。
     func attachTransportForTesting(
         _ testTransport: any RealtimeSessionTransport,
         utterance: String = "",
-        isFallbackStreaming: Bool = true
+        isFallbackStreaming: Bool = true,
+        isTextOnlySession: Bool = true,
+        wireAudioCallbacks: Bool = false
     ) {
         isActive = true
-        isTextOnlySession = true
+        self.isTextOnlySession = isTextOnlySession
+        isMuted = isTextOnlySession
         isFallbackStreamingMode = isFallbackStreaming
-        state = .thinking
+        state = utterance.isEmpty ? .listening : .thinking
         suppressOutputAudioUntilInterrupted = true
         resetTurnTracking()
         if !utterance.isEmpty {
@@ -1507,6 +1543,9 @@ final class LiveVoiceSessionController {
         activeTurnLayoutDirective = nil
         hasResolvedTurnLayoutDirective = true
         transport = testTransport
+        if wireAudioCallbacks {
+            configureAudioCallbacks(for: testTransport)
+        }
         startEventLoop(for: testTransport)
     }
 
@@ -1581,6 +1620,24 @@ final class LiveVoiceSessionController {
         }
 
         if case .aiItemAction(let command) = action {
+            if command.targetBlankID != nil, command.op == .move || command.op == .replace {
+                let serial = layoutDirectorTurnSerial
+                var refreshed = true
+                switch surface {
+                case .paper(let box, _, _, _):
+                    if let session = box.value { await refreshPaperBlanksIfNeeded(session) }
+                case .html(let box):
+                    // 揭晓答案、换行不一定触发原生滚动或缩放，纠正前重新量横线。
+                    refreshed = await box.value?.refreshInteractiveContextForLiveVoice() != nil
+                default: break
+                }
+                guard isActive, transport === activeTransport, layoutDirectorTurnSerial == serial, !Task.isCancelled else { return }
+                guard refreshed else {
+                    await reportBlankCorrectionFailure("页面正在变化，请重新检查当前横线后再纠正",
+                                                       callID: callID, transport: activeTransport)
+                    return
+                }
+            }
             await executeAIItemAction(callID: callID, command: command, transport: activeTransport)
             return
         }
@@ -1647,6 +1704,10 @@ final class LiveVoiceSessionController {
 
         // 所有画布落笔 / 绘图 / 便签指令：先捕获轮次序号并汇聚等待并发中的「视觉排版导演 AI（线程 2）」决策（3.8s 软超时，超时自动平滑降级）
         let expectedSerial = layoutDirectorTurnSerial
+        if case .writeInk(let command) = action, case .paper(let box, _, _, _) = surface,
+           let session = box.value, command.targetBlankID != nil || SkydivePipelineIntentClassifier.isFillBlankIntent(turnUserUtterance) {
+            await refreshPaperBlanksIfNeeded(session)
+        }
         let turnDirective = action.requestsExactPlacement ? nil : await awaitTurnLayoutDirectiveIfNeeded()
         guard isActive,
               transport === activeTransport,
@@ -1667,6 +1728,17 @@ final class LiveVoiceSessionController {
             }
         }
 
+        var action = action
+        if case .writeInk(var write) = action, write.targetBlankID == nil,
+           SkydivePipelineIntentClassifier.isFillBlankIntent(turnUserUtterance) {
+            let vp = fusionCoordinator.viewportBoundsProvider?() ?? .zero
+            if let slot = RealtimeBlankSlot.nearby(for: write, utterance: turnUserUtterance, in: vp,
+                                                   slots: currentVisibleBlankSlots(in: vp)) {
+                write.targetBlankID = slot.id
+                write.verticalAlign = .aboveLine
+                action = .writeInk(write)
+            }
+        }
         let baseContext = buildSynthesisAnchorContext(layoutDirective: turnDirective, action: action)
         let liveStickySummaries = currentVisibleStickyNotes()
         let activeStickyPromptSummaries = liveStickySummaries.map(Self.mapStickyNoteSummary)
@@ -1812,6 +1884,12 @@ final class LiveVoiceSessionController {
             }
 
             guard !synthesized.isEmpty else {
+                if case .writeInk(let cmd) = canvasAction, let blank = cmd.targetBlankID {
+                    let detail = "当前视口无法写入空格 \(blank)，请刷新后按可见 blank_slots 重新定位。"
+                    pipelineEngine.recordStepResult(.init(callID: callID, toolName: canvasAction.toolName, ok: false, summary: detail))
+                    await activeTransport.sendToolResult(callID: callID, outputJSON: Self.encodeCommitResult(strokes: 0, summary: detail, ok: false))
+                    return
+                }
                 await activeTransport.sendToolResult(
                     callID: callID,
                     outputJSON: #"{"ok":false,"reason":"empty_strokes"}"#
@@ -1829,7 +1907,7 @@ final class LiveVoiceSessionController {
                         colorHex: cmd.colorHex ?? context.defaultColorHex,
                         fontSizePt: cmd.fontSizePt,
                         tool: cmd.tool,
-                        verticalAlign: cmd.verticalAlign,
+                        verticalAlign: cmd.verticalAlign ?? (cmd.targetBlankID == nil ? nil : .aboveLine),
                         turnID: layoutDirectorTurnSerial
                     )
                 case .drawShape(let cmd):
@@ -1876,7 +1954,10 @@ final class LiveVoiceSessionController {
                     return
                 }
                 let explicitTargetPageIndex: Int?
-                if let pinnedID = pinnedTargetPaperPageID,
+                if case .writeInk(let cmd) = canvasAction, cmd.targetBlankID != nil {
+                    // 由本次填空的实际落笔中心确定所属页，避免被上次翻页的目标页截走。
+                    explicitTargetPageIndex = nil
+                } else if let pinnedID = pinnedTargetPaperPageID,
                    let pinnedIndex = session.document.index(of: pinnedID),
                    let pageStack = session.canvas as? PageStackController,
                    pageStack.liveVoiceVisiblePages.contains(where: { $0.index == pinnedIndex }) {
@@ -3575,8 +3656,20 @@ final class LiveVoiceSessionController {
         )
     }
 
+    private func refreshPaperBlanksIfNeeded(_ session: EditorSession) async {
+        guard let sig = resolvePaperGeometrySignature(for: session), sig != cachedBlankSlots?.signature else { return }
+        let slots: [RealtimeBlankSlot]
+        if let provider = visiblePDFBlankSlotsProvider {
+            slots = await provider()
+        } else if let stack = session.canvas as? PageStackController {
+            slots = await stack.visiblePDFFillBlankSlots()
+        } else { return }
+        if sig == resolvePaperGeometrySignature(for: session) { cachedBlankSlots = (sig, slots) }
+    }
+
     private func currentVisibleBlankSlots(in viewportBounds: CGRect) -> [RealtimeBlankSlot] {
         guard viewportBounds.width > 10, viewportBounds.height > 10 else { return [] }
+        if case .html(let box) = surface { return box.value?.hostViewController?.htmlBlankSlots ?? [] }
         if case .paper(let sessionBox, _, _, _) = surface, let session = sessionBox.value {
             let sig = resolvePaperGeometrySignature(for: session) ?? ""
             if let cached = cachedBlankSlots, cached.signature == sig {
@@ -3604,7 +3697,6 @@ final class LiveVoiceSessionController {
                         ))
                     }
                 }
-                cachedBlankSlots = (sig, slots)
                 return slots
             }
         }
@@ -3645,6 +3737,13 @@ final class LiveVoiceSessionController {
         return pool.last
     }
 
+    private func reportBlankCorrectionFailure(_ detail: String, callID: String, transport: any RealtimeSessionTransport) async {
+        let step = SkydivePipelineStepResult(callID: callID, toolName: "ai_item_action", ok: false, summary: detail)
+        pipelineEngine.recordStepResult(step)
+        showTransientActionHint(detail, duration: 2.2)
+        await transport.sendToolResult(callID: callID, outputJSON: step.toJSONString())
+    }
+
     private func executeAIItemAction(
         callID: String,
         command: AIItemActionCommand,
@@ -3659,7 +3758,22 @@ final class LiveVoiceSessionController {
         var placedBBox1000: [Int]?
         var erasedCount: Int?
 
-        switch command.op {
+        var operation = command.op
+        if let blankID = command.targetBlankID, operation == .move || operation == .replace {
+            guard let slot = context.blankSlots.first(where: { $0.id.caseInsensitiveCompare(blankID) == .orderedSame }) else {
+                await reportBlankCorrectionFailure("当前无可填写的 \(blankID)，请检查最新 blank_slots",
+                                                   callID: callID, transport: activeTransport)
+                return
+            }
+            // 旧版可能已把文字写得比横线还宽。仅平移会盖住相邻印刷文字，按原内容重新适配。
+            if operation == .move, case .html = surface,
+               let item = resolveTargetAIItem(requestedID: command.itemID, viewportBounds: viewportBounds),
+               item.kind == .writeInk, let ink = projectCommittedAIItemToViewport(item) {
+                let area = slot.writingRect(in: viewportBounds)
+                if ink.width > area.width + 0.5 || ink.height > area.height + 0.5 { operation = .replace }
+            }
+        }
+        switch operation {
         case .list:
             let visible = currentVisibleCommittedAIItems(in: viewportBounds)
             ok = true
@@ -3723,11 +3837,8 @@ final class LiveVoiceSessionController {
             let deltaVP: CGPoint
             if let blankID = command.targetBlankID,
                let slot = context.blankSlots.first(where: { $0.id.caseInsensitiveCompare(blankID) == .orderedSame }) {
-                let slotRect = slot.rect(in: viewportBounds)
-                let baseY = slot.baselinePointY(in: viewportBounds)
-                let targetMinX = slotRect.minX + min(8.0, slotRect.width * 0.05)
-                let targetMaxY = baseY - 3.0
-                deltaVP = CGPoint(x: targetMinX - currentVPRect.minX, y: targetMaxY - currentVPRect.maxY)
+                let area = slot.writingRect(in: viewportBounds)
+                deltaVP = CGPoint(x: area.midX - currentVPRect.midX, y: area.maxY - currentVPRect.maxY)
             } else if let tb = command.targetBounds {
                 let dst = tb.toRect(in: viewportBounds)
                 let align = command.verticalAlign ?? item.verticalAlign ?? .aboveLine
@@ -3782,7 +3893,8 @@ final class LiveVoiceSessionController {
                 if let a = command.targetAnchor { return a }
                 if let b = command.targetBounds { return RealtimeNormPoint(x: b.x, y: b.y + b.height) }
                 if let r = currentVPRect, viewportBounds.width > 1, viewportBounds.height > 1 {
-                    let yVal = (command.verticalAlign == .aboveLine || item.verticalAlign == .aboveLine) ? r.maxY : r.minY
+                    let alignment = command.verticalAlign ?? item.verticalAlign
+                    let yVal = alignment == .aboveLine ? r.maxY + 3 : (alignment == .baseline ? r.maxY : r.minY)
                     return RealtimeNormPoint(
                         x: Double((r.minX - viewportBounds.minX) / viewportBounds.width),
                         y: Double((yVal - viewportBounds.minY) / viewportBounds.height)
@@ -4580,14 +4692,7 @@ final class LiveVoiceSessionController {
                             pdfLandmarks = (sig, lines)
                         }
                     }
-                    if case .pdf = page.background,
-                       let sig = resolvePaperGeometrySignature(for: session),
-                       let slotsProvider = visiblePDFBlankSlotsProvider {
-                        let providerSlots = await slotsProvider()
-                        if sig == resolvePaperGeometrySignature(for: session) && !providerSlots.isEmpty {
-                            cachedBlankSlots = (sig, providerSlots)
-                        }
-                    }
+                    await refreshPaperBlanksIfNeeded(session)
                     meta["page"] = currentIdx + 1
                     meta["total_pages"] = session.document.pages.count
                     meta["page_id"] = page.id.uuidString
@@ -4922,6 +5027,10 @@ final class LiveVoiceSessionController {
         case .drawAxesPlot(let c):
             if c.hasExplicitBounds { raw = c.bounds.center.toPoint(in: viewport) }
         case .writeInk(let c):
+            if let id = c.targetBlankID,
+               let slot = currentVisibleBlankSlots(in: viewport).first(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) {
+                return center(slot.rect(in: viewport))
+            }
             preferText = true
             targetID = c.targetLandmarkID
             targetText = c.targetText
@@ -5426,9 +5535,16 @@ final class LiveVoiceSessionController {
             return nil
         }
 
-        // 流式模式优先 0ms 命中预缓存轻量帧；激光笔/强制刷新走按需融合抓帧
+        // 课件可以原地揭晓答案或重新排版，填空和纠正时让截图与空格清单来自本轮同一次采集。
+        let refreshHTMLSlots: Bool
+        if case .html = surface {
+            refreshHTMLSlots = SkydivePipelineIntentClassifier.isFillBlankIntent(turnUserUtterance)
+                || SkydivePipelineIntentClassifier.isCorrectionOrMoveIntent(turnUserUtterance)
+        } else {
+            refreshHTMLSlots = false
+        }
         let frame: RealtimeVisualFrame?
-        if force {
+        if force || refreshHTMLSlots {
             frame = await fusionCoordinator.captureAndFuseFrame(force: true)
         } else {
             frame = await fusionCoordinator.fastVisualFrameForUtterance()

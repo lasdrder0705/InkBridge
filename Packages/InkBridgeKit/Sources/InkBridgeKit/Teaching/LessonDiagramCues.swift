@@ -13,8 +13,7 @@ public enum LessonDiagramCues {
         for number in numbers {
             scene.figure = number
             for fact in facts {
-                guard let target = scene.target(fact.target), let p = target.annotationPosition,
-                      !scene.printed(fact.value, at: p) else { continue }
+                guard let target = scene.target(fact.target), let p = target.annotationPosition else { continue }
                 let visual = LessonActiveSyncVisual(
                     id: "given_\(number)_\(target.label)", beatID: 0, stepIndex: -1, op: .badgeTag,
                     zone: .zoneVisual, colorRole: .focus, points: target.placement(at: p),
@@ -134,7 +133,7 @@ public enum LessonDiagramCues {
                 abs(hits[$0].range.location - (offset ?? 0)) < abs(hits[$1].range.location - (offset ?? 0))
             }
             action.resolvedRect = nil
-            if !scene.scope.groups.isEmpty { action.target = target.label }
+            if !scene.scope.groups.isEmpty || (vector && action.op == .badgeTag) { action.target = target.label }
             if action.op == .badgeTag {
                 // 优先使用能与真实口播或已公开板书对齐的数值，替换模型给的占位坐标与早到的标注。
                 if vector, (spoken + written).contains(where: { scene.target($0.target)?.matches(target) == true }) {
@@ -221,7 +220,7 @@ public enum LessonDiagramCues {
         if vector {
             func addNote(_ target: Target, value: String, speechOffset: Int? = nil, afterLine: Int? = nil) {
                 guard actions.count < LessonProtocolLimits.maxExternalOpsPerStep,
-                      let p = target.annotationPosition, !scene.printed(value, at: p),
+                      let p = target.annotationPosition,
                       !tags.contains(where: { $0.0.matches(target) && $0.1 == value }),
                       !state.persistentSyncVisuals.contains(where: {
                           $0.op == .badgeTag && $0.points.first == p && $0.contentText == value
@@ -306,12 +305,13 @@ public enum LessonDiagramCues {
         let label: String
         let path: [LessonPoint]
         var tagPoint: LessonPoint?
-        var vertex: LessonPoint?
+        var anglePoints: [LessonPoint]?
 
-        // 首点始终为兼容旧记录的建议字位。渲染器还可用真实边和顶点放置短引线。
+        // 首点兼容旧记录。其后保存角顶点及两条射线、线段端点或区域轮廓。
+        // 数值贴在哪里不影响它度量的是谁，同一份几何也会随讲解历史一起保存。
         func placement(at point: LessonPoint) -> [LessonPoint] {
-            if let vertex { return [point, vertex] }
-            return path.count == 2 ? [point] + path : [point]
+            if let anglePoints { return [point] + anglePoints }
+            return path.count == 2 || (path.count >= 4 && path.first == path.last) ? [point] + path : [point]
         }
 
         var annotationPosition: LessonPoint? {
@@ -416,13 +416,6 @@ private extension LessonDiagramCues {
                 || step.line.contains("πab") || step.line.contains(#"\pi ab"#)
                 || (points["F1"] != nil && points["F2"] != nil)
             ellipse = isEllipse && rings.count == 1 ? rings.first : nil
-        }
-
-        func printed(_ value: String, at point: LessonPoint) -> Bool {
-            index.objects.values.contains { item in
-                item.kind == .text && item.geometry.text?.filter({ !$0.isWhitespace }) == value &&
-                    (item.geometry.points.first?.distance(to: point) ?? .infinity) < 38
-            }
         }
 
         func mentions(in text: String) -> [Mention] {
@@ -651,21 +644,9 @@ private extension LessonDiagramCues {
     }
 
     private static func angle(_ label: String, _ points: [LessonPoint]) -> Target? {
-        guard points.count == 3 else { return nil }
-        let center = points[1]
-        let a = points[0] - center
-        let b = points[2] - center
-        let radius = min(26, min(hypot(a.x, a.y), hypot(b.x, b.y)) * 0.3)
-        let start = atan2(a.y, a.x)
-        let sweep = atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y)
-        guard radius > 1, abs(sweep) > 0.002, abs(sweep) < .pi - 0.002 else { return nil }
-        let path = (0...16).map { i -> LessonPoint in
-            let t = start + sweep * Double(i) / 16
-            return center + LessonPoint(x: cos(t), y: sin(t)) * radius
-        }
-        let mid = start + sweep * 0.5
-        let position = center + LessonPoint(x: cos(mid), y: sin(mid)) * (radius + 15)
-        return Target(label: label, path: path, tagPoint: position, vertex: center)
+        guard points.count == 3, let arc = LessonAngleMark(vertex: points[1], from: points[0], to: points[2]) else { return nil }
+        return Target(label: label, path: (0...16).map { arc.point(Double($0) / 16) },
+                      tagPoint: arc.point(0.5, offset: 15), anglePoints: [points[1], points[0], points[2]])
     }
 
     private static func curve(

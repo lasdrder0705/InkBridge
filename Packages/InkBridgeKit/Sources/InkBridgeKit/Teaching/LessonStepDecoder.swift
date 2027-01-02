@@ -877,7 +877,8 @@ public enum LessonStepNormalizer {
     public static func normalizeStepDictionary(
         _ dict: [String: Any],
         capabilities: LessonProviderCapabilities = LessonProviderCapabilities(),
-        rawExcerpt: String = ""
+        rawExcerpt: String = "",
+        isPhotoPreparation: Bool = false
     ) -> LessonStepDecodeOutcome {
         // 1. 别名冲突检查（禁止同一步出现相互矛盾的两套字段导致双发；兼容 Sync-Beat IR 的 speech）
         let sayAliases = ["say", "speech", "speak", "narration", "text"].compactMap { key -> (String, String)? in
@@ -942,7 +943,7 @@ public enum LessonStepNormalizer {
         let rawSay = LessonSafetyValidator.cleanedText(strippedSpeech.cleanText, limit: LessonProtocolLimits.maxSayLength)
         let speechAnchors = strippedSpeech.anchors
         let rawLine = lineAliases.first?.1 ?? ""
-        guard !rawSay.isEmpty || !rawLine.isEmpty else {
+        guard isPhotoPreparation || !rawSay.isEmpty || !rawLine.isEmpty else {
             return .rejected(LessonStepRejection(
                 errorCode: .protocolViolation,
                 detail: "步骤缺少有效的 say 或 line 内容",
@@ -1009,7 +1010,10 @@ public enum LessonStepNormalizer {
                 }
                 for item in list {
                     if let d = item as? [String: Any] {
-                        pairs.append((d["name"] as? String, d))
+                        pairs.append((d["name"] as? String, d["point"] ?? d["at"] ?? d))
+                    } else if let tuple = item as? [Any], let name = tuple.first as? String {
+                        if tuple.count == 2 { pairs.append((name, tuple[1])) }
+                        if tuple.count == 3 { pairs.append((name, [tuple[1], tuple[2]])) }
                     }
                 }
             }
@@ -1243,6 +1247,15 @@ public enum LessonStepNormalizer {
             return .rejected(cycleError)
         }
 
+        // 备图是独立的静默请求，模型只返回题干、锚点和向量也可以成立。
+        if isPhotoPreparation, problemText == nil, ops.isEmpty, anchors.isEmpty {
+            return .rejected(LessonStepRejection(
+                errorCode: .protocolViolation,
+                detail: "备图缺少有效的题干、锚点和绘图动作",
+                failedField: "problem_text",
+                excerpt: rawExcerpt
+            ))
+        }
         var step = LessonStep(
             say: say,
             line: line,
@@ -1266,6 +1279,9 @@ public enum LessonStepNormalizer {
             canvasTheme: canvasTheme,
             formulaDockText: formulaDockText
         )
+        if let hasFigure = dict["has_figure"] ?? dict["hasFigure"], LessonSafetyValidator.isJSONBoolean(hasFigure) {
+            step.hasFigure = hasFigure as? Bool
+        }
         stripAnchorsShadowedBySymbolicConstructions(in: &step)
         return .validated(step)
     }
@@ -1287,31 +1303,53 @@ public enum LessonStepNormalizer {
             switch item.op {
             case .define(let name, let expr), .point(let name, let expr, _, _, _):
                 let canon = LessonSafetyValidator.canonicalPointName(name)
-                let refs = expr.referencedNames.map(LessonSafetyValidator.canonicalPointName)
                 if isSymbolicConstruction(of: name, expr: expr) && !referencedBeforeDefine.contains(canon) {
                     constructed.insert(canon)
                 }
-                referencedBeforeDefine.formUnion(refs)
-            case .line(let a, let b, _, _), .arrow(let a, let b, _, _):
-                referencedBeforeDefine.formUnion((a.referencedNames + b.referencedNames).map(LessonSafetyValidator.canonicalPointName))
-            case .poly(let pts, _, _), .chain(let pts, _, _):
-                referencedBeforeDefine.formUnion(pts.flatMap(\.referencedNames).map(LessonSafetyValidator.canonicalPointName))
-            case .circle(let c, let r, _, _):
-                referencedBeforeDefine.formUnion(c.referencedNames.map(LessonSafetyValidator.canonicalPointName))
-                if case .through(let p) = r {
-                    referencedBeforeDefine.formUnion(p.referencedNames.map(LessonSafetyValidator.canonicalPointName))
-                }
-            case .arc(let c, _, _, _, _, _), .ring(let c, _, _, _, _), .rect(let c, _, _, _, _), .text(let c, _, _, _):
-                referencedBeforeDefine.formUnion(c.referencedNames.map(LessonSafetyValidator.canonicalPointName))
-            case .rightAngle(let p, let v, let q, _, _):
-                referencedBeforeDefine.formUnion((p.referencedNames + v.referencedNames + q.referencedNames).map(LessonSafetyValidator.canonicalPointName))
-            case .rotate(_, _, let c, _, _), .scale(_, _, let c, _, _):
-                referencedBeforeDefine.formUnion(c.referencedNames.map(LessonSafetyValidator.canonicalPointName))
             default:
                 break
             }
+            referencedBeforeDefine.formUnion(item.op.referencedPointNames.map(LessonSafetyValidator.canonicalPointName))
         }
         return constructed
+    }
+
+    /// 同一拍先连线后声明端点时，只提前它实际依赖的声明。不同拍、清板和变换之间不借点。
+    /// 有歧义或循环依赖时仍交给原有校验，不为缺点臆造坐标。
+    static func orderPointDefinitions(in step: inout LessonStep, known: [String: LessonPoint]) {
+        guard step.ops.count > 1, step.ops.count <= LessonProtocolLimits.maxExternalOpsPerStep else { return }
+        let canonical = LessonSafetyValidator.canonicalPointName
+        let fixed = Set(known.keys.map(canonical) + step.anchors.map { canonical($0.name) })
+        var declarations: [String: Int] = [:]
+        for (i, item) in step.ops.enumerated() {
+            switch item.op {
+            case .define(let name, let expr), .point(let name, let expr, _, _, _):
+                let key = canonical(name)
+                guard !fixed.contains(key) else { continue }
+                if case .named(let ref) = expr, canonical(ref) == key { continue }
+                guard declarations.updateValue(i, forKey: key) == nil else { return }
+            case .line, .arrow, .poly, .chain, .circle, .arc, .rightAngle, .ring, .rect, .text, .path:
+                continue
+            default: return
+            }
+        }
+        guard !declarations.isEmpty else { return }
+        let ops = step.ops
+        var order: [Int] = [], active = Set<Int>(), done = Set<Int>()
+        func emit(_ i: Int) -> Bool {
+            if done.contains(i) { return true }
+            guard active.insert(i).inserted else { return false }
+            for name in ops[i].op.referencedPointNames {
+                if let j = declarations[canonical(name)], !emit(j) { return false }
+            }
+            active.remove(i)
+            done.insert(i)
+            order.append(i)
+            return true
+        }
+        guard ops.indices.allSatisfy(emit), !order.elementsEqual(ops.indices) else { return }
+        step.ops = order.map { ops[$0] }
+        step.assignedVertices = []
     }
 
     /// 若同一步对同一非只读点既给了手估 `anchors` 坐标，又用相对点表达式（`let`/`point`）精确构造，剥离冗余锚点避免覆盖或校验冲突。
@@ -2423,6 +2461,7 @@ public struct IncrementalUTF8Decoder: Sendable {
 /// 统一流式步骤解码器（同时承载 JSONL 文本流、分裂 UTF-8、工具调用分片和整段纯文本回退）。
 public struct LessonStreamDecoder: Sendable {
     private let capabilities: LessonProviderCapabilities
+    private let isPhotoPreparation: Bool
     private var utf8 = IncrementalUTF8Decoder()
     private var buffer: String = ""
     private var inThinkBlock = false
@@ -2445,8 +2484,9 @@ public struct LessonStreamDecoder: Sendable {
     }
     private var toolCalls: [String: PendingToolCall] = [:]
 
-    public init(capabilities: LessonProviderCapabilities = LessonProviderCapabilities()) {
+    public init(capabilities: LessonProviderCapabilities = LessonProviderCapabilities(), isPhotoPreparation: Bool = false) {
         self.capabilities = capabilities
+        self.isPhotoPreparation = isPhotoPreparation
     }
 
     public var completedStepCount: Int { emittedSteps }
@@ -2478,7 +2518,7 @@ public struct LessonStreamDecoder: Sendable {
         }
 
         // 优先探测外层 `{"grade_level":...,"initial_board":...,"beats":[` 结构，不等整包结束即逐拍流式拆出每一个 Beat
-        if !insideBeatsArray,
+        if !isPhotoPreparation, !insideBeatsArray,
            let beatsMarker = buffer.range(of: #""beats"\s*:\s*\["#, options: .regularExpression) {
             let prefix = String(buffer[..<beatsMarker.lowerBound])
             extractOuterSyncBeatHeader(from: prefix)
@@ -2525,7 +2565,7 @@ public struct LessonStreamDecoder: Sendable {
         }
 
         // 未完成时实时吐出流式口播草稿（边收字边显示），并在 say 完整闭合后发出 speechPreview 本机预热
-        if !final && emittedSteps < LessonProtocolLimits.maxStepsPerTurn {
+        if !isPhotoPreparation && !final && emittedSteps < LessonProtocolLimits.maxStepsPerTurn {
             if let partial = extractStreamingPartialSay(from: buffer), !partial.isEmpty {
                 if lastStreamedDraftStepIndex != emittedSteps || partial != lastStreamedDraftText {
                     lastStreamedDraftStepIndex = emittedSteps
@@ -2540,7 +2580,7 @@ public struct LessonStreamDecoder: Sendable {
         }
 
         // 整段自然语言回退（仅当 final == true 且尚未产出任何 JSON 步骤；过滤纯 JSON 碎片、思考块与 HTML/脚本，兼容纯文本模型分步讲题）
-        if final && emittedSteps == 0 {
+        if !isPhotoPreparation && final && emittedSteps == 0 {
             let stripped = stripCodeFences(buffer).trimmingCharacters(in: .whitespacesAndNewlines)
             if !stripped.isEmpty && !looksLikeUnsafeOrBrokenProtocolPayload(stripped) {
                 let segments = splitNaturalExplanationIntoSteps(stripped)
@@ -2730,6 +2770,13 @@ public struct LessonStreamDecoder: Sendable {
     }
 
     private mutating func handleParsedJSONObject(_ raw: [String: Any], rawString jsonStr: String, into events: inout [LessonDecodeEvent]) {
+        if isPhotoPreparation, var board = raw["initial_board"] as? [String: Any] {
+            if board["has_figure"] == nil && board["hasFigure"] == nil {
+                board["has_figure"] = raw["has_figure"] ?? raw["hasFigure"]
+            }
+            emitNormalized(board, excerpt: String(jsonStr.prefix(240)), into: &events)
+            return
+        }
         // 支持整包 Sync-Beat IR `{"grade_level":...,"initial_board":...,"beats":[...]}`
         if let beatsArray = raw["beats"] as? [Any] {
             if let gl = (raw["grade_level"] as? String).flatMap({ LessonGradeLevel(rawValue: $0.lowercased()) }) {
@@ -2818,7 +2865,7 @@ public struct LessonStreamDecoder: Sendable {
 
     private mutating func emitNormalized(_ dict: [String: Any], excerpt: String, into events: inout [LessonDecodeEvent]) {
         guard emittedSteps < LessonProtocolLimits.maxStepsPerTurn else { return }
-        switch LessonStepNormalizer.normalizeStepDictionary(dict, capabilities: capabilities, rawExcerpt: excerpt) {
+        switch LessonStepNormalizer.normalizeStepDictionary(dict, capabilities: capabilities, rawExcerpt: excerpt, isPhotoPreparation: isPhotoPreparation) {
         case .validated(var step):
             if step.gradeLevel == nil { step.gradeLevel = streamingGradeLevel }
             if step.canvasTheme == nil { step.canvasTheme = streamingCanvasTheme }

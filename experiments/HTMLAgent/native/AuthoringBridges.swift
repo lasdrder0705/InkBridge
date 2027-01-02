@@ -219,11 +219,72 @@ public protocol InkAuthoringLibraryProvider: AnyObject {
 
 public extension InkAuthoringLibraryProvider {
     func trashedShelfHTMLCourseIDs() -> Set<UUID> { [] }
+    /// 可选桥接：将编程工坊生成的 `.pdf` 直接导入墨页书架作为可手写 PDF 笔记。
+    /// 返回新建笔记 UUID；返回 `nil` 时由工坊自动降级到系统导出/分享面板。
+    func importShelfPDF(title: String, data: Data, subjectID: UUID?) async throws -> UUID? { nil }
+}
+
+/// 供宿主可选监听的 PDF 放入书架广播通知（userInfo 含 `title: String`、`data: Data`）。
+public enum InkAuthoringPDFBridge {
+    public static let importToShelfNotification = Notification.Name("InkBridgeAuthoring.ImportPDFToShelf")
+}
+
+/// 神经网络语音转文字实时事件（原生语音识别链路 → Harness Web 对话输入框）。
+public struct InkAuthoringVoiceInputEvent: Sendable, Equatable {
+    public let recording: Bool
+    public let text: String
+    public let isFinal: Bool
+    public let level: Double
+    public let engine: String
+    public let error: String?
+
+    public init(
+        recording: Bool,
+        text: String = "",
+        isFinal: Bool = false,
+        level: Double = 0,
+        engine: String = "unavailable",
+        error: String? = nil
+    ) {
+        self.recording = recording
+        self.text = text
+        self.isFinal = isFinal
+        self.level = level
+        self.engine = engine
+        self.error = error
+    }
+
+    public var dictionary: [String: Any] {
+        var result: [String: Any] = [
+            "recording": recording,
+            "text": text,
+            "isFinal": isFinal,
+            "level": level,
+            "engine": engine
+        ]
+        if let error, !error.isEmpty {
+            result["error"] = error
+        }
+        return result
+    }
+}
+
+/// 墨页主应用向内置编程工坊注入的神经网络语音转文字提供器协议。
+@MainActor
+public protocol InkAuthoringVoiceInputProvider: AnyObject {
+    func startVoiceInput(
+        locale: String,
+        onUpdate: @escaping @MainActor @Sendable (InkAuthoringVoiceInputEvent) -> Void
+    ) async throws -> InkAuthoringVoiceInputEvent
+    func stopVoiceInput() async -> InkAuthoringVoiceInputEvent
+    func cancelVoiceInput()
+    func voiceInputStatus() async -> InkAuthoringVoiceInputEvent
 }
 
 @MainActor
 enum AuthoringBridgeHub {
     static weak var fallbackModelProvider: (any InkAuthoringModelProvider)?
+    static weak var fallbackVoiceInputProvider: (any InkAuthoringVoiceInputProvider)?
     static let unifiedModelConfigDidChange = Notification.Name("InkBridgeAuthoring.UnifiedModelConfigDidChange")
 
     static var activeModelProvider: (any InkAuthoringModelProvider)? {
@@ -231,6 +292,14 @@ enum AuthoringBridgeHub {
         return InkAuthoringViewController.sharedModelProvider ?? fallbackModelProvider
         #else
         return fallbackModelProvider
+        #endif
+    }
+
+    static var activeVoiceInputProvider: (any InkAuthoringVoiceInputProvider)? {
+        #if os(iOS)
+        return InkAuthoringViewController.sharedVoiceInputProvider ?? fallbackVoiceInputProvider
+        #else
+        return fallbackVoiceInputProvider
         #endif
     }
 }

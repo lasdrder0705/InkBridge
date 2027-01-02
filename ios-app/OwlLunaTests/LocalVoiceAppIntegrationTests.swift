@@ -580,4 +580,62 @@ final class LocalVoiceAppIntegrationTests: XCTestCase {
         controller.applyLocalVoiceDownloadNoticeIfNeeded(notice)
         XCTAssertEqual(controller.toastMessage, notice)
     }
+
+    func testLessonAudioPlaybackEngineSplitsAdjacentGeometryLettersWithExactLiveSpeechOffsets() {
+        let raw = "点A在直线MN上，∠DBN=x，∠ECP=y，∠ABN=5x，∠ACP=5y。看点F1。"
+        let norm = NeuTTSMathSpeechNormalizer.normalizeForLesson(raw, target: .systemVoice)
+        let prosody = LocalSpeechProsody.recommended(for: .standard)
+        let fullItems = LessonAudioPlaybackEngine.buildLiveSystemSpeechItems(
+            remainingText: norm.spokenText,
+            startOffset: 0,
+            primaryVoice: nil,
+            spellingVoice: nil,
+            prosody: prosody,
+            playbackRate: 1.0,
+            isSoundEnabled: true
+        )
+
+        let spellingItems = fullItems.filter(\.run.isSpelling)
+        XCTAssertEqual(
+            spellingItems.map { $0.run.text.filter(\.isLetter) },
+            ["A", "M", "N", "D", "B", "N", "x", "E", "C", "P", "y", "A", "B", "N", "x", "A", "C", "P", "y", "F"]
+        )
+
+        let nsRaw = raw as NSString
+        for item in spellingItems {
+            XCTAssertEqual((item.utterance.speechString as NSString).length, (item.run.text as NSString).length)
+            XCTAssertLessThanOrEqual(item.utterance.rate, LessonSystemSpeechRun.spellingBaseRate + 0.001)
+            let mapped = norm.mapSpokenRangeToRaw(
+                LessonUTF16Range(start: item.globalUTF16Offset, end: item.globalUTF16Offset + 1)
+            )
+            let expectedLetter = String(item.run.text.first(where: \.isLetter)!)
+            XCTAssertEqual(
+                nsRaw.substring(with: NSRange(location: mapped.start, length: mapped.end - mapped.start)),
+                expectedLetter
+            )
+        }
+
+        // 模拟暂停后从 DBN 中间字母 B 续播，验证 liveSpeechOffsets 仍与原文精确对齐
+        let bItem = spellingItems.first { $0.run.spellingLetter == "B" }!
+        let nsSpoken = norm.spokenText as NSString
+        let resumeItems = LessonAudioPlaybackEngine.buildLiveSystemSpeechItems(
+            remainingText: nsSpoken.substring(from: bItem.globalUTF16Offset),
+            startOffset: bItem.globalUTF16Offset,
+            primaryVoice: nil,
+            spellingVoice: nil,
+            prosody: prosody,
+            playbackRate: 1.25,
+            isSoundEnabled: true
+        )
+        for item in resumeItems where item.run.isSpelling {
+            let mapped = norm.mapSpokenRangeToRaw(
+                LessonUTF16Range(start: item.globalUTF16Offset, end: item.globalUTF16Offset + 1)
+            )
+            let expectedLetter = String(item.run.text.first(where: \.isLetter)!)
+            XCTAssertEqual(
+                nsRaw.substring(with: NSRange(location: mapped.start, length: mapped.end - mapped.start)),
+                expectedLetter
+            )
+        }
+    }
 }

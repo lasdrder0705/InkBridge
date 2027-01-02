@@ -539,7 +539,7 @@ final class LaserVisionFusionCoordinator {
                   let json = String(data: data, encoding: .utf8) else {
                 return nil
             }
-            return "[blank_slots_rule: 以下为当前页提取出的独立填空槽（B1/B2...）精确坐标与横线 baseline_y_1000，填空请直接传 target_blank_id=\"B...\" 与 vertical_align=\"above_line\"，严禁压住等号「=」！]\n\(json)"
+            return "[blank_slots_rule: 每空单独 write_ink，按题干和序号传 target_blank_id，纠偏用 ai_item_action(move/replace) 传原 item_id 和目标 target_blank_id。]\n\(json)"
         }()
         let stickyNotesSnippet: String? = {
             guard !activeStickyNotes.isEmpty,

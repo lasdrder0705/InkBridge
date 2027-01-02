@@ -36,6 +36,7 @@ struct HomeQADeskView: View {
     @StateObject private var lessonOwner = LessonSessionOwner(windowID: "home-qa-\(UUID().uuidString)")
     private var controller: LessonSessionController { lessonOwner.controller }
     @State private var store = UnifiedAIServiceStore.shared
+    @State private var externalDisplay = ExternalDisplay.shared
 
     // 多模态输入弹窗状态
     @State private var showingCamera = false
@@ -205,6 +206,7 @@ struct HomeQADeskView: View {
             photoImport?.cancel()
             photoImport = nil
             lessonOwner.detachHost()
+            externalDisplay.ensureStandbyDisplayIfConnected()
         }
         .photosPicker(
             isPresented: $showingPhotoPicker,
@@ -351,6 +353,30 @@ struct HomeQADeskView: View {
             .background(IBColor.surfaceSunken, in: Capsule())
 
             Spacer(minLength: 8)
+
+            if externalDisplay.isConnected {
+                Button {
+                    controller.startBlankSession()
+                    controller.setExternalProjectionEnabled(true, userInitiated: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        InkBridgeIcon(.projector, size: 13.5, color: IBColor.textSecondary)
+                        Text("投屏")
+                            .font(IBFont.caption)
+                            .fontWeight(.medium)
+                            .foregroundStyle(IBColor.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+                            .fill(IBColor.surfaceSunken)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("homeQA.projectionButton")
+            }
 
             Menu {
                 Button("拍照拍题") { openCameraSafely() }
@@ -726,6 +752,7 @@ struct HomeQADeskView: View {
         photoImport?.cancel()
         photoImport = nil
         lessonOwner.detachHost()
+        externalDisplay.ensureStandbyDisplayIfConnected()
         onClose()
     }
 
@@ -774,7 +801,7 @@ struct HomeQADeskView: View {
     private func preparePickedImage(_ image: UIImage, label: String) async {
         guard !Task.isCancelled else { return }
         let normalized = await Task.detached(priority: .userInitiated) {
-            Self.encodeNormalizedJPEG(image: image, maxDimension: 2048)
+            Self.encodeNormalizedJPEG(image: image, maxDimension: 2560)
         }.value
         guard !Task.isCancelled else { return }
         photoImport = nil
@@ -787,7 +814,6 @@ struct HomeQADeskView: View {
         } else {
             let source = LessonSource(
                 kind: .photoAttachment,
-                summary: label,
                 isReadOnly: true
             )
             let draft = LessonMaterialDraft(
@@ -806,7 +832,6 @@ struct HomeQADeskView: View {
         } else {
             let source = LessonSource(
                 kind: .photoAttachment,
-                summary: "手写草稿",
                 isReadOnly: false
             )
             let draft = LessonMaterialDraft(
@@ -1053,7 +1078,7 @@ struct HomeQADeskView: View {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
-        return UIGraphicsImageRenderer(size: target, format: format).jpegData(withCompressionQuality: 0.86) { _ in
+        return UIGraphicsImageRenderer(size: target, format: format).jpegData(withCompressionQuality: 0.91) { _ in
             UIColor.white.setFill()
             UIRectFill(CGRect(origin: .zero, size: target))
             image.draw(in: CGRect(origin: .zero, size: target))

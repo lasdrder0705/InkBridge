@@ -550,3 +550,102 @@ button[aria-pressed=true]{background-color:var(--blue-soft);color:var(--blue)}
 .report .element-info .element-styles{margin-top:6px;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr));font:12px/1.65 var(--mono)}
 .report .element-styles div{display:flex;gap:10px;justify-content:space-between}
 .report .element-styles dd{text-align:right}
+
+/* ───────── PDF 制作与预览面板 ───────── */
+.pdf-pane{display:flex;flex-direction:column;background:var(--canvas);min-height:0}
+.pdf-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:7px 12px;border-bottom:1px solid var(--line);background:#fff;flex:none}
+.pdf-title{max-width:240px;font-size:14px;font-weight:600;color:var(--ink)}
+.pdf-select{width:auto;max-width:240px;height:calc(var(--tap) - 4px);padding:0 10px;font-size:13px}
+.pdf-meta{flex:none;font-variant-numeric:tabular-nums}
+.pdf-stage{flex:1;min-height:0;overflow:auto;display:flex;align-items:flex-start;justify-content:center;padding:18px 16px;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.pdf-sheet{background:#fff;border-radius:8px;box-shadow:0 0 0 1px rgb(23 24 30/.08),0 6px 24px rgb(23 24 30/.08);overflow:hidden;flex:none;max-width:100%}
+.pdf-page-img{display:block;width:100%;height:auto;background:#fff}
+.pdf-fallback-sheet{width:min(100%,680px);padding:22px 24px;border-radius:10px;background:#fff;border:1px solid var(--line);box-shadow:0 2px 12px rgb(23 24 30/.05)}
+.pdf-fallback-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:10px;margin-bottom:12px;border-bottom:1px solid var(--line)}
+.pdf-fallback-text{margin:0;white-space:pre-wrap;word-break:break-word;font:13px/1.7 var(--mono);color:var(--text);max-height:56vh;overflow:auto}
+.pdf-status{margin:auto;text-align:center;display:flex;flex-direction:column;align-items:center;gap:10px;padding:24px}
+.pdf-footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:6px 12px;border-top:1px solid var(--line);background:#fff;flex:none}
+.pdf-group{display:inline-flex;align-items:center;gap:4px}
+.pdf-page-label,.pdf-zoom-label{min-width:54px;text-align:center;font-variant-numeric:tabular-nums}
+.pdf-empty-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:16px}
+.pdf-asset-thumb{display:flex;flex-direction:column;align-items:center;gap:6px;color:var(--sub)}
+.pdf-asset-thumb .icon{width:28px;height:28px}
+
+/* ───────── 语音输入话筒与模式芯片 ───────── */
+#chat .dsh-dock #mic-btn{position:relative;transition:background-color .15s,color .15s,box-shadow .15s}
+#chat .dsh-dock #mic-btn .icon{width:19px;height:19px;stroke-width:1.6}
+#chat .dsh-dock #mic-btn.recording{
+  background:var(--red-soft,#fdf1ef);color:var(--red,#b93a2e);
+  box-shadow:0 0 0 calc(2px + var(--voice-level,0) * 5px) color-mix(in srgb,var(--red,#b93a2e) 24%,transparent);
+}
+.mode-chips{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.mode-chip{
+  display:inline-flex;align-items:center;gap:5px;min-height:26px;height:26px;padding:0 8px 0 9px;
+  border-radius:13px;border:1px solid color-mix(in srgb,var(--dsh-accent,var(--blue)) 24%,transparent);
+  background:color-mix(in srgb,var(--dsh-accent,var(--blue)) 10%,transparent);
+  color:var(--dsh-accent,var(--blue));font-size:12px;font-weight:500;
+}
+.mode-chip .icon{width:13px;height:13px;stroke-width:1.8}
+.mode-chip.plugin{
+  border-color:color-mix(in srgb,#135650 24%,transparent);
+  background:color-mix(in srgb,#135650 10%,transparent);
+  color:#135650;
+}
+.mode-chip.skill{
+  border-color:color-mix(in srgb,#694391 24%,transparent);
+  background:color-mix(in srgb,#694391 10%,transparent);
+  color:#694391;
+}
+:root[data-theme=dark] .mode-chip.plugin{color:#7bd8cf;border-color:color-mix(in srgb,#7bd8cf 28%,transparent);background:color-mix(in srgb,#7bd8cf 12%,transparent)}
+:root[data-theme=dark] .mode-chip.skill{color:#cbb5f4;border-color:color-mix(in srgb,#cbb5f4 28%,transparent);background:color-mix(in srgb,#cbb5f4 12%,transparent)}
+
+/* ───────── 思考完整渲染与步骤文件直达 ───────── */
+#thread .thinking-content>.body-text.thought-md{padding:6px 4px 8px 32px;white-space:normal;overflow-wrap:anywhere}
+#thread .thought-actions{display:flex;align-items:center;gap:6px;margin:0 0 6px 32px}
+#thread .thought-actions button{min-height:26px;height:26px;padding:0 9px;border-radius:8px;font-size:12px;color:var(--thread-muted);background:var(--thread-chip)}
+#thread .step.step-clickable{
+  cursor:pointer;border-radius:10px;padding:4px 8px 4px 4px;margin-inline:-4px;
+  transition:background-color .12s ease;
+}
+#thread .step.step-clickable:hover,#thread .step.step-clickable:active{background:var(--thread-chip)}
+#thread .step-open-tag{
+  margin-left:auto;flex:none;display:inline-flex;align-items:center;gap:3px;
+  padding:2px 7px;border-radius:8px;font-size:11.5px;color:var(--dsh-accent,var(--blue));
+  background:color-mix(in srgb,var(--dsh-accent,var(--blue)) 9%,transparent);
+}
+#thread .step-open-tag .icon{width:13px;height:13px;transform:rotate(-90deg)}
+#thread .change-file-list{display:flex;flex-direction:column;gap:4px;margin:10px 0}
+#thread .change-file-btn{
+  display:flex;align-items:center;gap:7px;width:100%;min-height:32px;padding:4px 8px;
+  border-radius:9px;background:var(--thread-chip);color:var(--ink);font-size:13px;text-align:left;
+}
+#thread .change-file-btn:hover,#thread .change-file-btn:active{background:var(--thread-hover)}
+#thread .change-file-btn .icon{width:15px;height:15px;color:var(--dsh-accent,var(--blue));flex:none}
+#thread .change-file-btn .tiny{margin-left:auto;flex:none;font-variant-numeric:tabular-nums}
+
+/* ───────── 窄屏文件速览抽屉 ───────── */
+.file-preview-sheet{display:flex;flex-direction:column;gap:10px}
+.file-preview-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;color:var(--sub)}
+.file-preview-code{
+  margin:0;padding:12px 14px;border-radius:12px;border:1px solid var(--line);
+  background:var(--canvas);max-height:58vh;overflow:auto;font:12.5px/1.62 var(--mono);
+  white-space:pre;tab-size:2;
+}
+.file-preview-line{display:flex;gap:12px;padding:0 4px;border-radius:4px}
+.file-preview-line.hl{background:color-mix(in srgb,var(--dsh-accent,var(--blue)) 14%,transparent)}
+.file-preview-ln{flex:none;min-width:34px;text-align:right;color:var(--muted);user-select:none;font-variant-numeric:tabular-nums}
+.file-preview-md{padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface,#fff);max-height:58vh;overflow:auto;line-height:1.68}
+
+/* ───────── 多文件改动头与代码工作区挂载 ───────── */
+.diff-file-head{
+  display:flex;align-items:center;gap:8px;margin:14px 0 6px;padding:6px 10px;
+  border-radius:10px;background:var(--soft);border:1px solid var(--line);
+}
+.diff-file-link{min-height:28px;height:auto;padding:2px 6px;border-radius:7px;font-weight:600;color:var(--blue);background:transparent}
+.diff-file-static{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:13.5px;color:var(--ink)}
+.diff-file-stat{font-variant-numeric:tabular-nums}
+.code-workspace{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.code-workspace:empty{display:none}
+.source-pane:has(.code-workspace:not(:empty)) .code-sync-host{
+  position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;overflow:hidden;
+}

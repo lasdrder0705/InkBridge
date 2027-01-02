@@ -196,10 +196,12 @@ struct CanvasLassoSelectionSnapshot: Equatable, Sendable {
     var screenBounds: CGRect
     var rotationHandleSide: LassoRotationHandleSide = .bottom
     var mode: IBLassoSelectionMode = .freeform
+    var selectedAnnotationCount: Int = 0
 
     var count: Int { selectedIndices.count }
     var isRegionSelection: Bool { mode == .rectangle }
     var hasSelectedStrokes: Bool { !selectedIndices.isEmpty }
+    var hasDeletableContent: Bool { hasSelectedStrokes || selectedAnnotationCount > 0 }
 }
 
 /// 空白处笔尖长按 0.6s 上下文菜单位置请求。
@@ -4641,19 +4643,38 @@ private final class TapeStripView: UIView {
     }
 }
 
-// MARK: - 交互式角度直尺（支持双指旋转/拖动、0°/45°/90° 磁吸触觉与沿尺绘直线）
+// MARK: - 交互式角度直尺（支持双指连续旋转/拖动、柔和磁吸触觉、双击精确设角与沿尺绘直线）
 
 final class InteractiveRulerView: UIView, UIGestureRecognizerDelegate {
     private static let rulerLength: CGFloat = 1400
-    private static let rulerHeight: CGFloat = 72
+    static let rulerHeight: CGFloat = 72
+    /// 手指触控垂直命中半高（总命中高度 136pt），保持 Apple Pencil 尺边吸附高度 72pt 不变。
+    static let fingerTouchHalfHeight: CGFloat = 68
+    static let snapStepRadians: CGFloat = .pi / 4.0
+    static let snapToleranceRadians: CGFloat = 1.6 * .pi / 180.0
+    static let snapMaxAngularVelocity: CGFloat = 1.8
+    static let degreeBadgeMinHitSize = CGSize(width: 76, height: 36)
 
     private(set) var angleRadians: CGFloat = 0
     private(set) var rulerCenter: CGPoint = CGPoint(x: 420, y: 360)
 
-    var onAngleAligned: ((CGPoint, Int) -> Void)?
-    var onAngleChanged: ((Int) -> Void)?
+    var angleDegrees: Double {
+        Self.normalizedDegrees(Double(angleRadians) * 180.0 / .pi)
+    }
 
+    var degreeBadgeText: String? { degreeBadge.text }
+    var degreeBadgeFrameInRuler: CGRect { degreeBadge.frame }
+
+    var onAngleAligned: ((CGPoint, Int) -> Void)?
+    var onAngleChanged: ((Double) -> Void)?
+    var onRequestExactAngleInput: ((Double) -> Void)?
+
+    private var rotationGestureBaseAngle: CGFloat?
+    private var lastRotationMidpointInSuperview: CGPoint?
     private var lastSnappedBucket: Int?
+    private let panRecognizer = UIPanGestureRecognizer()
+    private let rotationRecognizer = UIRotationGestureRecognizer()
+    private let degreeBadgeDoubleTap = UITapGestureRecognizer()
     private let degreeBadge = UILabel()
     private let backdropView: UIVisualEffectView
 
@@ -4679,91 +4700,255 @@ final class InteractiveRulerView: UIView, UIGestureRecognizerDelegate {
         backdropView.isUserInteractionEnabled = false
         addSubview(backdropView)
 
-        degreeBadge.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        degreeBadge.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
         degreeBadge.textColor = .label
-        degreeBadge.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.86)
+        degreeBadge.backgroundColor = UIColor.systemBackground.withAlphaComponent(0.90)
         degreeBadge.textAlignment = .center
-        degreeBadge.layer.cornerRadius = 12
+        degreeBadge.layer.cornerRadius = 18
         degreeBadge.layer.masksToBounds = true
-        degreeBadge.layer.borderWidth = 0.75
+        degreeBadge.layer.borderWidth = 0.85
         degreeBadge.layer.borderColor = UIColor.separator.cgColor
-        degreeBadge.frame = CGRect(x: (Self.rulerLength - 58) * 0.5, y: (Self.rulerHeight - 24) * 0.5, width: 58, height: 24)
+        let badgeSize = Self.degreeBadgeMinHitSize
+        degreeBadge.frame = CGRect(
+            x: (Self.rulerLength - badgeSize.width) * 0.5,
+            y: (Self.rulerHeight - badgeSize.height) * 0.5,
+            width: badgeSize.width,
+            height: badgeSize.height
+        )
         degreeBadge.text = "0°"
+        degreeBadge.isUserInteractionEnabled = true
+        degreeBadge.accessibilityIdentifier = "html.ruler.degreeBadge"
+        degreeBadge.accessibilityLabel = "直尺角度"
+        degreeBadge.accessibilityHint = "双击直接输入精确角度"
         addSubview(degreeBadge)
 
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-        pan.minimumNumberOfTouches = 1
-        pan.maximumNumberOfTouches = 2
-        pan.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        pan.delegate = self
-        addGestureRecognizer(pan)
+        degreeBadgeDoubleTap.addTarget(self, action: #selector(handleDegreeBadgeDoubleTap))
+        degreeBadgeDoubleTap.numberOfTapsRequired = 2
+        degreeBadgeDoubleTap.numberOfTouchesRequired = 1
+        degreeBadgeDoubleTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        degreeBadgeDoubleTap.delegate = self
+        degreeBadge.addGestureRecognizer(degreeBadgeDoubleTap)
 
-        let rotate = UIRotationGestureRecognizer(target: self, action: #selector(handleRotation(_:)))
-        rotate.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        rotate.delegate = self
-        addGestureRecognizer(rotate)
+        panRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+        panRecognizer.minimumNumberOfTouches = 1
+        panRecognizer.maximumNumberOfTouches = 2
+        panRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        panRecognizer.delegate = self
+        panRecognizer.require(toFail: degreeBadgeDoubleTap)
+        addGestureRecognizer(panRecognizer)
+
+        rotationRecognizer.addTarget(self, action: #selector(handleRotation(_:)))
+        rotationRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        rotationRecognizer.delegate = self
+        addGestureRecognizer(rotationRecognizer)
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    static func normalizedDegrees(_ degrees: Double) -> Double {
+        guard degrees.isFinite else { return 0 }
+        var mod = degrees.truncatingRemainder(dividingBy: 180.0)
+        if mod < 0 { mod += 180.0 }
+        if mod >= 180.0 - 1e-6 || abs(mod) < 1e-6 {
+            return 0.0
+        }
+        return mod
+    }
+
+    static func formattedAngleText(for degrees: Double) -> String {
+        let norm = normalizedDegrees(degrees)
+        let roundedTenth = (norm * 10.0).rounded() / 10.0
+        let wrapped = roundedTenth >= 180.0 ? 0.0 : roundedTenth
+        if abs(wrapped - wrapped.rounded()) < 0.05 {
+            return "\(Int(wrapped.rounded()))°"
+        }
+        return String(format: "%.1f°", wrapped)
+    }
+
+    static func editableAngleString(for degrees: Double) -> String {
+        let formatted = formattedAngleText(for: degrees)
+        return formatted.hasSuffix("°") ? String(formatted.dropLast()) : formatted
+    }
+
+    static func fingerHitBounds(for bounds: CGRect) -> CGRect {
+        CGRect(
+            x: bounds.minX,
+            y: bounds.midY - fingerTouchHalfHeight,
+            width: bounds.width,
+            height: fingerTouchHalfHeight * 2
+        )
+    }
+
+    private static func isPencilOnlyEvent(_ event: UIEvent?) -> Bool {
+        guard let touches = event?.allTouches, !touches.isEmpty else { return false }
+        return touches.allSatisfy { $0.type == .pencil }
+    }
+
+    private func degreeBadgeHitContains(pointInSelf point: CGPoint) -> Bool {
+        let badgePoint = convert(point, to: degreeBadge)
+        let minW = max(degreeBadge.bounds.width, Self.degreeBadgeMinHitSize.width)
+        let minH = max(degreeBadge.bounds.height, Self.degreeBadgeMinHitSize.height)
+        let extraW = max(0, (minW - degreeBadge.bounds.width) * 0.5) + 4
+        let extraH = max(0, (minH - degreeBadge.bounds.height) * 0.5) + 4
+        return degreeBadge.bounds.insetBy(dx: -extraW, dy: -extraH).contains(badgePoint)
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard !isHidden, alpha > 0.01 else { return false }
+        if Self.isPencilOnlyEvent(event) {
+            return bounds.contains(point)
+        }
+        if degreeBadgeHitContains(pointInSelf: point) {
+            return true
+        }
+        return Self.fingerHitBounds(for: bounds).contains(point)
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return nil }
+        if !Self.isPencilOnlyEvent(event), degreeBadgeHitContains(pointInSelf: point) {
+            return degreeBadge
+        }
+        return self.point(inside: point, with: event) ? self : nil
+    }
 
     func placeCentered(in containerBounds: CGRect) {
         rulerCenter = CGPoint(x: containerBounds.midX, y: containerBounds.midY)
         applyTransform()
     }
 
+    /// 以度数直接设定直尺角度（支持 0~360、负角与小数度，自动规范化并同步角标与外部回调）。
+    func setAngleDegrees(_ degrees: Double) {
+        guard degrees.isFinite else { return }
+        let normalized = Self.normalizedDegrees(degrees)
+        rotationGestureBaseAngle = nil
+        lastRotationMidpointInSuperview = nil
+        lastSnappedBucket = nil
+        angleRadians = CGFloat(normalized) * .pi / 180.0
+        applyTransform()
+    }
+
+    func triggerExactAngleInput() {
+        onRequestExactAngleInput?(angleDegrees)
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        true
+        (gestureRecognizer === panRecognizer && otherGestureRecognizer === rotationRecognizer)
+            || (gestureRecognizer === rotationRecognizer && otherGestureRecognizer === panRecognizer)
+    }
+
+    @objc private func handleDegreeBadgeDoubleTap() {
+        triggerExactAngleInput()
+    }
+
+    private func clampedCenter(_ candidate: CGPoint, in parent: UIView) -> CGPoint {
+        CGPoint(
+            x: min(max(candidate.x, 40), max(parent.bounds.width - 40, 40)),
+            y: min(max(candidate.y, 40), max(parent.bounds.height - 40, 40))
+        )
     }
 
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         guard let parent = superview else { return }
         let delta = recognizer.translation(in: parent)
         recognizer.setTranslation(.zero, in: parent)
-        rulerCenter = CGPoint(
-            x: min(max(rulerCenter.x + delta.x, 40), max(parent.bounds.width - 40, 40)),
-            y: min(max(rulerCenter.y + delta.y, 40), max(parent.bounds.height - 40, 40))
+        rulerCenter = clampedCenter(
+            CGPoint(x: rulerCenter.x + delta.x, y: rulerCenter.y + delta.y),
+            in: parent
         )
         applyTransform()
     }
 
     @objc private func handleRotation(_ recognizer: UIRotationGestureRecognizer) {
-        guard recognizer.state == .began || recognizer.state == .changed else {
-            if recognizer.state == .ended { lastSnappedBucket = nil }
-            return
-        }
-        var proposed = angleRadians + recognizer.rotation
-        recognizer.rotation = 0
+        let midpoint = superview.map { recognizer.location(in: $0) }
+        let isPanActive = panRecognizer.state == .began || panRecognizer.state == .changed
+        applyRotationGesture(
+            state: recognizer.state,
+            rotation: recognizer.rotation,
+            velocity: recognizer.velocity,
+            midpointInSuperview: midpoint,
+            isPanActive: isPanActive
+        )
+    }
 
-        // 0° / 45° / 90° / 135° / 180° 磁吸吸附 + 触觉反馈
-        let step = CGFloat.pi / 4.0
-        let nearestBucket = Int((proposed / step).rounded())
-        let snappedRad = CGFloat(nearestBucket) * step
-        let diff = abs(proposed - snappedRad)
-        let snapTolerance = 2.6 * CGFloat.pi / 180.0
+    /// 绝对基准连续旋转：`.began` 锁定起始角，`.changed` 始终从 `rotationGestureBaseAngle + rotation` 推算，
+    /// 绝不每帧清零 `rotation` 或以磁吸角覆写连续基准，根除 120Hz 低速旋转卡死问题。
+    func applyRotationGesture(
+        state: UIGestureRecognizer.State,
+        rotation: CGFloat,
+        velocity: CGFloat = 0,
+        midpointInSuperview: CGPoint? = nil,
+        isPanActive: Bool = false
+    ) {
+        switch state {
+        case .began:
+            rotationGestureBaseAngle = angleRadians
+            lastRotationMidpointInSuperview = midpointInSuperview
+            let nearestBucket = Int((angleRadians / Self.snapStepRadians).rounded())
+            let snappedRad = CGFloat(nearestBucket) * Self.snapStepRadians
+            lastSnappedBucket = abs(angleRadians - snappedRad) <= 0.002 ? nearestBucket : nil
 
-        if diff <= snapTolerance {
-            proposed = snappedRad
-            let normalizedDeg = ((nearestBucket * 45) % 180 + 180) % 180
-            if lastSnappedBucket != nearestBucket {
-                lastSnappedBucket = nearestBucket
-                onAngleAligned?(rulerCenter, normalizedDeg)
+        case .changed:
+            let base = rotationGestureBaseAngle ?? angleRadians
+            if rotationGestureBaseAngle == nil {
+                rotationGestureBaseAngle = base
             }
-        } else {
-            lastSnappedBucket = nil
-        }
+            if !isPanActive,
+               let prevMid = lastRotationMidpointInSuperview,
+               let curMid = midpointInSuperview {
+                let candidate = CGPoint(
+                    x: rulerCenter.x + (curMid.x - prevMid.x),
+                    y: rulerCenter.y + (curMid.y - prevMid.y)
+                )
+                if let parent = superview {
+                    rulerCenter = clampedCenter(candidate, in: parent)
+                } else {
+                    rulerCenter = candidate
+                }
+            }
+            lastRotationMidpointInSuperview = midpointInSuperview
 
-        angleRadians = proposed
-        applyTransform()
+            let rawContinuousAngle = base + rotation
+            let nearestBucket = Int((rawContinuousAngle / Self.snapStepRadians).rounded())
+            let snappedRad = CGFloat(nearestBucket) * Self.snapStepRadians
+            let diff = abs(rawContinuousAngle - snappedRad)
+            let isLowAngularVelocity = abs(velocity) <= Self.snapMaxAngularVelocity
+
+            let resolvedAngle: CGFloat
+            if diff <= Self.snapToleranceRadians && isLowAngularVelocity {
+                resolvedAngle = snappedRad
+                let normalizedDeg = ((nearestBucket * 45) % 180 + 180) % 180
+                if lastSnappedBucket != nearestBucket {
+                    lastSnappedBucket = nearestBucket
+                    onAngleAligned?(rulerCenter, normalizedDeg)
+                }
+            } else {
+                resolvedAngle = rawContinuousAngle
+                if diff > Self.snapToleranceRadians * 1.4 {
+                    lastSnappedBucket = nil
+                }
+            }
+
+            angleRadians = resolvedAngle
+            applyTransform()
+
+        case .ended, .cancelled, .failed:
+            rotationGestureBaseAngle = nil
+            lastRotationMidpointInSuperview = nil
+            lastSnappedBucket = nil
+
+        default:
+            break
+        }
     }
 
     private func applyTransform() {
         center = rulerCenter
         transform = CGAffineTransform(rotationAngle: angleRadians)
-        let deg = Int((angleRadians * 180.0 / .pi).rounded()) % 180
-        let normalizedDeg = deg < 0 ? deg + 180 : deg
-        degreeBadge.text = "\(normalizedDeg)°"
+        let currentDegrees = angleDegrees
+        degreeBadge.text = Self.formattedAngleText(for: currentDegrees)
         degreeBadge.transform = CGAffineTransform(rotationAngle: -angleRadians)
-        onAngleChanged?(normalizedDeg)
+        onAngleChanged?(currentDegrees)
         setNeedsDisplay()
     }
 
@@ -8938,7 +9123,8 @@ final class NotabilityOverlayView: UIView {
     var onLaserEvent: ((LaserEvent, CGPoint?, LaserSettings) -> Void)?
     /// 供 Skydive 实时语音看屏融合引擎读取的只读激光轨迹回调（不干扰原有激光显示与投屏）。
     var onLaserTrajectoryForLiveAI: ((_ points: [CGPoint], _ viewportBounds: CGRect, _ isEnded: Bool) -> Void)?
-    var onRulerAngleChanged: ((Int) -> Void)?
+    var onRulerAngleChanged: ((Double) -> Void)?
+    var onRulerExactAngleInputRequested: ((Double) -> Void)?
 
     private var liveLaserStrokePoints: [CGPoint] = []
     private var lastLiveLaserNotifyTime: CFTimeInterval = 0
@@ -9222,6 +9408,9 @@ final class NotabilityOverlayView: UIView {
         rulerView.onAngleChanged = { [weak self] deg in
             self?.onRulerAngleChanged?(deg)
         }
+        rulerView.onRequestExactAngleInput = { [weak self] deg in
+            self?.onRulerExactAngleInputRequested?(deg)
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -9423,6 +9612,10 @@ final class NotabilityOverlayView: UIView {
 
     func resetRulerPosition() {
         rulerView.placeCentered(in: bounds)
+    }
+
+    func setRulerAngleDegrees(_ degrees: Double) {
+        rulerView.setAngleDegrees(degrees)
     }
 
     // MARK: - 240Hz Apple Pencil 事件处理（由 PencilCaptureGestureRecognizer 驱动）
@@ -9902,20 +10095,105 @@ final class NotabilityOverlayView: UIView {
         return CGRect(origin: CGPoint(x: originX, y: originY), size: initialRect.size)
     }
 
+    /// 线段-矩形精确相交检测（Liang-Barsky 裁剪），用于方形套索命中穿过框内的笔迹线段。
+    static func segmentIntersectsRect(_ p0: CGPoint, _ p1: CGPoint, rect: CGRect) -> Bool {
+        if rect.contains(p0) || rect.contains(p1) { return true }
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        var t0: CGFloat = 0
+        var t1: CGFloat = 1
+        let tests: [(CGFloat, CGFloat)] = [
+            (-dx, p0.x - rect.minX),
+            (dx, rect.maxX - p0.x),
+            (-dy, p0.y - rect.minY),
+            (dy, rect.maxY - p0.y)
+        ]
+        for (p, q) in tests {
+            if abs(p) < 1e-9 {
+                if q < 0 { return false }
+            } else {
+                let r = q / p
+                if p < 0 {
+                    if r > t1 { return false }
+                    if r > t0 { t0 = r }
+                } else {
+                    if r < t0 { return false }
+                    if r < t1 { t1 = r }
+                }
+            }
+        }
+        return t0 <= t1
+    }
+
     private func strokeIndices(inContentRect contentRect: CGRect) -> [Int] {
         guard !contentDrawing.strokes.isEmpty, !contentRect.isNull, !contentRect.isEmpty else { return [] }
-        let polygon: [CGPoint] = [
-            CGPoint(x: contentRect.minX, y: contentRect.minY),
-            CGPoint(x: contentRect.maxX, y: contentRect.minY),
-            CGPoint(x: contentRect.maxX, y: contentRect.maxY),
-            CGPoint(x: contentRect.minX, y: contentRect.maxY)
-        ]
-        return InkLasso.strokes(
-            in: contentDrawing,
-            inside: polygon,
-            includingShapeCorners: false,
-            cornerClip: { [scrollLayout] in scrollLayout.clip(for: $0) }
-        )
+        var matched: [Int] = []
+        for (index, stroke) in contentDrawing.strokes.enumerated() {
+            guard stroke.renderBounds.intersects(contentRect) else { continue }
+            let effectiveRect: CGRect
+            if let clip = scrollLayout.clip(for: stroke) {
+                let clipped = contentRect.intersection(clip)
+                guard !clipped.isNull, !clipped.isEmpty else { continue }
+                effectiveRect = clipped
+            } else {
+                effectiveRect = contentRect
+            }
+            guard stroke.renderBounds.intersects(effectiveRect) else { continue }
+
+            var previousPoint: CGPoint?
+            var hit = false
+            for sample in stroke.path.interpolatedPoints(by: .distance(6)) {
+                let point = sample.location.applying(stroke.transform)
+                if effectiveRect.contains(point) {
+                    hit = true
+                    break
+                }
+                if let prev = previousPoint, Self.segmentIntersectsRect(prev, point, rect: effectiveRect) {
+                    hit = true
+                    break
+                }
+                previousPoint = point
+            }
+            if !hit, previousPoint == nil, let first = stroke.path.first {
+                let point = first.location.applying(stroke.transform)
+                hit = effectiveRect.contains(point)
+            }
+            if hit {
+                matched.append(index)
+            }
+        }
+        return matched
+    }
+
+    private func annotationIntersectsContentRect(_ rect: CGRect, id: UUID, contentRect: CGRect) -> Bool {
+        let displayed = scrollLayout.displayed(rect, id: id)
+        let visible: CGRect
+        if let clip = scrollLayout.clip(for: id) {
+            visible = displayed.intersection(clip)
+            guard !visible.isNull, !visible.isEmpty else { return false }
+        } else {
+            visible = displayed
+        }
+        return visible.intersects(contentRect)
+    }
+
+    func selectedAnnotationIDs(inContentRect contentRect: CGRect) -> (tapes: [UUID], textBoxes: [UUID], stickyNotes: [UUID]) {
+        guard !contentRect.isNull, !contentRect.isEmpty else { return ([], [], []) }
+        let tapes = currentTapes.compactMap { tape in
+            annotationIntersectsContentRect(tape.rect, id: tape.id, contentRect: contentRect) ? tape.id : nil
+        }
+        let textBoxes = currentTextBoxes.compactMap { box in
+            annotationIntersectsContentRect(box.rect, id: box.id, contentRect: contentRect) ? box.id : nil
+        }
+        let stickyNotes = currentStickyNotes.compactMap { note in
+            annotationIntersectsContentRect(note.rect, id: note.id, contentRect: contentRect) ? note.id : nil
+        }
+        return (tapes, textBoxes, stickyNotes)
+    }
+
+    private func selectedAnnotationCount(inContentRect contentRect: CGRect) -> Int {
+        let matched = selectedAnnotationIDs(inContentRect: contentRect)
+        return matched.tapes.count + matched.textBoxes.count + matched.stickyNotes.count
     }
 
     private func handleLassoPencilEvent(_ event: PencilCaptureEvent) {
@@ -10053,7 +10331,8 @@ final class NotabilityOverlayView: UIView {
                 contentBounds: contentRect,
                 screenBounds: screenRect,
                 rotationHandleSide: .bottom,
-                mode: .rectangle
+                mode: .rectangle,
+                selectedAnnotationCount: selectedAnnotationCount(inContentRect: contentRect)
             )
             if snapshot != currentLassoSelectionSnapshot {
                 currentLassoSelectionSnapshot = snapshot
@@ -10225,18 +10504,33 @@ final class NotabilityOverlayView: UIView {
         updateLassoSelectionBoxFrame()
     }
 
-    func deleteLassoSelection() {
+    func deleteLassoSelection(clearRegionSelection: Bool = false) {
+        if lassoMode == .rectangle, let regionRect = selectedRegionContentRect {
+            let hasStrokes = !selectedStrokeIndices.isEmpty
+            let ann = selectedAnnotationIDs(inContentRect: regionRect)
+            let hasAnnotations = !ann.tapes.isEmpty || !ann.textBoxes.isEmpty || !ann.stickyNotes.isEmpty
+            guard hasStrokes || hasAnnotations else { return }
+            if hasStrokes {
+                let updated = contentDrawing.removingStrokes(at: Set(selectedStrokeIndices))
+                contentDrawing = updated
+                selectedStrokeIndices = []
+                onDrawingCommitted?(updated, "删除框内笔迹")
+            }
+            for id in ann.tapes { onTapeDeleted?(id) }
+            for id in ann.textBoxes { onTextBoxDeleted?(id) }
+            for id in ann.stickyNotes { onStickyNoteDeleted?(id) }
+            if clearRegionSelection {
+                clearLassoSelection()
+            } else {
+                updateLassoSelectionBoxFrame()
+            }
+            return
+        }
         guard !selectedStrokeIndices.isEmpty else { return }
         let updated = contentDrawing.removingStrokes(at: Set(selectedStrokeIndices))
         contentDrawing = updated
-        if lassoMode == .rectangle, selectedRegionContentRect != nil {
-            selectedStrokeIndices = []
-            onDrawingCommitted?(updated, "删除框内笔迹")
-            updateLassoSelectionBoxFrame()
-        } else {
-            clearLassoSelection()
-            onDrawingCommitted?(updated, "删除选中笔迹")
-        }
+        clearLassoSelection()
+        onDrawingCommitted?(updated, "删除选中笔迹")
     }
 
     private func selectedStrokesScreenBounds(in drawing: PKDrawing) -> CGRect {
@@ -10391,7 +10685,8 @@ final class NotabilityOverlayView: UIView {
                 contentBounds: contentBox,
                 screenBounds: screenBox,
                 rotationHandleSide: .bottom,
-                mode: .rectangle
+                mode: .rectangle,
+                selectedAnnotationCount: selectedAnnotationCount(inContentRect: contentBox)
             )
             let changed = snapshot != currentLassoSelectionSnapshot
             currentLassoSelectionSnapshot = snapshot

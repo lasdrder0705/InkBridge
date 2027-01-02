@@ -134,13 +134,30 @@ export function liveTurn({showReasoning=true,showAnswer=true}={}){
     },
     commit(answer,{text,hasTools}){
       if(!draft)return;
-      const {agent,notes,thought}=draft;
+      const {agent,notes,thought,thinkingBytes}=draft;
       draft=null;
       const afterStep=answer.steps.length;
-      for(const part of notes){
-        // Preserve the row's identity (including the user's open/closed choice).
-        const row=part===notes[0]?thought:{};
-        answer.reasoning.push(Object.assign(row,part,{afterStep,order:++order}));
+      if(notes.length){
+        for(const part of notes){
+          // Preserve the row's identity (including the user's open/closed choice).
+          const row=part===notes[0]?thought:{};
+          const merged=Object.assign(row,part,{afterStep,order:++order});
+          if(!merged.text&&thought.text)merged.text=thought.text;
+          answer.reasoning.push(merged);
+        }
+      }else if(reasoningEnabled()&&thought.text?.trim()){
+        answer.reasoning.push(Object.assign(thought,{afterStep,order:++order}));
+      }else if(reasoningEnabled()&&thinkingBytes>0){
+        const kb=thinkingBytes>=10240?Math.round(thinkingBytes/1024)+' KB':(thinkingBytes/1024).toFixed(1).replace(/\.0$/,'')+' KB';
+        answer.reasoning.push({
+          kind:'summary',
+          opaque:true,
+          thinkingBytes,
+          agent,
+          text:`模型已执行深度思考（约 ${kb}），当前模型接口未返回明文推理内容。`,
+          afterStep,
+          order:++order
+        });
       }
       if(hasTools)preamble(answer,text,agent,afterStep);
       else if(!agent&&text?.trim()){

@@ -23,7 +23,8 @@ public enum LessonDiagramMeasurements {
         var facts = [Fact]()
         var consumed = 0
         for (index, head) in heads.enumerated() {
-            guard head.range.location >= consumed, !isOperand(in: ns, before: head.range.location) else { continue }
+            guard head.range.location >= consumed,
+                  head.range.location == consumed || !isOperand(in: ns, before: head.range.location) else { continue }
             var names = targets(ns.substring(with: head.range(at: 1)))
             var start = NSMaxRange(head.range)
             // CA=CB=4 的每条边共享同一处值末字。AP=x=√14−√2 的 x 则只是中间结果。
@@ -34,7 +35,15 @@ public enum LessonDiagramMeasurements {
             }
             guard !names.isEmpty, start < ns.length else { continue }
             let rest = NSRange(location: start, length: ns.length - start)
-            let end = boundary.firstMatch(in: source.text, range: rest)?.range.location ?? ns.length
+            var end = boundary.firstMatch(in: source.text, range: rest)?.range.location ?? ns.length
+            // 板书常用空格并排写几个等式。不能把后一角的值当成前一角的连等结果。
+            // 只在完整右值之后切分，保留 CA = CB = 4、2 AB = 8 和原始口播字界。
+            if let next = heads.dropFirst(index + 1).first(where: { $0.range.location > start }),
+               next.range.location < end, source.spaces.contains(next.range.location),
+               let previous = ns.substring(to: next.range.location).last,
+               !"=+−×·*/^√(".contains(previous) {
+                end = next.range.location
+            }
             guard end > start else { continue }
             let rhs = ns.substring(with: NSRange(location: start, length: end - start))
             let chain = rhs.components(separatedBy: "=")
@@ -216,6 +225,7 @@ public enum LessonDiagramMeasurements {
     private struct Source {
         var text = ""
         var offsets = [Int]()
+        var spaces = Set<Int>()
 
         static let tokens = try! NSRegularExpression(
             pattern: #"\[#[\w-]+\]|\^\{?\\circ\}?|\^\{?[23]\}?|_\{?[0-9]{1,2}\}?|\\(?:text|mathrm|overline)\{[\p{L}0-9]{1,16}\}|\\[A-Za-z]+|\\.|三角形|等于|\R|."#)
@@ -244,7 +254,7 @@ public enum LessonDiagramMeasurements {
                     continue
                 }
                 else if part.first?.isNewline == true { item = "；" }
-                else if part.first?.isWhitespace == true { continue }
+                else if part.first?.isWhitespace == true { spaces.insert(offsets.count); continue }
                 else if part.hasPrefix("^") && part.count > 1 { item = part.contains("circ") ? "°" : part.contains("2") ? "²" : "³" }
                 else if part.hasPrefix("_") && part.count > 1 { item = part.filter(\.isNumber) }
                 else if let ch = part.first, "₀₁₂₃₄₅₆₇₈₉".contains(ch) || ("！"..."～").contains(ch) {

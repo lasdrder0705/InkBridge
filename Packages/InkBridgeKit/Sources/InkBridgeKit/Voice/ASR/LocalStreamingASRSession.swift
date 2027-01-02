@@ -142,34 +142,53 @@ public actor LocalStreamingASRSession {
         return events
     }
 
-    /// 强制结束当前尚未收口的语音段并执行最终解码（例如用户松开按键或主动结束发言）。
+    /// 强制结束当前尚未收口的语音段并执行最终解码（例如用户说完立即关闭麦克风或主动结束发言）。
     public func finishCurrentUtterance(
         language: LocalASRLanguageMode = .auto,
         contextHints: [String] = []
     ) async -> LocalStreamingASREvent? {
         let entryGeneration = sessionGeneration
 
-        // 若正处于发言态且残留不足 1 帧的尾音，一并纳入最终识别，绝不丢尾字
-        if isInSpeech && !frameRemainder.isEmpty {
-            activeUtteranceSamples.append(contentsOf: frameRemainder)
+        if isInSpeech {
+            // 若正处于发言态且残留不足 1 帧的尾音，一并纳入最终识别，绝不丢尾字
+            if !frameRemainder.isEmpty {
+                activeUtteranceSamples.append(contentsOf: frameRemainder)
+            }
+            frameRemainder.removeAll(keepingCapacity: true)
+            let utterance = activeUtteranceSamples
+            clearActiveUtteranceState(resetVAD: true)
+            return await finalizeUtteranceSamples(
+                utterance,
+                generation: entryGeneration,
+                language: language,
+                contextHints: contextHints
+            )
         }
-        frameRemainder.removeAll(keepingCapacity: true)
 
-        guard isInSpeech else {
-            resetVADHandle()
+        // 极短口令刚起声尚未满连续帧门限（如刚说「撤销」「下一页」立刻点静音）：仅在确实检测到过有效能量帧时抢救结算
+        let hasShortBurstSpeech = consecutiveEnergySpeechFrames > 0
+            || (!frameRemainder.isEmpty && computeFrameRMS(frameRemainder) >= energySpeechThreshold)
+        if hasShortBurstSpeech {
+            var burst = preRollBuffer
+            burst.append(contentsOf: frameRemainder)
+            frameRemainder.removeAll(keepingCapacity: true)
             preRollBuffer.removeAll(keepingCapacity: true)
+            clearActiveUtteranceState(resetVAD: true)
+            if burst.count >= Self.frameWindowSize {
+                return await finalizeUtteranceSamples(
+                    burst,
+                    generation: entryGeneration,
+                    language: language,
+                    contextHints: contextHints
+                )
+            }
             return nil
         }
 
-        let utterance = activeUtteranceSamples
-        clearActiveUtteranceState(resetVAD: true)
-
-        return await finalizeUtteranceSamples(
-            utterance,
-            generation: entryGeneration,
-            language: language,
-            contextHints: contextHints
-        )
+        frameRemainder.removeAll(keepingCapacity: true)
+        resetVADHandle()
+        preRollBuffer.removeAll(keepingCapacity: true)
+        return nil
     }
 
     /// 彻底复位会话状态、环形前置缓冲与底层 VAD（切会话、Barge-In 或错误恢复时调用）。

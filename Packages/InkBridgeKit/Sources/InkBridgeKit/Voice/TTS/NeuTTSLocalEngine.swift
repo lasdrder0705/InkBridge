@@ -18,7 +18,7 @@ import NeuTTS
 ///   规避 Apple Silicon Simulator 上 CoreML ANE 异常；真机与 macOS 遵循 `enableNeuTTSANEAcceleration`；
 /// - **同音色 26 字母零延迟内存库（Exp D1-v2 冠军方案）**：
 ///   在 `prepare()` 或首次遇到英文字母时，使用当前中文音色对应的同音色英文伴侣 `.mtv` 执行单次
-///   `neutts_synthesize("Start, A, B, ..., Z, end.", "en", seed: 42)` 并按 `neutts_audio_word` 裁出 26 个标准 24kHz PCM 字母片段缓存；
+///   英文字母名合成，按 `neutts_audio_word` 核对词名与时间，裁出 26 个 24kHz PCM 字母片段缓存；
 ///   `-38 dB` 温和静音修剪保护 `/f/ /s/ /x/` 清擦音不削尾，随 `unload()` / `handleMemoryWarning()` 一同释放；
 /// - **中英分段 18ms 余弦无缝拼接**：
 ///   纯中文句直走原生流式通路零额外延迟；中英混排句按 `NeuTTSMathSpeechNormalizer.segmentForNeuTTS` 分段，
@@ -39,9 +39,15 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
     /// 段交界余弦交叉淡变时长（18ms @ 24kHz = 432 samples）。
     private static let crossfadeDurationMs: Int = 18
     private static let crossfadeSampleCount: Int = (outputSampleRate * crossfadeDurationMs) / 1000
-    /// 26 字母库单次合成模板（前后以 `Start,` / `, end.` 夹心稳定稳态韵律，词标索引 `1...26` 对应 `A...Z`）。
-    private static let letterBankPrompt: String =
-        "Start, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z, end."
+    /// 容易吞掉开头/尾音的字母用英文读名发音。只送入英文声库，不修改字幕和原文词标。
+    private static let letterNames: [Character: String] = [
+        "B": "bee", "C": "see", "D": "Dee", "F": "eff", "L": "ell",
+        "M": "em", "N": "en", "S": "ess", "X": "ex", "Y": "why"
+    ]
+    private static let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    private static let letterBankPrompt = "Letters, " + alphabet.map {
+        letterNames[$0] ?? String($0)
+    }.joined(separator: ", ") + ", end."
     /// 0~9 中文单数字稳态库单次合成模板（避免独立单字推理短促爆裂，词标按拼音精确对齐 `0...9`）。
     private static let digitBankPrompt: String =
         "开始，零，一，二，三，四，五，六，七，八，九，结束。"
@@ -52,9 +58,11 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
     ]
     private static let letterBankSeed: UInt64 = 42
     /// 连续不同字母之间的柔和气口（ms，如 `A B` / `B C`）。
-    private static let distinctInterLetterPauseMs: Int = 35
+    private static let distinctInterLetterPauseMs: Int = 78
     /// 连续相同字母之间的清晰气口（ms，如 `CC₁` 中的 `C C` 防止叠粘成单音）。
-    private static let repeatedInterLetterPauseMs: Int = 70
+    private static let repeatedInterLetterPauseMs: Int = 115
+    /// 保护中英边界，避免“角”盖住 D 的起音、x 的尾音被“等于”吃掉。
+    private static let letterBoundaryPauseMs: Int = 36
     /// 连续多数字下标之间的微气口（ms）。
     private static let interDigitPauseMs: Int = 35
 
@@ -377,13 +385,13 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                     if hasDigits {
                         digitBank = (try? self.ensureChineseDigitBankOnQueue(model: model, primaryVoiceID: effectiveVoiceID)) ?? [:]
                     }
-                    let companionVoice: OpaquePointer? = (hasPhrases || (hasLetters && letterBank.isEmpty))
+                    let companionVoice: OpaquePointer? = (hasPhrases || (hasLetters && letterBank.count < Self.alphabet.count))
                         ? (try? self.ensureEnglishCompanionVoiceLoadedOnQueue(model: model, primaryVoiceID: effectiveVoiceID))
                         : nil
 
                     var previousWasMathSymbol = false
 
-                    for segment in speechSegments {
+                    for (segmentIndex, segment) in speechSegments.enumerated() {
                         if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
                             throw LocalVoiceError.cancelled
                         }
@@ -405,11 +413,14 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                             previousWasMathSymbol = false
 
                         case let .englishLetters(letters, trailingPauseMs):
+                            if segmentIndex > 0, case .chinese = speechSegments[segmentIndex - 1] {
+                                emitter.appendSilence(milliseconds: Self.letterBoundaryPauseMs)
+                            }
                             for (idx, letterUnit) in letters.enumerated() {
                                 if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
                                     throw LocalVoiceError.cancelled
                                 }
-                                // 连续字母间插入清晰微气口（同字母连写如 CC 给 70ms 防糊成单音，不同字母给 35ms）
+                                // 不同字母逐个分开，重叠点名如 CC₁ 额外停顿。
                                 if idx > 0 {
                                     let prevLetter = letters[idx - 1].uppercaseLetter
                                     let gapMs = (prevLetter == letterUnit.uppercaseLetter)
@@ -424,7 +435,7 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                                     letterPCM = self.synthesizeEnglishCarrierPhraseOnQueue(
                                         model: model,
                                         englishVoice: enVoice,
-                                        targetText: String(letterUnit.uppercaseLetter),
+                                        targetText: Self.letterNames[letterUnit.uppercaseLetter] ?? String(letterUnit.uppercaseLetter),
                                         myGeneration: myGeneration,
                                         taskCancelFlag: taskCancelledFlag
                                     )
@@ -434,7 +445,9 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                                 if self.isGenerationCancelled(myGeneration) || taskCancelledFlag.isCancelled {
                                     throw LocalVoiceError.cancelled
                                 }
-                                guard !letterPCM.isEmpty else { continue }
+                                guard !letterPCM.isEmpty else {
+                                    throw LocalVoiceError.synthesisFailed("无法合成字母 \(letterUnit.uppercaseLetter)。")
+                                }
                                 let scaled = emitter.scaleEnglishToReferenceRMS(letterPCM)
                                 let segStart = emitter.append(samples: scaled, isEnglish: true)
                                 let segEnd = emitter.currentEndSeconds
@@ -447,6 +460,8 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                             }
                             if trailingPauseMs > 0 {
                                 emitter.appendSilence(milliseconds: trailingPauseMs)
+                            } else if segmentIndex + 1 < speechSegments.count, case .chinese = speechSegments[segmentIndex + 1] {
+                                emitter.appendSilence(milliseconds: Self.letterBoundaryPauseMs)
                             }
                             // 仅当字母紧邻后续中文（无逗号/句号等标点停顿）时才向下一中文段传递数学符号前导标记
                             previousWasMathSymbol = (trailingPauseMs == 0)
@@ -883,7 +898,7 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         return validVoice
     }
 
-    /// 单次合成 `"Start, A, B, ..., Z, end."` 并用 `neutts_audio_word` 裁出 26 字母零延迟 24kHz PCM 缓存库。
+    /// 只缓存词名及边界都可信的字母。缺失的词标不能让后续整排字母错位。
     private func ensureLetterBankOnQueue(model: OpaquePointer, primaryVoiceID: String) throws -> [Character: [Float]] {
         let primaryKey = Self.normalizedVoiceID(primaryVoiceID)
         if let cached = cachedLetterBanks[primaryKey], cached.count == 26 {
@@ -910,40 +925,41 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         let pcm = Self.sanitizeFloats(rawSamples, count: sampleCount)
         let wordCount = Int(neutts_audio_word_count(audio))
         var words: [(start: Double, end: Double)] = []
-        words.reserveCapacity(wordCount)
+        var labels: [String] = []
         for idx in 0..<wordCount {
+            var label: UnsafePointer<CChar>?
             var a: Double = 0
             var b: Double = 0
-            if neutts_audio_word(audio, Int32(idx), nil, &a, &b) == NEUTTS_OK {
+            if neutts_audio_word(audio, Int32(idx), &label, &a, &b) == NEUTTS_OK,
+               let label, a.isFinite, b.isFinite, a >= 0, b > a {
                 words.append((a, b))
+                labels.append(String(cString: label).trimmingCharacters(in: .punctuationCharacters).lowercased())
             }
         }
 
         var bank: [Character: [Float]] = [:]
         bank.reserveCapacity(26)
-        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        if words.count >= 28 {
-            for i in 0..<26 {
+        for letter in Self.alphabet {
+            let name = Self.letterNames[letter] ?? String(letter)
+            if let i = labels.firstIndex(of: name.lowercased()), i > 0, i + 1 < words.count,
+               words[i].end - words[i].start >= 0.15 {
                 let cropped = Self.cropWordSpan(
                     pcm: pcm,
                     words: words,
-                    firstIndex: i + 1,
-                    lastIndex: i + 1,
-                    prePadMs: 16.0,
-                    postPadMs: 40.0
+                    firstIndex: i,
+                    lastIndex: i,
+                    prePadMs: 35.0,
+                    postPadMs: 65.0
                 )
-                if !cropped.isEmpty {
-                    bank[alphabet[i]] = cropped
+                if cropped.count >= Self.outputSampleRate * 15 / 100, Self.computeRMS(cropped) > 0.0028 {
+                    bank[letter] = cropped
+                    continue
                 }
             }
-        }
-
-        // 若极少数异常情况缺漏个别字母，用载体短句单独补齐
-        for letter in alphabet where bank[letter] == nil {
             let fallback = synthesizeEnglishCarrierPhraseSyncOnQueue(
                 model: model,
                 englishVoice: enVoice,
-                targetText: String(letter)
+                targetText: name
             )
             if !fallback.isEmpty {
                 bank[letter] = fallback
@@ -1156,7 +1172,8 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
                 postPadMs: 40.0
             )
         }
-        return Self.trimSilence(pcm: pcm, leadKeepMs: 12, trailKeepMs: 24).trimmed
+        // 载体句的词标不足时不能把前后的 Point / next 也念出来。
+        return []
     }
 
     private func synthesizeEnglishCarrierPhraseSyncOnQueue(
@@ -1188,7 +1205,7 @@ public final class NeuTTSLocalEngine: LocalNeuralTTSEngineProtocol, @unchecked S
         if words.count >= 3 {
             return Self.cropWordSpan(pcm: pcm, words: words, firstIndex: 1, lastIndex: words.count - 2, prePadMs: 16.0, postPadMs: 40.0)
         }
-        return Self.trimSilence(pcm: pcm, leadKeepMs: 12, trailKeepMs: 24).trimmed
+        return []
     }
 
     /// 纯中文单段直出流式合成（零额外缓冲延迟；仅在最后一步送入原生引擎前执行 1:1 等长多音字纠音）。

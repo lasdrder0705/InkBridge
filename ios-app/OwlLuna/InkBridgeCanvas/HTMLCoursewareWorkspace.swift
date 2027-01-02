@@ -1,3 +1,4 @@
+import InkBridgeAuthoring
 import InkBridgeKit
 import Observation
 import PencilKit
@@ -137,9 +138,16 @@ final class HTMLCoursewareWorkspaceController {
     }
 
     var isRulerVisible: Bool = false {
-        didSet { hostViewController?.syncRulerVisibilityFromController() }
+        didSet {
+            if !isRulerVisible {
+                isRulerAngleInputPresented = false
+            }
+            hostViewController?.syncRulerVisibilityFromController()
+        }
     }
-    private(set) var rulerAngleDegrees: Int = 0
+    private(set) var rulerAngleDegrees: Double = 0
+    /// 双击直尺角度徽标时展示精确角度输入浮层。
+    var isRulerAngleInputPresented: Bool = false
 
     // MARK: 撤销 / 网页 / 套索 / 弹窗 / 投屏状态
 
@@ -475,6 +483,21 @@ final class HTMLCoursewareWorkspaceController {
     func duplicateLassoSelection() { hostViewController?.duplicateLassoSelection() }
     func deleteLassoSelection() { hostViewController?.deleteLassoSelection() }
     func clearLassoSelection() { hostViewController?.clearLassoSelection() }
+    func setRulerAngleDegrees(_ degrees: Double) {
+        let normalized = InteractiveRulerView.normalizedDegrees(degrees)
+        if let host = hostViewController {
+            host.setRulerAngleDegrees(normalized)
+        } else if abs(self.rulerAngleDegrees - normalized) > 1e-6 {
+            self.rulerAngleDegrees = normalized
+        }
+    }
+    func requestRulerExactAngleInput() {
+        guard isRulerVisible else { return }
+        isRulerAngleInputPresented = true
+    }
+    func dismissRulerAngleInput() {
+        isRulerAngleInputPresented = false
+    }
     func sendLassoSelectionToAI() { sendLassoSelectionToAI(mode: aiCoordinator.selectedTaskMode) }
     func sendLassoSelectionToAI(mode: AITaskMode) { hostViewController?.sendLassoSelectionToAI(mode: mode) }
     @discardableResult
@@ -680,6 +703,17 @@ final class HTMLCoursewareWorkspaceController {
         hostViewController?.flushEdits() ?? !hasUnsavedChanges
     }
 
+    /// 供导出器原子读取最新落盘后的 WebView、完整多章节文档与当前活动画布笔迹（不丢未防抖的新落墨）。
+    func captureExportContext() -> (
+        webView: WKWebView?,
+        document: HTMLCoursewareDocument,
+        activeDrawing: PKDrawing,
+        activeSceneKey: String,
+        scrollLayout: CoursewareScrollLayout
+    )? {
+        hostViewController?.captureExportContext()
+    }
+
     func reloadActiveLayerFromDisk(_ notice: SceneLayerConflict) {
         guard notice == lastConflictNotice else { return }
         hostViewController?.reloadActiveLayerFromDisk(notice)
@@ -714,7 +748,7 @@ final class HTMLCoursewareWorkspaceController {
         lasso: CanvasLassoSelectionSnapshot?,
         projection: ProjectionLayoutResult?,
         isPresenting: Bool,
-        rulerAngle: Int
+        rulerAngle: Double
     ) {
         if self.currentSceneKey != sceneKey { self.currentSceneKey = sceneKey }
         if self.currentSceneTitle != sceneTitle { self.currentSceneTitle = sceneTitle }
@@ -732,7 +766,7 @@ final class HTMLCoursewareWorkspaceController {
         if self.lassoSelection != lasso { self.lassoSelection = lasso }
         if self.projectionLayout != projection { self.projectionLayout = projection }
         if self.isPresentingExternal != isPresenting { self.isPresentingExternal = isPresenting }
-        if self.rulerAngleDegrees != rulerAngle { self.rulerAngleDegrees = rulerAngle }
+        if abs(self.rulerAngleDegrees - rulerAngle) > 1e-6 { self.rulerAngleDegrees = rulerAngle }
     }
 
     // MARK: - Skydive 页面可见 DOM 语义锚点与视口几何签名只读访问
@@ -1177,6 +1211,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     private var latestOccupiedHTMLViewportRects: [CGRect] = []
     private var latestPreferredHTMLBlankViewportZones: [CGRect] = []
     private var latestHTMLPageLandmarks: [RealtimePageLandmark] = []
+    private var latestHTMLBlankSlots: [RealtimeBlankSlot] = []
     private var latestLandmarksGeometrySignature: String?
     private var currentProjectionLayout: ProjectionLayoutResult?
     /// 最近一帧已推送至外屏的 HTML 合成帧锚点，供滚动/捏合期间 0ms 实时偏移外屏视口（不等异步截图完成或手指抬起）。
@@ -1505,6 +1540,12 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     /// 当 SwiftUI 视图销毁/切换文档时调用，确保脏数据落盘并清理属于本会话的旧 AI 重试输入。
     func handleDocumentClosed() {
         isLeavingWorkspace = true
+        isWebSnapshotInFlight = false
+        let pendingSnapshotWaiters = webSnapshotWaiters
+        webSnapshotWaiters.removeAll()
+        for waiter in pendingSnapshotWaiters {
+            waiter.resume()
+        }
         backgroundDrawingPersistTask?.cancel()
         backgroundDrawingPersistTask = nil
         if controller.hostViewController === self { controller.pencilController.detach() }
@@ -1555,6 +1596,11 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             forMainFrameOnly: true
         )
         userContentController.addUserScript(earlyFullscreenShim)
+        if controller.item.kind == .htmlBundle, let source = InkAuthoringViewController.localCourseMathScript {
+            userContentController.addUserScript(WKUserScript(
+                source: source, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .page
+            ))
+        }
         let bridgeScript = WKUserScript(
             source: InkHTMLBridgeScript.source,
             injectionTime: .atDocumentEnd,
@@ -1727,6 +1773,11 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         overlayView.onRulerAngleChanged = { [weak self] _ in
             self?.pushObservedStateToController()
         }
+        overlayView.onRulerExactAngleInputRequested = { [weak self] _ in
+            guard let self else { return }
+            self.pushObservedStateToController()
+            self.controller.requestRulerExactAngleInput()
+        }
         workspaceContainerView.addSubview(overlayView)
     }
 
@@ -1861,6 +1912,29 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         overlayView.updateHoverState(hw.hoverState, enabled: prefs.enableHoverPreview)
     }
 
+    private var isWebSnapshotInFlight = false
+    private var webSnapshotWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// 串行化同一 `WKWebView` 上的 `takeSnapshot` 合成请求，防止并发快照触发 WebKit GPUProcess 冲突或挂起。
+    private func withSerializedWebSnapshot<T>(_ operation: () async -> T?) async -> T? {
+        guard !isLeavingWorkspace else { return nil }
+        if isWebSnapshotInFlight {
+            await withCheckedContinuation { continuation in
+                webSnapshotWaiters.append(continuation)
+            }
+        }
+        guard !isLeavingWorkspace else { return nil }
+        isWebSnapshotInFlight = true
+        defer {
+            isWebSnapshotInFlight = false
+            if !webSnapshotWaiters.isEmpty {
+                let next = webSnapshotWaiters.removeFirst()
+                next.resume()
+            }
+        }
+        return await operation()
+    }
+
     private func setupAICoordinatorBindings() {
         let ai = controller.aiCoordinator
         if ai.activeSessionToken != editorSessionID {
@@ -1869,19 +1943,21 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         }
         ai.snapshotProvider = { [weak self] viewportRect, highlightPolygon in
             guard let self else { return nil }
-            let layer = self.anchorEngine.currentEditingLayer
-            return await AIInkCaptureCoordinator.compositeHTMLSnapshot(
-                webView: self.webView,
-                drawing: self.projectedDrawing,
-                scrollLayout: self.scrollLayout,
-                anchorTransform: self.effectiveAnchorTransform(),
-                captureViewportRect: viewportRect,
-                highlightPolygon: highlightPolygon,
-                tapes: layer.tapes,
-                textBoxes: layer.textBoxes,
-                pinnedCardLayerView: self.pinnedCardLayerView,
-                scale: 2.0
-            )
+            return await self.withSerializedWebSnapshot {
+                let layer = self.anchorEngine.currentEditingLayer
+                return await AIInkCaptureCoordinator.compositeHTMLSnapshot(
+                    webView: self.webView,
+                    drawing: self.projectedDrawing,
+                    scrollLayout: self.scrollLayout,
+                    anchorTransform: self.effectiveAnchorTransform(),
+                    captureViewportRect: viewportRect,
+                    highlightPolygon: highlightPolygon,
+                    tapes: layer.tapes,
+                    textBoxes: layer.textBoxes,
+                    pinnedCardLayerView: self.pinnedCardLayerView,
+                    scale: 2.0
+                )
+            }
         }
         ai.sourceProvider = { [weak self] contentRect in
             guard let self else { return nil }
@@ -2217,8 +2293,14 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
                 return true
             }
             // 命中放行：当 Apple Pencil（或方形框选下的手指）落在激活中的套索控制框/手柄、已有文本框（支持 UITextView 随手写 Scribble）
-            // 或固定 AI 卡片的顶部交互栏/缩放柄上时，交还给子视图原生手势处理！
+            // 或固定 AI 卡片的顶部交互栏/缩放柄上时，交还给子视图原生手势处理；手指落在可见直尺扩展热区时一律交还给直尺（不拦截 Apple Pencil 沿尺画线）。
             let ptInOverlay = touch.location(in: overlayView)
+            if touch.type == .direct, !overlayView.rulerView.isHidden {
+                let ptInRuler = overlayView.convert(ptInOverlay, to: overlayView.rulerView)
+                if overlayView.rulerView.point(inside: ptInRuler, with: nil) {
+                    return false
+                }
+            }
             if overlayView.shouldYieldPencilTouchToInteractiveSubview(at: ptInOverlay) {
                 return false
             }
@@ -3029,6 +3111,26 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         }
         pushObservedStateToController()
         return dirtySceneKeys.isEmpty && !isDrawingDataDirty && !pencilCaptureRecognizer.isPencilTouching
+    }
+
+    /// 供导出器读取已同步的活页 WebView、多章节文档与当前活动画布笔迹，确保未防抖落墨不丢失。
+    func captureExportContext() -> (
+        webView: WKWebView?,
+        document: HTMLCoursewareDocument,
+        activeDrawing: PKDrawing,
+        activeSceneKey: String,
+        scrollLayout: CoursewareScrollLayout
+    ) {
+        _ = flushEdits()
+        let activeKey = anchorEngine.activeEditingLayerKey
+        let displayed = displayedDrawing(in: scrollLayout)
+        return (
+            webView: webView,
+            document: anchorEngine.document,
+            activeDrawing: displayed,
+            activeSceneKey: activeKey,
+            scrollLayout: scrollLayout
+        )
     }
 
     // MARK: - 撤销 / 重做与笔迹提交
@@ -3880,18 +3982,20 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
         var imageDataURL: String?
         if includeImage,
-           let rawPNG = await AIInkCaptureCoordinator.compositeHTMLSnapshot(
-               webView: webView,
-               drawing: drawing,
-               scrollLayout: scrollLayout,
-               anchorTransform: transform,
-               captureViewportRect: effectiveRect,
-               highlightPolygon: nil,
-               tapes: layer.tapes,
-               textBoxes: layer.textBoxes,
-               pinnedCardLayerView: pinnedCardLayerView,
-               scale: 2.0
-           ) {
+           let rawPNG = await withSerializedWebSnapshot({
+               await AIInkCaptureCoordinator.compositeHTMLSnapshot(
+                   webView: self.webView,
+                   drawing: drawing,
+                   scrollLayout: self.scrollLayout,
+                   anchorTransform: transform,
+                   captureViewportRect: effectiveRect,
+                   highlightPolygon: nil,
+                   tapes: layer.tapes,
+                   textBoxes: layer.textBoxes,
+                   pinnedCardLayerView: self.pinnedCardLayerView,
+                   scale: 2.0
+               )
+           }) {
             let jpeg = NoteAIConversationStore.compressSnapshotJPEG(
                 from: rawPNG,
                 maxDimension: NoteAIConversationStore.defaultMaxImageDimension,
@@ -4069,8 +4173,65 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
 
     func recolorLassoSelection(_ color: UIColor) { overlayView.recolorLassoSelection(to: color) }
     func duplicateLassoSelection() { overlayView.duplicateLassoSelection() }
-    func deleteLassoSelection() { overlayView.deleteLassoSelection() }
+    func deleteLassoSelection() {
+        if overlayView.lassoMode == .rectangle, let regionRect = overlayView.selectedRegionContentRect {
+            let strokeIndices = overlayView.selectedStrokeIndices
+            let ann = overlayView.selectedAnnotationIDs(inContentRect: regionRect)
+            let hasStrokes = !strokeIndices.isEmpty
+            let hasAnnotations = !ann.tapes.isEmpty || !ann.textBoxes.isEmpty || !ann.stickyNotes.isEmpty
+            guard hasStrokes || hasAnnotations else { return }
+
+            if !hasAnnotations {
+                let updatedProjected = overlayView.contentDrawing.removingStrokes(at: Set(strokeIndices))
+                commitDrawingChange(updatedProjected, actionName: "删除框内笔迹")
+                overlayView.clearLassoSelection()
+                pushObservedStateToController()
+                return
+            }
+
+            flushPendingDrawingDataIntoEngineIfNeeded()
+            let oldLayer = anchorEngine.currentEditingLayer
+            let oldDrawing = currentContentDrawing
+            let oldAnchors = scrollLayout.strokeAnchorSnapshot
+            let nextDrawing = hasStrokes
+                ? oldDrawing.removingStrokes(at: Set(strokeIndices))
+                : oldDrawing
+
+            let removedTapeSet = Set(ann.tapes)
+            let removedTextSet = Set(ann.textBoxes)
+            let removedStickySet = Set(ann.stickyNotes)
+
+            var nextLayer = oldLayer
+            nextLayer.tapes.removeAll { removedTapeSet.contains($0.id) }
+            nextLayer.textBoxes.removeAll { removedTextSet.contains($0.id) }
+            nextLayer.stickyNotes.removeAll { removedStickySet.contains($0.id) }
+
+            for id in removedTapeSet { scrollLayout.unregisterItem(id) }
+            for id in removedTextSet { scrollLayout.unregisterItem(id) }
+            for id in removedStickySet { scrollLayout.unregisterItem(id) }
+            let nextAnchors = scrollLayout.strokeAnchorSnapshot
+
+            overlayView.clearLassoSelection()
+            performAtomicHTMLUndoStep {
+                applyFullLayerState(
+                    nextLayer,
+                    drawing: nextDrawing,
+                    anchors: nextAnchors,
+                    undoLayer: oldLayer,
+                    undoDrawing: oldDrawing,
+                    undoAnchors: oldAnchors,
+                    actionName: "删除框选内容"
+                )
+            }
+            return
+        }
+        overlayView.deleteLassoSelection()
+    }
     func clearLassoSelection() { overlayView.clearLassoSelection() }
+    func setRulerAngleDegrees(_ degrees: Double) {
+        overlayView.setRulerAngleDegrees(degrees)
+        pushObservedStateToController()
+    }
 
     func sendLassoSelectionToAI(mode: AITaskMode? = nil) {
         guard let selection = controller.lassoSelection else { return }
@@ -4128,18 +4289,20 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
         let cropRect = selection.screenBounds.intersection(bounds)
         guard !cropRect.isNull, cropRect.width >= 8, cropRect.height >= 8 else { return nil }
         let layer = anchorEngine.currentEditingLayer
-        guard let pngData = await AIInkCaptureCoordinator.compositeHTMLSnapshot(
-            webView: webView,
-            drawing: projectedDrawing,
-            scrollLayout: scrollLayout,
-            anchorTransform: effectiveAnchorTransform(),
-            captureViewportRect: cropRect,
-            highlightPolygon: nil,
-            tapes: layer.tapes,
-            textBoxes: layer.textBoxes,
-            pinnedCardLayerView: pinnedCardLayerView,
-            scale: 2.0
-        ), let image = UIImage(data: pngData, scale: 2.0) else {
+        guard let pngData = await withSerializedWebSnapshot({
+            await AIInkCaptureCoordinator.compositeHTMLSnapshot(
+                webView: self.webView,
+                drawing: self.projectedDrawing,
+                scrollLayout: self.scrollLayout,
+                anchorTransform: self.effectiveAnchorTransform(),
+                captureViewportRect: cropRect,
+                highlightPolygon: nil,
+                tapes: layer.tapes,
+                textBoxes: layer.textBoxes,
+                pinnedCardLayerView: self.pinnedCardLayerView,
+                scale: 2.0
+            )
+        }), let image = UIImage(data: pngData, scale: 2.0) else {
             return nil
         }
         UIPasteboard.general.image = image
@@ -5015,16 +5178,22 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
     // MARK: - 书架缩略图更新与状态回传
 
     private func captureCoursewareThumbnail() {
-        guard authoringNavigation == nil else { return }
+        guard authoringNavigation == nil, !isWebSnapshotInFlight else { return }
         let bounds = webView.bounds
         guard bounds.width > 40, bounds.height > 40 else { return }
         let config = WKSnapshotConfiguration()
         config.rect = bounds
         config.snapshotWidth = 420
+        isWebSnapshotInFlight = true
         webView.takeSnapshot(with: config) { [weak self] image, _ in
-            guard let self, let image else { return }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.isWebSnapshotInFlight = false
+                if !self.webSnapshotWaiters.isEmpty {
+                    let next = self.webSnapshotWaiters.removeFirst()
+                    next.resume()
+                }
+                guard let image else { return }
                 self.controller.store.updateThumbnail(image, for: self.controller.item.id)
             }
         }
@@ -5053,8 +5222,7 @@ final class HTMLCoursewareViewController: UIViewController, WKScriptMessageHandl
             )
         }()
 
-        let rulerDeg = Int((overlayView.rulerView.angleRadians * 180.0 / .pi).rounded()) % 180
-        let normalizedDeg = rulerDeg < 0 ? rulerDeg + 180 : rulerDeg
+        let normalizedDeg = overlayView.rulerView.angleDegrees
 
         controller.syncObservedState(
             sceneKey: anchorEngine.document.activeSceneKey,
@@ -5093,6 +5261,12 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
         workspaceContainerView.bounds
     }
 
+    var htmlInkViewportView: UIView { workspaceContainerView }
+
+    var htmlBlankSlots: [RealtimeBlankSlot] {
+        latestLandmarksGeometrySignature == htmlViewportGeometrySignature ? latestHTMLBlankSlots : []
+    }
+
     var occupiedHTMLViewportRects: [CGRect] {
         let activeStickyRects = visibleStickyNotesInViewport()
             .filter { !$0.isPeeled }
@@ -5109,11 +5283,12 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
     }
 
     var areHTMLPageLandmarksStale: Bool {
-        latestHTMLPageLandmarks.isEmpty || latestLandmarksGeometrySignature != htmlViewportGeometrySignature
+        (latestHTMLPageLandmarks.isEmpty && latestHTMLBlankSlots.isEmpty) || latestLandmarksGeometrySignature != htmlViewportGeometrySignature
     }
 
     fileprivate func invalidateCachedLiveVoiceDOMContext() {
         latestHTMLPageLandmarks.removeAll()
+        latestHTMLBlankSlots.removeAll()
         latestOccupiedHTMLViewportRects.removeAll()
         latestPreferredHTMLBlankViewportZones.removeAll()
         latestLandmarksGeometrySignature = nil
@@ -5201,10 +5376,9 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
         return UIGraphicsImageRenderer(size: outSize, format: format).image { ctx in
             UIColor.white.setFill()
             ctx.fill(CGRect(origin: .zero, size: outSize))
-            webImage.draw(in: CGRect(origin: .zero, size: outSize))
-
             ctx.cgContext.saveGState()
             ctx.cgContext.scaleBy(x: sx, y: sy)
+            webImage.draw(in: workspaceContainerView.convert(webRect, from: webView))
             if !drawing.strokes.isEmpty {
                 UnifiedInkRenderer.draw(
                     drawing: drawing,
@@ -5247,6 +5421,7 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
     ///   确保 1x、内部滚动容器、Stage Manager 缩放及双指捏合缩放下与 `captureHTMLPureViewportImage()` 像素级 0 偏移重合！
     func captureFastHTMLInteractiveContext() async -> String? {
         guard isViewLoaded, webView != nil else { return nil }
+        let signature = htmlViewportGeometrySignature
         let script = """
         (function() {
           const nowMs = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
@@ -5265,6 +5440,12 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
           const sel = 'button, a, [role="button"], [role="tab"], [role="slider"], input, select, summary, [onclick], [data-action], [data-nav], [data-slide]';
           function cleanText(s) {
             return String(s || '').replace(/[\\u200b-\\u200d\\ufeff]/g, '').replace(/\\s+/g, ' ').trim();
+          }
+          const slotSelector = '[data-blank],[data-blank-id],.blank,.blank-slot,.answer-line,.fill-blank';
+          function blankIsOpen(el) {
+            // 课件把待揭晓的答案放在横线内部，textContent 会读到 display:none 的答案。
+            if (el.matches('.is-revealed,[data-revealed="true"]') || el.value) return false;
+            return !cleanText(el.innerText).replace(/[_＿ ]/g, '');
           }
           function normalizeTeXReadable(tex) {
             let s = cleanText(tex);
@@ -5303,6 +5484,8 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             const inlineSt = node.style;
             if (inlineSt && (inlineSt.display === 'none' || inlineSt.visibility === 'hidden')) return '';
             const cls = node.classList;
+            if (node.matches(slotSelector) && blankIsOpen(node)) return ' ___ ';
+            if (cls.contains('blank-answer') && !node.getClientRects().length) return '';
             if (cls && (cls.contains('katex-mathml') || cls.contains('sr-only') || cls.contains('vlist-s'))) return '';
             const directTex = node.getAttribute && (node.getAttribute('data-latex') || node.getAttribute('data-tex'));
             if (directTex) return ' ' + normalizeTeXReadable(directTex) + ' ';
@@ -5392,7 +5575,7 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             }
             const tag = el.tagName.toLowerCase();
             if (tag !== 'input' && tag !== 'select') {
-              const inner = cleanText(el.textContent || el.value);
+              const inner = cleanText(el.innerText ?? el.textContent ?? el.value);
               if (inner) return inner;
             }
             const wrapLabel = el.closest && el.closest('label');
@@ -5539,6 +5722,49 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             return fallbackRect;
           }
 
+          // 取真正的作答横线和连续下划线，普通无字背景仍只用于自由排版。
+          const answerLines = [];
+          const answerRows = new Map();
+          function answerLine(el, r, baseline, isSlot = false, filled = false) {
+            if (answerLines.length >= 64 || r.width < 18 || r.right <= minVisX || r.left >= maxVisX ||
+                baseline < minVisY || baseline > maxVisY) return;
+            const st = getComputedStyle(el);
+            if (st.visibility === 'hidden' || Number(st.opacity) === 0) return;
+            const height = Math.max(22, (parseFloat(st.fontSize) || 16) * 1.85);
+            let left = r.left, right = r.right, top = baseline - height;
+            if (isSlot && baseline - r.top >= 14) top = Math.max(top, r.top);
+            for (let p = el.parentElement; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+              const style = getComputedStyle(p);
+              if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+              const clip = p.getBoundingClientRect();
+              if (baseline > clip.bottom || baseline < clip.top) return;
+              left = Math.max(clip.left, left); right = Math.min(clip.right, right); top = Math.max(clip.top, top);
+            }
+            if (right - left < 18 || baseline - top < 8) return;
+            const row = el.closest('p,li,tr,div,section') || el.parentElement || el;
+            if (!answerRows.has(row)) {
+              const line = cleanText(extractReadableMathOrText(row, 0, {left:240})).slice(0,80);
+              answerRows.set(row, {line, count:0});
+            }
+            const info = answerRows.get(row);
+            // 同一段内自动换行的第三空仍是第三空。已揭晓的横线仅保留序号，防止纠正时错写到下一空。
+            const slot = el.matches('.blank-slot,[data-blank-id]') ? ++info.count : null;
+            answerLines.push({rx:left, ry:top, rw:right-left, rh:baseline-top, line:info.line, slot, filled});
+          }
+          const blanks = queryRoot.querySelectorAll(slotSelector + ',input:not([type]),input[type="text"],input[type="number"],span:empty,i:empty,u:empty');
+          for (let i = 0; i < Math.min(500, blanks.length); i++) {
+            const el = blanks[i], r = el.getBoundingClientRect();
+            if (r.width < 18 || el.parentElement?.closest(slotSelector)) continue;
+            const isSlot = el.matches(slotSelector);
+            const filled = !blankIsOpen(el);
+            if (filled && !isSlot) continue;
+            const style = getComputedStyle(el);
+            const border = parseFloat(style.borderBottomWidth) || 0;
+            if (border > 0 || isSlot || el.matches('input')) {
+              const thickness = border * (el.offsetHeight ? r.height / el.offsetHeight : 1);
+              answerLine(el, r, r.bottom - thickness, isSlot, filled);
+            }
+          }
           const candidatesList = queryRoot.querySelectorAll(contentSel);
           const tLoop = nowMs();
           let nodeIter = 0;
@@ -5675,6 +5901,11 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
                       !(pe.closest && pe.closest('.katex-mathml, mjx-assistive-mml, .sr-only'))) {
                     try {
                       const tr = document.createRange();
+                      for (const match of pe.closest(slotSelector) ? [] : val.matchAll(/[_＿]{2,}/g)) {
+                        tr.setStart(textNode, match.index);
+                        tr.setEnd(textNode, match.index + match[0].length);
+                        for (const line of tr.getClientRects()) answerLine(pe, line, line.bottom - line.height * 0.10);
+                      }
                       tr.selectNodeContents(textNode);
                       const trRect = tr.getBoundingClientRect();
                       if (trRect.width >= 6 && trRect.height >= 6 &&
@@ -5747,12 +5978,14 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
             maxScrollY: Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - vh)),
             controls: out,
             blank_zones: blankZones,
+            answer_lines: answerLines,
             occupied_boxes: occupied,
             landmark_candidates: landmarkCandidates
           });
         })();
         """
-        guard let raw = try? await webView.evaluateJavaScript(script) as? String, !raw.isEmpty else {
+        guard let raw = try? await webView.evaluateJavaScript(script) as? String, !raw.isEmpty,
+              signature == htmlViewportGeometrySignature else {
             return nil
         }
 
@@ -5801,6 +6034,25 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
                 latestOccupiedHTMLViewportRects = occList.compactMap { mapCSSDictToVisibleViewport($0, minDim: 6.0) }
             }
 
+            let lines = (obj.removeValue(forKey: "answer_lines") as? [[String: Any]] ?? []).compactMap { item -> (CGRect, String, Int?, Bool)? in
+                guard let rect = mapCSSDictToVisibleViewport(item, minDim: 8), rect.width >= 18 else { return nil }
+                return (rect, item["line"] as? String ?? "", item["slot"] as? Int, item["filled"] as? Bool ?? false)
+            }.sorted { $0.0.maxY < $1.0.maxY }
+            latestHTMLBlankSlots.removeAll(keepingCapacity: true)
+            var slotNumber = 0
+            var remaining = lines[...]
+            while let first = remaining.first, latestHTMLBlankSlots.count < 32 {
+                let row = remaining.prefix { $0.0.maxY - first.0.maxY <= 3 }
+                for (index, entry) in row.sorted(by: { $0.0.minX < $1.0.minX }).enumerated() {
+                    slotNumber += 1
+                    guard !entry.3, latestHTMLBlankSlots.count < 32 else { continue }
+                    latestHTMLBlankSlots.append(RealtimeBlankSlot(
+                        id: "B\(slotNumber)", lineText: entry.1, slotIndexInLine: entry.2 ?? (index + 1),
+                        bounds: RealtimeNormRect.from(rect: entry.0, in: bounds)
+                    ))
+                }
+                remaining = remaining.dropFirst(row.count)
+            }
             if let blankList = obj["blank_zones"] as? [[String: Any]],
                bounds.width > 10, bounds.height > 10 {
                 var mappedBlanks: [CGRect] = []
@@ -6812,6 +7064,9 @@ extension HTMLCoursewareViewController: HTMLLiveInkCommitDelegate {
     }
 
     private func performAtomicHTMLUndoStep<T>(_ body: () -> T) -> T {
+        guard !canvasUndoManager.isUndoing, !canvasUndoManager.isRedoing else {
+            return body()
+        }
         let wasGroupingByEvent = canvasUndoManager.groupsByEvent
         if wasGroupingByEvent && canvasUndoManager.groupingLevel > 0 {
             canvasUndoManager.endUndoGrouping()

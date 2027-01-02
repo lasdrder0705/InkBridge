@@ -20,6 +20,7 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
     private var receiveTask: Task<Void, Never>?
     private var isDisconnected = false
     private var hasReceivedSetupComplete = false
+    private var hasSentAudioSinceLastStreamEnd = false
     private var handshakeContinuation: CheckedContinuation<Void, Error>?
     private var pendingVisualFrame: RealtimeVisualFrame?
     private var pendingTextUtterances: [String] = []
@@ -118,6 +119,18 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
                         "data": pcm16Data.base64EncodedString()
                     ]
                 ]
+            ]
+        ]
+        return try encodeJSON(payload)
+    }
+
+    /// 构造 Gemini Live `realtimeInput.audioStreamEnd` 信号：
+    /// 当用户说完指令后立即关闭麦克风（未暂停/未结束会话），主动通知服务端本段音频输入已结束，
+    /// 避免服务端 VAD 因收不到后续静音帧而长期挂起不触发思考与工具调用。
+    public static func buildAudioStreamEndPayload() throws -> String {
+        let payload: [String: Any] = [
+            "realtimeInput": [
+                "audioStreamEnd": true
             ]
         ]
         return try encodeJSON(payload)
@@ -272,6 +285,7 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
         stateLock.withLock {
             self.isDisconnected = false
             self.hasReceivedSetupComplete = false
+            self.hasSentAudioSinceLastStreamEnd = false
             self.pendingVisualFrame = nil
             self.pendingTextUtterances.removeAll()
             self.pendingToolNames.removeAll()
@@ -341,7 +355,34 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
         // 严格闸门：在 setupComplete 到达之前绝不发送 realtimeInput 音频流
         guard let client = readySocket() else { return }
         guard let json = try? Self.buildAudioChunkPayload(pcm16Data: pcm16Data, sampleRate: sampleRate) else { return }
+        do {
+            try await client.send(.string(json))
+            stateLock.withLock {
+                if !self.isDisconnected, self.webSocketClient === client {
+                    self.hasSentAudioSinceLastStreamEnd = true
+                }
+            }
+        } catch {
+            return
+        }
+    }
+
+    public func finishAudioInputTurn() async {
+        let client: (any RealtimeWebSocketClient)? = stateLock.withLock {
+            guard !self.isDisconnected,
+                  self.hasReceivedSetupComplete,
+                  self.hasSentAudioSinceLastStreamEnd else {
+                return nil
+            }
+            self.hasSentAudioSinceLastStreamEnd = false
+            return self.webSocketClient
+        }
+        guard let client,
+              let json = try? Self.buildAudioStreamEndPayload() else {
+            return
+        }
         try? await client.send(.string(json))
+        continuation.yield(.stateChanged(.thinking))
     }
 
     public func sendVisualFrame(_ frame: RealtimeVisualFrame) async {
@@ -417,6 +458,7 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
     public func interrupt() async {
         // Gemini Live 会在收到新语音时自动服务端打断；客户端侧同步清空在途工具批次并通知音频播放层立即清缓冲。
         stateLock.withLock {
+            self.hasSentAudioSinceLastStreamEnd = false
             self.clearPendingToolStateForInterruptLocked()
         }
         continuation.yield(.interrupted)
@@ -427,6 +469,7 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
             () -> ((any RealtimeWebSocketClient)?, Task<Void, Never>?, CheckedContinuation<Void, Error>?) in
             self.isDisconnected = true
             self.hasReceivedSetupComplete = false
+            self.hasSentAudioSinceLastStreamEnd = false
             self.pendingVisualFrame = nil
             self.pendingTextUtterances.removeAll()
             let c = self.webSocketClient
@@ -505,6 +548,7 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
         let loop: Task<Void, Never>? = stateLock.withLock {
             self.isDisconnected = true
             self.hasReceivedSetupComplete = false
+            self.hasSentAudioSinceLastStreamEnd = false
             self.pendingVisualFrame = nil
             self.pendingTextUtterances.removeAll()
             self.handshakeContinuation = nil
@@ -614,7 +658,22 @@ public final class GeminiLiveTransport: RealtimeSessionTransport, @unchecked Sen
                     }
                 }
 
-                // 服务端 VAD 触发 barge-in（serverContent.interrupted == true）时立即清空在途工具批次防泄漏
+                // 服务端 VAD 触发 barge-in 或已开始产出本轮回复/工具调用：重置待结束音频标记，避免后续静音重复发送 audioStreamEnd
+                let serverStartedOrFinishedTurn = parsed.contains { event in
+                    switch event {
+                    case .interrupted, .audioOutputPCM, .assistantTranscript, .actionCommitted:
+                        return true
+                    case .stateChanged(.listening):
+                        return !isSetupComplete
+                    default:
+                        return false
+                    }
+                }
+                if serverStartedOrFinishedTurn {
+                    stateLock.withLock {
+                        self.hasSentAudioSinceLastStreamEnd = false
+                    }
+                }
                 if parsed.contains(where: { if case .interrupted = $0 { return true }; return false }) {
                     stateLock.withLock {
                         self.clearPendingToolStateForInterruptLocked()

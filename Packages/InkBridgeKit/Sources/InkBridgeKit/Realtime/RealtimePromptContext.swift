@@ -70,7 +70,14 @@ enum RealtimePromptContext {
         let limit = compact ? 2_200 : 6_000
         if text.utf8.count <= limit { return text }
         let lines = text.split(whereSeparator: \.isNewline).map(String.init)
+        let hasBlanks = lines.contains { $0.contains(#""blank_slots""#) }
         func priority(_ line: String) -> Int {
+            if hasBlanks {
+                if line.hasPrefix("[laser_anchor_hint:") || line.hasPrefix("[no_active_laser:")
+                    || line.hasPrefix("[blank_slots_rule:") { return -3 }
+                if line.contains(#""blank_slots""#) { return -2 }
+                if line.contains(#""committed_ai_items""#) { return -1 }
+            }
             if line.hasPrefix("[last_ai_figure_box_1000:") || line.hasPrefix("[laser_anchor_hint:")
                 || line.hasPrefix("[no_active_laser:") || line.hasPrefix("[committed_ai_items_rule:") { return 0 }
             if line.contains(#""committed_ai_items""#) || line.contains(#""blank_slots""#)
@@ -81,8 +88,9 @@ enum RealtimePromptContext {
         }
         var parts: [String] = []
         var remaining = limit
-        for line in lines.sorted(by: { priority($0) < priority($1) }) {
+        for raw in lines.sorted(by: { priority($0) < priority($1) }) {
             guard remaining > 3 else { break }
+            let line = compact && hasBlanks ? compactFillContext(raw) : raw
             let selected: String
             if line.utf8.count <= remaining {
                 selected = line
@@ -98,6 +106,38 @@ enum RealtimePromptContext {
             remaining -= selected.utf8.count + 1
         }
         return parts.joined(separator: "\n")
+    }
+
+    /// 重试的字节预算很小。优先缩短重复的题干和旧笔迹描述，保留每个空和对应笔迹的完整坐标。
+    private static func compactFillContext(_ line: String) -> String {
+        guard line.hasPrefix("{"), line.contains(#""blank_slots""#) || line.contains(#""committed_ai_items""#),
+              var object = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return line }
+        if let slots = object["blank_slots"] as? [[String: Any]] {
+            // 同一段常有多空，保留第一处的完整语境，后续仅引用题干，序号仍各自独立。
+            let counts = Dictionary(grouping: slots, by: { $0["line"] as? String ?? "" }).mapValues(\.count)
+            var firstIDs = [String: String]()
+            object["blank_slots"] = slots.map { slot in
+                var result = slot
+                if let label = slot["line"] as? String, label.utf8.count > 48 {
+                    if let first = firstIDs[label] {
+                        result["line"] = "同\(first)题干"
+                    } else {
+                        firstIDs[label] = slot["id"] as? String
+                        result["line"] = shortened(label, bytes: 48 + 36 * ((counts[label] ?? 1) - 1))
+                    }
+                }
+                return result
+            }
+        }
+        if let items = object["committed_ai_items"] as? [[String: Any]] {
+            object["committed_ai_items"] = items.map { item in
+                var result = item.filter { ["id", "bbox_1000", "entity_id"].contains($0.key) }
+                if let label = item["text"] as? String { result["text"] = shortened(label, bytes: 24) }
+                return result
+            }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) else { return line }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// 数组含有多个图种时，按时间交错保留整条记录，不截断坐标或公式。

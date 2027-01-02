@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 import CryptoKit
 import InkBridgeKit
 import PencilKit
@@ -116,10 +117,13 @@ final class CoursewareAuthoringTests: XCTestCase {
             try await store.applyAuthoredHTML(second, to: item.id, expectedRevision: source.revision, editorSessionID: a)
         }
         store.registerEditor(self, itemID: item.id, sessionID: a) { true }
-        store.registerEditor(self, itemID: item.id, sessionID: b) { true }
+        store.registerEditor(self, itemID: item.id, sessionID: b) { false }
         await mustReject {
             try await store.applyAuthoredHTML(second, to: item.id, expectedRevision: source.revision, editorSessionID: a)
         }
+        // 多窗口均可干净落盘时允许应用，但已注销的旧会话仍必须被拒绝
+        let cleanPeer = UUID()
+        store.registerEditor(self, itemID: item.id, sessionID: cleanPeer) { true }
         store.unregisterEditor(sessionID: b)
         await mustReject {
             try await store.applyAuthoredHTML(second, to: item.id, expectedRevision: source.revision, editorSessionID: b)
@@ -135,6 +139,7 @@ final class CoursewareAuthoringTests: XCTestCase {
         XCTAssertEqual(count, 1)
         let prior = try await store.previousAuthoredHTML(for: item.id)
         XCTAssertEqual(prior, first)
+        store.unregisterEditor(sessionID: cleanPeer)
         store.unregisterEditor(sessionID: a)
         XCTAssertNil(store.deleteItem(id: item.id))
         await mustReject { try await store.authoringSource(for: item.id) }
@@ -195,7 +200,8 @@ final class CoursewareAuthoringTests: XCTestCase {
         store.unregisterEditor(sessionID: b)
         await mustReject {
             try await store.applyAuthoredHTML(second, to: item.id, expectedRevision: initial.revision,
-                                              expectedAnnotationRevision: initial.annotationRevision, editorSessionID: a)
+                                              expectedAnnotationRevision: initial.annotationRevision, editorSessionID: a,
+                                              allowBackgroundAnnotationChanges: false)
         }
         let afterOtherWindow = try await store.authoringSource(for: item.id)
         XCTAssertEqual(afterOtherWindow.revision, initial.revision)
@@ -214,7 +220,8 @@ final class CoursewareAuthoringTests: XCTestCase {
         }
         await mustReject {
             try await store.applyAuthoredHTML(second, to: item.id, expectedRevision: rewritten.revision,
-                                              expectedAnnotationRevision: rewritten.annotationRevision, editorSessionID: a)
+                                              expectedAnnotationRevision: rewritten.annotationRevision, editorSessionID: a,
+                                              allowBackgroundAnnotationChanges: false)
         }
         let checked = try await store.authoringSource(for: item.id)
         XCTAssertNotEqual(checked.annotationRevision, rewritten.annotationRevision)
@@ -225,11 +232,20 @@ final class CoursewareAuthoringTests: XCTestCase {
         store.toggleFavorite(id: item.id)
         try Data([9]).write(to: store.thumbnailsRootURL.appending(path: item.id.uuidString.lowercased() + ".jpg"))
         try await store.applyAuthoredHTML(second, to: item.id, expectedRevision: checked.revision,
-                                          expectedAnnotationRevision: checked.annotationRevision, editorSessionID: a)
+                                          expectedAnnotationRevision: checked.annotationRevision, editorSessionID: a,
+                                          allowBackgroundAnnotationChanges: false)
         let saved = try await store.authoringSource(for: item.id)
         XCTAssertEqual(saved.html, second)
         XCTAssertEqual(saved.annotationRevision, checked.annotationRevision)
         XCTAssertTrue(saved.item.isFavorite)
+        // 默认 allowBackgroundAnnotationChanges == true 时，后台批注变更不应阻断 HTML 更新
+        let extraLayer = HTMLSceneLayerState(sceneKey: "slide:8", drawingData: Data([7, 8, 9]))
+        XCTAssertEqual(store.saveSceneLayer(extraLayer, for: item.id, editorSessionID: a, immediately: true)?.status, .saved)
+        try await store.applyAuthoredHTML(third, to: item.id, expectedRevision: saved.revision,
+                                          expectedAnnotationRevision: saved.annotationRevision, editorSessionID: a)
+        let updatedDefault = try await store.authoringSource(for: item.id)
+        XCTAssertEqual(updatedDefault.html, third)
+        XCTAssertNotEqual(updatedDefault.annotationRevision, saved.annotationRevision)
     }
 
     func testPurgeNotificationIsScopedToCommittedPermanentRemoval() async throws {
@@ -339,5 +355,206 @@ final class CoursewareAuthoringTests: XCTestCase {
         await mustReject { try await store.authoringSource(for: item.id) }
         let live = store.addLiveURL(URL(string: "https://example.invalid/lesson")!)
         await mustReject { try await store.authoringSource(for: live.id) }
+    }
+
+    // MARK: - HTML 笔记标尺连续旋转 / 精确设角 & 方形套索删除笔迹与批注回归测试
+
+    func testInteractiveRulerContinuousRotationNeverDeadlocksAt120HzAndExpandsFingerHitZone() {
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768))
+        let ruler = InteractiveRulerView()
+        host.addSubview(ruler)
+        ruler.placeCentered(in: host.bounds)
+
+        var alignedAngles: [Int] = []
+        var latestAngle: Double = -1
+        ruler.onAngleAligned = { _, deg in alignedAngles.append(deg) }
+        ruler.onAngleChanged = { deg in latestAngle = deg }
+
+        // 1. 120Hz 低角速度连续双指旋转（每帧仅转 0.1° ≈ 12°/s，远低于旧实现 312°/s 死锁阈值）
+        ruler.applyRotationGesture(state: .began, rotation: 0, velocity: 0.2, midpointInSuperview: CGPoint(x: 512, y: 384))
+        for step in 1...120 {
+            let rad = CGFloat(step) * (0.1 * .pi / 180.0) // 累计旋转 12.0°
+            let mid = CGPoint(x: 512 + CGFloat(step) * 0.5, y: 384 + CGFloat(step) * 0.25)
+            ruler.applyRotationGesture(state: .changed, rotation: rad, velocity: 0.2, midpointInSuperview: mid)
+        }
+        ruler.applyRotationGesture(state: .ended, rotation: 12.0 * .pi / 180.0, velocity: 0.2)
+
+        XCTAssertEqual(ruler.angleDegrees, 12.0, accuracy: 0.05, "120Hz 低速连续双指旋转必须平滑脱离 0° 磁吸并 1:1 跟手")
+        XCTAssertEqual(latestAngle, 12.0, accuracy: 0.05)
+        XCTAssertEqual(ruler.degreeBadgeText, "12°")
+        XCTAssertEqual(ruler.rulerCenter.x, 512 + 60, accuracy: 0.5, "双指旋转应同步跟随双指中点平移")
+        XCTAssertEqual(ruler.rulerCenter.y, 384 + 30, accuracy: 0.5)
+        XCTAssertTrue(alignedAngles.isEmpty, "从 0° 起转脱离时不应重复误触发 0° 磁吸触觉")
+
+        // 2. 低速旋至 45° 触发单次柔和磁吸，随后继续旋转平滑脱吸至 50°
+        ruler.setAngleDegrees(42.0)
+        alignedAngles.removeAll()
+        ruler.applyRotationGesture(state: .began, rotation: 0, velocity: 0.3)
+        for step in 1...80 {
+            let rad = CGFloat(step) * (0.1 * .pi / 180.0) // 42° -> 50°
+            ruler.applyRotationGesture(state: .changed, rotation: rad, velocity: 0.3)
+            if step == 30 {
+                // 42 + 3 = 45° 磁吸命中
+                XCTAssertEqual(ruler.angleDegrees, 45.0, accuracy: 0.01)
+            }
+        }
+        ruler.applyRotationGesture(state: .ended, rotation: 8.0 * .pi / 180.0, velocity: 0.3)
+        XCTAssertEqual(alignedAngles, [45], "穿过 45° 磁吸区应仅触发一次触觉反馈")
+        XCTAssertEqual(ruler.angleDegrees, 50.0, accuracy: 0.05, "越过 45° 后必须平滑脱吸到达 50°")
+
+        // 3. 垂直手指命中热区扩展至 ±68pt（总高 136pt），同时 Apple Pencil 尺边投影仍严格锁在 72pt 视觉尺边
+        ruler.setAngleDegrees(0)
+        ruler.placeCentered(in: host.bounds)
+        let expandedTopPoint = CGPoint(x: ruler.bounds.midX, y: ruler.bounds.midY - 62)
+        let expandedBottomPoint = CGPoint(x: ruler.bounds.midX, y: ruler.bounds.midY + 62)
+        let outsidePoint = CGPoint(x: ruler.bounds.midX, y: ruler.bounds.midY + 75)
+        XCTAssertTrue(ruler.point(inside: expandedTopPoint, with: nil), "尺面上方 ±68pt 内手指应命中直尺")
+        XCTAssertTrue(ruler.point(inside: expandedBottomPoint, with: nil), "尺面下方 ±68pt 内手指应命中直尺")
+        XCTAssertFalse(ruler.point(inside: outsidePoint, with: nil), "超出 ±68pt 热区应透传给底层页面")
+
+        let pencilNearTop = CGPoint(x: ruler.rulerCenter.x, y: ruler.rulerCenter.y - InteractiveRulerView.rulerHeight * 0.5 - 6)
+        let projected = ruler.projectOntoRulerEdgeIfNear(pencilNearTop)
+        XCTAssertNotNil(projected)
+        XCTAssertEqual(projected?.projected.y ?? 0, ruler.rulerCenter.y - (InteractiveRulerView.rulerHeight * 0.5 + 1.5), accuracy: 0.01)
+
+        // 4. 角度徽标热区 >= 76×36pt 且支持直接命中双击入口
+        XCTAssertGreaterThanOrEqual(ruler.degreeBadgeFrameInRuler.width, 76)
+        XCTAssertGreaterThanOrEqual(ruler.degreeBadgeFrameInRuler.height, 36)
+        let badgeHitView = ruler.hitTest(CGPoint(x: ruler.bounds.midX, y: ruler.bounds.midY), with: nil)
+        XCTAssertNotNil(badgeHitView)
+        XCTAssertTrue(badgeHitView !== ruler, "命中角度徽标中心应返回可交互的 degreeBadge 子视图")
+    }
+
+    func testInteractiveRulerExactAngleInputNormalizationAndWorkspaceSync() async throws {
+        let root = temporaryRoot(self)
+        let store = CoursewareStore(rootURL: root.url)
+        let item = try await store.addAuthoredHTML(first, title: "标尺精确角度")
+        let suite = "RulerExactAngle-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        host.loadViewIfNeeded()
+        host.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed() }
+
+        let overlay = try XCTUnwrap(findView(NotabilityOverlayView.self, in: host.view))
+        workspace.isRulerVisible = true
+        XCTAssertFalse(overlay.rulerView.isHidden)
+
+        // 双击角度徽标触发精确输入浮层状态
+        XCTAssertFalse(workspace.isRulerAngleInputPresented)
+        overlay.rulerView.triggerExactAngleInput()
+        XCTAssertTrue(workspace.isRulerAngleInputPresented)
+
+        // 小数度 22.5°
+        workspace.setRulerAngleDegrees(22.5)
+        XCTAssertEqual(workspace.rulerAngleDegrees, 22.5, accuracy: 0.01)
+        XCTAssertEqual(overlay.rulerView.angleDegrees, 22.5, accuracy: 0.01)
+        XCTAssertEqual(overlay.rulerView.degreeBadgeText, "22.5°")
+
+        // 负角 -45° -> 规范化为 135°
+        workspace.setRulerAngleDegrees(-45)
+        XCTAssertEqual(workspace.rulerAngleDegrees, 135.0, accuracy: 0.01)
+        XCTAssertEqual(overlay.rulerView.degreeBadgeText, "135°")
+
+        // > 180°（210° -> 30°）与 360° -> 0°
+        workspace.setRulerAngleDegrees(210)
+        XCTAssertEqual(workspace.rulerAngleDegrees, 30.0, accuracy: 0.01)
+        XCTAssertEqual(overlay.rulerView.degreeBadgeText, "30°")
+
+        workspace.setRulerAngleDegrees(360)
+        XCTAssertEqual(workspace.rulerAngleDegrees, 0.0, accuracy: 0.01)
+        XCTAssertEqual(overlay.rulerView.degreeBadgeText, "0°")
+
+        workspace.dismissRulerAngleInput()
+        XCTAssertFalse(workspace.isRulerAngleInputPresented)
+    }
+
+    func testRectangleLassoSelectsCrossingStrokesDeletesHandwritingAndAnnotationsWithUndo() async throws {
+        let root = temporaryRoot(self)
+        let store = CoursewareStore(rootURL: root.url)
+        let item = try await store.addAuthoredHTML(first, title: "方形套索删除")
+        let suite = "RectLassoDelete-\(UUID().uuidString)"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        host.loadViewIfNeeded()
+        host.view.frame = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed() }
+
+        let overlay = try XCTUnwrap(findView(NotabilityOverlayView.self, in: host.view))
+        // 笔迹 0：完全在框内；笔迹 1：长横线穿过选框（仅 ~20% 在框内）；笔迹 2：远离选框
+        let enclosed = lineStroke(from: CGPoint(x: 160, y: 180), to: CGPoint(x: 240, y: 180), seed: 101)
+        let crossing = lineStroke(from: CGPoint(x: 20, y: 220), to: CGPoint(x: 520, y: 220), seed: 102)
+        let outside = lineStroke(from: CGPoint(x: 720, y: 540), to: CGPoint(x: 840, y: 540), seed: 103)
+        let initialDrawing = PKDrawing(strokes: [enclosed, crossing, outside])
+        overlay.onDrawingCommitted?(initialDrawing, "测试手写")
+        XCTAssertEqual(overlay.contentDrawing.strokes.count, 3)
+
+        // 在选框内放一张便签与一个文本框，在选框外放一条记忆胶带
+        let insideNote = StickyNoteAnnotation(rect: CGRect(x: 170, y: 250, width: 110, height: 80))
+        let insideText = TextAnnotation(rect: CGRect(x: 150, y: 130, width: 90, height: 32), text: "待删文本")
+        let outsideTape = TapeAnnotation(rect: CGRect(x: 680, y: 420, width: 120, height: 30))
+        overlay.onStickyNoteCreated?(insideNote)
+        overlay.onTextBoxCreated?(insideText)
+        overlay.onTapeCreated?(outsideTape)
+
+        workspace.selectTool(.lasso)
+        workspace.lassoMode = .rectangle
+        overlay.establishRectangleSelection(screenRect: CGRect(x: 140, y: 120, width: 140, height: 220))
+
+        let snap = try XCTUnwrap(workspace.lassoSelection)
+        XCTAssertEqual(snap.mode, .rectangle)
+        XCTAssertEqual(snap.selectedIndices, [0, 1], "方形套索必须同时命中完全包围与穿过框内的手写笔迹")
+        XCTAssertEqual(snap.selectedAnnotationCount, 2, "方形套索应统计框内的便签与文本框")
+        XCTAssertTrue(snap.hasDeletableContent)
+
+        // 删除选中内容 -> 仅保留框外笔迹与框外胶带，并自动清理选框
+        workspace.deleteLassoSelection()
+        XCTAssertNil(workspace.lassoSelection, "通过方形套索删除按钮删除后应清理选框")
+        XCTAssertEqual(overlay.contentDrawing.strokes.count, 1)
+        XCTAssertEqual(workspace.visibleStickyNotesInViewport().count, 0)
+        XCTAssertTrue(workspace.canUndo, "删除框选内容必须注册 Undo 撤销栈")
+
+        // 一步撤销完整恢复被删除的笔迹与批注
+        workspace.undo()
+        XCTAssertEqual(overlay.contentDrawing.strokes.count, 3, "Undo 后应恢复全部 3 条笔迹")
+        XCTAssertEqual(workspace.visibleStickyNotesInViewport().count, 1, "Undo 后应恢复被删除的便签")
+    }
+
+    private func findView<T: UIView>(_ type: T.Type, in root: UIView) -> T? {
+        if let hit = root as? T { return hit }
+        for sub in root.subviews {
+            if let found = findView(type, in: sub) { return found }
+        }
+        return nil
+    }
+
+    private func lineStroke(from start: CGPoint, to end: CGPoint, seed: UInt32) -> PKStroke {
+        let steps = 16
+        let pts = (0...steps).map { i -> PKStrokePoint in
+            let t = CGFloat(i) / CGFloat(steps)
+            let p = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            return PKStrokePoint(
+                location: p,
+                timeOffset: Double(i) * 0.01,
+                size: CGSize(width: 4, height: 4),
+                opacity: 1,
+                force: 1,
+                azimuth: 0,
+                altitude: .pi / 2
+            )
+        }
+        return PKStroke(
+            ink: PKInk(.pen, color: .black),
+            path: PKStrokePath(controlPoints: pts, creationDate: Date()),
+            transform: .identity,
+            mask: nil,
+            randomSeed: seed
+        )
     }
 }

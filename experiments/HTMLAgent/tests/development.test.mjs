@@ -166,7 +166,7 @@ test('连续编辑中后一次修改失败，成功加载页面也不能当作�
 test('上下文不足时收起较早的工具记录，保留原任务和调用结果配对',async()=>{
   const long=fromHTML('长课件','<html><body>'+('几何题内容'.repeat(3000))+'</body></html>');
   const transmit=model(...[0,2500,5000,7500,10000].map(start=>['read_source',{start,length:2500}]));
-  const result=await runTask({...args,project:long,config:{...args.config,context:16384,output:2048},transmit});
+  const result=await runTask({...args,project:long,prompt:'只读，分析调整标题后验证的流程',config:{...args.config,context:16384,output:2048},transmit});
   assert.equal(result.steps,6);
   const tail=transmit.sent.at(-1).messages;
   assert.match(JSON.stringify(tail),/较早的工具记录已收起/);
@@ -262,4 +262,62 @@ test('手动测试空白对话时仍可以开第二个对话',()=>{
   newChat(book,null,true);
   assert.notEqual(old,book.workspace.activeChat);
   assert.equal(book.workspace.chats.length,2);
+});
+
+test('工作流模式(/grill-me、/make-skill、/learn-me)、browser_use 与文件步骤元数据完整贯通',async()=>{
+  // 1) /grill-me 强制只读追问，不提供写工具
+  const grillTx=model(null);
+  const grillRes=await runTask({...args,prompt:'做一个立体几何课件',harness:normalizedHarness(),activeModes:['grill-me'],transmit:grillTx});
+  const grillTools=grillTx.sent[0].tools.map(t=>t.function.name);
+  assert.equal(grillTools.some(n=>/^(write|edit|replace|delete|rename)/.test(n)),false);
+  assert.match(JSON.stringify(grillTx.sent[0].messages),/深度追问模式/);
+  assert.equal(grillRes.changed,false);
+
+  // 2) /make-skill 与 /learn-me 持久化，已学经验自动注入下一轮 rules
+  const persisted=[];
+  const h=normalizedHarness();
+  const learnTx=model(
+    ['save_learned_memory',{title:'纸墨配色',rule:'优先采用纸白底色配深墨文字',category:'排版'}],
+    ['save_skill',{id:'quiz-style',description:'试卷排版规范',body:'统一使用上下分式与纸墨配色'}],
+    null
+  );
+  await runTask({
+    ...args,automatic:false,harness:h,activeModes:['learn-me','make-skill'],
+    onPersistHarness:async patch=>{persisted.push(patch);Object.assign(h,patch)},
+    transmit:learnTx
+  });
+  assert.equal(h.learnedRules.length,1);
+  assert.equal(h.learnedRules[0].title,'纸墨配色');
+  assert.ok(h.skills.some(s=>s.id==='quiz-style'));
+  const nextTx=model(null);
+  await runTask({...args,automatic:false,harness:h,transmit:nextTx});
+  assert.match(nextTx.sent[0].messages[0].content,/纸墨配色/);
+
+  // 3) browser_use 操作内置浏览器并携带 filePath 步骤定位元数据
+  const stepEvents=[];
+  const seenBrowserCalls=[];
+  const browserTx=model(
+    ['read_file',{path:'index.html',startLine:1,endLine:3}],
+    ['browser_use',{action:'open',url:'https://example.org/docs'}],
+    ['browser_use',{action:'click',index:2}],
+    null
+  );
+  await runTask({
+    ...args,automatic:false,harness:normalizedHarness(),
+    onStep:evt=>{if(evt.status==='ok')stepEvents.push({...evt})},
+    browserUse:{
+      open:async url=>{seenBrowserCalls.push(['open',url]);return {url,title:'文档页'}},
+      snapshot:async()=>{seenBrowserCalls.push(['snapshot']);return {url:'https://example.org/docs',title:'文档页',elements:[{index:2,tag:'a',text:'开始'}]}},
+      interact:async steps=>{seenBrowserCalls.push(['interact',steps]);return {ok:true,url:'https://example.org/docs',title:'文档页',results:[{ok:true}]}}
+    },
+    transmit:browserTx
+  });
+  assert.equal(seenBrowserCalls[0][0],'open');
+  assert.equal(seenBrowserCalls[2][0],'interact');
+  const readEvt=stepEvents.find(e=>e.name==='read_file');
+  assert.equal(readEvt?.filePath,'index.html');
+  assert.equal(readEvt?.lineStart,1);
+  assert.equal(readEvt?.lineEnd,3);
+  const browserEvt=stepEvents.find(e=>e.name==='browser_use');
+  assert.equal(browserEvt?.browserUrl,'https://example.org/docs');
 });

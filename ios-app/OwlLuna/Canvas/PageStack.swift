@@ -5942,9 +5942,9 @@ final class PageStackController: UIViewController, UIScrollViewDelegate, PKCanva
                 guard let projected = convertPageRectToViewport(slot.rect, pageIndex: index) else { continue }
                 let visible = projected.intersection(vp)
                 guard visible.width >= 18, visible.height >= 8 else { continue }
-                let basePt = convertPagePointToViewport(CGPoint(x: slot.rect.midX, y: slot.baselineY), pageIndex: index)
-                let baseY = basePt.map { Double(($0.y - vp.minY) / max(vp.height, 1)) }
-                    ?? Double((visible.maxY - vp.minY) / max(vp.height, 1))
+                guard let base = convertPagePointToViewport(CGPoint(x: slot.rect.midX, y: slot.baselineY), pageIndex: index),
+                      base.y >= vp.minY, base.y <= vp.maxY else { continue }
+                let baseY = Double((base.y - vp.minY) / vp.height)
                 results.append(RealtimeBlankSlot(
                     id: "B\(results.count + 1)",
                     lineText: slot.lineText,

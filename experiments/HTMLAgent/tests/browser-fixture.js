@@ -32,6 +32,8 @@ export async function native(method,args={}) {
     case 'reference':return {title:'寻找相等的角',total:0,page:0,anchor:'',selected:''};
     case 'resetPreview':frame?.remove();frame=null;return true;
     case 'stop':return true;
+    case 'exportPDF':return true;
+    case 'savePDFToShelf':return {saved:true,mode:'test',title:args.name||'文档'};
     default: throw Error('请在原生程序中操作。');
   }
 }

@@ -57,6 +57,33 @@ public struct RealtimeBlankSlot: Codable, Hashable, Sendable {
         viewport.minY + CGFloat(baselineY) * viewport.height
     }
 
+    public func writingRect(in viewport: CGRect) -> CGRect {
+        let box = rect(in: viewport)
+        let pad = min(8, max(3, box.width * 0.04))
+        return CGRect(x: box.minX + pad, y: box.minY, width: max(0, box.width - 2 * pad),
+                      height: max(0, baselinePointY(in: viewport) - 3 - box.minY))
+    }
+
+    /// 填空时模型有时只返回目测坐标。先按题行，再按该行空格的水平范围匹配。
+    public static func nearby(for command: WriteInkCommand, utterance: String, in viewport: CGRect,
+                              slots: [Self]) -> Self? {
+        guard command.targetBlankID == nil, command.targetPlotID == nil, command.targetLandmarkID == nil,
+              command.nearLandmarkID == nil, !command.annotateExisting, command.anchorMode == .viewport,
+              let point = command.anchor?.toPoint(in: viewport),
+              SkydivePipelineIntentClassifier.isFillBlankIntent(utterance),
+              !SkydivePipelineIntentClassifier.isCorrectionOrMoveIntent(utterance) else { return nil }
+        var best: (slot: Self, score: CGFloat)?
+        for slot in slots {
+            let box = slot.rect(in: viewport)
+            let dy = max(0, box.minY - point.y, point.y - box.maxY)
+            let dx = max(0, box.minX - point.x, point.x - box.maxX)
+            guard dy <= box.height * 0.6, dx <= min(viewport.width * 0.12, box.height * 2.6) else { continue }
+            let score = dy * 3 + dx + abs(point.x - box.minX) * 0.12
+            if best == nil || score < best!.score { best = (slot, score) }
+        }
+        return best?.slot
+    }
+
     public var promptJSONObject: [String: Any] {
         [
             "id": id,

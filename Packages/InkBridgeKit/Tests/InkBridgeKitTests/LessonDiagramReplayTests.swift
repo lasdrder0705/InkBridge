@@ -186,3 +186,34 @@ struct LessonDiagramReplayTests {
         #expect(state.persistentSyncVisuals.map(\.id) == ["known"])
     }
 }
+
+extension LessonDiagramReplayTests {
+    @Test("无几何的存档按平行条件和角比恢复可引用的图，换点名或比值也成立")
+    func restoreEmptyParallelDiagram() throws {
+        let sentence = "直线 UV∥XY，点 G 在 UV 上，点 H 在 XY 上，点 F、R 在 UV 上方，点 S 在射线 RG 的延长线上，位于 UV 与 XY 之间，连接 SH。∠FGR∶∠RGV=3∶1，∠FHS∶∠SHX=5∶1，若∠GFH=α，当α=42°时求∠S。"
+        var source = LessonSource(kind: .photoAttachment, summary: sentence)
+        source.photoLayout = .vectorBoard
+        var state = LessonState(source: source)
+        state.plan.steps = [LessonStep(say: "看角 FGR。", focus: [.init(target: "∠FGR")])]
+        LessonReducer.restoreVectorBoard(in: &state, before: 1, migrateLegacy: false)
+        let p = state.originalPoints
+        try #require(p.count == 9)
+        #expect(state.objects.values.filter { $0.kind == .line }.count == 6)
+        #expect(p.values.allSatisfy { LessonRect.board550.contains($0) })
+        func angle(_ a: String, _ b: String, _ c: String) -> Double {
+            let u = p[a]! - p[b]!, v = p[c]! - p[b]!
+            return atan2(abs(u.x * v.y - u.y * v.x), u.x * v.x + u.y * v.y) * 180 / .pi
+        }
+        #expect(abs(angle("F","G","R") / angle("R","G","V") - 3) < 1e-6)
+        #expect(abs(angle("F","H","S") / angle("S","H","X") - 5) < 1e-6)
+        #expect(abs(angle("G","F","H") - 42) < 1e-6)
+        #expect(abs(angle("R","G","S") - 180) < 1e-6)
+        #expect(p["G"]?.y == p["U"]?.y && p["H"]?.y == p["X"]?.y)
+        let ids = state.objectOrder
+        LessonReducer.restoreVectorBoard(in: &state, before: 1, migrateLegacy: false)
+        #expect(state.objectOrder == ids)
+        #expect(state.plan.steps[0].syncActions.contains { $0.target == "∠FGR" && !$0.resolvedPoints.isEmpty })
+        #expect(LessonDiagramReconstruction.parallelRayOutline(statement: "直线 MN∥PQ，求图中角。") == nil)
+        #expect(LessonDiagramReconstruction.parallelRayOutline(statement: sentence.replacingOccurrences(of: "射线RG", with: "射线GR").replacingOccurrences(of: "射线 RG", with: "射线 GR")) == nil)
+    }
+}

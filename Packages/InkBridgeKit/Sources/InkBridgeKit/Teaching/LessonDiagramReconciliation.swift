@@ -7,7 +7,7 @@ enum LessonDiagramReconciliation {
 
     /// 题面的点、线和后续讲解的锚点必须共用同一组坐标，避免高亮仍落在修正前的位置。
     static func alignGivenGeometry(in state: inout LessonState) {
-        guard state.source.photoLayout == .vectorBoard,
+        guard state.source.photoLayout == .vectorBoard, state.source.directPhoto != true,
               !state.source.anchors.contains(where: { $0.origin == .userConfirmed }),
               !state.objects.values.contains(where: { $0.origin == .user || $0.origin == .aiRetained })
         else { return }

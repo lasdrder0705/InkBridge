@@ -121,6 +121,29 @@ private struct PreviewTests {
         """#, options: ["width": 800, "height": 600])
         check(badVisual["visualOk"] as? Bool == true && (badVisual["visualWarnings"] as? [String] ?? []).count >= 3,
               "量化视觉探针将过小字号、Emoji 泄漏与原始 ASCII 数学符号记为非阻断 visualWarnings（仅致命问题阻断 visualOk）")
+        let offscreenTex = try await engine.test(html: #"""
+        <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>滚屏外未渲染公式</title></head>
+        <body><h1>首屏正常内容</h1><div style="height:2200px"></div>
+        <p id="far-math">补集：$\complement_U A=\{x\mid \underline{\hspace{3.2em}}\}$</p></body></html>
+        """#, options: ["width": 800, "height": 600])
+        let offscreenTexIssues = (offscreenTex["visualIssues"] as? [String] ?? []).joined()
+        check(offscreenTex["visualOk"] as? Bool == false && offscreenTexIssues.contains("公式源码未排版"),
+              "滚屏之外的未渲染 TeX 公式必须阻断 visualOk=false")
+        let offscreenKatexErr = try await engine.test(html: #"""
+        <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>滚屏外 KaTeX 报错</title></head>
+        <body><h1>首屏正常内容</h1><div style="height:2200px"></div>
+        <span id="far-err" class="katex-error" title="ParseError">\\badcmd</span></body></html>
+        """#, options: ["width": 800, "height": 600])
+        let offscreenErrIssues = (offscreenKatexErr["visualIssues"] as? [String] ?? []).joined()
+        check(offscreenKatexErr["visualOk"] as? Bool == false && offscreenErrIssues.contains("公式排版报错"),
+              "滚屏之外的 .katex-error 必须阻断 visualOk=false")
+        let safeMathDoc = try await engine.test(html: #"""
+        <!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>正常数学页</title></head>
+        <body><h1>价格 $12.50</h1><code>\frac{1}{2}</code><p hidden>$\complement_U A$</p>
+        <span class="katex"><span class="katex-html">n</span></span></body></html>
+        """#, options: ["width": 800, "height": 600])
+        check(safeMathDoc["visualOk"] as? Bool == true,
+              "货币、代码块、隐藏元素与正常 .katex 节点不触发公式误报")
         let warnings = (notes["warnings"] as? [String] ?? []).joined()
         let structure = notes["structure"] as? [String: Any]
         check(warnings.contains("溢出") && warnings.contains("测试警告") && structure?["failedImages"] as? Int == 1,

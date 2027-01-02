@@ -6,6 +6,7 @@
  * Only the latter can supply completed tool calls to the SDK.
  */
 import {withTimeoutAndAbort} from '../bridge.js';
+import {describeInvalidJSON} from '../tool-argument-diagnostics.js';
 
 export const object=v=>v!==null && typeof v==='object' && !Array.isArray(v);
 const failures={
@@ -17,12 +18,13 @@ const failures={
   protocol:'模型响应格式异常。'
 };
 const count=n=>Number.isSafeInteger(n)&&n>=0?n:undefined;
-// Keep only known error codes and numeric counters. A partial tool call,
-// service error or model response must never reach the transcript.
+// Only local diagnostics and usage counters may leave the decoder. Never
+// expose a partial call, provider exception text or raw response.
 export class ChatResponseError extends Error {
-  constructor(reason,usage) {
+  constructor(reason,usage,toolIssue) {
     super(failures[reason]+'本次响应未执行工具。');
     this.reason=reason;
+    if(toolIssue)this.toolIssue=toolIssue;
     const total=count(usage?.prompt_tokens);
     const cacheRead=count(usage?.prompt_tokens_details?.cached_tokens ?? usage?.prompt_cache_hit_tokens ?? usage?.cached_tokens ?? usage?.cache_read_tokens);
     const cacheWrite=count(usage?.prompt_tokens_details?.cache_write_tokens ?? usage?.prompt_tokens_details?.cache_creation_input_tokens ?? usage?.cache_creation_input_tokens ?? usage?.cache_write_tokens);
@@ -33,9 +35,9 @@ export class ChatResponseError extends Error {
     };
   }
 }
-export function invalid(reason='protocol',usage){throw new ChatResponseError(reason,usage)}
+export function invalid(reason='protocol',usage,issue){throw new ChatResponseError(reason,usage,issue)}
 export function parse(raw,reason){
-  try{return JSON.parse(raw)}catch{invalid(reason)}
+  try{return JSON.parse(raw)}catch{invalid(reason,undefined,reason==='arguments'?describeInvalidJSON(raw):undefined)}
 }
 export function check(signal){
   if(signal?.aborted)throw new DOMException('操作已停止。','AbortError');
@@ -162,40 +164,63 @@ function deltaInto(state,delta){
       if(!object(part.function))invalid();
       const repeatedName=(!part.id||repeatedID)&&!!call.function.name&&part.function.name===call.function.name;
       if(!repeatedName)append(call.function,part.function,'name');
-      append(call.function,part.function,'arguments');
+      const args=part.function.arguments,previous=call.function.arguments;
+      // 兼容直接发送一个结构化对象的网关。对象不能与其他非空片段拼接。
+      if(object(args)){
+        if(previous!=null&&previous!=='')invalid('arguments',undefined,'第 '+(index+1)+' 个工具重复发送参数对象或混用了文本片段。');
+        call.function.arguments=args;
+      }else if(args!=null){
+        if(typeof args!=='string'||(object(previous)&&args!==''))invalid('arguments',undefined,'第 '+(index+1)+' 个工具参数类型或分片格式不一致。');
+        if(!object(previous))append(call.function,part.function,'arguments');
+      }
     }
     tools.set(index,call);
   }
 }
 
-export function validateChatChoice(choice,usage){
+export function validateChatChoice(choice,usage,tools){
   if(!object(choice))invalid();
   const reason=choice.finish_reason;
-  if(typeof reason!=='string'||!reason)invalid('interrupted',usage);
-  if(reason==='length'||reason==='max_tokens')invalid('limit',usage);
+  const incomplete=typeof reason!=='string'||!reason?'interrupted':
+    reason==='length'||reason==='max_tokens'?'limit':null;
   if(reason==='content_filter')invalid('blocked',usage);
   if(reason==='error')invalid('service',usage);
-  if(!object(choice.message))invalid();
+  if(!object(choice.message))invalid(incomplete||'protocol',usage);
   const calls=choice.message.tool_calls;
-  if(calls!=null&&!Array.isArray(calls))invalid('arguments',usage);
+  const reject=issue=>invalid(incomplete||'arguments',usage,issue);
+  if(calls!=null&&!Array.isArray(calls))reject('tool_calls 应为工具调用数组。');
   if(!calls?.length){
-    if(reason==='tool_calls')invalid('arguments',usage);
+    if(incomplete)invalid(incomplete,usage);
+    if(reason==='tool_calls')reject('响应声明调用工具，但 tool_calls 没有任何调用。');
     return;
   }
-  if(!['tool_calls','stop'].includes(reason))invalid();
+  if(!incomplete&&!['tool_calls','stop'].includes(reason))invalid();
   const ids=new Set();
-  for(const call of calls){
+  let normalized=false;
+  for(const [index,call] of calls.entries()){
     const fn=call?.function;
-    if(typeof call?.id!=='string'||!call.id.trim()||ids.has(call.id)||call.type!=='function'||
-       typeof fn?.name!=='string'||!fn.name.trim()||typeof fn.arguments!=='string')invalid('arguments',usage);
+    // 工具名和字段名只能取自这次请求声明的工具，不能把模型生成的任意文本当成指令。
+    const declared=Array.isArray(tools)?tools.find(t=>t?.function?.name===fn?.name)?.function:null;
+    const label='第 '+(index+1)+' 个工具'+(declared?.name?' '+declared.name:'')+'，';
+    if(typeof call?.id!=='string'||!call.id.trim())reject(label+'缺少非空调用 ID。');
+    if(ids.has(call.id))reject(label+'调用 ID 与前面的调用重复。');
+    if(call.type!=='function')reject(label+'调用类型应为 function。');
+    if(typeof fn?.name!=='string'||!fn.name.trim())reject(label+'缺少 function.name。');
+    if(object(fn?.arguments)){
+      fn.arguments=JSON.stringify(fn.arguments);
+      normalized=true;
+    }
+    if(typeof fn.arguments!=='string')reject(label+'缺少有效的 function.arguments 对象。');
     let args;
-    try{args=JSON.parse(fn.arguments)}catch{invalid('arguments',usage)}
-    if(!object(args))invalid('arguments',usage);
+    try{args=JSON.parse(fn.arguments)}catch{reject(label+describeInvalidJSON(fn.arguments,declared?.parameters))}
+    if(!object(args))reject(label+'参数顶层应为 JSON 对象，不能是数组、字符串或空值。');
     ids.add(call.id);
   }
+  if(incomplete)reject(incomplete==='limit'?'工具响应达到长度上限，尚未确认结束。':'工具响应缺少结束标记。');
+  return normalized;
 }
 
-function merge(body,model){
+function merge(body,model,toolsDeclared){
   const output={object:'chat.completion',model},choices=new Map();
   let done=false;
   const receive=chunk=>{
@@ -258,6 +283,15 @@ function merge(body,model){
     }
   };
   try{frames(body,receive)}catch(error){
+    // 外层 SSE 的最后一帧可能也残缺。仅当先前已收到工具片段时定位参数错误，
+    // 普通文本断流、服务错误和取消仍按原协议处理。
+    if(error instanceof ChatResponseError&&error.reason==='interrupted'){
+      for(const state of choices.values()){
+        if(state.tools.size&&!state.finish_reason){
+          validateChatChoice({message:{tool_calls:sorted(state.tools)}},output.usage,toolsDeclared);
+        }
+      }
+    }
     if(error instanceof ChatResponseError&&output.usage){
       error.usage.inputTokens.total??=count(output.usage.prompt_tokens);
       error.usage.outputTokens.total??=count(output.usage.completion_tokens);
@@ -269,7 +303,7 @@ function merge(body,model){
     if(details.size)message.reasoning_details=sorted(details);
     if(tools.size)message.tool_calls=sorted(tools);
     const choice={index,message,finish_reason};
-    validateChatChoice(choice,output.usage);
+    validateChatChoice(choice,output.usage,toolsDeclared);
     return choice;
   });
   return JSON.stringify(output);
@@ -299,8 +333,9 @@ export async function chatCompletion(transmit,payload,signal){
     const completion=parse(body,'interrupted');
     if(completion.error)invalid('service',completion.usage);
     if(!Array.isArray(completion.choices)||!completion.choices.length)invalid();
-    for(const choice of completion.choices)validateChatChoice(choice,completion.usage);
-    return response;
+    let normalized=false;
+    for(const choice of completion.choices)if(validateChatChoice(choice,completion.usage,input.tools))normalized=true;
+    return normalized?{...response,body:JSON.stringify(completion)}:response;
   }
-  return {...response,body:merge(body,input.model)};
+  return {...response,body:merge(body,input.model,input.tools)};
 }

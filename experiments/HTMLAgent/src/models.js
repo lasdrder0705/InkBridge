@@ -12,6 +12,8 @@ import {requestEstimate} from './runtime.js';
 import {wantsReasoning,withReasoning} from './reasoning.js';
 import {sanitizeGeminiSchema} from './dsh-go/gateway-translate.js';
 import {ChatResponseError,canRetryBody,validateChatChoice} from './dsh-go/chat-stream.js';
+import {describeInvalidJSON} from './tool-argument-diagnostics.js';
+import {ModelRequestTimeout} from './model-timeout.js';
 import {withTimeoutAndAbort} from './bridge.js';
 
 const MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4;
@@ -328,7 +330,7 @@ function ollamaReply(reply,model) {
 
 // For text-only endpoints, expose the same restricted SDK tools, one validated
 // JSON envelope at a time. Never parse or run source code as a command.
-export function textMode(model) {
+export function textMode(model, onInvalidUsage) {
   let index=0;
   return {
     specificationVersion:model.specificationVersion,provider:model.provider,modelId:model.modelId,supportedUrls:{},
@@ -349,13 +351,28 @@ export function textMode(model) {
       if(result.finishReason.unified!=='stop')return {...result,content:[]};
       const text=result.content.filter(c=>c.type==='text').map(c=>c.text).join('').trim()
         .replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,'');
+      const rejectTool=issue=>{
+        onInvalidUsage?.(result.usage);
+        const error=new ChatResponseError('arguments',{
+          prompt_tokens:result.usage?.inputTokens?.total,completion_tokens:result.usage?.outputTokens?.total
+        },issue);
+        error.message='模型返回了无效的工具指令，本次响应未执行工具。';
+        throw error;
+      };
       let item;
       try {item=JSON.parse(text)} catch {
+        if(/^\{\s*"(?:tool|args)"/.test(text)){
+          const name=/^\{\s*"tool"\s*:\s*"([^"\\]{1,80})"/.exec(text)?.[1];
+          const tool=tools.find(t=>t.name===name);
+          const schema={properties:{tool:{},args:tool?.inputSchema||{}}};
+          rejectTool('第 1 个工具'+(tool?' '+tool.name:'')+'，'+describeInvalidJSON(text,schema));
+        }
         throw new Error('模型未按文本兼容模式返回 JSON。可换用支持工具调用的模型。');
       }
       if(typeof item?.answer==='string' && !item.tool) return {...result,content:[{type:'text',text:item.answer}]};
-      if(!tools.some(t=>t.name===item?.tool)||!item.args||typeof item.args!=='object'||Array.isArray(item.args))
-        throw new Error('模型返回了无效的工具指令，已停止操作。');
+      if(!tools.some(t=>t.name===item?.tool))rejectTool('tool 字段缺失或工具名不在当前可用工具中。');
+      if(!item.args||typeof item.args!=='object'||Array.isArray(item.args))
+        rejectTool('第 1 个工具 '+item.tool+'，args 字段应为完整 JSON 对象。');
       return {...result,content:[{type:'tool-call',toolName:item.tool,input:JSON.stringify(item.args),
         toolCallId:'json_tool_'+(++index)}],finishReason:{unified:'tool-calls',raw:'json'}};
     }
@@ -425,6 +442,7 @@ export function createModel(config,transmit,limit) {
       return new Response(data,{status:r.status,headers:{'content-type':'application/json'}});
     }catch(error){
       if(error instanceof ChatResponseError)config.onModelUsage?.(error.usage);
+      if(error instanceof ModelRequestTimeout)config.onModelUsage?.();
       throw error;
     }
   };
@@ -445,7 +463,7 @@ export function createModel(config,transmit,limit) {
     default:throw new Error('不支持当前协议，请重新选择服务。');
   }
   const observed=withReasoning(model,config);
-  const ready=config.mode==='text'?textMode(observed):observed;
+  const ready=config.mode==='text'?textMode(observed,config.onModelUsage):observed;
   if(!config.onModelUsage&&!config.onModelOutput)return ready;
   return {
     specificationVersion:ready.specificationVersion,provider:ready.provider,modelId:ready.modelId,

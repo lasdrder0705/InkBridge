@@ -7,7 +7,8 @@ extension LessonReducer {
         in state: inout LessonState, before cursor: Int, migrateLegacy: Bool, baseVisuals: [LessonActiveSyncVisual] = []
     ) {
         let vector = state.source.photoLayout == .vectorBoard
-        if vector, migrateLegacy {
+        let restored = vector && state.source.directPhoto != true && restoreEmptyDiagram(in: &state)
+        if vector, migrateLegacy || restored {
             LessonDiagramReconciliation.alignGivenGeometry(in: &state)
             rebuildDrawing(in: &state, before: cursor, resynchronize: true)
         }
@@ -26,6 +27,29 @@ extension LessonReducer {
             for text in [step.formulaDockText].compactMap({ $0 }) + derived
                 where !text.isEmpty && !state.formulaDockItems.contains(text) { state.formulaDockItems.append(text) }
         }
+    }
+
+    /// 题图和播放图层都为空时，尝试仅根据原始条件恢复，不把后续步骤或笔迹变成题设。
+    private static func restoreEmptyDiagram(in state: inout LessonState) -> Bool {
+        guard state.objects.isEmpty, state.partialInks.isEmpty, !state.plan.steps.isEmpty,
+              state.plan.steps.allSatisfy({ $0.ops.isEmpty && $0.anchors.isEmpty }) else { return false }
+        let text = state.problemText.isEmpty ? state.source.summary : state.problemText
+        guard !text.isEmpty else { return false }
+        let draft = LessonStep(say: "", anchors: state.source.anchors.filter { !$0.needsUserConfirmation }
+            .map { LessonAnchorSpec(name: $0.name, point: $0.boardPoint) }, problemText: text)
+        let outline = state.source.anchors.isEmpty
+            ? LessonDiagramReconstruction.parallelRayOutline(statement: text) ?? draft : draft
+        var base = LessonState(source: state.source)
+        guard LessonPhotoBoard.install(outline, in: &base), base.objects.values.contains(where: {
+            [.line, .poly, .chain, .circle, .arc, .ring, .rect, .path].contains($0.kind)
+        }) else { return false }
+        state.source = base.source
+        state.originalPoints = base.originalPoints
+        state.readOnlyPointNames.formUnion(base.readOnlyPointNames)
+        state.visiblePoints.merge(base.originalPoints) { old, _ in old }
+        state.objects = base.objects
+        state.objectOrder = base.objectOrder
+        return true
     }
 
     public static func rewindVectorBoard(in state: inout LessonState, to index: Int) {

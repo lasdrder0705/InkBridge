@@ -276,3 +276,223 @@ struct LessonPhotoTurnTests {
         #expect(steps == 1 && transport.requests.count == 3)
     }
 }
+
+extension LessonPhotoTurnTests {
+    private var parallelProblem: String {
+        "如图，直线 MN∥PQ，点 B 在 MN 上，点 C 在 PQ 上，点 A、D 在 MN 上方，点 E 在射线 DB 的延长线上，且位于 MN 与 PQ 之间，连接 EC。若∠ABD∶∠DBN=4∶1，∠ACE∶∠ECP=4∶1，若∠BAC=α，求∠E。"
+    }
+
+    private var parallelAnchors: [LessonAnchorSpec] {
+        [("M",55,260),("N",495,260),("P",55,390),("Q",495,390),("A",345,155),
+         ("B",365,260),("C",148,390),("D",475,220),("E",90,360)].map {
+            LessonAnchorSpec(name: $0.0, point: .init(x: Double($0.1), y: Double($0.2)))
+        }
+    }
+
+    private var parallelDrawing: LessonStep {
+        let edges = [("M","N"), ("P","Q"), ("A","B"), ("A","C"), ("D","E"), ("E","C")]
+        let strokes = edges.map { a, b in
+            LessonStepOperation(op: .line(from: .named(a), to: .named(b), color: .defaultBlue, dashed: false))
+        }
+        return LessonStep(say: "", ops: strokes, anchors: parallelAnchors, problemText: parallelProblem, hasFigure: true)
+    }
+
+    @Test("拍题只按模型图元验收，旧识别的 I、L 与题干偶然出现的角符号不产生虚构顶点")
+    func visualModelIsSoleSourceOfFigure() throws {
+        var source = LessonSource(kind: .photoAttachment, summary: "MNIIPQ，LDBN，LACE", ocrText: "∠ILM")
+        source.photoLayout = .vectorBoard
+        source.directPhoto = true
+        let first = LessonStep(say: "看角 DBN。", focus: [.init(target: "∠DBN")])
+        var board = parallelDrawing
+        board.problemText = "图例 I、L 上的文本 ∠ILM。" + parallelProblem
+        let opening = LessonPhotoBoard.opening(source: source, prepared: board, first: first)
+        #expect(opening.missing == nil)
+        var state = LessonState(source: source)
+        #expect(LessonPhotoBoard.install(opening.board, in: &state))
+        let frame = LessonReducer.buildPresentationSnapshot(from: state, showSubtitles: false)
+        #expect(frame.visibleObjects.filter { $0.kind == .line }.count == 6)
+        #expect(state.originalPoints == Dictionary(uniqueKeysWithValues: parallelAnchors.map { ($0.name, $0.point) }))
+        #expect(!frame.visibleVertexLabels.contains { $0.name == "I" || $0.name == "L" })
+        #expect(state.objects.values.allSatisfy { $0.origin == .problem })
+
+        // 明确有图但未给出绘图动作，要让 AI 回看原图，不能猜图。
+        let empty = LessonStep(say: "", problemText: parallelProblem, hasFigure: true)
+        #expect(LessonPhotoBoard.opening(source: source, prepared: empty, first: LessonStep(say: "观察。")).missing != nil)
+        var blank = LessonState(source: source)
+        _ = LessonPhotoBoard.install(empty, in: &blank)
+        #expect(blank.objects.isEmpty && blank.originalPoints.isEmpty)
+        var plain = empty
+        plain.hasFigure = false
+        #expect(LessonPhotoBoard.opening(source: source, prepared: plain, first: LessonStep(say: "说明符号。")).missing == nil)
+    }
+
+    @Test("备图超时或格式错误时保留原图，只重试备图，不能从讲稿的文字猜图", arguments: [false, true])
+    func recoverPhotoWithoutReadingStatement(timeout: Bool) async throws {
+        let transport = PhotoTurnTransport()
+        let client = LessonModelClient(transport: transport)
+        var source = LessonSource(kind: .photoAttachment)
+        source.photoLayout = .vectorBoard
+        source.directPhoto = true
+        let stream = client.runPhotoTurn(request, source: source, preparationTimeout: .milliseconds(350))
+        let (board, solution) = try await transport.awaitBothRequests()
+        let answer = try transport.output(for: solution)
+        answer.yield(.stepValidated(identity: solution.identity, index: 0,
+                                    step: LessonStep(say: "先看已知条件。", problemText: "只讲第一题。")))
+        answer.finish()
+        if !timeout {
+            let output = try transport.output(for: board)
+            output.yield(.stepRejected(identity: board.identity, index: 0,
+                rejection: LessonStepRejection(errorCode: .invalidGeometry, detail: "端点缺失", failedField: "ops[1].to")))
+            output.finish()
+        }
+        try await transport.wait { transport.requests.count == 3 }
+        let retry = try #require(transport.requests.last)
+        #expect(retry.repairMessage?.contains(timeout ? "超时" : "ops[1].to") == true)
+        #expect(retry.attachments == request.attachments)
+        #expect(retry.requiresOriginalPhoto && retry.isPhotoPreparation)
+        #expect(transport.cancelled.contains(board.identity.turnID))
+        try transport.output(for: retry).yield(.stepValidated(identity: retry.identity, index: 0, step: parallelDrawing))
+        var received: [String] = []
+        for try await event in stream {
+            switch event {
+            case .prepared(let result):
+                #expect(result?.ops.count == 6)
+                received.append("图")
+            case .lesson(.stepValidated(_, _, let step)): received.append(step.say)
+            default: break
+            }
+        }
+        #expect(received == ["图", "先看已知条件。"])
+        #expect(transport.requests.count == 3)
+    }
+
+    @Test("备图缺点或只有题干，保留并行解题流，重画后才按顺序公开角的高亮", arguments: [false, true])
+    func repairVectorOpening(partial: Bool) async throws {
+        let transport = PhotoTurnTransport()
+        let client = LessonModelClient(transport: transport)
+        var source = LessonSource(kind: .photoAttachment)
+        source.photoLayout = .vectorBoard
+        source.directPhoto = true
+        var state = LessonState(source: source)
+        var photo = request
+        photo.identity = state.identity
+        photo.contextPayload.originalPoints = [:]
+        let stream = client.runPhotoTurn(photo, source: source)
+        let (board, solution) = try await transport.awaitBothRequests()
+        let lesson = try transport.output(for: solution)
+        let step = LessonStep(say: "先看角 ABD 和角 DBN。", line: "∠DBN = x",
+                              focus: ["∠ABD", "∠DBN", "∠ACE", "∠ECP"].map { .init(target: $0) })
+        lesson.yield(.stepValidated(identity: photo.identity, index: 0, step: step))
+        let incomplete = LessonStep(say: "", anchors: partial ? Array(parallelAnchors.prefix(4)) : [], problemText: parallelProblem)
+        try transport.output(for: board).yield(.stepValidated(identity: board.identity, index: 0, step: incomplete))
+        try await transport.wait { transport.requests.count == 3 }
+        let retry = try #require(transport.requests.last)
+        #expect(retry.identity.turnID != board.identity.turnID)
+        #expect(retry.identity.turnID != photo.identity.turnID)
+        #expect(retry.attachments == photo.attachments)
+        #expect(retry.repairMessage?.contains("A") == true)
+        #expect(retry.repairMessage?.contains(step.say) == false)
+        #expect(retry.contextPayload.renderingErrors.contains(where: { $0.contains("A") }))
+        lesson.yield(.stepValidated(identity: photo.identity, index: 1, step: LessonStep(say: "接下来。")))
+        lesson.finish()
+        let valid = parallelDrawing
+        try transport.output(for: retry).yield(.stepValidated(identity: retry.identity, index: 0, step: valid))
+        var order: [String] = []
+        for try await event in stream {
+            switch event {
+            case .prepared(let value):
+                let base = try #require(value)
+                #expect(LessonPhotoBoard.install(base, in: &state))
+                #expect(state.originalPoints.count == 9)
+                #expect(state.objects.values.filter { $0.kind == .line }.count >= 6)
+                #expect(state.objects.values.allSatisfy { $0.origin == .problem })
+                #expect(state.plan.steps.isEmpty)
+                order.append("底图")
+            case .lesson(.stepValidated(let id, let index, let received)):
+                order.append(received.say)
+                let aligned = LessonPhotoBoard.align(received, to: state)
+                _ = LessonReducer.reduce(state: &state, event: .stepReceived(identity: id, stepIndex: index,
+                    step: aligned, baseRevision: state.activeTurnExpectedBaseRevision))
+            default: break
+            }
+        }
+        #expect(order == ["底图", step.say, "接下来。"])
+        #expect(state.renderingErrors.isEmpty)
+        #expect(state.plan.steps.count == 2)
+        let given = try #require(state.plan.steps.first)
+        let highlighted = given.syncActions.filter { $0.zone == .zoneVisual && !$0.resolvedPoints.isEmpty }
+        #expect(highlighted.contains { $0.target?.contains("ABD") == true })
+        #expect(transport.requests.count == 3)
+    }
+
+    @Test("两次备图仍无点时拒绝空白开讲，普通计算和已自带图形的首拍不额外补图")
+    func noBlindPlayback() async throws {
+        let transport = PhotoTurnTransport()
+        let client = LessonModelClient(transport: transport)
+        var source = LessonSource(kind: .photoAttachment)
+        source.photoLayout = .vectorBoard
+        let stream = client.runPhotoTurn(request, source: source)
+        let (board, lesson) = try await transport.awaitBothRequests()
+        let blank = LessonStep(say: "", problemText: "如图，△KLR 为等边三角形。")
+        let answer = try transport.output(for: lesson)
+        answer.yield(.speechPreview(identity: lesson.identity, index: 0, say: "不能提前播放"))
+        answer.yield(.stepValidated(identity: lesson.identity, index: 0,
+                                    step: LessonStep(say: "看这个三角形。", focus: [.init(target: "∠KLR")])))
+        answer.finish()
+        try transport.output(for: board).yield(.stepValidated(identity: board.identity, index: 0, step: blank))
+        try await transport.wait { transport.requests.count == 3 }
+        let retry = try #require(transport.requests.last)
+        try transport.output(for: retry).yield(.stepValidated(identity: retry.identity, index: 0, step: blank))
+        do {
+            for try await _ in stream { Issue.record("缺图不应放行语音或板书") }
+            Issue.record("未上报补图失败")
+        } catch let missing as LessonPhotoBoard.MissingDiagram {
+            #expect(missing.names.contains("K"))
+        }
+        let plain = LessonStep(say: "计算结果是三。", problemText: "1+2=?")
+        #expect(LessonPhotoBoard.opening(source: source, prepared: nil, first: plain).missing == nil)
+    }
+
+    @Test("题干省略点名时，已有部分轮廓也必须检查首拍实际依赖")
+    func partialOutlineNeedsReferencedPoint() throws {
+        var source = LessonSource(kind: .photoAttachment)
+        source.photoLayout = .vectorBoard
+        let base = LessonStep(say: "", ops: [
+            .init(op: .line(from: .named("B"), to: .named("C"), color: nil, dashed: false))
+        ], anchors: [.init(name: "B", point: .init(x: 90, y: 240)),
+                     .init(name: "C", point: .init(x: 340, y: 240))],
+            problemText: "如图，求阴影部分的面积。")
+        let first = LessonStep(say: "我们连接两个顶点。", ops: [
+            .init(op: .line(from: .named("A"), to: .named("B"), color: nil, dashed: false))
+        ])
+        let result = LessonPhotoBoard.opening(source: source, prepared: base, first: first)
+        #expect(result.missing?.names == ["A"])
+        let angle = LessonStep(say: "看这个角。", focus: [.init(target: "∠ABC")])
+        #expect(LessonPhotoBoard.opening(source: source, prepared: base, first: angle).missing?.names == ["A"])
+        var valid = first
+        valid.ops.append(.init(op: .define(name: "A", expr: .mid(.named("B"), .named("C")))))
+        #expect(LessonPhotoBoard.opening(source: source, prepared: base, first: valid).missing == nil)
+    }
+
+    @Test("按依赖修正同一拍中先画线后定义点的顺序，不虚构缺失点，不越过清板")
+    func forwardReferences() throws {
+        var source = LessonSource(kind: .photoAttachment)
+        source.photoLayout = .vectorBoard
+        let ops: [LessonStepOperation] = [
+            .init(op: .line(from: .named("R"), to: .named("S"), color: nil, dashed: false)),
+            .init(op: .define(name: "R", expr: .coordinate(.init(x: 100, y: 90)))),
+            .init(op: .define(name: "S", expr: .coordinate(.init(x: 235, y: 215))))
+        ]
+        let first = LessonStep(say: "连接 RS。", ops: ops, problemText: "画线段 RS")
+        #expect(LessonPhotoBoard.opening(source: source, prepared: nil, first: first).missing == nil)
+        var state = LessonState(source: source)
+        #expect(LessonPhotoBoard.install(first, in: &state))
+        #expect(state.originalPoints["R"] == LessonPoint(x: 100, y: 90))
+        #expect(state.objects.values.contains { $0.kind == .line })
+        var separated = first
+        separated.ops.insert(.init(op: .clearAI), at: 1)
+        let original = separated.ops
+        LessonStepNormalizer.orderPointDefinitions(in: &separated, known: [:])
+        #expect(separated.ops == original)
+    }
+}

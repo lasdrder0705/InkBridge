@@ -224,9 +224,14 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     private let minUtteranceBytes = 16_000 * 2 * 240 / 1_000 // 7680 bytes ≈ 240ms 最短有效句
 
     // 端侧流式识别（优先本地 SenseVoice-Small + Silero VAD，未下载按配置降级系统 SFSpeechRecognizer）
+    private enum LocalASRFeedItem: Sendable {
+        case pcm([Float])
+        case flushCurrentUtterance
+    }
+
     private var localASRSession: LocalStreamingASRSession?
     private var localASRFeedTask: Task<Void, Never>?
-    private var localASRStreamContinuation: AsyncStream<[Float]>.Continuation?
+    private var localASRStreamContinuation: AsyncStream<LocalASRFeedItem>.Continuation?
     private var localASRManualCommitTask: Task<Void, Never>?
     private var localASREndpointSilenceMs: Int = 650
 
@@ -236,6 +241,10 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     private var speechCoordinator = FallbackSpeechRecognitionCoordinator()
     private var endpointTimer: Task<Void, Never>?
     private var recognitionRetryTask: Task<Void, Never>?
+    private var muteFlushFallbackTask: Task<Void, Never>?
+    private var isSystemRecognitionDrainingForMute = false
+    private var isSimulatedSystemRecognitionActiveForTesting = false
+    private(set) var simulatedSystemRecognitionRestartCountForTesting = 0
     /// 智能高精度识别策略：默认优先采用完整云端/混合中文听写（大幅提升「调成/倾斜角/曲率/α」识别率），断网或 #203 报错时自动翻转一次到端侧离线引擎。
     private var preferOnDeviceRecognition = false
     private var didFlipOnDeviceMode = false
@@ -264,7 +273,7 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
 
         private let lock = NSLock()
         private var request: SFSpeechAudioBufferRecognitionRequest?
-        private var localASRContinuation: AsyncStream<[Float]>.Continuation?
+        private var localASRContinuation: AsyncStream<LocalASRFeedItem>.Continuation?
         private var converter: RealtimeAudioFormatConverter?
         private var targetPCM16SampleRate: Int = 16_000
         private var sendToSpeechRecognizer: Bool = false
@@ -310,21 +319,44 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             lock.unlock()
         }
 
-        func setLocalASRContinuation(_ continuation: AsyncStream<[Float]>.Continuation?) {
+        var hasActiveRecognitionRequest: Bool {
+            lock.withLock { self.request != nil }
+        }
+
+        func setLocalASRContinuation(_ continuation: AsyncStream<LocalASRFeedItem>.Continuation?) {
             lock.lock()
             self.localASRContinuation = continuation
             lock.unlock()
         }
 
-        func setMuted(_ muted: Bool) {
+        func setMuted(_ muted: Bool, flushLocalASR: Bool = false) {
+            var flushTarget: AsyncStream<LocalASRFeedItem>.Continuation?
             lock.lock()
             self.muted = muted
+            if muted && flushLocalASR {
+                flushTarget = self.localASRContinuation
+            }
             lock.unlock()
+            if let flushTarget {
+                flushTarget.yield(.flushCurrentUtterance)
+            }
+        }
+
+        /// 供测试路径按与真实音频线程完全一致的静音门控规则向本地 ASR 投递帧。
+        func yieldLocalASRSamplesIfUnmuted(_ samples: [Float]) -> Bool {
+            guard !samples.isEmpty else { return false }
+            let target: AsyncStream<LocalASRFeedItem>.Continuation? = lock.withLock {
+                guard !self.muted, !self.suspendSpeechFeedForTTS else { return nil }
+                return self.localASRContinuation
+            }
+            guard let target else { return false }
+            target.yield(.pcm(samples))
+            return true
         }
 
         func setSuspendSpeechFeedForTTS(_ suspended: Bool, drainPreRoll: Bool = false) {
             var targetRequest: SFSpeechAudioBufferRecognitionRequest?
-            var targetLocalContinuation: AsyncStream<[Float]>.Continuation?
+            var targetLocalContinuation: AsyncStream<LocalASRFeedItem>.Continuation?
             var chunksToDrain: [AVAudioPCMBuffer] = []
             lock.lock()
             self.suspendSpeechFeedForTTS = suspended
@@ -354,7 +386,7 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
             } else if let localCont = targetLocalContinuation {
                 for buf in chunksToDrain {
                     if let samples = Self.extractFloat32Samples(from: buf) {
-                        localCont.yield(samples)
+                        localCont.yield(.pcm(samples))
                     }
                 }
             }
@@ -405,7 +437,7 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
                         activeRequest.append(speechBuffer)
                     } else if let activeLocalASR {
                         if let samples = Self.extractFloat32Samples(from: speechBuffer) {
-                            activeLocalASR.yield(samples)
+                            activeLocalASR.yield(.pcm(samples))
                         }
                     } else if isSuspendedForTTS, let copied = Self.copyFloat32Buffer(speechBuffer) {
                         lock.lock()
@@ -628,6 +660,10 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         endpointTimer = nil
         recognitionRetryTask?.cancel()
         recognitionRetryTask = nil
+        muteFlushFallbackTask?.cancel()
+        muteFlushFallbackTask = nil
+        isSystemRecognitionDrainingForMute = false
+        isSimulatedSystemRecognitionActiveForTesting = false
         speechCoordinator.reset()
         stopLocalSenseVoiceSession()
         stopFallbackRecognitionTask()
@@ -684,12 +720,148 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         AudioSessionOwner.shared.releaseLiveVoice(by: self)
     }
 
-    func setMuted(_ muted: Bool) {
-        isMuted = muted
-        tapGate.setMuted(muted)
+    /// 切换麦克风静音状态：
+    /// - 当 `muted == true` 且 `flushPendingSpeech == true` 时，先原子阻断所有后续新麦克风帧，
+    ///   同时立即结算/冲刷静音前尚未提交的语音（本地 SenseVoice 尾音队列 flush、系统 SFSpeech `endAudio()` + 短兜底提交、
+    ///   DeepSeek 云端 WAV 缓冲结算），绝不取消在途思考、语音播报与音频引擎本身；
+    /// - 当 `muted == false` 时无缝恢复麦克风采集与端侧识别。
+    func setMuted(_ muted: Bool, flushPendingSpeech: Bool = false) {
         if muted {
+            let wasSpeaking = vad.isSpeaking
+            let hadPendingPartial = !speechCoordinator.latestPartial
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let hadPendingCloudWAV = captureUtteranceWAVForCloudASR && utterancePCM.count >= minUtteranceBytes
+            let pendingCloudPCM = hadPendingCloudWAV ? utterancePCM : Data()
+
+            isMuted = true
+            endpointTimer?.cancel()
+            endpointTimer = nil
+            recognitionRetryTask?.cancel()
+            recognitionRetryTask = nil
+            muteFlushFallbackTask?.cancel()
+            muteFlushFallbackTask = nil
+            // 立刻复位声学 VAD，彻底杜绝静音后 vad.isSpeaking 永久卡 true 导致断句计时器空转或失灵
+            vad.reset()
             micLevel = 0
             onMicLevelChanged?(0)
+            utterancePCM.removeAll(keepingCapacity: true)
+            preRollPCM.removeAll(keepingCapacity: true)
+
+            let shouldFlushLocalSenseVoice = flushPendingSpeech
+                && isRunning
+                && usesFallbackSpeechRecognition
+                && isUsingLocalSenseVoiceASR
+            tapGate.setMuted(true, flushLocalASR: shouldFlushLocalSenseVoice)
+
+            guard flushPendingSpeech, isRunning else {
+                if isRunning && usesFallbackSpeechRecognition && !isUsingLocalSenseVoiceASR {
+                    stopFallbackRecognitionTask()
+                }
+                return
+            }
+
+            if hadPendingCloudWAV, !pendingCloudPCM.isEmpty {
+                let wav = RealtimeWAVEncoder.encodePCM16ToWAV(
+                    pcm16Data: pendingCloudPCM,
+                    sampleRate: 16_000,
+                    channels: 1
+                )
+                onUtteranceWAVCaptured?(wav)
+            }
+
+            if usesFallbackSpeechRecognition {
+                if isUsingLocalSenseVoiceASR {
+                    // 正常情况下由 tapGate 原子入队的 `.flushCurrentUtterance` 按 FIFO 严格排在尾音后触发；
+                    // 若流通道尚未建立但已有未提交 partial，则立即兜底结算。
+                    if localASRStreamContinuation == nil && hadPendingPartial {
+                        let decision = speechCoordinator.commitPendingOnSilence(generation: nil)
+                        if case .commitFinal(let committed, _) = decision {
+                            onFallbackTranscript?(committed, true)
+                            speechCoordinator.beginNextGeneration()
+                        }
+                    }
+                } else {
+                    flushSystemSpeechRecognizerOnMute(
+                        wasSpeaking: wasSpeaking,
+                        hadPendingPartial: hadPendingPartial
+                    )
+                }
+            }
+            return
+        }
+
+        // 取消静音：无缝恢复收音与端侧语音识别
+        muteFlushFallbackTask?.cancel()
+        muteFlushFallbackTask = nil
+        let wasDrainingSystemRecognition = isSystemRecognitionDrainingForMute
+        isSystemRecognitionDrainingForMute = false
+        isMuted = false
+        vad.reset()
+        tapGate.setMuted(false)
+        if isRunning && usesFallbackSpeechRecognition && canUseLocalSpeechRecognition && !isUsingLocalSenseVoiceASR {
+            if wasDrainingSystemRecognition {
+                // 450ms 静音收口窗口内用户快速取消静音：先兜底结算尚未吐出的 pending partial（绝不丢失），
+                // 再强制重启全新识别请求重新绑定 tapGate，杜绝 tapGate.request 残留为 nil 导致取消静音后收音失明。
+                let decision = speechCoordinator.commitPendingOnSilence(generation: nil)
+                if case .commitFinal(let committed, _) = decision {
+                    onFallbackTranscript?(committed, true)
+                }
+                if isSimulatedSystemRecognitionActiveForTesting {
+                    simulatedSystemRecognitionRestartCountForTesting += 1
+                    speechCoordinator.beginNextGeneration()
+                    tapGate.setRecognitionRequest(SFSpeechAudioBufferRecognitionRequest())
+                } else {
+                    restartFallbackTaskSafely()
+                }
+            } else if recognitionTask == nil {
+                if isSimulatedSystemRecognitionActiveForTesting {
+                    if !tapGate.hasActiveRecognitionRequest {
+                        simulatedSystemRecognitionRestartCountForTesting += 1
+                        speechCoordinator.beginNextGeneration()
+                        tapGate.setRecognitionRequest(SFSpeechAudioBufferRecognitionRequest())
+                    }
+                } else {
+                    restartFallbackTaskSafely()
+                }
+            }
+        }
+    }
+
+    private func flushSystemSpeechRecognizerOnMute(wasSpeaking: Bool, hadPendingPartial: Bool) {
+        guard hadPendingPartial || wasSpeaking else {
+            if isSimulatedSystemRecognitionActiveForTesting {
+                isSystemRecognitionDrainingForMute = false
+                tapGate.setRecognitionRequest(nil)
+            } else {
+                stopFallbackRecognitionTask()
+            }
+            return
+        }
+        if (recognitionRequest != nil && recognitionTask != nil) || isSimulatedSystemRecognitionActiveForTesting {
+            let activeGeneration = speechCoordinator.currentGeneration
+            // 先断开音频喂入并标记 draining 态，再仅调用 endAudio()（不 cancel），让系统识别器加速吐出最终尾字 `isFinal = true`
+            isSystemRecognitionDrainingForMute = true
+            tapGate.setRecognitionRequest(nil)
+            recognitionRequest?.endAudio()
+            muteFlushFallbackTask?.cancel()
+            muteFlushFallbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled, let self, self.isRunning, self.isMuted else { return }
+                self.muteFlushFallbackTask = nil
+                self.isSystemRecognitionDrainingForMute = false
+                self.commitFallbackTranscriptIfReady(generation: activeGeneration)
+                if self.isMuted {
+                    if self.isSimulatedSystemRecognitionActiveForTesting {
+                        self.tapGate.setRecognitionRequest(nil)
+                    } else {
+                        self.stopFallbackRecognitionTask()
+                    }
+                }
+            }
+            return
+        }
+        if hadPendingPartial {
+            commitFallbackTranscriptIfReady(generation: nil)
         }
     }
 
@@ -1406,8 +1578,8 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         )
         self.localASRSession = session
 
-        var capturedContinuation: AsyncStream<[Float]>.Continuation!
-        let stream = AsyncStream<[Float]>(bufferingPolicy: .bufferingNewest(64)) { continuation in
+        var capturedContinuation: AsyncStream<LocalASRFeedItem>.Continuation!
+        let stream = AsyncStream<LocalASRFeedItem>(bufferingPolicy: .bufferingNewest(64)) { continuation in
             capturedContinuation = continuation
         }
         self.localASRStreamContinuation = capturedContinuation
@@ -1420,7 +1592,7 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
         }
 
         localASRFeedTask = Task { @MainActor [weak self] in
-            for await samples in stream {
+            for await item in stream {
                 guard !Task.isCancelled,
                       let self,
                       self.isRunning,
@@ -1430,19 +1602,43 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
                 }
                 let language = self.localVoiceSettingsProvider().asrLanguageMode
                 let hints = self.mergedLocalASRContextHints()
-                let events = await session.appendPCM16k(
-                    samples,
-                    language: language,
-                    contextHints: hints
-                )
-                guard !Task.isCancelled,
-                      self.isRunning,
-                      !self.isPausedBySystemInterruption,
-                      self.isUsingLocalSenseVoiceASR else {
-                    break
-                }
-                for event in events {
-                    self.handleLocalStreamingASREvent(event)
+                switch item {
+                case .pcm(let samples):
+                    let events = await session.appendPCM16k(
+                        samples,
+                        language: language,
+                        contextHints: hints
+                    )
+                    guard !Task.isCancelled,
+                          self.isRunning,
+                          !self.isPausedBySystemInterruption,
+                          self.isUsingLocalSenseVoiceASR else {
+                        break
+                    }
+                    for event in events {
+                        self.handleLocalStreamingASREvent(event)
+                    }
+
+                case .flushCurrentUtterance:
+                    let finalEvent = await session.finishCurrentUtterance(
+                        language: language,
+                        contextHints: hints
+                    )
+                    guard !Task.isCancelled,
+                          self.isRunning,
+                          !self.isPausedBySystemInterruption,
+                          self.isUsingLocalSenseVoiceASR else {
+                        break
+                    }
+                    if case .final(let result) = finalEvent {
+                        self.handleLocalStreamingASREvent(.final(result))
+                    } else {
+                        let decision = self.speechCoordinator.commitPendingOnSilence(generation: nil)
+                        if case .commitFinal(let committed, _) = decision {
+                            self.onFallbackTranscript?(committed, true)
+                            self.speechCoordinator.beginNextGeneration()
+                        }
+                    }
                 }
             }
         }
@@ -1578,8 +1774,13 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
                     case .commitFinal(let finalText, let restartTask):
                         self.endpointTimer?.cancel()
                         self.endpointTimer = nil
+                        self.muteFlushFallbackTask?.cancel()
+                        self.muteFlushFallbackTask = nil
+                        self.isSystemRecognitionDrainingForMute = false
                         self.onFallbackTranscript?(finalText, true)
-                        if restartTask, self.isRunning, self.usesFallbackSpeechRecognition {
+                        if self.isMuted {
+                            self.stopFallbackRecognitionTask()
+                        } else if restartTask, self.isRunning, self.usesFallbackSpeechRecognition {
                             self.restartFallbackTaskSafely()
                         }
                         return
@@ -1587,6 +1788,19 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
                 }
 
                 if hasError {
+                    if self.isMuted {
+                        self.endpointTimer?.cancel()
+                        self.endpointTimer = nil
+                        self.muteFlushFallbackTask?.cancel()
+                        self.muteFlushFallbackTask = nil
+                        self.isSystemRecognitionDrainingForMute = false
+                        let flushed = self.speechCoordinator.commitPendingOnSilence(generation: generation)
+                        if case .commitFinal(let text, _) = flushed, !text.isEmpty {
+                            self.onFallbackTranscript?(text, true)
+                        }
+                        self.stopFallbackRecognitionTask()
+                        return
+                    }
                     let isBenignSilence = (errCode == 1110 || errCode == 216 || errCode == 301)
                         || errDesc.lowercased().contains("no speech detected")
                     if self.strictOnDeviceRecognitionOnly && !isBenignSilence {
@@ -1662,12 +1876,83 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     private func commitFallbackTranscriptIfReady(generation: Int?) {
         endpointTimer?.cancel()
         endpointTimer = nil
+        muteFlushFallbackTask?.cancel()
+        muteFlushFallbackTask = nil
         let decision = speechCoordinator.commitPendingOnSilence(generation: generation)
         if case .commitFinal(let committed, let restartTask) = decision {
             onFallbackTranscript?(committed, true)
-            if restartTask, isRunning, usesFallbackSpeechRecognition {
+            if isMuted {
+                stopFallbackRecognitionTask()
+            } else if restartTask, isRunning, usesFallbackSpeechRecognition {
                 restartFallbackTaskSafely()
             }
+        }
+    }
+
+    // MARK: - 自动化测试无硬件模拟入口（复用真实 tapGate / VAD / ASR 协调器与静音结算链路）
+
+    var hasActiveRecognitionRequestForTesting: Bool {
+        tapGate.hasActiveRecognitionRequest
+    }
+
+    var isSystemRecognitionDrainingForMuteForTesting: Bool {
+        isSystemRecognitionDrainingForMute
+    }
+
+    func startSimulatedSessionForTesting(
+        useFallbackSpeechRecognition: Bool,
+        useLocalSenseVoice: Bool,
+        inputSampleRate: Int = 16_000,
+        simulateActiveSystemRecognitionTask: Bool = false
+    ) {
+        stop()
+        self.inputSampleRate = inputSampleRate
+        self.outputSampleRate = 24_000
+        self.usesFallbackSpeechRecognition = useFallbackSpeechRecognition
+        self.canUseLocalSpeechRecognition = useFallbackSpeechRecognition
+        self.isUsingLocalSenseVoiceASR = useFallbackSpeechRecognition && useLocalSenseVoice
+        self.usesHardwareVPIO = !useFallbackSpeechRecognition
+        self.isMuted = false
+        self.isPausedBySystemInterruption = false
+        self.isSystemRecognitionDrainingForMute = false
+        self.isSimulatedSystemRecognitionActiveForTesting = useFallbackSpeechRecognition && !useLocalSenseVoice && simulateActiveSystemRecognitionTask
+        self.simulatedSystemRecognitionRestartCountForTesting = 0
+        self.vad.reset()
+        self.speechCoordinator.reset()
+        self.tapGate.configure(
+            targetPCM16SampleRate: inputSampleRate,
+            sendToSpeechRecognizer: useFallbackSpeechRecognition,
+            initialFormat: nil,
+            preserveSuspendState: false
+        )
+        self.isRunning = true
+        if self.isUsingLocalSenseVoiceASR {
+            startLocalSenseVoiceSession()
+        } else if useFallbackSpeechRecognition {
+            self.speechCoordinator.beginNextGeneration()
+            if self.isSimulatedSystemRecognitionActiveForTesting {
+                self.tapGate.setRecognitionRequest(SFSpeechAudioBufferRecognitionRequest())
+            }
+        }
+    }
+
+    @discardableResult
+    func feedSimulatedLocalASRSamplesForTesting(_ samples: [Float]) -> Bool {
+        guard isRunning, isUsingLocalSenseVoiceASR else { return false }
+        return tapGate.yieldLocalASRSamplesIfUnmuted(samples)
+    }
+
+    func simulateCapturedAudioForTesting(pcmData: Data, linearRMS: Double, sampleRate: Int = 16_000) {
+        guard isRunning, !isPausedBySystemInterruption else { return }
+        handleCapturedAudio(pcmData: pcmData, linearRMS: linearRMS, sampleRate: sampleRate)
+    }
+
+    func simulateFallbackPartialForTesting(_ text: String) {
+        guard isRunning, usesFallbackSpeechRecognition, !isMuted else { return }
+        let gen = speechCoordinator.currentGeneration
+        let decision = speechCoordinator.handleResult(generation: gen, text: text, isFinal: false)
+        if case .emitPartial(let partial) = decision {
+            onFallbackTranscript?(partial, false)
         }
     }
 
@@ -1691,6 +1976,7 @@ final class RealtimeAudioEngine: NSObject, AudioSessionUser {
     }
 
     private func stopFallbackRecognitionTask() {
+        isSystemRecognitionDrainingForMute = false
         tapGate.setRecognitionRequest(nil)
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()

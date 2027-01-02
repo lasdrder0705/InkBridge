@@ -469,7 +469,8 @@ final class TextBoxStyleTests: XCTestCase {
             box.face = face
             box.isItalic = true
             let font = box.font()
-            XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.traitItalic) || !font.fontDescriptor.matrix.isIdentity,
+            let matrix = (font.fontDescriptor.object(forKey: .matrix) as? NSValue)?.cgAffineTransformValue ?? .identity
+            XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.traitItalic) || !matrix.isIdentity,
                           "\(face) has an italic of its own or leans")
             box.isItalic = false
             let regular = drawn(box).dark(in: CGRect(x: 0, y: 0, width: width, height: 30))

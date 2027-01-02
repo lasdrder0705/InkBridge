@@ -57,7 +57,7 @@ export const AUTO_MATH_CSS = `.m-sup,.m-sub{position:relative;line-height:0;font
 .m-frac>span:first-child{border-bottom:1.1px solid currentColor;padding:0 .2em .06em}
 .m-frac>span:last-child{padding:.06em .2em 0}
 .ink-math-block{display:block;text-align:center;margin:.6em 0;overflow-x:auto}
-.ink-math-inline{display:inline}
+.ink-math-inline{display:inline}.m-ul{display:inline-block;border-bottom:1.1px solid currentColor;line-height:1.15;padding-bottom:.05em;vertical-align:baseline}.m-ol{display:inline-block;border-top:1.1px solid currentColor;line-height:1.15;padding-top:.05em;vertical-align:baseline}.m-space{display:inline-block}
 .katex-display{overflow-x:auto;overflow-y:hidden;padding:.15em 0}`;
 
 // 轻量、幂等、100% 离线的 InkBridge Auto-Math 运行时（window.InkBridgeMath）。
@@ -69,10 +69,10 @@ function __inkBridgeMathRuntime() {
     SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, TEXTAREA: 1, INPUT: 1, SELECT: 1, OPTION: 1,
     CODE: 1, PRE: 1, KBD: 1, SAMP: 1, SVG: 1, MATH: 1, IFRAME: 1, CANVAS: 1, TITLE: 1
   };
-  var SKIP_SEL = '.katex,.katex-html,.katex-mathml,.MathJax,math,code,pre,kbd,samp,script,style,noscript,template,textarea,input,select,svg,[data-no-math],[contenteditable="true"]';
+  var SKIP_SEL = '.katex,.katex-html,.katex-mathml,.katex-error,.katex-fallback,.MathJax,mjx-container,math,code,pre,kbd,samp,script,style,noscript,template,textarea,input,select,svg,[data-no-math],[contenteditable]:not([contenteditable="false"])';
   var COUNTER_SEL = '.page-num,.pagination,.counter,.step-indicator,[data-page-counter]';
 
-  var LATEX_CMDS = 'd?frac|tfrac|sqrt|vec|overline|underline|widehat|widetilde|hat|bar|dot|ddot|sum|prod|int|iint|oint|lim|log|ln|lg|sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|varpi|rho|sigma|tau|upsilon|phi|varphi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Phi|Psi|Omega|pm|mp|times|cdot|div|le|leq|ge|geq|ne|neq|approx|equiv|sim|cong|propto|infty|partial|nabla|perp|parallel|angle|triangle|degree|circ|to|rightarrow|leftarrow|Rightarrow|Leftarrow|leftrightarrow|Leftrightarrow|mapsto|in|notin|subset|subseteq|supset|supseteq|cup|cap|emptyset|varnothing|forall|exists|therefore|because|cdots|ldots|dots|quad|qquad|text|mathrm|mathbf|mathbb|mathcal|left|right';
+  var LATEX_CMDS = 'd?frac|tfrac|sqrt|vec|overline|underline|hspace|widehat|widetilde|hat|bar|dot|ddot|sum|prod|int|iint|oint|lim|log|ln|lg|sin|cos|tan|cot|sec|csc|arcsin|arccos|arctan|alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|varpi|rho|sigma|tau|upsilon|phi|varphi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Phi|Psi|Omega|pm|mp|times|cdot|div|le|leq|ge|geq|ne|neq|approx|equiv|sim|cong|propto|infty|partial|nabla|perp|parallel|angle|triangle|degree|circ|to|rightarrow|leftarrow|Rightarrow|Leftarrow|leftrightarrow|Leftrightarrow|mapsto|in|notin|subset|subseteq|supset|supseteq|cup|cap|complement|mid|emptyset|varnothing|forall|exists|therefore|because|cdots|ldots|dots|quad|qquad|text|mathrm|mathbf|mathbb|mathcal|left|right';
   var LATEX_CMD_RE = new RegExp('^\\\\(' + LATEX_CMDS + ')(?![A-Za-z])');
 
   var NON_MATH_SLASH_RE = /^(?:I\/O|A\/B|TCP\/IP|CSMA\/CD|HTTP\/HTTPS|HTML\/CSS|CSS\/JS|JS\/TS|UI\/UX|PC\/iPad|OS\/2|24\/7|7\/24|N\/A|w\/o|c\/o|a\/c|r\/w|and\/or|true\/false|on\/off|yes\/no|m\/s|km\/h|cm\/s|mm\/s|kg\/m|g\/cm|mol\/L|rad\/s|b\/s|B\/s|KB\/s|MB\/s|GB\/s|px\/s|r\/min|N\/m|J\/kg|V\/m|A\/m|W\/m|Pa\/s|m\/min)$/i;
@@ -89,8 +89,12 @@ function __inkBridgeMathRuntime() {
     leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠',
     approx: '≈', equiv: '≡', infty: '∞', perp: '⊥', parallel: '∥',
     angle: '∠', triangle: '△', Leftrightarrow: '⇔', Rightarrow: '⇒', rightarrow: '→',
-    to: '→', in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆', cup: '∪', cap: '∩',
-    forall: '∀', exists: '∃', cdots: '⋯', ldots: '…', degree: '°', circ: '°'
+    leftarrow: '←', Leftarrow: '⇐', leftrightarrow: '↔', mapsto: '↦',
+    to: '→', in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆', supset: '⊃', supseteq: '⊇',
+    cup: '∪', cap: '∩', complement: '∁', mid: '∣', emptyset: '∅', varnothing: '∅',
+    forall: '∀', exists: '∃', therefore: '∴', because: '∵',
+    cdots: '⋯', ldots: '…', dots: '…', quad: '\u2001', qquad: '\u2001\u2001',
+    degree: '°', circ: '°'
   };
 
   function escHtml(s) {
@@ -123,7 +127,12 @@ function __inkBridgeMathRuntime() {
     return null;
   }
 
-  function renderFallback(expr, display) {
+  function safeSpaceLength(raw) {
+    var v = String(raw || '').trim();
+    return /^\d+(?:\.\d+)?(?:em|ex|px|pt|rem|cm|mm|ch)$/.test(v) ? v : '2em';
+  }
+
+  function renderFallbackBody(expr) {
     var s = String(expr || '').trim();
     var guard = 0;
     while (/\\[dt]?frac\s*\{/.test(s) && guard++ < 12) {
@@ -135,7 +144,7 @@ function __inkBridgeMathRuntime() {
       while (afterNum < s.length && s[afterNum] === ' ') afterNum++;
       var den = readBraced(s, afterNum);
       if (!den) break;
-      var fracHtml = '<span class="m-frac"><span>' + renderFallback(num.content, false) + '</span><span>' + renderFallback(den.content, false) + '</span></span>';
+      var fracHtml = '<span class="m-frac"><span>' + renderFallbackBody(num.content) + '</span><span>' + renderFallbackBody(den.content) + '</span></span>';
       s = s.slice(0, m.index) + '\uE000' + fracHtml + '\uE001' + s.slice(den.end);
     }
     guard = 0;
@@ -145,8 +154,27 @@ function __inkBridgeMathRuntime() {
       var body = readBraced(s, sm.index + sm[0].length);
       if (!body) break;
       var idxHtml = sm[1] ? '<sup class="m-sup">' + escHtml(sm[1]) + '</sup>' : '';
-      var sqHtml = idxHtml + '√(' + renderFallback(body.content, false) + ')';
+      var sqHtml = idxHtml + '√(' + renderFallbackBody(body.content) + ')';
       s = s.slice(0, sm.index) + '\uE000' + sqHtml + '\uE001' + s.slice(body.end);
+    }
+    guard = 0;
+    while (/\\(?:underline|overline)\s*\{/.test(s) && guard++ < 12) {
+      var um = /\\(underline|overline)\s*(?=\{)/.exec(s);
+      if (!um) break;
+      var ubody = readBraced(s, um.index + um[0].length);
+      if (!ubody) break;
+      var cls = um[1] === 'underline' ? 'm-ul' : 'm-ol';
+      var uHtml = '<span class="' + cls + '">' + renderFallbackBody(ubody.content) + '</span>';
+      s = s.slice(0, um.index) + '\uE000' + uHtml + '\uE001' + s.slice(ubody.end);
+    }
+    guard = 0;
+    while (/\\hspace\*?\s*\{/.test(s) && guard++ < 12) {
+      var hm = /\\hspace\*?\s*(?=\{)/.exec(s);
+      if (!hm) break;
+      var hbody = readBraced(s, hm.index + hm[0].length);
+      if (!hbody) break;
+      var spHtml = '<span class="m-space" style="width:' + safeSpaceLength(hbody.content) + '">&#8203;</span>';
+      s = s.slice(0, hm.index) + '\uE000' + spHtml + '\uE001' + s.slice(hbody.end);
     }
     var slots = [];
     s = s.replace(/\uE000([\s\S]*?)\uE001/g, function(_, h) {
@@ -156,7 +184,13 @@ function __inkBridgeMathRuntime() {
     });
     s = escHtml(s);
     s = s.replace(/\\(?:text|mathrm|mathbf|mathbb|mathcal)\{([^}]*)\}/g, '$1');
-    s = s.replace(/\\(?:left|right)([()[\]|.])/g, function(_, ch) { return ch === '.' ? '' : ch; });
+    s = s.replace(/\\(?:left|right)(\\[{}]|[()[\]|.])/g, function(_, ch) {
+      if (ch === '.') return '';
+      if (ch === '\\{' || ch === '\\}') return ch[1];
+      return ch;
+    });
+    s = s.replace(/\\([{}])/g, '$1');
+    s = s.replace(/\\[,;: ]/g, ' ').replace(/\\!/g, '');
     s = s.replace(/\\([A-Za-z]+)(?![A-Za-z])/g, function(full, name) {
       if (Object.prototype.hasOwnProperty.call(UNICODE_MAP, name)) return UNICODE_MAP[name];
       if (/^(?:sin|cos|tan|cot|log|ln|lim)$/.test(name)) return name;
@@ -169,7 +203,11 @@ function __inkBridgeMathRuntime() {
     s = s.replace(/_([A-Za-z0-9])/g, '<sub class="m-sub">$1</sub>');
     s = s.replace(/&lt;==&gt;/g, '⇔').replace(/&lt;=/g, '≤').replace(/&gt;=/g, '≥').replace(/!=/g, '≠');
     s = s.replace(/\uE002(\d+)\uE003/g, function(_, idx) { return slots[Number(idx)] || ''; });
-    return '<span class="katex-fallback ' + (display ? 'ink-math-block' : 'ink-math-inline') + '" data-ink-math="1">' + s + '</span>';
+    return s;
+  }
+
+  function renderFallback(expr, display) {
+    return '<span class="katex-fallback ' + (display ? 'ink-math-block' : 'ink-math-inline') + '" data-ink-math="1">' + renderFallbackBody(expr) + '</span>';
   }
 
   function isAlreadyRenderedHTML(str) {
@@ -268,7 +306,7 @@ function __inkBridgeMathRuntime() {
         }
       }
     }
-    if (/^(?:d?frac|tfrac|sqrt|vec|overline|underline|widehat|widetilde)$/.test(cmd) && pos === start + m[0].length) {
+    if (/^(?:d?frac|tfrac|sqrt|vec|overline|underline|hspace|widehat|widetilde)$/.test(cmd) && pos === start + m[0].length) {
       return null;
     }
     return { tex: text.slice(start, pos), end: pos };
@@ -593,10 +631,11 @@ function __inkBridgeMathRuntime() {
     if (root.nodeType === 1 && isSkippedElement(root)) return list;
     if (typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
       var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-      var n, count = 0;
-      while ((n = walker.nextNode()) && ++count <= 12000) {
+      // 大型课件中的 KaTeX 节点也有文本，不能用先遍历到的节点数截断后面的题目。
+      var n;
+      while ((n = walker.nextNode())) {
         var p = n.parentElement;
-        if (p && !isSkippedElement(p) && needsScan(n.nodeValue || '')) list.push(n);
+        if (p && needsScan(n.nodeValue || '') && !isSkippedElement(p)) list.push(n);
       }
     } else {
       var stack = [root];
@@ -633,6 +672,12 @@ function __inkBridgeMathRuntime() {
   }
 
   function prose(input) {
+    // 动态课件有时传入刚插入的节点，并直接使用其渲染结果。节点要就地排版，
+    // 否则离屏预览的 requestAnimationFrame 可能来不及处理新展开的公式。
+    if (input && (input.nodeType === 1 || input.nodeType === 11) && typeof input.querySelectorAll === 'function') {
+      render(input);
+      return input.innerHTML || '';
+    }
     var raw = String(input == null ? '' : input);
     if (!raw) return '';
     var pre = stripStringWrappedKatex(raw);
@@ -684,10 +729,11 @@ function __inkBridgeMathRuntime() {
 
   function scheduleFlush() {
     if (rafId) return;
-    if (typeof requestAnimationFrame === 'function') {
+    if (typeof requestAnimationFrame === 'function' && !document.hidden) {
       rafId = requestAnimationFrame(function() { rafId = 0; flush(); });
     } else if (typeof setTimeout === 'function') {
-      rafId = setTimeout(function() { rafId = 0; flush(); }, 16);
+      rafId = -1;
+      setTimeout(function() { if (rafId === -1) { rafId = 0; flush(); } }, 16);
     } else {
       flush();
     }

@@ -186,3 +186,20 @@ test('关闭思考展示时仍透传安全阶段计数与代码写入字节数�
   assert.deepEqual(answer.reasoning,[]);
   assert.equal(answer.text,'已完成');
 });
+
+test('流式 delta.thought 未触发最终 onReasoning 时仍落入 answer.reasoning，仅返回 thinkingBytes 时给出明确说明',()=>{
+  const live=liveTurn({showReasoning:true}),answer=response();
+  live.begin('stream-only','',answer);
+  live.receive('stream-only',1,{thought:'第一步分析结构\n第二步校对样式'});
+  live.commit(answer,{text:'已完成分析',hasTools:false});
+  assert.equal(answer.reasoning.length,1);
+  assert.match(answer.reasoning[0].text,/第一步分析结构/);
+
+  const answerOpaque=response();
+  live.begin('opaque-only','',answerOpaque);
+  live.receive('opaque-only',1,{thinkingBytes:8192});
+  live.commit(answerOpaque,{text:'已完成回答',hasTools:false});
+  assert.equal(answerOpaque.reasoning.length,1);
+  assert.equal(answerOpaque.reasoning[0].opaque,true);
+  assert.match(answerOpaque.reasoning[0].text,/未返回明文/);
+});

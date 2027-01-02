@@ -19,7 +19,7 @@ function organization(chat={}){
   };
 }
 const duration=value=>Number.isFinite(value)&&value>=0?value:undefined;
-const recoverable=['limit','arguments','interrupted','protocol','service','transport','stopped'];
+const recoverable=['limit','arguments','interrupted','protocol','service','transport','stopped','incomplete'];
 const oldFailure='模型响应异常或未传输完整，本轮未执行工具。';
 const interruptedMessage='上次任务已中断，已写入的改动保留在工作副本中。';
 const legacyFailures=[oldFailure,interruptedMessage,'模型请求超时，请稍后重试。','无法连接模型服务，请检查服务地址和网络。'];

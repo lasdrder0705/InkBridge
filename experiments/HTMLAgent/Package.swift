@@ -10,6 +10,6 @@ let package = Package(
     targets: [
         .target(name: "InkBridgeAuthoring", path: "native",
                 exclude: ["Application.swift"],
-                resources: [.copy("Packed/editor.html"), .copy("Packed/THIRD_PARTY.txt")])
+                resources: [.copy("Packed/editor.html"), .copy("Packed/reader-math.js"), .copy("Packed/THIRD_PARTY.txt")])
     ]
 )

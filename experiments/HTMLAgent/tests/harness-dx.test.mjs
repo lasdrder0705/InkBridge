@@ -640,6 +640,49 @@ test('痛点 1 & 6：window.InkBridgeMath 真实离线 KaTeX 渲染动态 DOM、
   assert.ok(proseOut.includes('<code>3/5</code>'));
 });
 
+test('痛点 1 扩展：集合补集、条件竖线与填空横线公式在 KaTeX 与 InkBridgeMath 兜底路径均完整渲染且零原始 TeX 泄漏', () => {
+  const sampleHtml = `
+    <section id="ch01">
+      <p id="q1">集合含 $n$ 个元素。</p>
+      <p id="q2">交集：$A\\cap B=\\{x\\mid \\underline{\\hspace{3.2em}}\\}$。</p>
+      <p id="q3">补集：$\\complement_U A=\\{x\\mid \\underline{\\hspace{3.2em}}\\}$。</p>
+      <p id="q4">符号：$\\emptyset \\subseteq A \\subset B \\supset C \\supseteq \\varnothing$，$\\because x\\in A \\therefore x\\notin \\complement_U A$。</p>
+    </section>
+  `;
+  assert.equal(hasMathOrKatexHints('<p>\\complement_U A=\\{x\\mid \\underline{\\hspace{3.2em}}\\}</p>'), true);
+
+  // 1) KaTeX 离线主路径
+  const katexDom = createMiniDOM();
+  katexDom.body.innerHTML = sampleHtml;
+  const katexMath = loadOfflineMathInDOM(katexDom);
+  assert.equal(katexMath.hasKatex(), true);
+  assert.equal(katexDom.doc.querySelectorAll('.katex-error').length, 0, 'KaTeX 主路径不得产生 .katex-error');
+  for (const id of ['#q1', '#q2', '#q3', '#q4']) {
+    const el = katexDom.doc.querySelector(id);
+    assert.ok(el.querySelectorAll('.katex').length >= 1, id + ' 应产出真实 .katex 节点');
+    const plain = el.childNodes.filter(n => n.nodeType === 3).map(n => n.nodeValue).join('');
+    assert.ok(!/[\$\\]/.test(plain), id + ' KaTeX 主路径不得残留 $ 或反斜杠: ' + plain);
+  }
+
+  // 2) 无 KaTeX 时 InkBridgeMath 兜底路径（renderFallback）
+  const fallbackDom = createMiniDOM();
+  fallbackDom.body.innerHTML = sampleHtml;
+  vm.runInContext(AUTO_MATH_RUNTIME_CODE, fallbackDom.ctx);
+  const fbMath = fallbackDom.win.InkBridgeMath;
+  assert.equal(fbMath.hasKatex(), false);
+  const q1 = fallbackDom.doc.querySelector('#q1');
+  const q2 = fallbackDom.doc.querySelector('#q2');
+  const q3 = fallbackDom.doc.querySelector('#q3');
+  const q4 = fallbackDom.doc.querySelector('#q4');
+  assert.ok(q1.querySelectorAll('.katex-fallback').length === 1);
+  assert.ok(q2.innerHTML.includes('∩') && q2.innerHTML.includes('∣') && q2.innerHTML.includes('class="m-ul"') && q2.innerHTML.includes('width:3.2em'));
+  assert.ok(q3.innerHTML.includes('∁<sub class="m-sub">U</sub>') && q3.innerHTML.includes('∣') && q3.innerHTML.includes('class="m-ul"') && q3.innerHTML.includes('width:3.2em'));
+  assert.ok(q4.innerHTML.includes('∅') && q4.innerHTML.includes('⊃') && q4.innerHTML.includes('⊇') && q4.innerHTML.includes('∵') && q4.innerHTML.includes('∴') && q4.innerHTML.includes('∁'));
+  for (const el of [q1, q2, q3, q4]) {
+    assert.ok(!/[\$\\]/.test(el.textContent), '兜底路径不得残留原始 TeX 反斜杠或 $: ' + el.textContent);
+  }
+});
+
 // ===========================================================================
 // 痛点 2：全交互态一键自动巡检（Interactive State Sweep）
 // ===========================================================================

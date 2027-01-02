@@ -2113,34 +2113,37 @@ public enum StrokeSynthesizer {
             return WriteInkPlacementOutcome(strokes: [], status: .placedAsRequested, placedBounds: .null)
         }
 
-        // 精准填空槽位落位直通车（target_blank_id 命中 blank_slots）：
-        // 自动适配空格宽度（必要时温和缩字至 14pt）、向右留 6pt 避开左侧印刷「=」号，并按 above_line 贴合横线上方！
-        if let blankID = rawCmd.targetBlankID,
-           let slot = context.blankSlots.first(where: { $0.id.caseInsensitiveCompare(blankID) == .orderedSame }) {
+        // 按整组笔迹的真实边界缩放与对齐，不单独裁切分子、分母或越过相邻等号。
+        if let blankID = rawCmd.targetBlankID {
+            let empty = WriteInkPlacementOutcome(strokes: [], status: .placedAsRequested, placedBounds: .null)
+            guard let slot = context.blankSlots.first(where: { $0.id.caseInsensitiveCompare(blankID) == .orderedSame }) else { return empty }
             let slotRect = slot.rect(in: context.viewportBounds)
-            let baselineY = slot.baselinePointY(in: context.viewportBounds)
-            let padLeft: CGFloat = min(8.0, max(3.0, slotRect.width * 0.04))
-            let availW = max(44.0, slotRect.width - padLeft - 4.0)
-            var trySize = baseFontSize
-            var built = buildBlock(at: CGPoint(x: slotRect.minX + padLeft, y: slotRect.minY), fontSize: trySize, lineMaxWidth: max(availW, 2000))
-            // 若单行公式超出空格宽，温和等比缩小至正好容纳在空格内（底线 14pt）
-            if !built.bounds.isNull, built.bounds.width > availW, trySize > 14.0 {
-                let ratio = availW / max(built.bounds.width, 1)
-                trySize = max(14.0, (trySize * ratio * 0.96).rounded(.down))
-                built = buildBlock(at: CGPoint(x: slotRect.minX + padLeft, y: slotRect.minY), fontSize: trySize, lineMaxWidth: max(availW, 2000))
+            var area = slot.writingRect(in: context.viewportBounds)
+            if rawCmd.verticalAlign == .baseline { area.size.height += 3 }
+            area = area.intersection(context.canvasClipBounds ?? context.viewportBounds)
+            guard area.width >= 4, area.height >= 4 else { return empty }
+            let built = buildBlock(at: .zero, fontSize: baseFontSize, lineMaxWidth: max(2000, area.width))
+            guard !built.bounds.isNull else { return empty }
+            let scale = min(1, area.width / max(1, built.bounds.width), area.height / max(1, built.bounds.height))
+            let startX = area.midX - built.bounds.width * scale / 2
+            let startY = rawCmd.verticalAlign == .top ? area.minY : area.maxY - built.bounds.height * scale
+            var fitted = transformStrokes(built.strokes, scale: scale, pivot: built.bounds.origin,
+                                          dx: startX - built.bounds.minX, dy: startY - built.bounds.minY)
+            if scale < 1 {
+                for i in fitted.indices {
+                    fitted[i].lineWidth *= scale
+                    for j in fitted[i].points.indices {
+                        fitted[i].points[j].size.width *= scale
+                        fitted[i].points[j].size.height *= scale
+                    }
+                }
             }
-            let aligned = alignBlockVertically(
-                built.strokes,
-                bounds: built.bounds,
-                referenceY: baselineY,
-                verticalAlign: rawCmd.verticalAlign ?? .aboveLine
-            )
             return WriteInkPlacementOutcome(
-                strokes: aligned.strokes,
+                strokes: fitted,
                 status: .placedAsRequested,
-                placedBounds: aligned.bounds,
+                placedBounds: fitted.reduce(CGRect.null) { $0.union($1.boundingRect) },
                 selectedBlankZone: slotRect,
-                effectiveFontSize: trySize
+                effectiveFontSize: baseFontSize * scale
             )
         }
 

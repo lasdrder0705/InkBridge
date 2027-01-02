@@ -515,6 +515,9 @@ final class InkBridgeTeachingAppTests: XCTestCase {
         controller.prepare(material: draft, skipConfirmation: true)
         XCTAssertEqual(controller.originalQuestionImage?.size, CGSize(width: 400, height: 300))
         XCTAssertEqual(controller.state.source.photoLayout, .vectorBoard)
+        XCTAssertEqual(controller.state.source.directPhoto, true)
+        XCTAssertFalse(controller.isRecognizingAnchors)
+        XCTAssertNil(controller.stagingAnchorResult)
         XCTAssertNil(controller.activeBackdropBoardRect)
         XCTAssertNil(controller.activeBackdropImage)
         XCTAssertNil(controller.questionTextImage)
@@ -542,6 +545,61 @@ final class InkBridgeTeachingAppTests: XCTestCase {
         XCTAssertNil(controller.state.source.sourceImagePosition)
         XCTAssertNil(controller.state.originalPoints["F2"])
         XCTAssertNil(LessonExternalProjectionHub.shared.authorizedBackdropRect)
+    }
+
+    func testPhotoConfirmationAndRotationNeverRunRecognitionOrReuseStaleMaterial() async throws {
+        let env = try makeIsolatedEnvironment(confirmMaterialBeforeSend: true)
+        let controller = LessonSessionController(windowID: "direct-photo", transport: env.transport,
+            serviceStore: env.serviceStore, historyStore: env.historyStore)
+        defer { controller.endSession() }
+        controller.isSoundMuted = true
+        let old = try makeSolidPNGData(color: .red, size: CGSize(width: 80, height: 80))
+        let original = try makeSolidPNGData(color: .white, size: CGSize(width: 340, height: 230))
+        let polluted = LessonSource(kind: .photoAttachment, summary: "旧识别 MNIIPQ", ocrText: "旧识别 MNIIPQ",
+                                    anchors: [.init(name: "I", boardPoint: .init(x: 12, y: 12), origin: .ocr)])
+        controller.prepare(material: LessonMaterialDraft(source: polluted, compositeImageData: old, inkOnlyImageData: old))
+        XCTAssertTrue(controller.isConfirmingMaterial)
+        XCTAssertFalse(controller.isRecognizingAnchors)
+        XCTAssertEqual(controller.stagingEditedSummary, "")
+        XCTAssertNil(controller.stagingDraft?.source.ocrText)
+        XCTAssertTrue(controller.stagingDraft?.source.anchors.isEmpty == true)
+        controller.attachTemporaryImage(original, label: "不应发送的图片文件名")
+        XCTAssertNil(controller.stagingDraft?.inkOnlyImageData)
+        XCTAssertTrue(controller.stagingExtraAttachments.isEmpty)
+        XCTAssertTrue(controller.stagingEditedSummary.isEmpty)
+        controller.rotateStagingImage()
+        controller.selectStagingAttachMode(.composite)
+        XCTAssertFalse(controller.isRecognizingAnchors)
+        controller.stagingEditedSummary = "只看第二小问"
+        let handler: MockAppLessonTransport.TurnHandler = { req in
+            let isBoard = req.systemPrompt == LessonPhotoBoard.preparationPrompt
+            let step = LessonStep(say: isBoard ? "" : "从已知条件开始。", problemText: "求 1+2。", hasFigure: false)
+            return [.stepValidated(identity: req.identity, index: 0, step: step),
+                    .completed(identity: req.identity, totalSteps: 1)]
+        }
+        env.transport.enqueueTurn(handler)
+        env.transport.enqueueTurn(handler)
+        controller.submitTextQuestion("请讲图中的题。")
+        let sent = await waitUntil { env.transport.recordedRequests.count >= 2 }
+        XCTAssertTrue(sent)
+        XCTAssertFalse(controller.isRecognizingAnchors)
+        XCTAssertNil(controller.stagingAnchorResult)
+        XCTAssertNil(controller.state.source.ocrText)
+        XCTAssertTrue(controller.stagingEditableAnchors.isEmpty)
+        let requests = env.transport.recordedRequests
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first?.attachments, requests.last?.attachments)
+        for request in requests {
+            XCTAssertTrue(request.requiresOriginalPhoto)
+            XCTAssertEqual(request.contextPayload.material, "只看第二小问")
+            XCTAssertTrue(request.contextPayload.originalPoints.isEmpty)
+            XCTAssertEqual(request.attachments.count, 1)
+            let attachment = try XCTUnwrap(request.attachments.first)
+            XCTAssertNotEqual(attachment.data, old)
+            let image = try XCTUnwrap(UIImage(data: attachment.data))
+            XCTAssertEqual(image.size.width / image.size.height, 230.0 / 340.0, accuracy: 0.01)
+            XCTAssertNil(attachment.boardPosition)
+        }
     }
 
     func testPhotoFirstTurnPreparesBoardBeforeAnswerAndFollowUpReusesIt() async throws {
@@ -580,6 +638,12 @@ final class InkBridgeTeachingAppTests: XCTestCase {
         let started = await waitUntil { env.transport.recordedRequests.count == 2 }
         XCTAssertTrue(started)
         XCTAssertEqual(keys.readCount, 1)
+        for request in env.transport.recordedRequests {
+            XCTAssertTrue(request.requiresVision && request.requiresOriginalPhoto)
+            XCTAssertEqual(request.attachments.first?.data, original)
+            XCTAssertEqual(request.attachments.first?.mimeType, "image/png")
+            XCTAssertEqual(request.contextPayload.material, "")
+        }
         XCTAssertTrue(controller.state.plan.steps.isEmpty)
         let received = await waitUntil(timeoutSeconds: 5) { !controller.state.plan.steps.isEmpty }
         XCTAssertTrue(received, controller.statusMessage)
@@ -605,9 +669,75 @@ final class InkBridgeTeachingAppTests: XCTestCase {
         XCTAssertEqual(keys.mainReadCount, 0)
         let followUp = try XCTUnwrap(env.transport.recordedRequests.last)
         XCTAssertNotEqual(followUp.systemPrompt, LessonPhotoBoard.preparationPrompt)
+        XCTAssertTrue(followUp.requiresOriginalPhoto)
+        XCTAssertEqual(followUp.attachments.first?.data, original)
         XCTAssertTrue(followUp.contextPayload.originalPoints.keys.contains("A"))
         XCTAssertTrue(followUp.contextPayload.objectIds.contains(base.objectID))
         XCTAssertTrue(followUp.contextPayload.lastOps.contains { $0.contains("line (100.0,120.0) (280.0,180.0)") })
+    }
+
+    func testDirectPhotoDrawsOnlyNineModelPointsAndHighlightsDBN() async throws {
+        let env = try makeIsolatedEnvironment(confirmMaterialBeforeSend: false)
+        let session = LessonSessionController(windowID: "direct-photo-angle", transport: env.transport,
+            serviceStore: env.serviceStore, historyStore: env.historyStore)
+        defer { session.endSession() }
+        session.isSoundMuted = true
+        let original = try makeSolidPNGData(color: .white, size: CGSize(width: 980, height: 700))
+        let oldOCR = "MNIIPQ，LDBN，LACE，点 I、L"
+        session.prepare(material: LessonMaterialDraft(source:
+            LessonSource(kind: .photoAttachment, summary: oldOCR, ocrText: oldOCR),
+            compositeImageData: original), skipConfirmation: true)
+        // 模拟模型对整图的回包，空白测试图片不能提供任何本机可识别的几何条件。
+        let question = """
+        如图，已知直线 MN∥PQ，点 B 在 MN 上，点 C 在 PQ 上，点 A、D 在 MN 上方，点 E 在射线 DB 的延长线上且位于 MN 与 PQ 之间，连接 EC。
+        若 ∠ABD∶∠DBN = 4∶1，∠ACE∶∠ECP = 4∶1。
+        （1）若 ∠BAC = α，用含 α 的式子表示 ∠E。
+        （2）当 α = 50° 时，求 ∠E 的度数。
+        """
+        let points: [String: [Double]] = [
+            "M": [45,265], "N": [505,265], "P": [45,395], "Q": [505,395],
+            "A": [285.58,163.41], "B": [322.56,265], "C": [151.87,395],
+            "D": [458.69,210], "E": [80,363]
+        ]
+        let ops = [["M","N"],["P","Q"],["A","B"],["A","C"],["D","E"],["E","C"]].map {
+            ["line", $0[0], $0[1], "blue"]
+        }
+        guard case .validated(let base) = LessonStepNormalizer.normalizeStepDictionary([
+            "problem_text": question, "has_figure": true, "anchors": points, "ops": ops
+        ], isPhotoPreparation: true) else { return XCTFail("无声备图未通过解码") }
+        let spoken = LessonStep(say: "先看角 DBN，把这个角记作 x。", line: "设 ∠DBN = x",
+                                focus: [.init(target: "∠DBN", cue: "DBN")], hasFigure: true)
+        let handler: MockAppLessonTransport.TurnHandler = { request in
+            let board = request.systemPrompt == LessonPhotoBoard.preparationPrompt
+            return [.accepted(identity: request.identity, baseRevision: request.contextPayload.baseRevision),
+                    .stepValidated(identity: request.identity, index: 0, step: board ? base : spoken),
+                    .completed(identity: request.identity, totalSteps: 1)]
+        }
+        env.transport.enqueueTurn(handler)
+        env.transport.enqueueTurn(handler)
+        session.startTeaching()
+        let played = await waitUntil(timeoutSeconds: 6) { session.currentTimelinePlan != nil }
+        XCTAssertTrue(played, session.bannerErrorMessage ?? session.statusMessage)
+        XCTAssertEqual(env.transport.recordedRequests.count, 2)
+        for request in env.transport.recordedRequests {
+            XCTAssertEqual(request.attachments.first?.data, original)
+            XCTAssertTrue(request.contextPayload.material.isEmpty)
+        }
+        XCTAssertNil(session.activeBackdropImage)
+        XCTAssertNil(session.state.source.ocrText)
+        XCTAssertTrue(session.state.renderingErrors.isEmpty)
+        XCTAssertEqual(Set(session.state.originalPoints.keys), Set(points.keys))
+        XCTAssertEqual(session.currentSnapshot.visibleObjects.filter { $0.kind == .line }.count, 6)
+        let step = try XCTUnwrap(session.state.currentStep)
+        let plan = try XCTUnwrap(session.currentTimelinePlan)
+        let arc = try XCTUnwrap(plan.syncActionSchedules.first {
+            $0.action.zone == .zoneVisual && $0.action.target?.contains("DBN") == true && !$0.action.resolvedPoints.isEmpty
+        })
+        let frame = LessonTimelineEngine.frame(at: arc.endTime - 0.001, plan: plan, step: step, sceneState: session.state)
+        let active = try XCTUnwrap(frame.presentationSnapshot.activeSyncVisuals.first { $0.id == arc.action.id })
+        XCTAssertGreaterThan(active.progress, 0.9)
+        XCTAssertEqual(active.points, arc.action.resolvedPoints)
+        try await inspectProjection(frame.presentationSnapshot, title: "direct-photo-angle-DBN")
     }
 
     func testPhotographedFocalChordRebuildsBeforeSpeakingTracksSegmentsAndRestores() async throws {
@@ -618,9 +748,17 @@ final class InkBridgeTeachingAppTests: XCTestCase {
         session.isSoundMuted = true
         let problem = #"如图，已知椭圆 \frac{x^2}{25}+\frac{y^2}{9}=1 的焦点分别为 F₁ 和 F₂，经过左焦点 F₁ 的直线与椭圆相交于 A、B 两点，则 △ABF₂ 的周长为____。"#
         let speech = "把AB分成AF一和BF一，再利用AB经过左焦点。"
-        // 模拟分工中备图只提供题干。解题路回传了不正确的同名点，并试图在首句清板。
+        // 第一次只有题干，补图由视觉模型提供显式坐标和图元。解题路试图在首句清板。
+        let incomplete = LessonStep(say: "", problemText: problem, hasFigure: true)
+        let outline: [[Any]] = [
+            ["arrow", [32, 260], [518, 260], "black"], ["arrow", [275, 470], [275, 50], "black"],
+            ["ring", "O", 200, 120, "blue"], ["line", "A", "B", "blue"],
+            ["line", "A", "F2", "blue"], ["line", "B", "F2", "blue"]
+        ]
         guard case .validated(let board) = LessonStepNormalizer.normalizeStepDictionary([
-            "say": "题面已准备好", "problem_text": problem, "anchors": [:], "ops": []
+            "say": "题面已准备好", "problem_text": problem, "has_figure": true,
+            "anchors": ["O": [275, 260], "A": [115, 188], "B": [115, 332], "F1": [115, 260], "F2": [435, 260]],
+            "ops": outline
         ]), case .validated(let answer) = LessonStepNormalizer.normalizeStepDictionary([
             "speech": speech, "line": "AB = AF₁ + BF₁", "anchors": ["F1": [45, 85]],
             "ops": [["clear_ai"]], "view": "base", "stage": "derive"
@@ -633,10 +771,11 @@ final class InkBridgeTeachingAppTests: XCTestCase {
             let preparing = request.systemPrompt == LessonPhotoBoard.preparationPrompt
             return [
                 .accepted(identity: request.identity, baseRevision: request.contextPayload.baseRevision),
-                .stepValidated(identity: request.identity, index: 0, step: preparing ? board : answer),
+                .stepValidated(identity: request.identity, index: 0, step: preparing ? (request.repairMessage == nil ? incomplete : board) : answer),
                 .completed(identity: request.identity, totalSteps: 1)
             ]
         }
+        env.transport.enqueueTurn(handler)
         env.transport.enqueueTurn(handler)
         env.transport.enqueueTurn(handler)
         session.submitTextQuestion("请讲这道题。")
@@ -653,7 +792,11 @@ final class InkBridgeTeachingAppTests: XCTestCase {
         }
         let playing = await waitUntil(timeoutSeconds: 5) { session.currentTimelinePlan != nil }
         XCTAssertTrue(playing, session.statusMessage)
-        XCTAssertEqual(env.transport.recordedRequests.count, 2)
+        XCTAssertEqual(env.transport.recordedRequests.count, 3)
+        for request in env.transport.recordedRequests {
+            XCTAssertTrue(request.requiresOriginalPhoto)
+            XCTAssertEqual(request.attachments.first?.data, original)
+        }
         let plan = try XCTUnwrap(session.currentTimelinePlan)
         let step = try XCTUnwrap(session.state.currentStep)
         XCTAssertEqual(step.say, speech)
@@ -711,7 +854,7 @@ final class InkBridgeTeachingAppTests: XCTestCase {
         XCTAssertNotNil(session.originalQuestionImage)
         XCTAssertNil(LessonExternalProjectionHub.shared.authorizedBackdropPNGData)
         XCTAssertFalse(session.currentSnapshot.activeSyncVisuals.contains(where: \.ephemeral))
-        XCTAssertEqual(env.transport.recordedRequests.count, 2)
+        XCTAssertEqual(env.transport.recordedRequests.count, 3)
     }
 
     func testReplacingPhotoMidStrokeDropsOldSolutionAndUsesNewTriangleForSpokenAngle() async throws {

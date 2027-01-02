@@ -74,7 +74,12 @@ function insertBeforeTag(html, tagName, block, fallbackPosition = 'append') {
   if (target) {
     return html.slice(0, target.index) + block + '\n' + html.slice(target.index);
   }
-  return fallbackPosition === 'prepend' ? block + '\n' + html : html + '\n' + block;
+  if (fallbackPosition === 'prepend') {
+    // 无显式 head 的课件也要保住开头的 BOM、DOCTYPE 和离线文件编码。
+    const prefix = /^(?:\uFEFF)?\s*(?:<!doctype\b[^>]*>\s*)?(?:<html\b[^>]*>\s*)?(?:<head\b[^>]*>\s*)?(?:<meta\b[^>]*>\s*)*/i.exec(html)[0].length;
+    return html.slice(0, prefix) + block + '\n' + html.slice(prefix);
+  }
+  return html + '\n' + block;
 }
 
 // 给 <style scoped> 的选择器追加 [data-v-xxxx]，保留 @media / @keyframes 嵌套结构。
@@ -419,11 +424,13 @@ export function hasMathOrKatexHints(html) {
   const s = String(html || '');
   if (!s) return false;
   if (/InkBridgeMath|katex|data-auto-math/i.test(s)) return true;
-  // 去除 script/style 内容后再检测正文中的数学定界符或 LaTeX/公式痕迹
+  // 动态课件的题库可能只存在于脚本/JSON 中，初始 body 仅有一个空容器。
+  // 此处只决定是否加载运行时。排版器始终跳过脚本、代码示例和表单控件。
+  if (/\$(?![\s{$])[^$\r\n]{1,600}\$|\\{1,2}\([\s\S]{1,600}?\\{1,2}\)|\\{1,2}\[[\s\S]{1,600}?\\{1,2}\]|\\\\(?:[dt]?frac|sqrt|sum|int|alpha|beta|theta|pi|cap|cup|underline|hspace|complement|mid|emptyset|varnothing|supset|supseteq|therefore|because)\b/.test(s)) return true;
   const body = s
     .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style\b[\s\S]*?<\/style>/gi, ' ');
-  return /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\\(?:d?frac|tfrac|sqrt|sum|int|alpha|beta|theta|pi|Delta|le|ge|ne|pm|times|cdot)\b|\$[^$\n]{1,120}\$|(?:(?<![A-Za-z0-9_])(?:\d+|[a-zA-Z])\^(?:\{[^}]+\}|\([^)]+\)|-?[0-9a-zA-Z]+))/.test(body);
+  return /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\\(?:d?frac|tfrac|sqrt|sum|int|alpha|beta|theta|pi|Delta|le|ge|ne|pm|times|cdot|underline|hspace|complement|mid|emptyset|varnothing|supset|supseteq|therefore|because)\b|\$[^$\n]{1,120}\$|(?:(?<![A-Za-z0-9_])(?:\d+|[a-zA-Z])\^(?:\{[^}]+\}|\([^)]+\)|-?[0-9a-zA-Z]+))/.test(body);
 }
 
 // 为任意单文件 HTML 幂等注入 100% 离线 KaTeX + window.InkBridgeMath Auto-Math 运行时，
@@ -433,12 +440,14 @@ export function injectOfflineAutoMath(rawHtml, options = {}) {
   const { html: cleaned, stripped } = stripExternalKatexCDN(rawHtml);
   if (!cleaned) return cleaned;
   const alreadyHasAutoMath = /data-ink-runtime=["']inkbridge-math["']/i.test(cleaned);
-  if (alreadyHasAutoMath && !stripped) return cleaned;
+  const hasKatex = /data-ink-runtime=["']katex["']/i.test(cleaned);
+  const hasStyles = /data-ink-bundle=["']runtime:katex-css["']/i.test(cleaned);
+  if (alreadyHasAutoMath && !stripped && (!includeKatex || (hasKatex && hasStyles))) return cleaned;
   if (onlyIfNeeded && !stripped && !hasMathOrKatexHints(cleaned)) return cleaned;
 
   let html = cleaned;
   const stylesToAdd = [];
-  if (includeKatex && !/data-ink-bundle=["']runtime:katex-css["']/i.test(html)) {
+  if (includeKatex && !hasStyles) {
     const katexCSS = getBuiltinRuntimeCode('katex-css');
     if (katexCSS) stylesToAdd.push(`<style data-ink-bundle="runtime:katex-css">${escapeCloseStyle(katexCSS)}</style>`);
   }
@@ -452,7 +461,7 @@ export function injectOfflineAutoMath(rawHtml, options = {}) {
   }
 
   const scriptsToAdd = [];
-  if (includeKatex && !/data-ink-runtime=["']katex["']/i.test(html)) {
+  if (includeKatex && !hasKatex) {
     const katexJS = getBuiltinRuntimeCode('katex');
     if (katexJS) scriptsToAdd.push(`<script data-ink-runtime="katex">\n${escapeCloseScript(katexJS)}\n</script>`);
   }

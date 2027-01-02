@@ -1582,18 +1582,21 @@ final class InkBridgeHTMLLassoTests: XCTestCase {
         let originalProvider = workspace.aiCoordinator.snapshotProvider
         var capturedRects: [CGRect] = []
         var capturedPNGByteCount = 0
+        var snapshotCompleted = false
         workspace.aiCoordinator.snapshotProvider = { rect, poly in
-            capturedRects.append(rect)
             let data = await originalProvider?(rect, poly)
+            capturedRects.append(rect)
             capturedPNGByteCount = data?.count ?? 0
+            snapshotCompleted = true
             return data
         }
 
         workspace.sendLassoSelectionToAI(mode: .detailed)
-        for _ in 0..<80 {
-            if !capturedRects.isEmpty { break }
+        for _ in 0..<240 {
+            if snapshotCompleted { break }
             try await Task.sleep(for: .milliseconds(25))
         }
+        XCTAssertTrue(snapshotCompleted, "方形框选 0 笔迹点「发给 AI」应在超时前完成异步底图快照合成")
         let sentRect = try XCTUnwrap(capturedRects.first, "方形框选 0 笔迹点「发给 AI」必须触发底图区域快照抓取")
         XCTAssertEqual(sentRect.minX, activeSelection.screenBounds.minX, accuracy: 1.0)
         XCTAssertEqual(sentRect.minY, activeSelection.screenBounds.minY, accuracy: 1.0)

@@ -2147,6 +2147,7 @@ public enum LessonReducer {
 
             // 在候选中校验权限与依赖：结合前面已排队但尚未播完步骤的点位与对象（绝不提前泄露到公开 visiblePoints/objects）
             var projected = projectedQueuedScene(for: state)
+            LessonStepNormalizer.orderPointDefinitions(in: &step, known: projected.visiblePoints)
             LessonStepNormalizer.stripAnchorsShadowedBySymbolicConstructions(
                 in: &step, protectedCanons: state.readOnlyPointNames
             )

@@ -1,4 +1,4 @@
-import { restorePlugins, pluginChecks } from './dsh-plugins/index.js';
+import { restorePlugins, pluginChecks, pluginSkills } from './dsh-plugins/index.js';
 import { visualPreferences } from './dsh-go/preferences.js';
 import { CRITIC_RUBRIC } from './design-system.js';
 import touch from './dsh-go/touch.json' with { type: 'json' };
@@ -54,6 +54,11 @@ const skills = [
     id: 'math-typesetting',
     description: '严格数学公式与 SVG 几何标注排版规范',
     body: '严禁任何可见文本出现 2^n、x^2、<=、>=、!=、1/2、AB/CD 等原始 ASCII 数学符号。幂次下标用 <sup>/<sub> 或 SVG <tspan baseline-shift>，真分数用 .m-frac 上下分式或内置离线 KaTeX，SVG 标注预留边距避免压线重叠。'
+  },
+  {
+    id: 'pdf-authoring',
+    description: '离线制作与编辑高精度中文/数学 PDF 讲义、试卷与批注文档',
+    body: '制作含中文与数学公式的新 PDF 时，优先调用 create_pdf 传入精美 HTML（支持离线 KaTeX $/$$ 与 SVG，配 @page 打印留白与清晰层级）或结构化 Markdown，由离线引擎生成矢量多页 PDF；创建空白/横线/方格/康奈尔手写本或纯结构页可用 create_pdf(template/pages)。编辑已有 PDF 时先用 inspect_pdf 查看页数、尺寸与文本，再用 edit_pdf 组合执行 add_page/delete_pages/reorder_pages/rotate_pages/crop_or_scale/add_header_footer/add_watermark/add_overlay/merge_pdfs/extract_pages/fill_form，最后用 inspect_pdf 复核页数与尺寸并提示用户在「PDF」标签页预览、导出或放入书架。'
   }
 ].map(s => ({ ...s, builtin: true }));
 
@@ -67,8 +72,56 @@ export const activeAgent = h => {
 };
 
 const idPattern = /^[\p{L}\p{N}_-]{1,64}$/u;
-const reserved = new Set('permissions 权限 model 模型 goal 目标 branch git 分支 plan 计划 context 上下文 compact 压缩 think 思考 presets 预设 new 新对话 search 搜索 web 联网 help agent agents skill skills plugin plugins 技能 插件 设置 settings harness prompt 提示词'.split(' '));
+const reserved = new Set('permissions 权限 model 模型 goal 目标 branch git 分支 plan 计划 context 上下文 compact 压缩 think 思考 presets 预设 new 新对话 search 搜索 web 联网 help agent agents skill skills plugin plugins 技能 插件 设置 settings harness prompt 提示词 pdf grill-me browser-use make-skill learn-me lean-me learn'.split(' '));
 const str = (v, max) => typeof v === 'string' ? v.slice(0, max) : '';
+
+export const MAX_LEARNED_RULES = 48;
+
+export function validateLearnedRule({ id, title, rule, category, createdAt, updatedAt } = {}) {
+  const cleanTitle = str(title, 80).trim();
+  const cleanRule = str(rule, 1200).trim();
+  if (!cleanTitle || !cleanRule) {
+    throw new Error('请填写经验标题和具体规则内容。');
+  }
+  const cleanCat = str(category || '通用', 24).trim() || '通用';
+  const now = Date.now();
+  const cleanId = typeof id === 'string' && /^[\p{L}\p{N}_-]{1,64}$/u.test(id)
+    ? id
+    : 'lr_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+  return {
+    id: cleanId,
+    title: cleanTitle,
+    rule: cleanRule,
+    category: cleanCat,
+    createdAt: Number.isFinite(createdAt) ? createdAt : now,
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : now
+  };
+}
+
+export function upsertLearnedRule(list = [], entry) {
+  const nextItem = validateLearnedRule(entry);
+  const current = Array.isArray(list) ? list.slice() : [];
+  const norm = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const targetTitle = norm(nextItem.title);
+  const idx = current.findIndex(r => r.id === nextItem.id || norm(r.title) === targetTitle);
+  if (idx >= 0) {
+    const prev = current[idx];
+    const merged = {
+      ...prev,
+      title: nextItem.title,
+      rule: nextItem.rule,
+      category: nextItem.category || prev.category || '通用',
+      updatedAt: Date.now()
+    };
+    current.splice(idx, 1);
+    return { rules: [merged, ...current].slice(0, MAX_LEARNED_RULES), item: merged, merged: true };
+  }
+  return { rules: [nextItem, ...current].slice(0, MAX_LEARNED_RULES), item: nextItem, merged: false };
+}
+
+export function removeLearnedRule(list = [], id) {
+  return (Array.isArray(list) ? list : []).filter(r => r.id !== id);
+}
 
 export function validateSkill({ id, description, body }) {
   if (typeof id !== 'string' || !idPattern.test(id) || reserved.has(id.toLowerCase())) {
@@ -120,6 +173,7 @@ export function normalizedHarness(raw) {
     agents: [],
     skills: [],
     disabledSkills: [],
+    learnedRules: [],
     plugins: restorePlugins(h.plugins)
   };
   for (const a of Array.isArray(h.agents) ? h.agents.slice(0, 24) : []) {
@@ -135,25 +189,50 @@ export function normalizedHarness(raw) {
     try { result.skills.push(validateSkill({ id: s.id, description: s.description, body: s.body })); } catch {}
   }
   result.disabledSkills = allSkills(result).filter(s => Array.isArray(h.disabledSkills) && h.disabledSkills.includes(s.id)).map(s => s.id);
+  const seenRuleIds = new Set();
+  for (const r of Array.isArray(h.learnedRules) ? h.learnedRules.slice(0, MAX_LEARNED_RULES) : []) {
+    try {
+      const valid = validateLearnedRule(r);
+      if (seenRuleIds.has(valid.id)) continue;
+      seenRuleIds.add(valid.id);
+      result.learnedRules.push(valid);
+    } catch {}
+  }
   return result;
 }
 
-export function extractRequestedSkills(h, prompt = '') {
-  const list = enabledSkills(h);
-  if (!list.length || !prompt) return [];
-  const requested = new Set(Array.from(String(prompt).matchAll(/^\/([\p{L}\p{N}_-]+)(?=\s|$)/gmu), m => m[1]));
-  return list.filter(s => requested.has(s.id));
+export function extractRequestedSkills(h, prompt = '', explicitIds = []) {
+  const baseList = enabledSkills(h);
+  const extraPluginSkills = typeof pluginSkills === 'function' ? pluginSkills(h?.plugins) : [];
+  const merged = [...baseList];
+  for (const ps of extraPluginSkills) {
+    if (ps?.id && !merged.some(s => s.id === ps.id)) merged.push(ps);
+  }
+  if (!merged.length) return [];
+  const requested = new Set([
+    ...Array.from(String(prompt || '').matchAll(/^\/([\p{L}\p{N}_-]+)(?=\s|$)/gmu), m => m[1]),
+    ...(Array.isArray(explicitIds) ? explicitIds : [])
+  ]);
+  return merged.filter(s => requested.has(s.id));
 }
 
-export function applyHarness({ h, projectPrompt, prompt, tools, define, rules, check, z }) {
+export function applyHarness({ h, projectPrompt, prompt, tools, define, rules, check, z, readOnly = false, plan = false, activeModes = [], explicitSkills = [], onPersistHarness = null }) {
   const active = activeAgent(h);
   rules.push('本轮 Agent · ' + active.name + '\n' + active.prompt);
   if (h.replyPrefs?.trim()) rules.push('用户回复偏好\n' + h.replyPrefs);
   if (h.globalPrompt.trim()) rules.push('用户全局提示词\n' + h.globalPrompt);
   if (projectPrompt?.trim()) rules.push('用户为当前课件设置的指令\n' + projectPrompt);
-  const list = enabledSkills(h);
+  if (Array.isArray(h.learnedRules) && h.learnedRules.length) {
+    const lines = h.learnedRules.slice(0, 24).map((r, i) => `${i + 1}. [${r.category || '通用'}] ${r.title}：${r.rule}`);
+    rules.push('已学经验（Learn Me，持续遵循）\n' + lines.join('\n'));
+  }
+  const list = enabledSkills(h).slice();
+  const extraPluginSkills = typeof pluginSkills === 'function' ? pluginSkills(h.plugins) : [];
+  for (const ps of extraPluginSkills) {
+    if (ps?.id && !list.some(s => s.id === ps.id)) list.push(ps);
+  }
   // 保持 System Prompt 跨轮 100% 稳定：不把按单条消息触发的 /skill 正文塞进 rules，改为返回给当轮 user 消息侧附带。
-  const requestedSkills = extractRequestedSkills(h, prompt);
+  const requestedSkills = extractRequestedSkills(h, prompt, explicitSkills);
   if (list.length) {
     rules.push('可按需用 load_skill 读取技能。' + JSON.stringify(list.map(({ id, description }) => ({ id, description }))));
     tools.load_skill = define('load_skill', '按 id 加载已启用技能的说明和正文。', { id: z.string().max(64) }, ({ id }) => {
@@ -161,6 +240,76 @@ export function applyHarness({ h, projectPrompt, prompt, tools, define, rules, c
       if (!entry) throw new Error('技能未启用或不存在。');
       return entry;
     });
+  }
+  const modes = Array.isArray(activeModes) ? activeModes : [];
+  if (!readOnly && !plan && typeof onPersistHarness === 'function' && modes.includes('make-skill')) {
+    tools.save_skill = define(
+      'save_skill',
+      '保存或更新自定义技能到设置并立即生效。',
+      {
+        id: z.string().min(1).max(64),
+        description: z.string().min(1).max(500),
+        body: z.string().min(1).max(32000)
+      },
+      async ({ id, description, body }) => {
+        const record = validateSkill({ id: id.trim(), description: description.trim(), body: body.trim() });
+        const existing = Array.isArray(h.skills) ? h.skills.slice() : [];
+        if (allSkills({ skills: [] }).some(b => b.id === record.id)) {
+          throw new Error(`技能名「${record.id}」与内置技能冲突，请换用自定义名称。`);
+        }
+        const idx = existing.findIndex(s => s.id === record.id);
+        if (idx >= 0) existing[idx] = record;
+        else {
+          if (existing.length >= 48) throw new Error('自定义技能数量已达 48 上限，请先清理后再保存。');
+          existing.unshift(record);
+        }
+        const disabledSkills = (h.disabledSkills || []).filter(k => k !== record.id);
+        h.skills = existing;
+        h.disabledSkills = disabledSkills;
+        await onPersistHarness({ skills: existing, disabledSkills });
+        return { ok: true, id: record.id, updated: idx >= 0, totalCustomSkills: existing.length };
+      }
+    );
+  }
+  if (!readOnly && !plan && typeof onPersistHarness === 'function' && modes.includes('learn-me')) {
+    tools.save_learned_memory = define(
+      'save_learned_memory',
+      '新增或合并已学经验（Learn Me），可选同时沉淀为技能。',
+      {
+        title: z.string().min(1).max(80),
+        rule: z.string().min(1).max(1200),
+        category: z.string().max(24).optional(),
+        alsoSkill: z.object({
+          id: z.string().min(1).max(64),
+          description: z.string().min(1).max(500),
+          body: z.string().max(32000).optional()
+        }).optional()
+      },
+      async ({ title, rule, category, alsoSkill }) => {
+        const { rules: nextRules, item, merged } = upsertLearnedRule(h.learnedRules, { title, rule, category });
+        const patch = { learnedRules: nextRules };
+        let savedSkillId = null;
+        if (alsoSkill) {
+          const rec = validateSkill({
+            id: alsoSkill.id.trim(),
+            description: alsoSkill.description.trim(),
+            body: (alsoSkill.body || `${item.title}\n\n${item.rule}`).trim()
+          });
+          const existing = Array.isArray(h.skills) ? h.skills.slice() : [];
+          const idx = existing.findIndex(s => s.id === rec.id);
+          if (idx >= 0) existing[idx] = rec;
+          else if (existing.length < 48) existing.unshift(rec);
+          patch.skills = existing;
+          patch.disabledSkills = (h.disabledSkills || []).filter(k => k !== rec.id);
+          h.skills = existing;
+          h.disabledSkills = patch.disabledSkills;
+          savedSkillId = rec.id;
+        }
+        h.learnedRules = nextRules;
+        await onPersistHarness(patch);
+        return { ok: true, id: item.id, title: item.title, merged, count: nextRules.length, ...(savedSkillId ? { savedSkillId } : {}) };
+      }
+    );
   }
   const checks = pluginChecks(h.plugins);
   if (checks.length) {

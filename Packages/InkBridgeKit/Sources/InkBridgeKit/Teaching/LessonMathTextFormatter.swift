@@ -15,7 +15,7 @@ public enum LessonMathTextFormatter {
 
     /// 将常见 ASCII / LaTeX 数学算符与上下标转为标准数学 Unicode 排版。
     public static func formatPlainMath(_ raw: String) -> String {
-        guard raw.contains(where: { "\\^_<>!+-".contains($0) }) || raw.contains("log2") || raw.contains("√{") else { return raw }
+        guard raw.contains(where: { "\\^_<>!+-|".contains($0) }) || raw.contains("log2") || raw.contains("√{") else { return raw }
         var s = raw
         let replacements: [(String, String)] = [
             ("<==>", "⇔"), ("<=>", "⇔"), ("<=", "≤"), (">=", "≥"), ("!=", "≠"),
@@ -39,10 +39,21 @@ public enum LessonMathTextFormatter {
         if s.contains("^") { s = replaceScript(s, using: superscriptPattern, map: superMap) }
         // `_{...}` / `_1` 转为标准下标（保护程序标识符如 `sys_read`）
         if s.contains("_") { s = replaceScript(s, using: subscriptPattern, map: subMap) }
+        // 大写几何直线名之间的双竖线转为标准平行号 `∥`，保护小写程序逻辑与普通标识符
+        if s.contains("||"), let parallel = parallelLinePattern {
+            s = parallel.stringByReplacingMatches(
+                in: s,
+                range: NSRange(location: 0, length: s.utf16.count),
+                withTemplate: "$1$2∥$3"
+            )
+        }
         return s
     }
 
     private static let simpleRadical = try? NSRegularExpression(pattern: #"√\{([0-9]+(?:\.[0-9]+)?|[a-zα-ω])\}"#)
+    private static let parallelLinePattern = try? NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_])([A-Z][₀-₉0-9′']?[A-Z][₀-₉0-9′']?)(\h*)\|\|(\h*)(?=[A-Z][₀-₉0-9′']?[A-Z][₀-₉0-9′']?(?![A-Za-z0-9_]))"#
+    )
     private static let superscriptPattern = try? NSRegularExpression(
         pattern: #"(?<=[A-Za-z0-9\)\]])\^(?:\{([0-9ni+\-()]{1,8})\}|\(([0-9ni+\-]{1,8})\)|([0-9ni]{1,2}))"#
     )
@@ -113,12 +124,13 @@ public enum LessonMathTextFormatter {
     }
 
     private static let fractionPattern: NSRegularExpression? = {
-        // 允许带空格、全角除线、带上下标的线段比、数字系数及带一层括号的表达式。
+        // 允许带空格、全角除线、带上下标与度数后缀的线段比、数字系数及带一层括号的表达式。
         let script = #"(?:\^[0-9ni]|\^\{[0-9ni+\-()]{1,8}\}|[⁰¹²³⁴⁵⁶⁷⁸⁹ⁿⁱ]+)?"#
+        let degree = #"(?:°|\\degree(?![A-Za-z])|\^\\circ(?![A-Za-z])|\^\{\\circ\})?"#
         let subscriptOrPrime = #"(?:[′'″]|_[0-9]{1,2}|_\{[0-9]{1,2}\}|[₀-₉]{1,2})?"#
-        let variable = #"(?:(?:[A-Z]\#(subscriptOrPrime)){1,2}|[a-zα-ωΑ-Ω]\#(subscriptOrPrime))\#(script)(?![a-zA-Z0-9_])"#
+        let variable = #"(?:(?:[A-Z]\#(subscriptOrPrime)){1,2}|[a-zα-ωΑ-Ω]\#(subscriptOrPrime))\#(script)\#(degree)(?![a-zA-Z0-9_])"#
         let number = #"[0-9]+(?:\.[0-9]+)?"#
-        let atom = #"(?:\#(number)\#(script)|\#(variable)|\([^()\r\n]{1,48}\)\#(script)|（[^（）\r\n]{1,48}）\#(script))"#
+        let atom = #"(?:\#(number)\#(script)\#(degree)|\#(variable)|\([^()\r\n]{1,48}\)\#(script)\#(degree)|（[^（）\r\n]{1,48}）\#(script)\#(degree))"#
         // 「2x/y」的系数留在分子中，「3/4x」按分数乘 x 处理。
         let slash = #"(?<![a-zA-Z0-9_.:/／∕⁄\\])(\#(number)\#(variable)|\#(atom))\h*[/／∕⁄]\h*(\#(atom))(?![0-9_/／∕⁄]|\.[0-9])"#
         let group = #"\{((?:[^{}\r\n]|\{[^{}\r\n]*\})+)\}"#
@@ -129,9 +141,26 @@ public enum LessonMathTextFormatter {
     private static let nonMathRatios: Set<String> = ["I/O", "B/S", "m/s", "C/S"]
     private static let ratioSeparators: Set<Character> = ["/", "／", "∕", "⁄"]
 
+    /// 每个自然段独立换行。不能让局部 Text 跨行后与相邻分句并排，否则下一行会跑到上一行中间。
+    /// 行内分式和高亮仍使用题干全文中的 UTF-16 位置，包括被拆掉的 CRLF。
+    public static func tokenizeProseRows(
+        _ text: String, highlights: [LessonLineHighlightRange] = []
+    ) -> [[Segment]] {
+        text.split(whereSeparator: \.isNewline).map { row in
+            tokens(String(row), highlights: highlights, wrapProse: true,
+                   offset: row.startIndex.utf16Offset(in: text))
+        }
+    }
+
     /// 先在完整行识别分式，再对普通文字、分子、分母分别应用高亮。
     public static func tokenizeLine(
         _ text: String, highlights: [LessonLineHighlightRange] = [], wrapProse: Bool = false
+    ) -> [Segment] {
+        tokens(text, highlights: highlights, wrapProse: wrapProse, offset: 0)
+    }
+
+    private static func tokens(
+        _ text: String, highlights: [LessonLineHighlightRange], wrapProse: Bool, offset: Int
     ) -> [Segment] {
         guard !text.isEmpty else { return [] }
         let ns = text as NSString
@@ -140,18 +169,18 @@ public enum LessonMathTextFormatter {
 
         func part(_ range: NSRange) -> Part {
             let highlight = highlights.first {
-                $0.range.start < NSMaxRange(range) && $0.range.end > range.location
+                $0.range.start < offset + NSMaxRange(range) && $0.range.end > offset + range.location
             }
             let value = ns.substring(with: range)
-            return Part(text: formatPlainMath(value), utf16Start: range.location, highlight: highlight)
+            return Part(text: formatPlainMath(value), utf16Start: offset + range.location, highlight: highlight)
         }
 
         func addText(from lower: Int, to upper: Int) {
             guard lower < upper else { return }
             var boundaries = [lower, upper]
             for h in highlights {
-                if lower < h.range.start, h.range.start < upper { boundaries.append(h.range.start) }
-                if lower < h.range.end, h.range.end < upper { boundaries.append(h.range.end) }
+                if offset + lower < h.range.start, h.range.start < offset + upper { boundaries.append(h.range.start - offset) }
+                if offset + lower < h.range.end, h.range.end < offset + upper { boundaries.append(h.range.end - offset) }
             }
             // 长题干按分句换行，给分式后的等号和常数留在同一行的机会。保留原始 UTF-16 标注位置。
             if wrapProse {

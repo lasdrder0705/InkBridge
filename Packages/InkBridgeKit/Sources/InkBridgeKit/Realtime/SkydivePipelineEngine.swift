@@ -428,7 +428,7 @@ public struct SkydivePipelineEngine: Sendable {
             let directive = """
             [落墨自检] 刚才已落盘 \(idsList)。请仔细查看最新画面（青色虚线框标出了你写下的 AI1..AIn 真实落位）与 committed_ai_items / blank_slots：
             1. 逐项核对是否压住印刷文字、等号「=」或偏离对应横线/空格，以及上下分式是否居中贴合横线上方；
-            2. 若发现任何一项偏移或遮挡，立刻调用 move_ai_item(item_id=...) 或 replace_ai_item(item_id=...) 精准移入目标空白槽（严禁重画叠字）；
+            2. 偏移时用 ai_item_action，传 op="move"、原 item_id 和对应横线的 target_blank_id。需要改字时用 op="replace"。有目标横线时不要估算偏移量或叠写；
             3. 若所有位置均已准确且原任务全部完成，立刻输出 {"tool":"pipeline_control","op":"complete","summary":"位置已核对无误"} 结束。
             """
             return .continueWithObservation(

@@ -1,3 +1,5 @@
+import {ModelRequestTimeout} from './model-timeout.js';
+
 // Only the packaged, trusted editor owns this channel. Courseware runs in a separate WKWebView.
 export function withTimeoutAndAbort(promise, {
   timeoutMs = 0,
@@ -44,5 +46,7 @@ export async function native(method, args = {}, guard = null) {
     throw new DOMException(guard.abortMessage || '操作已停止。', 'AbortError');
   }
   const call = bridge.postMessage({ method, args });
-  return guard ? withTimeoutAndAbort(call, guard) : call;
+  const result = guard ? await withTimeoutAndAbort(call, guard) : await call;
+  if (method === 'model' && result?.modelError === 'timeout') throw new ModelRequestTimeout(result.phase);
+  return result;
 }

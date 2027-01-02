@@ -5426,6 +5426,252 @@ final class RealtimeSkydiveTests: XCTestCase {
         }
     }
 
+    // MARK: - Skydive 静音不中断与末段语音结算回归测试（Gemini Live / OpenAI Realtime / LocalStreamingASR）
+
+    func testGeminiLiveMuteFlushesAudioStreamEndWithoutInterruptingInFlightTurn() async throws {
+        let mockSocket = MockRealtimeWebSocketClient()
+        let config = RealtimeSessionConfig(
+            transportKind: .geminiLive,
+            protocolKind: .google,
+            baseURL: "https://generativelanguage.googleapis.com",
+            model: "gemini-2.5-flash-native-audio-preview",
+            apiKey: "test-key",
+            enableVoicePlayback: false,
+            handshakeTimeoutSeconds: 1.5
+        )
+        let transport = GeminiLiveTransport(config: config) { _ in mockSocket }
+
+        let receivedEvents = LockedEventRecorder()
+        let collector = Task {
+            for await event in transport.events {
+                receivedEvents.append(event)
+            }
+        }
+        defer { collector.cancel() }
+
+        let connectTask = Task { try await transport.connect() }
+        try await Task.sleep(for: .milliseconds(30))
+        mockSocket.pushIncoming(.string(#"{"setupComplete":{}}"#))
+        try await connectTask.value
+
+        // 1) 未发音频时关闭麦克风：绝不发送无意义的 audioStreamEnd
+        await transport.finishAudioInputTurn()
+        XCTAssertFalse(mockSocket.sentStrings.contains { $0.contains("audioStreamEnd") })
+
+        // 2) 上行一段 PCM 语音后立刻关闭麦克风：必须主动发 realtimeInput.audioStreamEnd 且进入 .thinking，绝不发 .interrupted
+        let pcm = Data(repeating: 0x1A, count: 3_200)
+        await transport.sendAudioPCM(pcm, sampleRate: 16_000)
+        await transport.finishAudioInputTurn()
+        try await Task.sleep(for: .milliseconds(30))
+
+        let streamEndCountAfterFirstMute = mockSocket.sentStrings.filter { $0.contains(#""audioStreamEnd":true"#) }.count
+        XCTAssertEqual(streamEndCountAfterFirstMute, 1, "Gemini Live 静音瞬间必须发出一次 realtimeInput.audioStreamEnd 结算本轮音频")
+        XCTAssertTrue(receivedEvents.events.contains(.stateChanged(.thinking)), "静音结算后应切入 .thinking 提示服务端开始思考")
+        XCTAssertFalse(receivedEvents.events.contains(.interrupted), "关闭麦克风绝不能触发 .interrupted 打断在途思考")
+
+        // 3) 重复调用 finishAudioInputTurn()（无新音频）应为幂等 no-op
+        await transport.finishAudioInputTurn()
+        XCTAssertEqual(
+            mockSocket.sentStrings.filter { $0.contains(#""audioStreamEnd":true"#) }.count,
+            1,
+            "无新音频时不应重复发送 audioStreamEnd"
+        )
+
+        // 4) 服务端在静音期间下发工具调用并回传结果，整个响应链照常跑通
+        mockSocket.pushIncoming(.string(#"{"toolCall":{"functionCalls":[{"id":"c-mute-1","name":"write_ink","args":{"text":"x+y=1","anchor":{"x":300,"y":300}}}]}}"#))
+        try await Task.sleep(for: .milliseconds(30))
+        let sawAction = receivedEvents.events.contains {
+            if case .actionCommitted(let cid, _) = $0 { return cid == "c-mute-1" }
+            return false
+        }
+        XCTAssertTrue(sawAction, "静音后服务端返回的 functionCalls 必须照常执行")
+        await transport.sendToolResult(callID: "c-mute-1", outputJSON: #"{"ok":true}"#)
+        XCTAssertTrue(mockSocket.sentStrings.contains { $0.contains("c-mute-1") && $0.contains("toolResponse") })
+
+        // 5) 取消静音后再次说新指令并静音，应能再次触发新一轮 audioStreamEnd
+        await transport.sendAudioPCM(pcm, sampleRate: 16_000)
+        await transport.finishAudioInputTurn()
+        XCTAssertEqual(
+            mockSocket.sentStrings.filter { $0.contains(#""audioStreamEnd":true"#) }.count,
+            2,
+            "取消静音恢复收音后，下一轮静音应再次正常发送 audioStreamEnd"
+        )
+
+        await transport.disconnect()
+    }
+
+    func testOpenAIRealtimeMuteCommitsBufferedAudioAndRespectsInFlightResponse() async throws {
+        let mockSocket = MockRealtimeWebSocketClient()
+        let config = RealtimeSessionConfig(
+            transportKind: .openAIRealtime,
+            protocolKind: .openai,
+            baseURL: "https://api.openai.com/v1",
+            model: "gpt-4o-realtime-preview",
+            apiKey: "test-key",
+            enableVoicePlayback: false,
+            handshakeTimeoutSeconds: 1.5
+        )
+        let transport = OpenAIRealtimeTransport(config: config) { _ in mockSocket }
+
+        let receivedEvents = LockedEventRecorder()
+        let collector = Task {
+            for await event in transport.events {
+                receivedEvents.append(event)
+            }
+        }
+        defer { collector.cancel() }
+
+        let connectTask = Task { try await transport.connect() }
+        try await Task.sleep(for: .milliseconds(30))
+        mockSocket.pushIncoming(.string(#"{"type":"session.created"}"#))
+        try await connectTask.value
+
+        // 1) 不足 100ms（< 4800 字节）微弱噪声时静音：绝不发空 commit 避免服务端报错
+        await transport.sendAudioPCM(Data(repeating: 0x05, count: 800), sampleRate: 24_000)
+        await transport.finishAudioInputTurn()
+        XCTAssertFalse(mockSocket.sentStrings.contains { $0.contains("input_audio_buffer.commit") })
+
+        // 2) 说完一段有效音频（>= 4800 字节）后未暂停直接静音：必须发 input_audio_buffer.commit + response.create，绝不发 response.cancel
+        await transport.sendAudioPCM(Data(repeating: 0x12, count: 5_200), sampleRate: 24_000)
+        await transport.finishAudioInputTurn()
+        try await Task.sleep(for: .milliseconds(30))
+
+        let commits = mockSocket.sentStrings.filter { $0.contains(#""type":"input_audio_buffer.commit""#) }
+        let creates = mockSocket.sentStrings.filter { $0.contains(#""type":"response.create""#) }
+        let cancels = mockSocket.sentStrings.filter { $0.contains(#""type":"response.cancel""#) }
+        XCTAssertEqual(commits.count, 1, "OpenAI Realtime 静音瞬间必须提交已缓冲音频")
+        XCTAssertEqual(creates.count, 1, "手动提交音频后必须附发 response.create 立即触发服务端思考")
+        XCTAssertEqual(cancels.count, 0, "关闭麦克风严禁发送 response.cancel 中断响应")
+        XCTAssertTrue(receivedEvents.events.contains(.stateChanged(.thinking)))
+
+        // 3) 若服务端正在生成回复（response.created），即便此时再发音频并静音也绝不可冲突发 response.create 或 response.cancel
+        mockSocket.pushIncoming(.string(#"{"type":"response.created"}"#))
+        try await Task.sleep(for: .milliseconds(25))
+        await transport.sendAudioPCM(Data(repeating: 0x22, count: 6_000), sampleRate: 24_000)
+        await transport.finishAudioInputTurn()
+        XCTAssertEqual(
+            mockSocket.sentStrings.filter { $0.contains(#""type":"response.create""#) }.count,
+            1,
+            "已有在途响应时关闭麦克风绝不能并发再发 response.create"
+        )
+        XCTAssertEqual(
+            mockSocket.sentStrings.filter { $0.contains(#""type":"response.cancel""#) }.count,
+            0
+        )
+
+        // 4) 极罕见竞态错误 input_audio_buffer_commit_empty 与 conversation_already_has_active_response 必须被静默吸收不污染错误流
+        var names: [String: String] = [:]
+        var buffers: [String: String] = [:]
+        let benignEmpty = OpenAIRealtimeTransport.parseServerEvent(
+            #"{"type":"error","error":{"code":"input_audio_buffer_commit_empty","message":"buffer too small"}}"#,
+            partialNames: &names,
+            partialBuffers: &buffers
+        )
+        XCTAssertTrue(benignEmpty.isEmpty, "良性空提交竞态错误不应作为可见错误冒泡")
+        let benignActive = OpenAIRealtimeTransport.parseServerEvent(
+            #"{"type":"error","error":{"code":"conversation_already_has_active_response","message":"active response in progress"}}"#,
+            partialNames: &names,
+            partialBuffers: &buffers
+        )
+        XCTAssertTrue(benignActive.isEmpty, "静音手动 create 与服务端 VAD 毫秒级碰撞的 active_response 竞态不应冒泡打断流水线")
+
+        await transport.disconnect()
+    }
+
+    func testLocalStreamingASRMuteFinishCurrentUtteranceFlushesPendingAndShortBurstSpeech() async {
+        let mockEngine = MockMuteFlushLocalASREngine(transcript: "画一个抛物线并标出顶点")
+        let session = LocalStreamingASRSession(
+            engine: mockEngine,
+            vadModelURL: nil,
+            preRollMilliseconds: 100,
+            partialIntervalMilliseconds: 2000,
+            endpointSilenceMilliseconds: 1200,
+            maxUtteranceSeconds: 10.0
+        )
+
+        // 1) 纯静音时关闭麦克风：finishCurrentUtterance 必须返回 nil，绝不误触发噪声识别
+        let silence = [Float](repeating: 0.0005, count: 1024)
+        let silenceEvents = await session.appendPCM16k(silence)
+        XCTAssertTrue(silenceEvents.isEmpty)
+        let muteDuringSilence = await session.finishCurrentUtterance()
+        XCTAssertNil(muteDuringSilence)
+        XCTAssertEqual(mockEngine.callCount, 0)
+
+        // 2) 说完一段有效语音（远未达到 1200ms 静音断句阈值）立刻点静音：必须立刻结算并吐出 .final
+        let speech = [Float](repeating: 0.25, count: 2048)
+        let liveEvents = await session.appendPCM16k(speech)
+        XCTAssertTrue(liveEvents.contains(.speechStarted))
+        XCTAssertFalse(liveEvents.contains { if case .final = $0 { return true }; return false })
+
+        let flushed = await session.finishCurrentUtterance()
+        guard case .final(let result) = flushed else {
+            return XCTFail("静音瞬间必须立即把未收口语音缓冲结算为 .final，而不是丢弃")
+        }
+        XCTAssertEqual(result.text, "画一个抛物线并标出顶点")
+        XCTAssertEqual(mockEngine.callCount, 1)
+
+        // 3) 极短起声（仅 1 帧高能量，未满足连续 2 帧 isInSpeech 门限）立刻点静音：同样抢救结算不丢短口令
+        let shortBurst = [Float](repeating: 0.30, count: 512)
+        _ = await session.appendPCM16k(shortBurst)
+        let shortFlushed = await session.finishCurrentUtterance()
+        guard case .final(let shortResult) = shortFlushed else {
+            return XCTFail("极短口令起声后立即静音也应抢救结算")
+        }
+        XCTAssertEqual(shortResult.text, "画一个抛物线并标出顶点")
+    }
+
+    private final class LockedEventRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _events: [RealtimeEvent] = []
+        var events: [RealtimeEvent] { lock.withLock { _events } }
+        func append(_ event: RealtimeEvent) { lock.withLock { _events.append(event) } }
+    }
+
+    private final class MockMuteFlushLocalASREngine: LocalASREngineProtocol, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _callCount = 0
+        let transcript: String
+
+        var callCount: Int { lock.withLock { _callCount } }
+        var isAvailable: Bool { get async { true } }
+
+        init(transcript: String) {
+            self.transcript = transcript
+        }
+
+        func prepare() async throws {}
+        func unload() async {}
+
+        func transcribePCM16k(
+            _ samples: [Float],
+            language: LocalASRLanguageMode,
+            contextHints: [String]
+        ) async throws -> LocalASRResult {
+            lock.withLock { _callCount += 1 }
+            return LocalASRResult(
+                text: transcript,
+                rawText: transcript,
+                detectedLanguage: "zh",
+                tokens: [],
+                durationSeconds: Double(samples.count) / 16_000.0
+            )
+        }
+
+        func transcribeAudioFile(
+            at url: URL,
+            language: LocalASRLanguageMode,
+            contextHints: [String],
+            progress: @escaping @Sendable (Double) -> Void
+        ) async throws -> LocalASRFileResult {
+            LocalASRFileResult(
+                text: transcript,
+                detectedLanguage: "zh",
+                tokens: [],
+                audioDurationSeconds: 0.5
+            )
+        }
+    }
+
     private static func parseHexRGB(_ hex: String) -> (r: CGFloat, g: CGFloat, b: CGFloat) {
         let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
         guard cleaned.count >= 6, let val = UInt32(cleaned.prefix(6), radix: 16) else {

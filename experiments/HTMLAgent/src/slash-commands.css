@@ -1,0 +1,234 @@
+/* Harness 对话框 `/` 斜杠命令浮动面板样式（纸墨克制风格，自适应浅深色主题与触屏） */
+.slash-anchor {
+  position: relative;
+}
+
+.slash-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  max-height: min(380px, 52vh);
+  border: 1px solid var(--line2, #d7d8de);
+  border-radius: 16px;
+  background: var(--dock-glass, rgb(252 252 254 / .98));
+  color: var(--ink, #1b1c20);
+  box-shadow: 0 2px 6px rgb(20 24 36 / .06), 0 16px 36px rgb(20 24 36 / .14);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+  overflow: hidden;
+}
+
+.slash-menu[hidden] {
+  display: none !important;
+}
+
+.slash-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 13px;
+  border-bottom: 1px solid var(--line, #e7e7eb);
+  font-size: 12px;
+  flex: none;
+}
+
+.slash-menu-title {
+  font-weight: 600;
+  color: var(--sub, #5b5e68);
+  letter-spacing: 0.01em;
+}
+
+.slash-menu-query {
+  font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace);
+  font-size: 11.5px;
+  color: var(--blue, #0f67d4);
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slash-menu-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 4px 6px 6px;
+}
+
+.slash-group-label {
+  padding: 8px 8px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted, #6b6e78);
+  letter-spacing: 0.03em;
+}
+
+.slash-group-label:first-child {
+  padding-top: 4px;
+}
+
+.slash-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  height: auto;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink, #1b1c20);
+  text-align: left;
+  white-space: normal;
+  cursor: pointer;
+  transition: background-color 0.1s ease;
+}
+
+.slash-item.is-active,
+.slash-item:hover {
+  background: var(--blue-soft, #ebf3fe);
+}
+
+.slash-item.is-disabled {
+  opacity: 0.62;
+}
+
+.slash-item-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex: none;
+  background: var(--fill, #ebebef);
+  color: var(--sub, #5b5e68);
+}
+
+.slash-item.is-active .slash-item-icon,
+.slash-item.is-on .slash-item-icon {
+  background: color-mix(in srgb, var(--blue, #0f67d4) 14%, transparent);
+  color: var(--blue, #0f67d4);
+}
+
+.slash-item-icon .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.slash-item-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  gap: 1px;
+}
+
+.slash-item-top {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+
+.slash-item-cmd {
+  font-family: var(--mono, ui-monospace, 'SF Mono', Menlo, monospace);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink, #1b1c20);
+  flex: none;
+}
+
+.slash-item.is-active .slash-item-cmd {
+  color: var(--blue, #0f67d4);
+}
+
+.slash-item-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text, #3a3c44);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slash-item-desc {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted, #6b6e78);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slash-item-badge {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--fill, #ebebef);
+  color: var(--sub, #5b5e68);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.slash-item-badge.active {
+  background: color-mix(in srgb, var(--blue, #0f67d4) 14%, transparent);
+  color: var(--blue, #0f67d4);
+}
+
+.slash-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted, #6b6e78);
+}
+
+.slash-menu-foot {
+  padding: 6px 13px;
+  border-top: 1px solid var(--line, #e7e7eb);
+  font-size: 11px;
+  color: var(--muted, #6b6e78);
+  background: var(--soft, #f6f6f8);
+  flex: none;
+}
+
+:root[data-theme=dark] .slash-menu {
+  border-color: var(--line2, #454c5b);
+  background: rgb(32 36 46 / .97);
+  color: var(--ink, #eef1fa);
+  box-shadow: 0 14px 36px rgb(0 0 0 / .46);
+}
+
+:root[data-theme=dark] .slash-menu-head,
+:root[data-theme=dark] .slash-menu-foot {
+  border-color: var(--line, #343944);
+}
+
+:root[data-theme=dark] .slash-menu-foot {
+  background: rgb(25 28 37 / .85);
+}
+
+:root[data-theme=dark] .slash-item.is-active,
+:root[data-theme=dark] .slash-item:hover {
+  background: rgb(90 130 220 / .18);
+}
+
+:root[data-theme=dark] .slash-item-icon,
+:root[data-theme=dark] .slash-item-badge {
+  background: rgb(255 255 255 / .08);
+}
+
+@media (pointer: coarse) {
+  .slash-item {
+    min-height: 48px;
+    padding: 8px 10px;
+  }
+}

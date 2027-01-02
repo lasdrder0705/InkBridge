@@ -21,6 +21,13 @@ struct ModelEventStream {
     private(set) var outputBytes=0
     private(set) var fields=[String:String]()
     private(set) var isEventStream=false
+    // 未收完的一行只影响活跃检测，不参与显示、计费估算和工具执行。
+    private(set) var receivingOutputFragment = false
+    private(set) var isJSONDocument: Bool?
+    private static let outputKeys = [
+        "arguments", "content", "reasoning_content", "reasoning", "text", "summary",
+        "partial_json", "thinking", "delta", "args"
+    ].map { Data("\"\($0)\"".utf8) }
     private var firstLine=true
     private var event: String?
     private var ended=false
@@ -37,9 +44,30 @@ struct ModelEventStream {
     }
 
     mutating func consume(_ data: Data, final: Bool = false) {
+        if isJSONDocument == nil, let first = data[scanned...].first(where: { $0 > 32 && $0 != 0xef && $0 != 0xbb && $0 != 0xbf }) {
+            isJSONDocument = first == 123 || first == 91
+        }
+        let oldLineStart = lineStart
         for end in scanned..<data.count where data[end]==10 || data[end]==13 {
             if !(data[end]==10 && end>0 && data[end-1]==13) {readLine(data[lineStart..<end])}
             lineStart=end+1
+        }
+        if final || ended || lineStart != oldLineStart { receivingOutputFragment = false }
+        if !final && !ended && !receivingOutputFragment && lineStart < data.count && isJSONDocument == false {
+            // 允许 UTF-8 和 JSON 字段名在任意位置拆包。只检查新增字节和字段名所需的短前缀；
+            // 心跳、角色、空增量和其他 SSE 元数据不能重置超时。
+            let row = data[lineStart...]
+            if row.starts(with: "data:".utf8) {
+                let range = max(lineStart, scanned - 32)..<data.count
+                receivingOutputFragment = Self.outputKeys.contains { key in
+                    guard let found = data.range(of: key, in: range) else { return false }
+                    let rest = data[found.upperBound...].drop(while: { $0 == 32 || $0 == 9 })
+                    guard rest.first == 58 else { return false }
+                    let value = rest.dropFirst().drop(while: { $0 == 32 || $0 == 9 })
+                    if value.first == 123 { return key == Data(#""arguments""#.utf8) || key == Data(#""args""#.utf8) }
+                    return value.first == 34 && value.count > 1 && value.dropFirst().first != 34
+                }
+            }
         }
         scanned=data.count
         if final {
@@ -111,25 +139,11 @@ struct ModelEventStream {
         for (position,choice) in (packet["choices"] as? [[String:Any]] ?? []).enumerated() {
             let id=String(choice["index"] as? Int ?? position)
             let delta=choice["delta"] as? [String:Any] ?? choice["message"] as? [String:Any] ?? [:]
-            if id=="0" {
-                // 部分 OpenAI 兼容网关在中间流式分片会发送空字符串 "" 作为 finish_reason，不能误判为流结束。
-                let rawReason=(choice["finish_reason"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
-                let reason=(rawReason?.isEmpty == false) ? rawReason : nil
-                if reason == nil || reason=="stop" || reason=="tool_calls" {
-                    display?.consume(delta)
-                    for (i,call) in (delta["tool_calls"] as? [[String:Any]] ?? []).enumerated() {
-                        let index=call["index"] as? Int ?? i
-                        let function=call["function"] as? [String:Any]
-                        if let frag=function?["name"] as? String,!frag.isEmpty {
-                            let existing=chatToolNames[index] ?? ""
-                            if existing != frag { chatToolNames[index]=existing+frag }
-                        }
-                        let argBytes=(function?["arguments"] as? String)?.utf8.count ?? 0
-                        display?.consume(tool:chatToolNames[index],argumentBytes:argBytes)
-                    }
-                }
-                if reason != nil {display?.stop()}
-            }
+            // 部分 OpenAI 兼容网关在中间流式分片发送空字符串作为 finish_reason。
+            let rawReason=(choice["finish_reason"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines)
+            let reason=(rawReason?.isEmpty == false) ? rawReason : nil
+            let visible = id=="0" && (reason == nil || reason=="stop" || reason=="tool_calls")
+            if visible { display?.consume(delta) }
             func add(_ channel:String,_ value:Any?,count:Bool=true) {
                 record(id+channel,value,count:count)
             }
@@ -141,10 +155,23 @@ struct ModelEventStream {
             for (i,call) in (delta["tool_calls"] as? [[String:Any]] ?? []).enumerated() {
                 let index=call["index"] as? Int ?? i
                 let function=call["function"] as? [String:Any]
+                var args = function?["arguments"] as? String
+                if let object = function?["arguments"] as? Packet,
+                   let data = try? JSONSerialization.data(withJSONObject: object, options: .withoutEscapingSlashes) {
+                    args = String(decoding: data, as: UTF8.self)
+                }
+                if visible {
+                    if let frag=function?["name"] as? String,!frag.isEmpty {
+                        let existing=chatToolNames[index] ?? ""
+                        if existing != frag { chatToolNames[index]=existing+frag }
+                    }
+                    display?.consume(tool:chatToolNames[index],argumentBytes:args?.utf8.count ?? 0)
+                }
                 add("tool\(index).id",call["id"],count:false)
                 add("tool\(index).name",function?["name"],count:false)
-                add("tool\(index).arguments",function?["arguments"])
+                add("tool\(index).arguments",args)
             }
+            if id=="0", reason != nil { display?.stop() }
         }
     }
 

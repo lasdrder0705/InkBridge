@@ -2,6 +2,16 @@ import Foundation
 
 typealias ModelProgress = @MainActor @Sendable (_ outputBytes: Int, _ firstOutputMS: Int) -> Void
 
+// 只有请求模型的桥接入口可以将超时交给当前步骤处置。不要依靠本地化文案匹配，
+// 也不将网络异常、提示词或工具片段作为诊断透传给网页。
+enum ModelTimeoutPhase: String {
+    case first, stall, duration, transport
+
+    var bridgeResponse: [String: String] {
+        ["modelError": "timeout", "phase": rawValue]
+    }
+}
+
 // 仅可信编辑器可配置服务。每次模型请求只从编辑器接收 JSON 正文，地址和认证头由原生端补齐。
 @MainActor
 final class ModelGateway: NSObject {
@@ -139,7 +149,11 @@ final class ModelGateway: NSObject {
                                                   cancelGraceTimeout: cancelGraceTimeout,
                                                   progress: trackedProgress)
             } catch {
-                if modelTransfers[key] === transfer { modelTransfers[key] = nil }
+                // 超时回调和用户停止/切换连接可能同时发生，已撤销的任务不能触发恢复。
+                let stillActive = modelTransfers[key] === transfer
+                if stillActive { modelTransfers[key] = nil }
+                guard stillActive, !Task.isCancelled, (runGenerations[runID] ?? 0) == startRunGen,
+                      globalGeneration == startGlobalGen else { throw ModelGatewayError.cancelled }
                 throw error
             }
             let stillActive = modelTransfers[key] === transfer
@@ -195,7 +209,7 @@ final class ModelGateway: NSObject {
         let started=ContinuousClock.now
         while true {
             guard discoveryID==id,!Task.isCancelled else {throw ModelGatewayError.cancelled}
-            guard started.duration(to:.now) < .seconds(35) else {throw ModelGatewayError.timeout}
+            guard started.duration(to:.now) < .seconds(35) else {throw ModelGatewayError.timeout(.duration)}
             let response=try await catalogTransfer.fetch(catalog.request(),key:initial.key,
                                                         testProtocol:testProtocol,limit:min(responseLimit,4*1024*1024))
             guard discoveryID==id,!Task.isCancelled else {throw ModelGatewayError.cancelled}
@@ -349,6 +363,8 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
     private weak var activeSession: URLSession?
     private var watchdogQueue: OperationQueue?
     private var watchdogTimer: DispatchSourceTimer?
+    private var watchdogDeadline = DispatchTime.distantFuture
+    private var watchdogPhase: ModelTimeoutPhase = .first
     private var totalDurationTimer: DispatchSourceTimer?
     private var fallbackTimer: DispatchSourceTimer?
     private var completed = false
@@ -458,32 +474,27 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
             watchdogQueue = queue
         }
         guard stream != nil else { return }
-        if firstOutputTimeout > 0 && streamStallTimeout > 0 {
-            armWatchdog(after: firstOutputTimeout)
-        }
+        armWatchdog(after: firstOutputTimeout, phase: .first)
         if maxRequestDuration > 0 {
             armTotalDurationTimer(after: maxRequestDuration)
         }
     }
 
-    private func cancelWatchdog() {
-        let existing: DispatchSourceTimer? = resumeLock.withLock {
-            let t = watchdogTimer
-            watchdogTimer = nil
-            return t
+    private func triggerTimeout(totalDuration: Bool = false) {
+        let timeout: (URLSessionDataTask, ModelGatewayError)? = resumeLock.withLock {
+            guard continuation != nil, !completed, failure == nil, let activeTask else { return nil }
+            // 到期回调可能已排到串行委托队列，但前一个分片刚刚续期。
+            if !totalDuration && DispatchTime.now() < watchdogDeadline {
+                watchdogTimer?.schedule(deadline: watchdogDeadline, leeway: .milliseconds(25))
+                return nil
+            }
+            let error = ModelGatewayError.timeout(totalDuration ? .duration : watchdogPhase)
+            failure = error
+            return (activeTask, error)
         }
-        existing?.cancel()
-    }
-
-    private func triggerTimeout() {
-        let taskToCancel: URLSessionDataTask? = resumeLock.withLock {
-            guard continuation != nil, !completed else { return nil }
-            if failure == nil { failure = .timeout }
-            return activeTask
-        }
-        cancelWatchdog()
-        beginCancelFallback(error: .timeout)
-        taskToCancel?.cancel()
+        guard let (task, error) = timeout else { return }
+        beginCancelFallback(error: error)
+        task.cancel()
     }
 
     private func armTotalDurationTimer(after seconds: TimeInterval) {
@@ -492,7 +503,7 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
         let nanoseconds = Int(max(0.01, seconds) * 1_000_000_000)
         timer.schedule(deadline: .now() + .nanoseconds(nanoseconds), leeway: .milliseconds(50))
         timer.setEventHandler { [weak self] in
-            self?.triggerTimeout()
+            self?.triggerTimeout(totalDuration: true)
         }
         let (installed, old): (Bool, DispatchSourceTimer?) = resumeLock.withLock {
             guard continuation != nil, !completed else { return (false, nil) }
@@ -508,31 +519,27 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
         }
     }
 
-    private func armWatchdog(after seconds: TimeInterval) {
-        cancelWatchdog()
-        let canArm: Bool = resumeLock.withLock {
-            continuation != nil && !completed && failure == nil && seconds > 0 && watchdogQueue != nil
-        }
-        guard canArm else { return }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        let nanoseconds = Int(max(0.01, seconds) * 1_000_000_000)
-        timer.schedule(deadline: .now() + .nanoseconds(nanoseconds), leeway: .milliseconds(25))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            let queue = self.resumeLock.withLock { self.watchdogQueue }
-            if let queue {
-                queue.addOperation { [weak self] in self?.triggerTimeout() }
-            } else {
-                self.triggerTimeout()
+    private func armWatchdog(after seconds: TimeInterval, phase: ModelTimeoutPhase) {
+        resumeLock.withLock {
+            guard continuation != nil, !completed, failure == nil, let queue = watchdogQueue else { return }
+            let deadline: DispatchTime = seconds > 0 ? .now() + max(0.01, seconds) : .distantFuture
+            let mustReschedule = deadline < watchdogDeadline
+            watchdogDeadline = deadline
+            watchdogPhase = phase
+            // 长工具调用可达数万分片。同一请求复用一个定时器，续期仅更新截止时间，
+            // 只有首次启动或截止时间提前才重新调度。
+            if let timer = watchdogTimer {
+                if mustReschedule { timer.schedule(deadline: deadline, leeway: .milliseconds(25)) }
+            } else if seconds > 0 {
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: deadline, leeway: .milliseconds(25))
+                timer.setEventHandler { [weak self, weak queue] in
+                    queue?.addOperation { [weak self] in self?.triggerTimeout() }
+                }
+                watchdogTimer = timer
+                timer.resume()
             }
         }
-        let installed: Bool = resumeLock.withLock {
-            guard continuation != nil, !completed, failure == nil else { return false }
-            watchdogTimer = timer
-            timer.resume()
-            return true
-        }
-        if !installed { Self.discardSuspendedTimer(timer) }
     }
 
     private func setFailure(_ error: ModelGatewayError) {
@@ -608,11 +615,9 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
             return
         }
         if (200...299).contains(status), let delta=stream?.display?.drain() {relay?.enqueue(delta)}
-        let isSSE = mime == "text/event-stream" || stream?.isEventStream == true
-        if count > before {
-            armWatchdog(after: streamStallTimeout)
-        } else if !isSSE, !data.isEmpty {
-            armWatchdog(after: streamStallTimeout)
+        if count > before || (stream?.receivingOutputFragment == true && !data.isEmpty) ||
+            (stream?.isJSONDocument == true && data.contains(where: { $0 > 32 })) {
+            armWatchdog(after: streamStallTimeout, phase: .stall)
         }
         guard count>before else {return}
         let now=ContinuousClock.now
@@ -637,7 +642,7 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
             let safe: ModelGatewayError
             switch (error as? URLError)?.code {
             case .cancelled: safe = .cancelled
-            case .timedOut: safe = .timeout
+            case .timedOut: safe = .timeout(.transport)
             default: safe = .network
             }
             finishContinuation(.failure(safe))
@@ -690,7 +695,7 @@ private final class ModelReplyReceiver: NSObject, URLSessionDataDelegate, @unche
 enum ModelGatewayError: LocalizedError {
     case lan, deployment
     case configuration, address, invalidKey, notConfigured, missingKey, reusedKey, body, requestSize
-    case busy, cancelled, timeout, network, redirect, responseSize, invalidResponse, secretEcho
+    case busy, cancelled, timeout(ModelTimeoutPhase), network, redirect, responseSize, invalidResponse, secretEcho
 
     var errorDescription: String? {
         switch self {
@@ -706,7 +711,10 @@ enum ModelGatewayError: LocalizedError {
         case .requestSize: return "模型请求过大，请缩短上下文后重试。"
         case .busy: return "上一次模型请求尚未完成。"
         case .cancelled: return "模型请求已取消。"
-        case .timeout: return "模型请求超时或长时间无新输出，请稍后重试（若使用「最高」思考档位，建议适当降低思考强度）。"
+        case .timeout(.first): return "等待模型首次输出超时。"
+        case .timeout(.stall): return "模型生成中途长时间没有新输出，等待超时。"
+        case .timeout(.duration): return "请求总时长超时。"
+        case .timeout(.transport): return "模型服务连接超时。"
         case .network: return "无法连接模型服务，请检查服务地址和网络。"
         case .redirect: return "已阻止模型服务重定向，请直接填写最终服务地址。"
         case .responseSize: return "模型返回内容过大，请缩小任务范围。"

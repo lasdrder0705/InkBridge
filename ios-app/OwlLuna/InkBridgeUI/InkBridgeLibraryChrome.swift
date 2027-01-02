@@ -49,6 +49,8 @@ struct InkBridgeLibraryChrome: View {
     var onOpenLANImport: () -> Void
     var onOpenHomeQA: () -> Void
     var onOpenSettings: () -> Void
+    var onExportDocumentPDF: (UnifiedShelfDocument) -> Void
+    var onExportDocumentHTML: (UnifiedShelfDocument) -> Void
 
     @State private var selectedFilter: IBLibraryNavFilter = .all
     @State private var viewMode: IBLibraryViewMode = .grid
@@ -87,7 +89,9 @@ struct InkBridgeLibraryChrome: View {
         onImportFiles: @escaping () -> Void = {},
         onOpenLANImport: @escaping () -> Void = {},
         onOpenHomeQA: @escaping () -> Void = {},
-        onOpenSettings: @escaping () -> Void = {}
+        onOpenSettings: @escaping () -> Void = {},
+        onExportDocumentPDF: @escaping (UnifiedShelfDocument) -> Void = { _ in },
+        onExportDocumentHTML: @escaping (UnifiedShelfDocument) -> Void = { _ in }
     ) {
         self._authoring = State(initialValue: CourseAuthoringPresenter(tasks: authoringTasks))
         self.coursewareStore = coursewareStore
@@ -99,6 +103,8 @@ struct InkBridgeLibraryChrome: View {
         self.onOpenLANImport = onOpenLANImport
         self.onOpenHomeQA = onOpenHomeQA
         self.onOpenSettings = onOpenSettings
+        self.onExportDocumentPDF = onExportDocumentPDF
+        self.onExportDocumentHTML = onExportDocumentHTML
     }
 
     var body: some View {
@@ -648,9 +654,12 @@ struct InkBridgeLibraryChrome: View {
                     } else if filteredDocuments.isEmpty {
                         emptyLibraryPlaceholder
                     } else if viewMode == .grid {
-                        groupedGridContent
+                        IBLibraryDocumentGrid(documents: filteredDocuments,
+                                              revision: coursewareStore.authoringUpdateRevision,
+                                              cell: gridCard)
                     } else {
                         compactListContent
+                            .modifier(IBLibraryContentRevision(revision: coursewareStore.authoringUpdateRevision))
                     }
                 }
                 .padding(.bottom, 32)
@@ -832,30 +841,6 @@ struct InkBridgeLibraryChrome: View {
 
     // MARK: 网格模式（按时间分组：今天 / 本周 / 更早）
 
-    private var groupedGridContent: some View {
-        let groups = groupedDocumentsByDate(filteredDocuments)
-        let columns = [GridItem(.adaptive(minimum: IBLayout.cardMinWidth, maximum: 224), spacing: 22)]
-
-        return VStack(alignment: .leading, spacing: 4) {
-            ForEach(groups, id: \.title) { group in
-                Text(group.title)
-                    .font(IBFont.caption)
-                    .foregroundStyle(IBColor.textTertiary)
-                    .padding(.horizontal, 24)
-                    .padding(.top, 14)
-                    .padding(.bottom, 8)
-
-                LazyVGrid(columns: columns, spacing: 26) {
-                    ForEach(group.docs) { doc in
-                        gridCard(doc)
-                    }
-                }
-                .padding(.horizontal, 24)
-                .padding(.bottom, 8)
-            }
-        }
-    }
-
     private func gridCard(_ doc: UnifiedShelfDocument) -> some View {
         let isSelected = selectedDocumentID == doc.id
         let subject = doc.subjectId.flatMap { id in coursewareStore.subjects.first(where: { $0.id == id }) }
@@ -864,13 +849,15 @@ struct InkBridgeLibraryChrome: View {
             selectedDocumentID = doc.id
             openDocument(doc)
         } label: {
-            VStack(alignment: .leading, spacing: 0) {
+            IBLibraryGridLabel(
+                title: doc.title,
+                subject: subject,
+                date: formattedRelativeDate(doc.modifiedAt),
+                isSelected: isSelected
+            ) {
+                documentThumbnailContent(doc, isCompact: false)
+            } badges: {
                 ZStack {
-                    documentThumbnailContent(doc, isCompact: false)
-                        .aspectRatio(3.0 / 4.0, contentMode: .fill)
-                        .background(IBColor.paper)
-                        .clipShape(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous))
-
                     // 左下角文件类型微标（HTML / 实时 / PDF / 纸张）
                     typeBadge(doc.documentType)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
@@ -890,40 +877,10 @@ struct InkBridgeLibraryChrome: View {
                             .padding(8)
                     }
                 }
-                .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
-                        .stroke(isSelected ? IBColor.accent : IBColor.line, lineWidth: isSelected ? 2 : 1)
-                )
-                .ibShadow(.sm)
-
-                Text(doc.title.isEmpty ? "未命名笔记" : doc.title)
-                    .font(IBFont.footnoteSemibold)
-                    .foregroundStyle(IBColor.textPrimary)
-                    .lineLimit(1)
-                    .padding(.top, 10)
-
-                HStack(spacing: 6) {
-                    if let subject {
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(IBColor.sRGB(subject.colorHex))
-                            .frame(width: 7, height: 7)
-                        Text(subject.name)
-                            .lineLimit(1)
-                        Text("·")
-                    }
-                    Text(formattedRelativeDate(doc.modifiedAt))
-                        .lineLimit(1)
-                }
-                .font(IBFont.caption.monospacedDigit())
-                .foregroundStyle(IBColor.textTertiary)
-                .padding(.top, 3)
             }
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .ibPencilHover(shape: RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous), prominent: true)
+        .modifier(IBLibraryDocumentHover())
         .contextMenu { documentContextMenu(doc) }
     }
 
@@ -1009,7 +966,7 @@ struct InkBridgeLibraryChrome: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .ibPencilHover(shape: RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous))
+                .modifier(IBLibraryDocumentHover())
                 .contextMenu { documentContextMenu(doc) }
             }
         }
@@ -1603,14 +1560,7 @@ struct InkBridgeLibraryChrome: View {
     private func documentThumbnailContent(_ doc: UnifiedShelfDocument, isCompact: Bool = false) -> some View {
         switch doc.source {
         case .htmlCourseware:
-            // HTML 课件卡保持原有渲染路径完全不变
-            if let data = doc.thumbnailData, let uiImage = UIImage(data: data) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ProceduralDocumentThumbnail(type: doc.documentType, title: doc.title)
-            }
+            IBLibraryHTMLThumbnail(doc: doc)
         case .nativeNotebook(let notebookID):
             let record = nativeRecords.first(where: { $0.id == notebookID }) ?? libraryStore.record(notebookID)
             NativeNotebookCoverThumbnailView(
@@ -1688,6 +1638,21 @@ struct InkBridgeLibraryChrome: View {
             ForEach(coursewareStore.subjects) { subject in
                 Button(subject.name) { moveDocument(doc, toSubjectID: subject.id) }
             }
+        }
+
+        Menu {
+            Button {
+                onExportDocumentPDF(doc)
+            } label: {
+                Label("导出 PDF", systemImage: "doc.richtext")
+            }
+            Button {
+                onExportDocumentHTML(doc)
+            } label: {
+                Label("导出 HTML", systemImage: "globe")
+            }
+        } label: {
+            Label("导出", systemImage: "square.and.arrow.up")
         }
 
         if let htmlItem = doc.htmlItem, htmlItem.kind == .htmlLiveURL {
@@ -1887,32 +1852,6 @@ struct InkBridgeLibraryChrome: View {
         }
     }
 
-    private func groupedDocumentsByDate(_ docs: [UnifiedShelfDocument]) -> [(title: String, docs: [UnifiedShelfDocument])] {
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: Date())
-        let weekStart = cal.date(byAdding: .day, value: -7, to: todayStart) ?? todayStart
-
-        var today: [UnifiedShelfDocument] = []
-        var thisWeek: [UnifiedShelfDocument] = []
-        var earlier: [UnifiedShelfDocument] = []
-
-        for doc in docs {
-            if doc.modifiedAt >= todayStart {
-                today.append(doc)
-            } else if doc.modifiedAt >= weekStart {
-                thisWeek.append(doc)
-            } else {
-                earlier.append(doc)
-            }
-        }
-
-        var result: [(String, [UnifiedShelfDocument])] = []
-        if !today.isEmpty { result.append(("今天", today)) }
-        if !thisWeek.isEmpty { result.append(("本周", thisWeek)) }
-        if !earlier.isEmpty { result.append(("更早", earlier)) }
-        return result
-    }
-
     private func groupedStagedByDate(_ items: [InkStagedCourseware]) -> [(title: String, items: [InkStagedCourseware])] {
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: Date())
@@ -2052,6 +1991,164 @@ struct InkBridgeLibraryChrome: View {
                 libraryStore.moveToTrash([record])
             }
         }
+    }
+}
+
+// MARK: - 书架文件卡片
+
+/// 工坊原位覆盖沿用原 UUID，但同时更换封面、修改日期和分组位置。
+/// 只更新文件区的布局身份，保留外层 ScrollView、筛选和选中项，避免退出工坊时沿用旧格子的动画。
+private struct IBLibraryContentRevision: ViewModifier {
+    let revision: Int
+
+    func body(content: Content) -> some View {
+        content
+            .id(revision)
+            .transition(.identity)
+            .transaction(value: revision) { transaction in
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+    }
+}
+
+struct IBLibraryDocumentGrid<Cell: View>: View {
+    let documents: [UnifiedShelfDocument]
+    let revision: Int
+    @ViewBuilder let cell: (UnifiedShelfDocument) -> Cell
+
+    var body: some View {
+        let groups = groupedDocumentsByDate(documents)
+        let columns = [GridItem(.adaptive(minimum: IBLayout.cardMinWidth, maximum: 224), spacing: 22)]
+
+        return VStack(alignment: .leading, spacing: 4) {
+            ForEach(groups, id: \.title) { group in
+                Text(group.title)
+                    .font(IBFont.caption)
+                    .foregroundStyle(IBColor.textTertiary)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 14)
+                    .padding(.bottom, 8)
+
+                LazyVGrid(columns: columns, spacing: 26) {
+                    ForEach(group.docs) { doc in
+                        cell(doc)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 8)
+            }
+        }
+        .modifier(IBLibraryContentRevision(revision: revision))
+    }
+
+    private func groupedDocumentsByDate(_ docs: [UnifiedShelfDocument]) -> [(title: String, docs: [UnifiedShelfDocument])] {
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: Date())
+        let weekStart = cal.date(byAdding: .day, value: -7, to: todayStart) ?? todayStart
+
+        var today: [UnifiedShelfDocument] = []
+        var thisWeek: [UnifiedShelfDocument] = []
+        var earlier: [UnifiedShelfDocument] = []
+
+        for doc in docs {
+            if doc.modifiedAt >= todayStart {
+                today.append(doc)
+            } else if doc.modifiedAt >= weekStart {
+                thisWeek.append(doc)
+            } else {
+                earlier.append(doc)
+            }
+        }
+
+        var result: [(String, [UnifiedShelfDocument])] = []
+        if !today.isEmpty { result.append(("今天", today)) }
+        if !thisWeek.isEmpty { result.append(("本周", thisWeek)) }
+        if !earlier.isEmpty { result.append(("更早", earlier)) }
+        return result
+    }
+}
+
+struct IBLibraryHTMLThumbnail: View {
+    let doc: UnifiedShelfDocument
+
+    var body: some View {
+        if let data = doc.thumbnailData, let uiImage = UIImage(data: data) {
+            Image(uiImage: uiImage)
+                .resizable()
+                .scaledToFill()
+        } else {
+            ProceduralDocumentThumbnail(type: doc.documentType, title: doc.title)
+        }
+    }
+}
+
+/// 滚动时系统 lift 与整卡缩放叠加会使旧卡片停留在偏移的预览位置。
+/// 高亮只覆盖原有边界，封面、标题和菜单的命中区域始终使用同一个坐标系。
+private struct IBLibraryDocumentHover: ViewModifier {
+    @State private var isHovering = false
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+        content
+            .hoverEffectDisabled()
+            .contentShape(.contextMenuPreview, shape)
+            .overlay {
+                shape.fill(IBColor.accent.opacity(isHovering ? 0.09 : 0))
+                    .allowsHitTesting(false)
+            }
+            .onHover { isHovering = $0 }
+            .onDisappear { isHovering = false }
+    }
+}
+
+struct IBLibraryGridLabel<Thumbnail: View, Badges: View>: View {
+    let title: String
+    let subject: CoursewareSubject?
+    let date: String
+    let isSelected: Bool
+    @ViewBuilder let thumbnail: () -> Thumbnail
+    @ViewBuilder let badges: () -> Badges
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: IBRadius.md, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            // 由网格列宽决定封面尺寸，异步缩略图和角标不参与测量。
+            IBColor.paper
+                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                .overlay { thumbnail() }
+                .overlay { badges() }
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(isSelected ? IBColor.accent : IBColor.line, lineWidth: isSelected ? 2 : 1))
+                .ibShadow(.sm)
+
+            Text(title.isEmpty ? "未命名笔记" : title)
+                .font(IBFont.footnoteSemibold)
+                .foregroundStyle(IBColor.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 10)
+
+            HStack(spacing: 6) {
+                if let subject {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(IBColor.sRGB(subject.colorHex))
+                        .frame(width: 7, height: 7)
+                    Text(subject.name)
+                        .lineLimit(1)
+                    Text("·")
+                }
+                Text(date)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+            }
+            .font(IBFont.caption.monospacedDigit())
+            .foregroundStyle(IBColor.textTertiary)
+            .padding(.top, 3)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 

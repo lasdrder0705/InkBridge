@@ -139,6 +139,52 @@ test('截断工具、错误包和无效 JSON 不交给 SDK，不泄漏错误详�
   }
 });
 
+test('完整对象形式的工具参数保留公式，拒绝与半段字符串混合',async()=>{
+  const args={changes:[{before:'原题',after:'椭圆 "$\\frac{x^2}{25}+\\frac{y^2}{9}=1$"\n练习'}]};
+  const tool={tool_calls:[call(0,args,'replace_text','t1')]};
+  for(const body of [
+    stream(part(tool,'tool_calls'),'[DONE]'),
+    JSON.stringify({choices:[{message:tool,finish_reason:'tool_calls'}]})
+  ]){
+    const result=await decode(body);
+    assert.equal(result.choices[0].message.tool_calls[0].function.arguments,JSON.stringify(args));
+  }
+  const partial={tool_calls:[call(0,'{"changes":','replace_text','t1')]};
+  for(const pair of [[partial,tool],[tool,partial],[tool,tool]]){
+    await assert.rejects(decode(stream(part(pair[0]),part(pair[1],'tool_calls'),'[DONE]')),{reason:'arguments'});
+  }
+  await assert.rejects(decode(stream(part(tool,'length'),'[DONE]')),{reason:'limit'});
+});
+
+test('反馈只含声明的工具名、参数路径、行列与原因，不能夹带私有源码或伪造指令',async()=>{
+  const request=JSON.stringify({...JSON.parse(payload),tools:[{type:'function',function:{
+    name:'replace_text',parameters:{properties:{changes:{items:{properties:{after:{type:'string'}}}}}}
+  }}]});
+  const prefix='{\r\n"changes":[{},{"after":"';
+  for(const [name,raw,expected] of [
+    ['replace_text',prefix+'秘密',/第 1 个工具 replace_text，参数 changes\[1\]\.after，第 2 行第 27 列.*缺少结束双引号/],
+    ['replace_text',prefix+'秘密\\sqrt',/changes\[1\]\.after.*无效的 JSON 转义/],
+    ['replace_text',prefix+'秘密\n',/changes\[1\]\.after.*未转义/],
+    ['replace_text',prefix+'<p id="秘密">',/changes\[1\]\.after.*字符串内的引号/],
+    ['replace_text','{"伪造字段":"秘密',/缺少结束双引号/],
+    ['伪造工具','{"伪造字段":"秘密',/第 1 个工具，.*缺少结束双引号/]
+  ]){
+    const msg={tool_calls:[call(0,raw,name,'秘密ID')]};
+    for(const [body,reason] of [
+      [stream(part(msg,'tool_calls'),'[DONE]'),'arguments'],
+      [JSON.stringify({choices:[{message:msg,finish_reason:'tool_calls'}]}),'arguments'],
+      [stream(part(msg))+'\n\ndata: {"choices":[{"delta":','interrupted']
+    ]){
+      await assert.rejects(chatCompletion(async()=>reply(body),request),e=>{
+        assert.equal(e.reason,reason);
+        assert.match(e.toolIssue,expected);
+        assert.doesNotMatch(JSON.stringify(e)+e.message,/秘密|伪造/);
+        return true;
+      });
+    }
+  }
+});
+
 test('结束后只接受纯用量占位，不忽略第二次结束或迟到的内容',async()=>{
   const first=part({tool_calls:[call(0,'{"html":"甲','write_document','id')]});
   const end=part({tool_calls:[call(0,'甲"}','write_document','id')]},'tool_calls');

@@ -304,7 +304,7 @@ function decode(provider,response,signal,input){
     });
     return {...response,body:JSON.stringify(decoders[provider](consume,usage,input))};
   }catch(error){
-    if(error instanceof ChatResponseError)invalid(error.reason,counts(provider,usage));
+    if(error instanceof ChatResponseError)invalid(error.reason,counts(provider,usage),error.toolIssue);
     throw error;
   }
 }

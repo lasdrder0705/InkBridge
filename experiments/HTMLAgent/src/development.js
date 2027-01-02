@@ -1,6 +1,7 @@
 // Only the trusted editor chooses a policy. None of these settings are model arguments.
 import {isBypassMode,isAutoApprovablePermission} from './dsh-go/modes.js';
 import {accept} from './revisions.js';
+import {failedCheck} from './development-progress.js';
 
 export const permissions={read:'只读',workspace:'工作区',full:'完全权限'};
 export function accessFor(book,prefs) {
@@ -22,7 +23,7 @@ export function accessChanges(prefs,id,permission,online,scope) {
 export const targets=[[1194,834]];
 export function canFinalize({access,plan,stopped,reports,signal}) {
   return access.automatic&&!plan&&!stopped&&!signal?.aborted&&reports.length>0&&
-    reports.every(r=>r.ok===true&&r.visualOk!==false);
+    !reports.some(failedCheck);
 }
 
 // Create the parent before staging the first edit, including a change back to
@@ -35,4 +36,11 @@ export function finishGoal(goal) {
   for(const item of goal.items)item.status='done';
   goal.status='done';
   return true;
+}
+
+export function finalAnswerText({ text, changed, incomplete, criticPassed, blocking, plan, readOnly }) {
+  if (!plan && !readOnly && (blocking || incomplete || criticPassed === false)) {
+    return changed ? '已修改工作副本，当前版本尚未通过全部验收。' : '当前版本尚未通过全部验收，未确认完成。';
+  }
+  return text;
 }

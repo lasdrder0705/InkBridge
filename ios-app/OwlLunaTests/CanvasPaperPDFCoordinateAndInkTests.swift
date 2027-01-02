@@ -2165,11 +2165,20 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         private var _pushedVisualFrames: [RealtimeVisualFrame] = []
         private var _sentUtterances: [String] = []
         private var _observationTurns: [(text: String, hasFrame: Bool)] = []
+        private var _audioChunks: [Data] = []
+        private var _finishAudioInputTurnCount: Int = 0
+        private var _interruptCount: Int = 0
+        private var _rawAudioOpTrace: [String] = []
+        var sendAudioDelayMilliseconds: Int = 0
 
         var toolResults: [(callID: String, outputJSON: String)] { lock.withLock { _toolResults } }
         var pushedVisualFrames: [RealtimeVisualFrame] { lock.withLock { _pushedVisualFrames } }
         var sentUtterances: [String] { lock.withLock { _sentUtterances } }
         var observationTurns: [(text: String, hasFrame: Bool)] { lock.withLock { _observationTurns } }
+        var audioChunks: [Data] { lock.withLock { _audioChunks } }
+        var finishAudioInputTurnCount: Int { lock.withLock { _finishAudioInputTurnCount } }
+        var interruptCount: Int { lock.withLock { _interruptCount } }
+        var rawAudioOpTrace: [String] { lock.withLock { _rawAudioOpTrace } }
 
         init(consumesRawAudioStream: Bool = false) {
             self.consumesRawAudioStream = consumesRawAudioStream
@@ -2187,7 +2196,22 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         }
 
         func connect() async throws {}
-        func sendAudioPCM(_ pcm16Data: Data, sampleRate: Int) async {}
+        func sendAudioPCM(_ pcm16Data: Data, sampleRate: Int) async {
+            if sendAudioDelayMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(sendAudioDelayMilliseconds))
+            }
+            lock.withLock {
+                _audioChunks.append(pcm16Data)
+                _rawAudioOpTrace.append("pcm")
+            }
+        }
+        func finishAudioInputTurn() async {
+            lock.withLock {
+                _finishAudioInputTurnCount += 1
+                _rawAudioOpTrace.append("finish")
+            }
+            continuation.yield(.stateChanged(.thinking))
+        }
         func sendVisualFrame(_ frame: RealtimeVisualFrame) async {
             lock.withLock { _pushedVisualFrames.append(frame) }
         }
@@ -2200,7 +2224,9 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         func sendToolResult(callID: String, outputJSON: String) async {
             lock.withLock { _toolResults.append((callID: callID, outputJSON: outputJSON)) }
         }
-        func interrupt() async {}
+        func interrupt() async {
+            lock.withLock { _interruptCount += 1 }
+        }
         func disconnect() async { continuation.finish() }
     }
 
@@ -3170,6 +3196,162 @@ extension CanvasPaperPDFCoordinateAndInkTests {
         XCTAssertEqual(finalDates, [userDate], "删除 AI1 后画布必须只剩用户原本的 1 笔")
     }
 
+    /// 用印刷路径本身作参照。PDFKit 可能把距离较远的等号拆成不同选区。
+    private func makeVectorBlankWorksheet(at url: URL) throws -> [(span: ClosedRange<CGFloat>, y: CGFloat, index: Int)] {
+        let rows: [(label: String, y: CGFloat, blanks: [ClosedRange<CGFloat>])] = [
+            ("1. sin(a + b)", 174, [164...451]),
+            ("2. cos(a - b)", 221, [167...458]),
+            ("3. tan(a + b)", 268, [165...449]),
+            ("4. sin 2a", 315, [139...452]),
+            ("5. cos 2a", 362, [139...218, 235...324, 341...449]),
+            ("6. tan 2a", 409, [142...453])
+        ]
+        let bounds = CGRect(x: 0, y: 0, width: 612, height: 792)
+        try UIGraphicsPDFRenderer(bounds: bounds).writePDF(to: url) { renderer in
+            renderer.beginPage()
+            let ctx = renderer.cgContext
+            let font = UIFont.systemFont(ofSize: 14)
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.black]
+            func label(_ text: String, before x: CGFloat, at y: CGFloat) {
+                let width = (text as NSString).size(withAttributes: attrs).width
+                (text as NSString).draw(at: CGPoint(x: x - width - 4, y: y - font.ascender - 2), withAttributes: attrs)
+            }
+            func rule(_ span: ClosedRange<CGFloat>, at y: CGFloat) {
+                ctx.move(to: CGPoint(x: span.lowerBound, y: y))
+                ctx.addLine(to: CGPoint(x: span.upperBound, y: y))
+                ctx.strokePath()
+            }
+            ctx.setStrokeColor(UIColor.black.cgColor)
+            ctx.setLineWidth(0.5)
+            label("Class:", before: 99, at: 58)
+            rule(99...180, at: 58)
+            label("Name:", before: 250, at: 58)
+            rule(250...334, at: 58)
+            label("Score:", before: 482, at: 58)
+            rule(482...550, at: 58)
+            rule(50...562, at: 75)
+            for row in rows {
+                for (index, span) in row.blanks.enumerated() {
+                    if row.blanks.count > 1 {
+                        if index == 0 { label(row.label, before: span.lowerBound - 15, at: row.y) }
+                        label("=", before: span.lowerBound, at: row.y)
+                    } else {
+                        label(row.label + " =", before: span.lowerBound, at: row.y)
+                    }
+                    rule(span, at: row.y)
+                }
+            }
+        }
+        return rows.flatMap { row in row.blanks.enumerated().map { ($0.element, row.y, $0.offset + 1) } }
+    }
+
+    func testSkydivePDFVectorBlanksMatchPrintedRuns() async throws {
+        let url = temporaryRoot(self).url.appendingPathComponent("formula-blanks.pdf")
+        let expected = try makeVectorBlankWorksheet(at: url)
+        let slots = await PDFTextReader().fillBlankLandmarks(file: url, index: 0, pageSize: CGSize(width: 612, height: 792))
+        XCTAssertEqual(slots.count, expected.count, "页眉和分隔线不应占用答题空格编号")
+        for (slot, rule) in zip(slots, expected) {
+            XCTAssertEqual(slot.slotIndexInLine, rule.index)
+            XCTAssertEqual(slot.rect.minX, rule.span.lowerBound, accuracy: 1.5)
+            XCTAssertEqual(slot.rect.maxX, rule.span.upperBound, accuracy: 1.5)
+            XCTAssertEqual(slot.baselineY, rule.y, accuracy: 1.5)
+        }
+    }
+
+    func testSkydivePDFBlankSlotsProjectAfterZoom() async throws {
+        let root = temporaryRoot(self)
+        let url = root.url.appendingPathComponent("projected-blanks.pdf")
+        let expected = try makeVectorBlankWorksheet(at: url)
+        let notebookID = UUID()
+        let package = NotebookPackage(root: root, id: notebookID)
+        let name = try await package.importAsset(from: url, ext: "pdf")
+        let pages = try PDFImport.pages(at: package.assetURL(name), file: name)
+        let host = try await mountNotebook(pages: pages, existingRoot: root, existingNotebookID: notebookID)
+        let stack = host.controller
+        stack.fit(.width)
+        for zoom in [CGFloat(1), 1.2] {
+            stack.zoomPreservingViewportCenter(zoom)
+            stack.view.layoutIfNeeded()
+            let viewport = stack.canvasViewportBounds
+            let slots = await stack.visiblePDFFillBlankSlots()
+            XCTAssertEqual(slots.count, expected.count)
+            for (i, pair) in zip(slots, expected).enumerated() {
+                let (slot, rule) = pair
+                XCTAssertEqual(slot.id, "B\(i + 1)")
+                let box = slot.rect(in: viewport)
+                let baseline = slot.baselinePointY(in: viewport)
+                let start = try XCTUnwrap(stack.convertViewportPointToPage(CGPoint(x: box.minX, y: baseline), pageIndex: 0))
+                let end = try XCTUnwrap(stack.convertViewportPointToPage(CGPoint(x: box.maxX, y: baseline), pageIndex: 0))
+                XCTAssertEqual(start.x, rule.span.lowerBound, accuracy: 1.5)
+                XCTAssertEqual(end.x, rule.span.upperBound, accuracy: 1.5)
+                XCTAssertEqual(start.y, rule.y, accuracy: 1.5)
+            }
+        }
+    }
+
+    func testSkydiveHTMLLinesAndFillInkUseSameViewport() async throws {
+        let html = """
+        <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>body{margin:0;height:2000px}p{position:absolute;top:300px;left:64px;margin:0;font:20px Arial}
+        .blank{display:inline-block;width:150px;height:32px;border-bottom:1px solid black}
+        .blank:nth-child(2){position:absolute;left:240px;top:0} .blank:first-child{margin-right:220px}
+        .blank-slot{display:inline-block;min-width:80px;border-bottom:2px solid black}
+        .blank-placeholder{display:inline-block;width:30px;height:1em}
+        .blank-slot:not(.is-revealed) .blank-answer,.is-revealed .blank-placeholder{display:none}</style>
+        <p>f = <span class="blank"></span> = <span class="blank"></span> = ________</p>
+        <p style="top:410px">① <span class="blank-slot"><span class="blank-placeholder"></span><span class="blank-answer">同位角</span></span>相等，
+        <span class="blank-slot is-revealed"><span class="blank-answer">内错角</span></span>相等，<br>
+        <span class="blank-slot"><span class="blank-answer">同旁内角</span></span>互补。</p>
+        """
+        let store = CoursewareStore(rootURL: temporaryRoot(self).url)
+        let result = try await store.importData(Data(html.utf8), filename: "fill.html")
+        guard case .htmlCourseware(let item) = result else { return XCTFail() }
+        let suite = UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let prefs = InkBridgePreferencesStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let workspace = HTMLCoursewareWorkspaceController(item: item, store: store, prefs: prefs, toolbox: Toolbox(defaults: nil))
+        let host = HTMLCoursewareViewController(controller: workspace)
+        let window = makeWindow()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        defer { host.handleDocumentClosed(); window.isHidden = true }
+        let voice = LiveVoiceSessionController()
+        voice.attachHTML(controller: workspace, structuredContextProvider: { "HTML" })
+        for _ in 0..<30 {
+            await pause(0.08)
+            _ = await host.captureFastHTMLInteractiveContext()
+            if host.htmlBlankSlots.count == 5 { break }
+        }
+        // 等 WebKit 应用 viewport 标签。CSS 像素与视口点在非 1 倍缩放时并不相等。
+        await pause(0.35)
+        let context = await host.captureFastHTMLInteractiveContext()
+        let slots = voice.buildSynthesisAnchorContext().blankSlots
+        XCTAssertEqual(slots.map(\.id), ["B1", "B2", "B3", "B4", "B6"])
+        XCTAssertEqual(slots.suffix(2).map(\.slotIndexInLine), [1, 3])
+        let line = try XCTUnwrap(slots.last?.lineText)
+        XCTAssertTrue(line.contains("___") && line.contains("内错角"), line)
+        XCTAssertFalse(line.contains("同位角") || line.contains("同旁内角"))
+        XCTAssertFalse(context?.contains("同位角") ?? true)
+        let second = try XCTUnwrap(slots.dropFirst().first)
+        let vp = host.htmlViewportBounds
+        let area = second.rect(in: vp)
+        let left = host.convertHTMLViewportPointToContent(CGPoint(x: area.minX, y: area.maxY))
+        let right = host.convertHTMLViewportPointToContent(CGPoint(x: area.maxX, y: area.maxY))
+        XCTAssertEqual(left.x, 304, accuracy: 2)
+        XCTAssertEqual(right.x, 454, accuracy: 2)
+        XCTAssertEqual(left.y, 333, accuracy: 2)
+        let cmd = WriteInkCommand(text: #"\frac{1}{2}"#, targetBlankID: second.id)
+        await voice.executeActionSequenceForTesting([("html", .writeInk(cmd))], utterance: "填空", transport: MockChainedRealtimeTransport())
+        await voice.committer.flushPendingHTMLCommits(for: workspace)
+        let ink = try XCTUnwrap(voice.committer.itemRegistry.item(id: "AI1")).contentBounds
+        XCTAssertEqual(ink.midX, (left.x + right.x) / 2, accuracy: 1.5)
+        XCTAssertGreaterThan(ink.minX, left.x)
+        XCTAssertLessThan(ink.maxX, left.x + 150)
+        XCTAssertLessThanOrEqual(ink.maxY, left.y)
+        XCTAssertTrue(voice.committer.stagingOverlayView.viewportSource === host.htmlInkViewportView)
+    }
+
     func testWaveB_PDFMultiBlankSlotExtractionAndAgenticPipelineEndToEnd() async throws {
         // 1) 验证一行三等号矢量横线公式「5. cos 2α = ___ = ___ = ___」（无下划线字符）切分出 3 个独立填空槽且不压住 `=` 号
         let pageSize = CGSize(width: 612, height: 792)
@@ -3377,6 +3559,367 @@ extension CanvasPaperPDFCoordinateAndInkTests {
                 transport: transport
             )
             XCTAssertNil(voice.committer.itemRegistry.item(id: regItem.id), "deleteAll 必须同步清理台账中的便签记录")
+        }
+    }
+
+    // MARK: - Skydive 语音下发指令后未暂停关闭麦克风不中断思考/落墨/流水线回归测试
+
+    private final class StubLocalASREngineForMuteTest: LocalASREngineProtocol, @unchecked Sendable {
+        private let lock = NSLock()
+        private var scriptedTexts: [String]
+        private var _invocations: Int = 0
+
+        var invocations: Int { lock.withLock { _invocations } }
+        var isAvailable: Bool { get async { true } }
+
+        init(scriptedTexts: [String]) {
+            self.scriptedTexts = scriptedTexts
+        }
+
+        func prepare() async throws {}
+        func unload() async {}
+
+        func transcribePCM16k(
+            _ samples: [Float],
+            language: LocalASRLanguageMode,
+            contextHints: [String]
+        ) async throws -> LocalASRResult {
+            let text: String = lock.withLock {
+                _invocations += 1
+                if scriptedTexts.isEmpty { return "" }
+                if scriptedTexts.count == 1 { return scriptedTexts[0] }
+                return scriptedTexts.removeFirst()
+            }
+            return LocalASRResult(
+                text: text,
+                rawText: text,
+                detectedLanguage: "zh",
+                tokens: [],
+                durationSeconds: Double(samples.count) / 16_000.0
+            )
+        }
+
+        func transcribeAudioFile(
+            at url: URL,
+            language: LocalASRLanguageMode,
+            contextHints: [String],
+            progress: @escaping @Sendable (Double) -> Void
+        ) async throws -> LocalASRFileResult {
+            LocalASRFileResult(text: "", detectedLanguage: "zh", tokens: [], audioDurationSeconds: 0)
+        }
+    }
+
+    func testSkydiveMuteDuringStreamingVoiceFlushesPendingAndCompletesPipelineWithoutAbort() async throws {
+        let page = PageDefaults(template: .blank, paperColor: .white, pageSize: .letter).newPage()
+        let host = try await mountNotebook(pages: [page])
+        let voice = attachVoice(host)
+        let transport = MockChainedRealtimeTransport(consumesRawAudioStream: false)
+        let mockASR = StubLocalASREngineForMuteTest(scriptedTexts: ["写上 y=x^2 并核验", "再写上顶点 (0,0)"])
+
+        voice.audioEngine.localASREngine = mockASR
+        voice.attachTransportForTesting(
+            transport,
+            utterance: "",
+            isFallbackStreaming: true,
+            isTextOnlySession: false,
+            wireAudioCallbacks: true
+        )
+        voice.audioEngine.startSimulatedSessionForTesting(
+            useFallbackSpeechRecognition: true,
+            useLocalSenseVoice: true
+        )
+        defer {
+            voice.stop()
+            transport.finish()
+        }
+
+        // 1) 模拟用户刚说完指令（未达静音断句阈值），在未暂停的情况下直接关闭麦克风
+        let loudSpeech = [Float](repeating: 0.28, count: 2048)
+        XCTAssertTrue(voice.audioEngine.feedSimulatedLocalASRSamplesForTesting(loudSpeech))
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(transport.sentUtterances.isEmpty, "静音前尚未到静音断句时间，指令仍在 ASR 缓冲中")
+
+        voice.toggleMute()
+        XCTAssertTrue(voice.isMuted)
+        XCTAssertTrue(voice.isActive, "关闭麦克风绝不能停掉会话")
+        XCTAssertEqual(transport.interruptCount, 0, "关闭麦克风绝不能触发 interrupt()")
+
+        // 2) 必须立刻把未提交的语音缓冲结算送进 transport 并进入 .thinking
+        for _ in 0..<40 where transport.sentUtterances.isEmpty {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(transport.sentUtterances, ["写上 y=x^2 并核验"], "静音瞬间必须立即 flush 提交刚说完的语音指令")
+        XCTAssertEqual(voice.state, RealtimeConnectionState.thinking, "结算发送后必须进入思考态，绝不可卡死不运行")
+
+        // 验证胶囊状态呈现：在途思考期间即使静音也显示「思考中」而非误导性压盖成「已静音」
+        let thinkingStatus = LiveVoicePillStatusPresentation.resolve(
+            isTextOnlySession: false,
+            isMuted: voice.isMuted,
+            isWritingInk: false,
+            isSpeechDetected: false,
+            state: voice.state
+        )
+        XCTAssertEqual(thinkingStatus.label, "思考中")
+
+        // 3) 静音状态下完整跑完多步流水线（设计划 → 落墨 → 观察自检续跑 → 结束），绝不被静音阻滞
+        var firstWrite = WriteInkCommand(
+            text: "y = x^2",
+            anchor: RealtimeNormPoint(x: 340, y: 360),
+            anchorMode: .viewport,
+            fontSizePt: 22
+        )
+        firstWrite.exactPlacement = true
+        transport.emit(.actionCommitted(callID: "m1", action: .pipelineControl(PipelineControlCommand(op: .setPlan, steps: ["写方程", "核验"]))))
+        transport.emit(.actionCommitted(callID: "m2", action: .writeInk(firstWrite)))
+        transport.emit(.stateChanged(.listening))
+
+        for _ in 0..<50 where transport.observationTurns.isEmpty {
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        XCTAssertEqual(transport.observationTurns.count, 1, "保持静音期间，Skydive 多步流水线必须照常触发观察自检续跑")
+        XCTAssertTrue(voice.pipelineState.isRunning)
+        XCTAssertEqual(transport.interruptCount, 0)
+
+        let pageID = host.document.pages[0].id
+        let inkAfterStep1 = host.controller.canvas(forPage: 0)?.ink ?? host.document.loadedInk(pageID)
+        XCTAssertGreaterThan(inkAfterStep1?.strokes.count ?? 0, 0, "保持静音期间必须真实完成 PencilKit 落墨")
+
+        // 4) 静音期间新来的麦克风音频帧必须全部被静默忽略，绝不污染或触发新指令
+        XCTAssertFalse(voice.audioEngine.feedSimulatedLocalASRSamplesForTesting(loudSpeech), "静音后本地 ASR 门控必须拒绝新麦克风帧")
+        voice.audioEngine.simulateCapturedAudioForTesting(pcmData: Data(repeating: 0x33, count: 640), linearRMS: 0.4, sampleRate: 16_000)
+        try? await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(transport.sentUtterances.count, 1, "静音期间新音频帧不得触发任何新指令")
+
+        // 完成流水线第二轮
+        transport.emit(.actionCommitted(callID: "m3", action: .pipelineControl(PipelineControlCommand(op: .complete, summary: "已核验"))))
+        transport.emit(.stateChanged(.listening))
+        for _ in 0..<30 where voice.pipelineState.isRunning {
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+        XCTAssertFalse(voice.pipelineState.isRunning)
+        XCTAssertEqual(voice.state, RealtimeConnectionState.listening)
+
+        // 空闲聆听且仍静音时，胶囊才显示「已静音」
+        let idleMutedStatus = LiveVoicePillStatusPresentation.resolve(
+            isTextOnlySession: false,
+            isMuted: voice.isMuted,
+            isWritingInk: false,
+            isSpeechDetected: false,
+            state: voice.state
+        )
+        XCTAssertEqual(idleMutedStatus.label, "已静音")
+
+        // 5) 再次取消静音后无缝恢复收音，并能再次结算提交新指令
+        voice.toggleMute()
+        XCTAssertFalse(voice.isMuted)
+        XCTAssertTrue(voice.audioEngine.feedSimulatedLocalASRSamplesForTesting(loudSpeech), "取消静音后必须立即恢复收音")
+        try? await Task.sleep(for: .milliseconds(40))
+        voice.toggleMute()
+        for _ in 0..<40 where transport.sentUtterances.count < 2 {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(transport.sentUtterances, ["写上 y=x^2 并核验", "再写上顶点 (0,0)"])
+    }
+
+    func testSkydiveMuteDuringSystemPartialAndNativeRealtimeFlushesWithoutInterrupt() async throws {
+        let page = PageDefaults(template: .blank, paperColor: .white, pageSize: .letter).newPage()
+        let host = try await mountNotebook(pages: [page])
+
+        // A) 系统 SFSpeech partial 缓冲态直接关闭麦克风：必须立即结算发送，不依赖 VAD 静音定时器
+        do {
+            let voice = attachVoice(host)
+            let transport = MockChainedRealtimeTransport(consumesRawAudioStream: false)
+            voice.attachTransportForTesting(
+                transport,
+                utterance: "",
+                isFallbackStreaming: true,
+                isTextOnlySession: false,
+                wireAudioCallbacks: true
+            )
+            voice.audioEngine.startSimulatedSessionForTesting(
+                useFallbackSpeechRecognition: true,
+                useLocalSenseVoice: false
+            )
+            defer {
+                voice.stop()
+                transport.finish()
+            }
+
+            voice.audioEngine.simulateFallbackPartialForTesting("写上 a^2+b^2=c^2")
+            XCTAssertTrue(transport.sentUtterances.isEmpty)
+
+            voice.toggleMute()
+            for _ in 0..<30 where transport.sentUtterances.isEmpty {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(transport.sentUtterances, ["写上 a^2+b^2=c^2"], "系统听写有未提交 partial 时静音必须立即结算发送")
+            XCTAssertEqual(transport.interruptCount, 0)
+            XCTAssertEqual(voice.state, RealtimeConnectionState.thinking)
+        }
+
+        // B) 原生全双工通道（Gemini Live / OpenAI Realtime）：说完静音触发 finishAudioInputTurn() 且屏蔽后续 PCM、不中断在途流水线、取消静音恢复推流
+        do {
+            let voice = attachVoice(host)
+            let nativeTransport = MockChainedRealtimeTransport(consumesRawAudioStream: true)
+            voice.attachTransportForTesting(
+                nativeTransport,
+                utterance: "",
+                isFallbackStreaming: false,
+                isTextOnlySession: false,
+                wireAudioCallbacks: true
+            )
+            voice.audioEngine.startSimulatedSessionForTesting(
+                useFallbackSpeechRecognition: false,
+                useLocalSenseVoice: false,
+                inputSampleRate: 16_000
+            )
+            defer {
+                voice.stop()
+                nativeTransport.finish()
+            }
+
+            let pcmChunk = Data(repeating: 0x2A, count: 1_280)
+            voice.audioEngine.simulateCapturedAudioForTesting(pcmData: pcmChunk, linearRMS: 0.25, sampleRate: 16_000)
+            for _ in 0..<20 where nativeTransport.audioChunks.isEmpty {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            let sentBeforeMute = nativeTransport.audioChunks.count
+            XCTAssertGreaterThanOrEqual(sentBeforeMute, 1)
+
+            // 未暂停直接关闭麦克风
+            voice.toggleMute()
+            for _ in 0..<25 where nativeTransport.finishAudioInputTurnCount == 0 {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(nativeTransport.finishAudioInputTurnCount, 1, "原生通道静音必须主动调用 finishAudioInputTurn() 结算音频流")
+            XCTAssertEqual(nativeTransport.interruptCount, 0, "原生通道静音严禁触发 interrupt()")
+
+            // 静音后继续喂入的新麦克风 PCM 帧必须静默忽略
+            voice.audioEngine.simulateCapturedAudioForTesting(pcmData: pcmChunk, linearRMS: 0.30, sampleRate: 16_000)
+            try? await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(nativeTransport.audioChunks.count, sentBeforeMute, "静音期间不得再向原生通道发送任何新麦克风帧")
+
+            // 服务端响应工具并在途推进流水线期间再切静音/取消静音，绝不中断
+            nativeTransport.emit(.userTranscript(text: "写出勾股定理并检查", isFinal: true))
+            var cmd = WriteInkCommand(
+                text: "a^2 + b^2 = c^2",
+                anchor: RealtimeNormPoint(x: 420, y: 520),
+                anchorMode: .viewport,
+                fontSizePt: 22
+            )
+            cmd.exactPlacement = true
+            nativeTransport.emit(.actionCommitted(callID: "nat-1", action: .pipelineControl(PipelineControlCommand(op: .setPlan, steps: ["书写", "复核"]))))
+            nativeTransport.emit(.actionCommitted(callID: "nat-2", action: .writeInk(cmd)))
+            nativeTransport.emit(.stateChanged(.listening))
+            for _ in 0..<50 where nativeTransport.observationTurns.isEmpty {
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            XCTAssertEqual(nativeTransport.observationTurns.count, 1, "原生通道保持静音下多步流水线必须完整推进")
+            XCTAssertTrue(voice.pipelineState.isRunning)
+            XCTAssertEqual(nativeTransport.interruptCount, 0)
+
+            // 取消静音后恢复上行 PCM 推流
+            voice.toggleMute()
+            XCTAssertFalse(voice.isMuted)
+            voice.audioEngine.simulateCapturedAudioForTesting(pcmData: pcmChunk, linearRMS: 0.25, sampleRate: 16_000)
+            for _ in 0..<20 where nativeTransport.audioChunks.count <= sentBeforeMute {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertGreaterThan(nativeTransport.audioChunks.count, sentBeforeMute, "取消静音后原生通道必须无缝恢复上行音频采集")
+        }
+
+        // C) P0 回归：系统听写 partial → 静音进入 450ms draining → 短时内（< 450ms）快速取消静音，必须结算 pending partial 且强制重建识别请求恢复收音
+        do {
+            let voice = attachVoice(host)
+            let transport = MockChainedRealtimeTransport(consumesRawAudioStream: false)
+            voice.attachTransportForTesting(
+                transport,
+                utterance: "",
+                isFallbackStreaming: true,
+                isTextOnlySession: false,
+                wireAudioCallbacks: true
+            )
+            voice.audioEngine.startSimulatedSessionForTesting(
+                useFallbackSpeechRecognition: true,
+                useLocalSenseVoice: false,
+                simulateActiveSystemRecognitionTask: true
+            )
+            defer {
+                voice.stop()
+                transport.finish()
+            }
+
+            XCTAssertTrue(voice.audioEngine.hasActiveRecognitionRequestForTesting)
+            voice.audioEngine.simulateFallbackPartialForTesting("写上 y=3x+2")
+
+            // 静音进入 450ms draining 态，tapGate.request 暂时置空等待 endAudio 结算
+            voice.toggleMute()
+            XCTAssertTrue(voice.isMuted)
+            XCTAssertTrue(voice.audioEngine.isSystemRecognitionDrainingForMuteForTesting)
+            XCTAssertFalse(voice.audioEngine.hasActiveRecognitionRequestForTesting)
+
+            // 仅过 60ms（远小于 450ms）快速取消静音：必须立刻兜底结算 pending partial 并强制重启新识别请求恢复 tapGate.request
+            try? await Task.sleep(for: .milliseconds(60))
+            voice.toggleMute()
+            XCTAssertFalse(voice.isMuted)
+            XCTAssertFalse(voice.audioEngine.isSystemRecognitionDrainingForMuteForTesting)
+            XCTAssertEqual(voice.audioEngine.simulatedSystemRecognitionRestartCountForTesting, 1, "短时取消静音必须强制重建识别请求")
+            XCTAssertTrue(voice.audioEngine.hasActiveRecognitionRequestForTesting, "取消静音后 tapGate.request 必须重新绑定，绝不可永久失明")
+
+            for _ in 0..<30 where transport.sentUtterances.isEmpty {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(transport.sentUtterances, ["写上 y=3x+2"], "短时取消静音时静音前的 pending partial 绝不可丢失")
+
+            // 恢复收音后继续收到新 partial 并在静音（等待 450ms 兜底或快速取消静音）时正常提交第二句
+            transport.emit(.stateChanged(.listening))
+            try? await Task.sleep(for: .milliseconds(30))
+            voice.audioEngine.simulateFallbackPartialForTesting("再画一个圆")
+            voice.toggleMute()
+            try? await Task.sleep(for: .milliseconds(50))
+            voice.toggleMute()
+            for _ in 0..<30 where transport.sentUtterances.count < 2 {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(transport.sentUtterances, ["写上 y=3x+2", "再画一个圆"], "重建识别请求后新语音必须 100% 恢复可识别提交")
+        }
+
+        // D) P1 回归：原生全双工通道尾包 sendAudioPCM 与静音 finishAudioInputTurn() 严格 FIFO 保序，绝不并发超车
+        do {
+            let voice = attachVoice(host)
+            let nativeTransport = MockChainedRealtimeTransport(consumesRawAudioStream: true)
+            nativeTransport.sendAudioDelayMilliseconds = 80
+            voice.attachTransportForTesting(
+                nativeTransport,
+                utterance: "",
+                isFallbackStreaming: false,
+                isTextOnlySession: false,
+                wireAudioCallbacks: true
+            )
+            voice.audioEngine.startSimulatedSessionForTesting(
+                useFallbackSpeechRecognition: false,
+                useLocalSenseVoice: false,
+                inputSampleRate: 16_000
+            )
+            defer {
+                voice.stop()
+                nativeTransport.finish()
+            }
+
+            let pcm = Data(repeating: 0x1F, count: 1_280)
+            // 连续模拟尾包 PCM 后零延迟立刻静音：finishAudioInputTurn() 必须严格排在所有已入队尾包 sendAudioPCM 完成后才执行
+            voice.audioEngine.simulateCapturedAudioForTesting(pcmData: pcm, linearRMS: 0.3, sampleRate: 16_000)
+            voice.audioEngine.simulateCapturedAudioForTesting(pcmData: pcm, linearRMS: 0.3, sampleRate: 16_000)
+            voice.toggleMute()
+
+            for _ in 0..<40 where nativeTransport.finishAudioInputTurnCount == 0 {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(
+                nativeTransport.rawAudioOpTrace,
+                ["pcm", "pcm", "finish"],
+                "原生通道尾包 sendAudioPCM 与 finishAudioInputTurn() 必须严格按 FIFO 顺序执行，严禁乱序超车"
+            )
         }
     }
 }

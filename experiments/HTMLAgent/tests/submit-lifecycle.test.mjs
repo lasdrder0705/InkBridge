@@ -491,7 +491,7 @@ test('applyEdits 超大单行压缩 HTML 原文不匹配：报错有界不撑爆
   assert.ok(msg.length < 200, '单条报错必须保持精炼有界，实际长度：' + msg.length);
 });
 
-test('runTask 达 MAX_STEER_CONTINUATIONS 上限后：第 9 条纠偏绝不跳过最终 validate 与 criticGate，也不会误判 criticPassed=true', async () => {
+test('验收中第 9 条实时纠偏也应落地，最新版本重新验证并通过两位审查', async () => {
   const doc = fromHTML('lesson.html', '<!doctype html><html><body><h1>标题0</h1></body></html>');
   const steers = [];
   const steerInterrupts = new Set();
@@ -504,9 +504,9 @@ test('runTask 达 MAX_STEER_CONTINUATIONS 上限后：第 9 条纠偏绝不跳�
   let browserCalls = 0;
   let criticCalls = 0;
 
-  // 初始修改 + 8 次纠偏续跑，每次都在回复前追加下一条纠偏；第 8 次续跑后额外压入第 9 条超限纠偏
+  // 初始修改 + 8 次纠偏续跑，每次都在回复前追加下一条纠偏；第 8 次续跑后额外压入第 9 条纠偏
   const mainReplies = [];
-  for (let i = 0; i <= 8; i++) {
+  for (let i = 0; i <= 9; i++) {
     const prev = `<h1>标题${i}</h1>`;
     const next = `<h1>标题${i + 1}</h1>`;
     mainReplies.push(
@@ -529,8 +529,8 @@ test('runTask 达 MAX_STEER_CONTINUATIONS 上限后：第 9 条纠偏绝不跳�
     const isQaVerifier = sysText.includes('本轮 Agent · 交互验收官');
     if (isVisualCritic || isQaVerifier) {
       criticCalls++;
-      // 模拟第 9 条超限纠偏恰好在 Critic 运行中到达：绝不能打断 Critic！
-      if (criticCalls === 1) pushSteer('第 9 条超限纠偏');
+      // 模拟第 9 条纠偏在验收中到达，需要打断并重验修订版。
+      if (criticCalls === 1) pushSteer('第 9 条纠偏');
       if (isVisualCritic) {
         return { status: 200, body: JSON.stringify(textReply('```json\n{"score":9.2,"passed":true,"blockingIssues":[],"fixes":[]}\n```', 'vc')) };
       }
@@ -577,12 +577,12 @@ test('runTask 达 MAX_STEER_CONTINUATIONS 上限后：第 9 条纠偏绝不跳�
     onChange: () => { editCounter++; }
   });
 
-  assert.equal(editCounter, 9, '应完成首轮 + 8 次纠偏续跑共 9 次修改');
-  assert.match(res.project.source, /<h1>标题9<\/h1>/);
-  assert.ok(browserCalls >= 1, '达纠偏上限后仍必须完整执行最终 validate 浏览器检查');
-  assert.ok(criticCalls >= 2, '第 9 条超限纠偏绝不能打断 Critic 验收，两位验收官必须完整执行');
+  assert.equal(editCounter, 10, '首轮及全部 9 次纠偏都必须写入');
+  assert.match(res.project.source, /<h1>标题10<\/h1>/);
+  assert.ok(browserCalls >= 1, '新纠偏处理后必须执行最终 validate 浏览器检查');
+  assert.ok(criticCalls >= 2, '新版必须由两位验收官完整执行验收');
   assert.equal(res.criticPassed, true, '两位验收官真实通过后才可置 criticPassed = true');
-  assert.equal(steers.length, 0, '退出 runTask 时应清理剩余超限纠偏队列');
+  assert.equal(steers.length, 0, '退出时不应丢弃或遗漏纠偏');
 });
 
 test('createFollowUpScheduler：手动停止后绝不因后续 fileOperation 误发排队消息；合法延后则在文件操作结束后补发', async () => {

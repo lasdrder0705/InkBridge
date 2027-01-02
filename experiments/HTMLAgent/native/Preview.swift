@@ -2176,7 +2176,53 @@ private enum PreviewScripts {
       const response=browser.act(request);
       return {ok:!!response.ok,detail:response.ok ? 'DSH 已派发 '+action.op+' · '+el.name : 'DSH '+response.error};
     };
-    if (firstGroup) await delay(80);
+    // 截图只覆盖当前视口。独立核对已排版的整页（含滚动区外），不把题库
+    // 源码里能解析的公式、隐藏的答案或 KaTeX 的 MathML 注解当成页面输出。
+    const mathProblems = () => {
+      const root = document.body || document.documentElement;
+      const found = [];
+      const ignore = 'script,style,template,noscript,code,pre,kbd,samp,textarea,input,select,[contenteditable]:not([contenteditable="false"]),[data-no-math],[hidden],[aria-hidden="true"]';
+      const add = (node, reason, sample) => {
+        if (found.length >= 6 || node.closest(ignore) || !displayed(node) || !node.getClientRects().length) return;
+        const id = node.id && /^[\p{L}\p{N}_-]{1,48}$/u.test(node.id) ? '#' + node.id : '';
+        const cls = Array.from(node.classList).filter(c => /^[\p{L}\p{N}_-]{1,30}$/u.test(c)).slice(0,2);
+        const selector = id || [node.localName, ...cls].join('.');
+        found.push({selector, reason, sample: compact(sample, 72)});
+      };
+      for (const node of root.querySelectorAll('.katex-error,.MathJax_Error,mjx-merror,merror,[data-mjx-error]')) {
+        add(node, '公式排版报错', node.getAttribute('title') || node.textContent);
+        if (found.length >= 6) return found;
+      }
+      // 识别有明确边界的 TeX。孤立货币、模板变量、路径和普通斜线不是公式。
+      const delimiters = /(?<!\\)(?:\$\$[^$]{1,2000}\$\$|\\\(.{1,1000}?\\\)|\\\[[\s\S]{1,2000}?\\\])/;
+      const inline = /(?<![\\$])\$(?![\s{$])(?=[^$\n]{0,600}[a-zA-Z\\^_+=])[^$\n]{1,600}(?<![\s\\])\$(?![$\d])/;
+      const command = /\\(?:[dt]?frac|sqrt|overline|underline|hspace|binom|begin|mathbb|mathbf)\s*[{[]|\\(?:complement|emptyset|varnothing|therefore|because)(?![A-Za-z])/;
+      const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let n; (n = walk.nextNode()) && found.length < 6;) {
+        const v = n.nodeValue || '', p = n.parentElement;
+        if (!p || !/[$\\]/.test(v) || p.closest(ignore + ',.katex,.MathJax,mjx-container,math,svg')) continue;
+        const hit = v.match(delimiters) || v.match(inline) || v.match(command);
+        if (!hit) continue;
+        // 不误报正文中专门用于说明输入格式的裸命令示例。
+        if (hit[0][0] === '\\' && /^(?:输入示例|输入格式|示例|例如|格式示例)[：:\s]*$/.test(v.slice(0,hit.index).trim())) continue;
+        add(p, '公式源码未排版', v.slice(Math.max(0,hit.index-16),hit.index+68));
+      }
+      return found;
+    };
+    const settledMathProblems = async () => {
+      let found = mathProblems();
+      // 给异步题库和离屏 WebKit 的 MutationObserver 留出排版时间，正常页无额外等待。
+      for (const ms of [60, 140, 260]) {
+        if (!found.length) break;
+        await delay(ms);
+        found = mathProblems();
+      }
+      return found;
+    };
+    if (firstGroup) {
+      await delay(80);
+      if (!lastGroup || actions.length) globalThis.__previewNotes.initialMathProblems = await settledMathProblems();
+    }
     if (firstGroup && startPage>0) {
       const slides=document.querySelectorAll('.slide,section[data-slide],[data-slide-index]');
       const ok=!!slides[startPage-1]?.matches('.is-active,.active,[aria-current="page"]');
@@ -2339,6 +2385,10 @@ private enum PreviewScripts {
     }
     if (!lastGroup) return {checks};
     await delay(40);
+    const mathIssues = await settledMathProblems();
+    for (const issue of globalThis.__previewNotes.initialMathProblems || []) {
+      if (!mathIssues.some(i => i.selector === issue.selector && i.sample === issue.sample)) mathIssues.push(issue);
+    }
     const doc = document.documentElement;
     const width = Math.round(innerWidth), height = Math.round(innerHeight);
     const contentWidth = Math.max(doc.scrollWidth, document.body?.scrollWidth || 0);
@@ -2473,7 +2523,11 @@ private enum PreviewScripts {
     const visualIssues = [];
     const visualWarnings = [];
     const overflowPx = Math.max(0, contentWidth - width);
-    // 仅对真正致命问题（白屏、破图、严重横向溢出 >24px）阻断；小字号、轻微重叠与轻微溢出降为非阻断提醒。
+    // 明确的公式错误阻断验收，普通 ASCII 写法仍只提醒。
+    if (mathIssues.length) {
+      const m = mathIssues[0];
+      visualIssues.push(m.reason + '（' + m.selector + '）「' + m.sample + '」。请检查本地数学运行时、转义与动态内容的排版，再复查实际页面。');
+    }
     if (isBlank) visualIssues.push('页面白屏，无可见内容或图形');
     if (failedImages > 0) visualIssues.push(failedImages + ' 张图片未加载');
     if (overflowPx > 24) visualIssues.push('页面严重横向溢出 ' + overflowPx + 'px');
@@ -2486,7 +2540,7 @@ private enum PreviewScripts {
     for (const issue of visualIssues) log(warnings, issue);
     for (const hint of visualWarnings) log(warnings, hint);
     const visualOk = visualIssues.length === 0;
-    const visualAudit = {overflowPx, offscreenButtons, failedImages, blank: isBlank, overlaps, tinyFonts, emojiLeaks, asciiMathLeaks};
+    const visualAudit = {overflowPx, offscreenButtons, failedImages, blank: isBlank, overlaps, tinyFonts, emojiLeaks, asciiMathLeaks, mathIssues};
     return {ok: !errors.length && checks.every(c => c.ok), visualOk, visualIssues, visualWarnings, visualAudit,
             title, errors, warnings, checks, text, width, height, structure};
     """#

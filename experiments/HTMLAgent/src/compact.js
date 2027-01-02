@@ -31,6 +31,7 @@ const OVERFLOW_PATTERN = /context[_ -]?length[_ -]?exceeded|maximum context leng
 
 export function isContextOverflowError(error) {
   if (!error) return false;
+  if ([401, 402, 403, 429].includes(error.statusCode)) return false;
   if (error.statusCode === 413) return true;
   const hay = [
     error.message,
@@ -388,6 +389,7 @@ export function sanitizeSessionState(raw, { stripImages = false, maxBytes = 0, m
     activeEpoch,
     epochCount,
     hadWriteDocument: !!raw.hadWriteDocument,
+    ...(raw.hadPdfTools ? { hadPdfTools: true } : {}),
     baseline: Number.isSafeInteger(raw.baseline) && raw.baseline >= 0 ? raw.baseline : 0,
     lastReportedInputTokens: Number.isSafeInteger(raw.lastReportedInputTokens) && raw.lastReportedInputTokens >= 0 ? raw.lastReportedInputTokens : 0,
     lastReportedOutputTokens: Number.isSafeInteger(raw.lastReportedOutputTokens) && raw.lastReportedOutputTokens >= 0 ? raw.lastReportedOutputTokens : 0,

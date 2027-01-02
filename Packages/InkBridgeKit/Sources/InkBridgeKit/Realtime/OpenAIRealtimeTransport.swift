@@ -6,6 +6,9 @@ import Foundation
 /// - 上行：`24kHz PCM16` 实时音频流（`input_audio_buffer.append`）+ 屏幕/激光笔图像帧（`conversation.item.create` `input_image`）；
 /// - 下行：`24kHz PCM16` 实时语音流（`response.audio.delta`）+ 工具参数增量流预览（`response.function_call_arguments.delta`）+ 完整工具提交 + 服务端 VAD 打断（`input_audio_buffer.speech_started`）。
 public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked Sendable {
+    /// OpenAI Realtime `input_audio_buffer.commit` 要求的最小缓冲时长（100ms @ 24kHz PCM16 = 4800 字节）。
+    public static let minimumCommitAudioBytes: Int = 24_000 * 2 / 10
+
     public let preferredInputSampleRate: Int = 24_000
     public let consumesRawAudioStream: Bool = true
     public let events: AsyncStream<RealtimeEvent>
@@ -29,6 +32,7 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
     private var pendingToolResultCallIDs: Set<String> = []
     private var responseInProgress: Bool = false
     private var needsResponseCreateAfterTools: Bool = false
+    private var uncommittedAudioBytes: Int = 0
 
     public init(
         config: RealtimeSessionConfig,
@@ -117,6 +121,12 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
             "type": "input_audio_buffer.append",
             "audio": pcm16Data.base64EncodedString()
         ])
+    }
+
+    /// 构造 OpenAI Realtime `input_audio_buffer.commit` 载荷：
+    /// 用户说完指令后立即关闭麦克风时主动结算音频缓冲，配合 `response.create` 立即进入思考而不必苦等静音 VAD。
+    public static func buildAudioCommitPayload() throws -> String {
+        try encodeJSON(["type": "input_audio_buffer.commit"])
     }
 
     public static func buildVisualFrameItemPayload(frame: RealtimeVisualFrame) throws -> String {
@@ -290,6 +300,10 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
             let errObj = root["error"] as? [String: Any]
             let msg = (errObj?["message"] as? String) ?? "OpenAI Realtime 错误"
             let code = (errObj?["code"] as? String) ?? ""
+            // 客户端静音瞬间手动 commit+create 与服务端 VAD 自动提交毫秒级竞态碰撞时静默吸收，绝不污染 UI 或打断流水线
+            if code == "input_audio_buffer_commit_empty" || code == "conversation_already_has_active_response" {
+                return []
+            }
             let isFatal = code == "invalid_api_key" || code == "session_expired" || code == "authentication_error"
             return [.error(msg, isFatal: isFatal)]
 
@@ -387,7 +401,37 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
     public func sendAudioPCM(_ pcm16Data: Data, sampleRate: Int) async {
         guard !pcm16Data.isEmpty, let client = readySocket() else { return }
         guard let json = try? Self.buildAudioAppendPayload(pcm16Data: pcm16Data) else { return }
-        try? await client.send(.string(json))
+        do {
+            try await client.send(.string(json))
+            stateLock.withLock {
+                if !self.isDisconnected, self.webSocketClient === client {
+                    self.uncommittedAudioBytes += pcm16Data.count
+                }
+            }
+        } catch {
+            return
+        }
+    }
+
+    public func finishAudioInputTurn() async {
+        let client: (any RealtimeWebSocketClient)? = stateLock.withLock {
+            guard !self.isDisconnected,
+                  self.hasReceivedSessionReady,
+                  !self.responseInProgress,
+                  self.uncommittedAudioBytes >= Self.minimumCommitAudioBytes else {
+                return nil
+            }
+            self.uncommittedAudioBytes = 0
+            return self.webSocketClient
+        }
+        guard let client,
+              let commitPayload = try? Self.buildAudioCommitPayload(),
+              let createPayload = try? Self.buildResponseCreatePayload() else {
+            return
+        }
+        try? await client.send(.string(commitPayload))
+        try? await client.send(.string(createPayload))
+        continuation.yield(.stateChanged(.thinking))
     }
 
     public func sendVisualFrame(_ frame: RealtimeVisualFrame) async {
@@ -493,6 +537,7 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
         self.pendingToolResultCallIDs.removeAll()
         self.responseInProgress = false
         self.needsResponseCreateAfterTools = false
+        self.uncommittedAudioBytes = 0
     }
 
     private func readySocket() -> (any RealtimeWebSocketClient)? {
@@ -573,8 +618,11 @@ public final class OpenAIRealtimeTransport: RealtimeSessionTransport, @unchecked
                 let (parsed, shouldSendDeferredResponseCreate) = stateLock.withLock { () -> ([RealtimeEvent], Bool) in
                     let type = Self.extractEventType(from: rawText)
                     switch type {
+                    case "input_audio_buffer.speech_stopped", "input_audio_buffer.committed", "input_audio_buffer.cleared":
+                        self.uncommittedAudioBytes = 0
                     case "response.created":
                         self.responseInProgress = true
+                        self.uncommittedAudioBytes = 0
                         self.inFlightOutputToolCallIDs.removeAll()
                         self.pendingToolResultCallIDs.removeAll()
                         self.needsResponseCreateAfterTools = false

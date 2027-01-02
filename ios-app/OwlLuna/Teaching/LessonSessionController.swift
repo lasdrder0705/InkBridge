@@ -108,11 +108,36 @@ public final class LessonSessionController {
         }
     }
     public private(set) var activeBackdropBoardRect: LessonRect?
-    public var showingOriginalSourceOnly: Bool = false
+    public var showingOriginalSourceOnly: Bool = false {
+        didSet {
+            if showingOriginalSourceOnly != oldValue {
+                if !showingOriginalSourceOnly {
+                    originalQuestionNormalizedViewport = CGRect(x: 0, y: 0, width: 1, height: 1)
+                }
+                syncOriginalSourceProjectionIfActive()
+            }
+        }
+    }
+    /// 原题查看模式下的双指缩放/平移归一化视口（用于同步外接投影大屏）。
+    public var originalQuestionNormalizedViewport: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1) {
+        didSet {
+            if originalQuestionNormalizedViewport != oldValue {
+                syncOriginalSourceProjectionIfActive()
+            }
+        }
+    }
 
-    /// 教师在讲题白板上的临时手写批注（不影响原笔记，保留时可选并入）。
-    public var teacherAnnotationDrawing: PKDrawing = PKDrawing()
+    /// 教师在讲题白板上的临时手写批注（不影响原笔记，保留时可选并入；投屏时实时同步至外接屏）。
+    public var teacherAnnotationDrawing: PKDrawing = PKDrawing() {
+        didSet {
+            syncTeacherAnnotationProjectionIfActive()
+        }
+    }
     public var isTeacherAnnotationEnabled: Bool = false
+
+    /// 外接大屏纯净投屏开关状态（遵循 `ExternalDisplay` 自动投屏偏好，亦支持在讲题顶栏手动开关）。
+    public private(set) var isExternalProjectionEnabled: Bool = false
+    @ObservationIgnored private var userManuallyDisabledExternalProjection: Bool = false
 
     /// 当前时间轴帧与纯净公开投屏快照。
     public private(set) var currentTimelinePlan: LessonStepTimelinePlan?
@@ -143,11 +168,23 @@ public final class LessonSessionController {
             if oldValue != showSubtitles && isSessionActive { publishExternalSnapshot() }
         }
     }
-    public var boardLayoutMode: AITeachingBoardLayoutMode = .auto
+    public var boardLayoutMode: AITeachingBoardLayoutMode = .auto {
+        didSet {
+            if boardLayoutMode != oldValue {
+                syncDisplayStyleProjectionIfActive()
+            }
+        }
+    }
     /// 三学段自适应偏好（自动 / 小学 / 初中 / 高中）。
     public var gradeLevel: LessonGradeLevel = .auto
     /// 护眼画布主题（默认护眼米黄 `#FAF6E9`，可选深黑板 `#121619`）。
-    public var canvasTheme: LessonCanvasTheme = .warmIvory
+    public var canvasTheme: LessonCanvasTheme = .warmIvory {
+        didSet {
+            if canvasTheme != oldValue {
+                syncDisplayStyleProjectionIfActive()
+            }
+        }
+    }
 
     /// 连续语音状态与草稿保护（收到有效受理前绝不丢弃草稿）。
     public var draftQuestionText: String = ""
@@ -331,8 +368,17 @@ public final class LessonSessionController {
         stopActivePlaybackAndStreaming(keepVoiceListening: false)
         syncSettingsFromStore()
 
-        if material.source.kind == .photoAttachment, state.source.sourceID != material.source.sourceID {
-            beginNewPhotoProblem()
+        var material = material
+        if material.source.kind == .photoAttachment {
+            if state.source.sourceID != material.source.sourceID { beginNewPhotoProblem() }
+            // 照片不复用旧识别文字、识别锚点或文件名。只保留教师明确提供的说明和位置。
+            let previousOCR = material.source.ocrText
+            if material.source.summary == previousOCR || ["相册题图", "拍照题图", "拖入题图", "剪贴板题图", "手写草稿"].contains(material.source.summary) {
+                material.source.summary = ""
+            }
+            if material.existingSummary == previousOCR { material.existingSummary = "" }
+            material.source.ocrText = nil
+            material.source.anchors.removeAll { $0.origin != .userConfirmed && $0.origin != .problem }
         }
         originalQuestionImage = nil
         originalPhotoData = nil
@@ -375,6 +421,7 @@ public final class LessonSessionController {
             isConfirmingMaterial = false
             isSessionActive = true
             freezeMaterialIntoState(material, extraSummary: stagingEditedSummary)
+            syncExternalProjectionPreference()
             launchFromExistingSolutionSteps(material.existingResultSteps, title: material.source.summary)
             return
         }
@@ -387,14 +434,14 @@ public final class LessonSessionController {
         if !skipConfirmation && binding.confirmMaterialBeforeSend && hasVisualPayload {
             isConfirmingMaterial = true
             uiStatus = .awaitingMaterial
-            statusMessage = "请核对即将发送的题图与锚点"
-            runStagingAnchorRecognition()
+            statusMessage = material.source.kind == .photoAttachment ? "请核对要发给 AI 的原图" : "请核对即将发送的题图与锚点"
+            if material.source.kind != .photoAttachment { runStagingAnchorRecognition() }
         } else {
             isConfirmingMaterial = false
             freezeMaterialIntoState(material, extraSummary: stagingEditedSummary)
-            if material.source.kind == .photoAttachment, hasVisualPayload { runStagingAnchorRecognition() }
             uiStatus = .ready
             statusMessage = "题目已就绪，点击开始对话或直接提问"
+            syncExternalProjectionPreference()
         }
         preEncodeAttachmentsInBackground()
     }
@@ -431,6 +478,7 @@ public final class LessonSessionController {
         isSessionActive = true
         uiStatus = .ready
         statusMessage = "可直接说话或输入问题"
+        syncExternalProjectionPreference()
         attachmentPreEncodeTask?.cancel()
         attachmentPreEncodeTask = nil
         cachedAttachmentKey = nil
@@ -442,14 +490,20 @@ public final class LessonSessionController {
         guard !data.isEmpty else { return }
         cancelPendingSubmission()
         if var existing = stagingDraft {
-            if existing.source.kind == .photoAttachment, mode == .composite {
-                // 换题先停止旧题的音频、异步识别和回包，保留连续语音的麦克风所有权。
+            if mode == .composite {
+                // 上传新照片就是换题，旧笔记的附件、题干和定位坐标都不能带入本轮。
                 stopActivePlaybackAndStreaming(keepVoiceListening: isListening)
                 beginNewPhotoProblem()
-                existing.source = LessonSource(kind: .photoAttachment, summary: label, isReadOnly: true)
-                existing.existingSummary = label
-                existing.existingResultSteps = []
+                existing = LessonMaterialDraft(source: LessonSource(kind: .photoAttachment, isReadOnly: true))
                 stagingExtraAttachments = []
+                stagingCropNormalized = CGRect(x: 0, y: 0, width: 1, height: 1)
+                originalQuestionImage = nil
+                originalPhotoData = nil
+                questionTextImage = nil
+                activeBackdropImage = nil
+                activeBackdropBoardRect = nil
+                bannerErrorMessage = nil
+                configureGeometryBridge(spec: nil, state: nil)
                 pointingAtTargets = []
                 showingOriginalSourceOnly = false
                 teacherAnnotationDrawing = PKDrawing()
@@ -476,9 +530,9 @@ public final class LessonSessionController {
                 existing.source.anchors = []
                 existing.source.hasExistingPhotoLabels = false
                 existing.source.ocrText = nil
-                existing.source.summary = label
+                existing.source.summary = ""
                 existing.source.sourceImagePosition = nil
-                stagingEditedSummary = label
+                stagingEditedSummary = ""
             }
             if existing.source.kind != .photoAttachment || mode != .composite {
                 stagingExtraAttachments.append((id: UUID(), label: label, data: data))
@@ -490,26 +544,25 @@ public final class LessonSessionController {
             }
             isConfirmingMaterial = serviceStore.bindings.teaching.confirmMaterialBeforeSend
             if isConfirmingMaterial {
-                runStagingAnchorRecognition()
+                uiStatus = .awaitingMaterial
+                statusMessage = existing.source.kind == .photoAttachment ? "请核对要发给 AI 的原图" : "请核对即将发送的题图与锚点"
+                if existing.source.kind != .photoAttachment { runStagingAnchorRecognition() }
             } else {
                 freezeMaterialIntoState(existing, extraSummary: stagingEditedSummary)
-                if existing.source.kind == .photoAttachment { runStagingAnchorRecognition() }
+                uiStatus = .ready
+                statusMessage = "题目已就绪，点击开始对话或直接提问"
+                syncExternalProjectionPreference()
             }
             preEncodeAttachmentsInBackground()
         } else {
-            let source = LessonSource(
-                kind: .photoAttachment,
-                summary: label,
-                sourceImagePosition: LessonRect(x: 24, y: 24, width: 502, height: 500)
-            )
+            let source = LessonSource(kind: .photoAttachment, isReadOnly: true)
             let draft = LessonMaterialDraft(
                 source: source,
                 compositeImageData: mode == .composite ? data : nil,
                 inkOnlyImageData: mode == .inkOnly ? data : nil,
                 backdropImageData: mode == .dualAttachments ? data : nil,
                 fullViewportImageData: mode == .fullViewport ? data : nil,
-                preferredMode: mode,
-                existingSummary: label
+                preferredMode: mode
             )
             prepare(material: draft, skipConfirmation: false)
         }
@@ -586,6 +639,7 @@ public final class LessonSessionController {
             freezeMaterialIntoState(draft, extraSummary: stagingEditedSummary)
         }
         isConfirmingMaterial = false
+        syncExternalProjectionPreference()
         if startVoice {
             startLiveConversation()
         } else {
@@ -694,13 +748,12 @@ public final class LessonSessionController {
         let profiles = store.profiles
         let bindings = store.bindings
         let waitForPhoto = state.source.kind == .photoAttachment &&
-            (isRecognizingAnchors || (cachedAttachmentKey != key && attachmentPreEncodeTask != nil))
-        let recognition = anchorTask
+            cachedAttachmentKey != key && attachmentPreEncodeTask != nil
         let encoding = attachmentPreEncodeTask
         pendingSubmissionID = id
         if waitForPhoto {
             uiStatus = .viewingProblem
-            statusMessage = "正在识别题干和图形…"
+            statusMessage = "正在准备题图…"
         }
         pendingSubmission = Task { @MainActor [weak self] in
             defer {
@@ -711,17 +764,8 @@ public final class LessonSessionController {
             }
             guard !Task.isCancelled else { return }
             if waitForPhoto {
-                // 识别从选图时即开始。提问后若系统识别仍在冷启动，短暂等待就采用已就绪的完整原照。
-                let deadline = Task {
-                    try await Task.sleep(for: .milliseconds(2400))
-                    recognition?.cancel()
-                }
-                await recognition?.value
-                deadline.cancel()
-                guard !Task.isCancelled else { return }
                 await encoding?.value
                 guard !Task.isCancelled, self?.pendingSubmissionID == id else { return }
-                self?.isRecognizingAnchors = false
             }
             // 单次提问只取一次凭据，拍题的两个独立请求共用结果。读取期间不能阻塞界面或持有已关闭的窗口。
             guard self?.pendingSubmissionID == id else { return }
@@ -815,8 +859,8 @@ public final class LessonSessionController {
         if state.source.photoLayout != nil, !attachments.isEmpty {
             attachments[0].boardPosition = activeBackdropBoardRect
         }
-        let requiresVision = !attachments.isEmpty && (activeBackdropImage != nil || originalQuestionImage != nil)
-            && !state.source.kind.isBlank
+        let requiresVision = state.source.directPhoto == true ||
+            (!attachments.isEmpty && (activeBackdropImage != nil || originalQuestionImage != nil) && !state.source.kind.isBlank)
         pendingAttachmentsForActiveTurn = attachments
         activeTurnRequiresVision = requiresVision
 
@@ -995,6 +1039,8 @@ public final class LessonSessionController {
 
         let effects = LessonReducer.reduce(state: &state, event: .endLesson)
         applyReducerEffects(effects)
+        setExternalProjectionEnabled(false, userInitiated: false)
+        userManuallyDisabledExternalProjection = false
         LessonExternalProjectionHub.shared.clear(windowID: windowID)
 
         isListening = false
@@ -1003,6 +1049,63 @@ public final class LessonSessionController {
         isSessionActive = false
         uiStatus = .awaitingMaterial
         statusMessage = "已结束本次讲题"
+    }
+
+    // MARK: - AI 讲题外接大屏纯净投屏控制
+
+    /// 手动切换当前 AI 讲题会话是否投屏到外接大屏。
+    public func toggleExternalProjection() {
+        setExternalProjectionEnabled(!isExternalProjectionEnabled, userInitiated: true)
+    }
+
+    /// 显式开启或关闭当前 AI 讲题会话的外接投屏（遵循防泄漏与无缝恢复原则）。
+    public func setExternalProjectionEnabled(_ enabled: Bool, userInitiated: Bool = false) {
+        if userInitiated {
+            userManuallyDisabledExternalProjection = !enabled
+        }
+        let external = ExternalDisplay.shared
+        if enabled {
+            guard external.isConnected else {
+                isExternalProjectionEnabled = false
+                return
+            }
+            isExternalProjectionEnabled = true
+            pushFullPublicStateToProjectionHub()
+            external.beginStandaloneLessonProjection(for: self)
+        } else {
+            let wasProjecting = isExternalProjectionEnabled || external.ownsStandaloneLessonProjection(self)
+            isExternalProjectionEnabled = false
+            LessonExternalProjectionHub.shared.clear(windowID: windowID)
+            if wasProjecting {
+                external.endStandaloneLessonProjection(for: self, resetAutoStartSuspension: !userInitiated)
+            } else {
+                external.clearLessonProjectionOverlay()
+            }
+        }
+    }
+
+    /// 根据外接显示器连接状态与用户「自动投屏」偏好同步 AI 讲题投屏状态（支持热插拔与会话启动自动接管）。
+    public func syncExternalProjectionPreference(
+        autoStart: Bool = InkBridgePreferencesStore.shared.autoEnterScreenSharingOnMirror
+    ) {
+        let external = ExternalDisplay.shared
+        guard external.isConnected else {
+            if isExternalProjectionEnabled {
+                isExternalProjectionEnabled = false
+                LessonExternalProjectionHub.shared.clear(windowID: windowID)
+            }
+            return
+        }
+        guard isSessionActive, !isConfirmingMaterial else { return }
+        // 若用户刚在笔记中手动暂停投屏（automaticStartSuspended == true 且当前未在投屏），
+        // 自动投屏应尊重用户意愿不反抢外接屏；用户主动点「投屏」（userInitiated: true）仍可随时开启。
+        let canAutoProject = external.isShowing || external.canStartAutomatically
+        if autoStart && canAutoProject && !userManuallyDisabledExternalProjection && !isExternalProjectionEnabled {
+            setExternalProjectionEnabled(true, userInitiated: false)
+        } else if isExternalProjectionEnabled {
+            pushFullPublicStateToProjectionHub()
+            external.beginStandaloneLessonProjection(for: self)
+        }
     }
 
     public func toggleMicrophone() {
@@ -1529,7 +1632,13 @@ public final class LessonSessionController {
         activeBackdropBoardRect = Self.fittedBackdropRect(image: upright, in: source.sourceImagePosition)
     }
 
+    private var shouldPublishToExternalHub: Bool {
+        if userManuallyDisabledExternalProjection { return false }
+        return isExternalProjectionEnabled || !ExternalDisplay.shared.isConnected || ExternalDisplay.shared.isShowing
+    }
+
     private func publishQuestionImages() {
+        guard shouldPublishToExternalHub else { return }
         // 对已归正的相册/相机题图直接复用已有图像数据。分离后的插图只在换图时编码一次。
         let imageData: Data?
         if let image = activeBackdropImage, image === originalQuestionImage, let originalPhotoData {
@@ -1541,6 +1650,72 @@ public final class LessonSessionController {
             windowID: windowID, pngData: imageData, boardRect: activeBackdropBoardRect
         )
         LessonExternalProjectionHub.shared.updateQuestionTextImage(windowID: windowID, image: questionTextImage)
+    }
+
+    private func pushFullPublicStateToProjectionHub() {
+        let hub = LessonExternalProjectionHub.shared
+        hub.update(
+            windowID: windowID,
+            snapshot: currentSnapshot,
+            showSubtitles: showSubtitles && serviceStore.bindings.teaching.showSubtitlesOnExternalDisplay
+        )
+        publishQuestionImages()
+        hub.updateDisplayStyle(windowID: windowID, canvasTheme: canvasTheme, boardLayoutMode: boardLayoutMode)
+        hub.updateTeacherAnnotation(windowID: windowID, drawing: teacherAnnotationDrawing)
+        hub.updateOriginalSourceMode(
+            windowID: windowID,
+            showingOriginalOnly: showingOriginalSourceOnly,
+            originalImage: showingOriginalSourceOnly ? (originalQuestionImage ?? activeBackdropImage) : nil,
+            normalizedViewport: originalQuestionNormalizedViewport
+        )
+        syncGeometrySnapshotProjectionIfActive()
+    }
+
+    private func syncTeacherAnnotationProjectionIfActive() {
+        guard isSessionActive, !isConfirmingMaterial, shouldPublishToExternalHub else { return }
+        let hub = LessonExternalProjectionHub.shared
+        if hub.activeWindowID != windowID {
+            publishExternalSnapshot()
+        }
+        hub.updateTeacherAnnotation(windowID: windowID, drawing: teacherAnnotationDrawing)
+    }
+
+    private func syncOriginalSourceProjectionIfActive() {
+        guard isSessionActive, !isConfirmingMaterial, shouldPublishToExternalHub else { return }
+        let hub = LessonExternalProjectionHub.shared
+        if hub.activeWindowID != windowID {
+            publishExternalSnapshot()
+        }
+        hub.updateOriginalSourceMode(
+            windowID: windowID,
+            showingOriginalOnly: showingOriginalSourceOnly,
+            originalImage: showingOriginalSourceOnly ? (originalQuestionImage ?? activeBackdropImage) : nil,
+            normalizedViewport: originalQuestionNormalizedViewport
+        )
+    }
+
+    private func syncDisplayStyleProjectionIfActive() {
+        guard isSessionActive, !isConfirmingMaterial, shouldPublishToExternalHub else { return }
+        LessonExternalProjectionHub.shared.updateDisplayStyle(
+            windowID: windowID,
+            canvasTheme: canvasTheme,
+            boardLayoutMode: boardLayoutMode
+        )
+    }
+
+    private func syncGeometrySnapshotProjectionIfActive() {
+        guard isSessionActive, !isConfirmingMaterial, shouldPublishToExternalHub else { return }
+        guard let coord = geometryCoordinator else {
+            LessonExternalProjectionHub.shared.updateGeometrySnapshot(windowID: windowID, image: nil)
+            return
+        }
+        let targetWindowID = windowID
+        Task { @MainActor [weak self, weak coord] in
+            guard let self, let coord, self.geometryCoordinator === coord, self.shouldPublishToExternalHub else { return }
+            let image = await coord.captureConfirmedSnapshot(timeout: 0.6)
+            guard self.geometryCoordinator === coord, self.isSessionActive, self.shouldPublishToExternalHub else { return }
+            LessonExternalProjectionHub.shared.updateGeometrySnapshot(windowID: targetWindowID, image: image)
+        }
     }
 
     private func backdropJPEG() -> Data? {
@@ -1578,7 +1753,7 @@ public final class LessonSessionController {
 
     private func runStagingAnchorRecognition() {
         cancelPhotoAnalysis()
-        guard let img = originalQuestionImage ?? activeBackdropImage else {
+        guard let draft = stagingDraft, draft.source.kind != .photoAttachment, let img = activeBackdropImage else {
             stagingAnchorResult = nil
             stagingEditableAnchors = []
             return
@@ -1589,7 +1764,8 @@ public final class LessonSessionController {
             defer { if !Task.isCancelled { self.isRecognizingAnchors = false } }
             do {
                 let result = try await LessonAnchorRecognizer.recognize(image: img)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.stagingDraft?.source.sourceID == draft.source.sourceID,
+                      self.stagingDraft?.source.kind != .photoAttachment else { return }
                 self.stagingAnchorResult = result
                 if self.stagingEditedSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !result.fullText.isEmpty {
                     self.stagingEditedSummary = String(result.fullText.prefix(240))
@@ -1602,15 +1778,10 @@ public final class LessonSessionController {
                         confidence: cand.confidence,
                         isAlreadyLabeledInPhoto: cand.isAlreadyLabeledInPhoto,
                         needsUserConfirmation: cand.needsUserConfirmation,
-                        isConfirmedByUser: self.stagingDraft?.source.kind != .photoAttachment && !cand.needsUserConfirmation
+                        isConfirmedByUser: !cand.needsUserConfirmation
                     )
                 }
-                if !self.isConfirmingMaterial, let draft = self.stagingDraft, draft.source.kind == .photoAttachment,
-                   draft.source.sourceID == self.state.source.sourceID, self.state.plan.steps.isEmpty {
-                    let listening = self.state.phase == .listening
-                    self.freezeMaterialIntoState(draft, extraSummary: self.stagingEditedSummary)
-                    if listening { self.state.phase = .listening }
-                } else if self.isConfirmingMaterial && self.stagingEditableAnchors.contains(where: \.needsUserConfirmation) {
+                if self.isConfirmingMaterial && self.stagingEditableAnchors.contains(where: \.needsUserConfirmation) {
                     self.uiStatus = .anchorConfirmationNeeded
                     self.statusMessage = "检测到待确认字母锚点，可拖动微调或直接开始"
                 }
@@ -1622,14 +1793,11 @@ public final class LessonSessionController {
 
     private func freezeMaterialIntoState(_ draft: LessonMaterialDraft, extraSummary: String) {
         var source = draft.source
-        if !extraSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            source.summary = extraSummary
-        }
-        if let ocr = stagingAnchorResult?.fullText, !ocr.isEmpty {
-            source.ocrText = ocr
-        }
-        if source.kind == .photoAttachment, let originalQuestionImage {
-            // 拍题照片只供识题、核对原题和历史恢复。课堂与外屏共享矢量几何及排版后的题干。
+        if source.kind == .photoAttachment {
+            // 视觉模型直接读取整张题图，手填补充条件单独保留。底图只显示模型提供的矢量对象。
+            source.summary = extraSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+            source.ocrText = nil
+            source.directPhoto = true
             source.photoLayout = .vectorBoard
             source.photoFigureUV = nil
             source.photoProblemUV = nil
@@ -1638,37 +1806,24 @@ public final class LessonSessionController {
             questionTextImage = nil
             source.hasExistingPhotoLabels = false
             source.transform = nil
-            // 教师明确校正过的位置使用等比映射，自动 OCR 文字框中心不能冒充顶点。
-            let frame = Self.fittedBackdropRect(image: originalQuestionImage, in: nil)
-            let mapping = LessonLetterboxMapping(
-                imageSize: LessonSize(width: originalQuestionImage.size.width, height: originalQuestionImage.size.height),
-                contentFrame: frame
-            )
+            let mapping = originalQuestionImage.map { image in
+                LessonLetterboxMapping(
+                    imageSize: LessonSize(width: image.size.width, height: image.size.height),
+                    contentFrame: Self.fittedBackdropRect(image: image, in: nil)
+                )
+            }
             source.anchors = source.anchors.compactMap { candidate in
                 guard candidate.origin == .userConfirmed || candidate.origin == .problem else { return nil }
                 var anchor = candidate
-                if let uv = candidate.sourceUV, let p = mapping.boardPoint(fromSourceUV: uv) { anchor.boardPoint = p }
+                if let uv = candidate.sourceUV, let p = mapping?.boardPoint(fromSourceUV: uv) { anchor.boardPoint = p }
                 anchor.isAlreadyLabeledInPhoto = false
                 return anchor
             }
-            for a in stagingEditableAnchors where a.isConfirmedByUser {
-                let uv = LessonPoint(x: a.sourceUV.x, y: a.sourceUV.y)
-                guard let p = mapping.boardPoint(fromSourceUV: uv) else { continue }
-                source.anchors.removeAll { $0.name == a.name }
-                source.anchors.append(.init(name: a.name, boardPoint: p, sourceUV: uv, origin: .userConfirmed))
+        } else {
+            if !extraSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                source.summary = extraSummary
             }
-            if let problem = stagingAnchorResult?.problemText, !problem.isEmpty {
-                let recognized = String(problem.prefix(2_000))
-                source.ocrText = recognized
-                // 保留老师在核对条手工校正的描述，自动的“相册题图”等标签不能成为题干。
-                if extraSummary.isEmpty || extraSummary == draft.source.summary || extraSummary == draft.existingSummary
-                    || extraSummary == stagingAnchorResult.map({ String($0.fullText.prefix(240)) }) {
-                    source.summary = recognized
-                }
-            } else if ["相册题图", "拍照题图", "拖入题图", "剪贴板题图"].contains(source.summary) {
-                source.summary = ""
-                source.ocrText = nil
-            }
+            if let ocr = stagingAnchorResult?.fullText, !ocr.isEmpty { source.ocrText = ocr }
         }
         source.sourceImagePosition = activeBackdropBoardRect
 
@@ -1735,6 +1890,7 @@ public final class LessonSessionController {
         }
         if cachedAttachmentKey == key && !cachedAttachments.isEmpty { return }
         let mode = stagingAttachMode
+        let isPhoto = draft.source.kind == .photoAttachment
         let rotation = stagingRotationDegrees
         let boardRect = activeBackdropBoardRect
         let extras = stagingExtraAttachments.map { ($0.label, $0.data) }
@@ -1748,6 +1904,7 @@ public final class LessonSessionController {
         attachmentPreEncodeTask = Task { @MainActor [weak self] in
             let encoded = await Task.detached(priority: .userInitiated) {
                 Self.encodeAttachmentSet(
+                    isPhoto: isPhoto,
                     mode: mode,
                     rotationDegrees: rotation,
                     boardRect: boardRect,
@@ -1774,6 +1931,7 @@ public final class LessonSessionController {
             return cachedAttachments
         }
         let encoded = Self.encodeAttachmentSet(
+            isPhoto: draft.source.kind == .photoAttachment,
             mode: stagingAttachMode,
             rotationDegrees: stagingRotationDegrees,
             boardRect: activeBackdropBoardRect,
@@ -1791,6 +1949,7 @@ public final class LessonSessionController {
     }
 
     private nonisolated static func encodeAttachmentSet(
+        isPhoto: Bool,
         mode: LessonMaterialAttachMode,
         rotationDegrees: Int,
         boardRect: LessonRect?,
@@ -1806,6 +1965,24 @@ public final class LessonSessionController {
 
         func encodeImageData(_ raw: Data?, role: String) -> LessonImageAttachment? {
             guard let raw, !raw.isEmpty else { return nil }
+            if isPhoto {
+                guard let image = UIImage(data: raw) else { return nil }
+                // 首页已经对相机 / 相册做过一次整图归正，原样复用，避免细小角标在二次压缩时丢失。
+                if rotationDegrees == 0, image.imageOrientation == .up,
+                   let cg = image.cgImage, raw.starts(with: [0xff, 0xd8]) || raw.starts(with: [0x89, 0x50, 0x4e, 0x47]) {
+                    return LessonImageAttachment(
+                        role: role, mimeType: raw.first == 0x89 ? "image/png" : "image/jpeg",
+                        data: raw, pixelWidth: cg.width, pixelHeight: cg.height, boardPosition: nil
+                    )
+                }
+                let rotated = Self.rotatedImage(image, degrees: rotationDegrees)
+                guard let jpeg = rotated.jpegData(compressionQuality: 0.91) else { return nil }
+                return LessonImageAttachment(
+                    role: role, mimeType: "image/jpeg", data: jpeg,
+                    pixelWidth: Int(rotated.size.width * rotated.scale),
+                    pixelHeight: Int(rotated.size.height * rotated.scale), boardPosition: nil
+                )
+            }
             if let img = UIImage(data: raw) {
                 let rotated = Self.rotatedImage(img, degrees: rotationDegrees)
                 let resized = Self.downscaledImage(rotated, maxDimension: 1400)
@@ -1939,6 +2116,7 @@ public final class LessonSessionController {
             contextPayload: context,
             attachments: attachments,
             requiresVision: requiresVision,
+            requiresOriginalPhoto: state.source.directPhoto == true,
             gradeLevel: gradeLevel
         )
 
@@ -1971,7 +2149,7 @@ public final class LessonSessionController {
                 if preparePhoto {
                     self.statusMessage = "正在读题和准备板图…"
                     var checkFirstStatement = false
-                    for try await event in client.runPhotoTurn(request) {
+                    for try await event in client.runPhotoTurn(request, source: self.state.source) {
                         guard !Task.isCancelled, self.committedSubmissionToken == submissionToken,
                               request.identity.matchesTurn(self.state.identity) else { return }
                         switch event {
@@ -1979,7 +2157,8 @@ public final class LessonSessionController {
                             try await self.presentPreparedDiagram(problem ?? LessonStep(say: ""), token: submissionToken)
                             guard !Task.isCancelled, self.committedSubmissionToken == submissionToken,
                                   request.identity.matchesTurn(self.state.identity) else { return }
-                            checkFirstStatement = !self.state.objects.values.contains { $0.origin == .problem }
+                            checkFirstStatement = self.state.source.photoLayout != .vectorBoard
+                                && !self.state.objects.values.contains { $0.origin == .problem }
                             self.preparedPhotoSourceID = self.state.source.sourceID
                             self.statusMessage = "正在准备讲解…"
                         case .lesson(let item):
@@ -2171,11 +2350,7 @@ public final class LessonSessionController {
             case .preheatSpeech(let identity, _, let say):
                 guard !isSoundMuted else { continue }
                 // 仅本机预合成已完整稳定的 say，不播音不改图
-                let normTarget: LessonSpeechNormalizer.SpeechTarget =
-                    (serviceStore.bindings.localVoice.preferLocalNeuTTS && LocalVoiceModelStore.shared.isInstalled(.neuTTSMiniCore))
-                    ? .neuTTSChinese
-                    : .systemCompatible
-                let norm = LessonSpeechNormalizer.normalizeForSpeech(say, target: normTarget)
+                let norm = NeuTTSMathSpeechNormalizer.normalizeForLesson(say, target: lessonSpeechTarget)
                 let preferredVoice = serviceStore.bindings.teaching.preferredLocalVoiceID
                 _ = audioEngine.prefetch(
                     originalText: say,
@@ -2205,6 +2380,15 @@ public final class LessonSessionController {
         }
     }
 
+    /// 系统语音也用同一个数学解析器，让五倍 x、角 D B N、点 F 一的读法与指图位置一致。
+    private var lessonSpeechTarget: NeuTTSMathSpeechNormalizer.TargetEngine {
+        let bindings = serviceStore.bindings
+        let voice = NeuralTTSVoiceSelection.parse(bindings.teaching.preferredLocalVoiceID)
+        return !voice.isExplicitlyLocalSystem
+            && (voice.isExplicitlyLocalNeuTTS || bindings.localVoice.preferLocalNeuTTS)
+            && LocalVoiceModelStore.shared.isInstalled(.neuTTSMiniCore) ? .neuTTSChinese : .systemVoice
+    }
+
     private func prepareAndPlayStep(identity: LessonSessionIdentity, stepIndex: Int, step: LessonStep) {
         activePrepareTask?.cancel()
         let preparationToken = state.playbackToken
@@ -2212,11 +2396,8 @@ public final class LessonSessionController {
         statusMessage = "准备第 \(stepIndex + 1) 步语音与板书…"
 
         let preferredVoice = serviceStore.bindings.teaching.preferredLocalVoiceID
-        let normTarget: LessonSpeechNormalizer.SpeechTarget =
-            (serviceStore.bindings.localVoice.preferLocalNeuTTS && LocalVoiceModelStore.shared.isInstalled(.neuTTSMiniCore))
-            ? .neuTTSChinese
-            : .systemCompatible
-        let norm = LessonSpeechNormalizer.normalizeForSpeech(step.say, target: normTarget)
+        let normTarget = lessonSpeechTarget
+        let norm = NeuTTSMathSpeechNormalizer.normalizeForLesson(step.say, target: normTarget)
         stepTextNormalizationsByStepID[step.stepID] = norm
         syncVoiceContextHints()
 
@@ -2302,7 +2483,7 @@ public final class LessonSessionController {
             let nextIdx = stepIndex + 1
             if !self.isSoundMuted, nextIdx < self.state.plan.steps.count {
                 let nextStep = self.state.plan.steps[nextIdx]
-                let nextNorm = LessonSpeechNormalizer.normalizeForSpeech(nextStep.say, target: normTarget)
+                let nextNorm = NeuTTSMathSpeechNormalizer.normalizeForLesson(nextStep.say, target: normTarget)
                 _ = self.audioEngine.prefetch(
                     originalText: nextStep.say,
                     spokenText: nextNorm.spokenText,
@@ -2698,6 +2879,7 @@ public final class LessonSessionController {
                 self.geometryExplorationNote = "当前处于探索态，原题条件 \(eval.invalidatedGivenIDs.joined(separator: "、")) 已改变。"
             }
             self.persistCurrentHistoryRecord()
+            self.syncGeometrySnapshotProjectionIfActive()
         }
         coord.onObjectInspected = { [weak self] objID in
             guard let self else { return }
@@ -2751,11 +2933,25 @@ public final class LessonSessionController {
     }
 
     private func publishExternalSnapshot() {
-        LessonExternalProjectionHub.shared.update(
+        guard shouldPublishToExternalHub else { return }
+        let hub = LessonExternalProjectionHub.shared
+        hub.update(
             windowID: windowID,
             snapshot: currentSnapshot,
             showSubtitles: showSubtitles && serviceStore.bindings.teaching.showSubtitlesOnExternalDisplay
         )
+        hub.updateDisplayStyle(windowID: windowID, canvasTheme: canvasTheme, boardLayoutMode: boardLayoutMode)
+        if !teacherAnnotationDrawing.strokes.isEmpty {
+            hub.updateTeacherAnnotation(windowID: windowID, drawing: teacherAnnotationDrawing)
+        }
+        if showingOriginalSourceOnly {
+            hub.updateOriginalSourceMode(
+                windowID: windowID,
+                showingOriginalOnly: true,
+                originalImage: originalQuestionImage ?? activeBackdropImage,
+                normalizedViewport: originalQuestionNormalizedViewport
+            )
+        }
     }
 
     // MARK: - 静态工具方法

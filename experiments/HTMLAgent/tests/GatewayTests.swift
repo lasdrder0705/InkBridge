@@ -1,4 +1,4 @@
-// swiftc -swift-version 5 native/Model*.swift tests/GatewayTests.swift -o build/GatewayTests
+// swiftc -swift-version 5 native/Model*.swift native/{AuthoringBridges,NotebookLink,Library}.swift tests/GatewayTests.swift -o build/GatewayTests
 import Foundation
 
 // 请求在 URLProtocol 内完成。使用回环、.invalid 和同源测试地址，禁止向模型服务发出真实请求。
@@ -7,7 +7,7 @@ private final class MockModelProtocol: URLProtocol, @unchecked Sendable {
         case text(Int, String)
         case data([Data], length: Int?)
         case stream([Data], finish: Bool)
-        case trickle(Data, intervalMS: Int, count: Int)
+        case paced([Data], intervalMS: Int, finish: Bool, mime: String = "text/event-stream")
         case redirect
         case error(URLError)
         case hold
@@ -50,16 +50,17 @@ private final class MockModelProtocol: URLProtocol, @unchecked Sendable {
         case .text(let status, let body): reply(status, [Data(body.utf8)], nil)
         case .data(let chunks, let length): reply(200, chunks, length)
         case .stream(let chunks, let finish): reply(200,chunks,nil,type:"text/event-stream; charset=utf-8",finish:finish)
-        case .trickle(let chunk, let intervalMS, let count):
-            let headers = ["Content-Type": "text/event-stream; charset=utf-8"]
+        case .paced(let chunks, let intervalMS, let finish, let mime):
+            let headers = ["Content-Type": "\(mime); charset=utf-8"]
             let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                for _ in 0..<count {
-                    guard let self, self.stopped == false else { return }
+                for (index, chunk) in chunks.enumerated() {
+                    if index > 0 { Thread.sleep(forTimeInterval: Double(intervalMS) / 1000.0) }
+                    guard let self, !self.stopped else { return }
                     self.client?.urlProtocol(self, didLoad: chunk)
-                    Thread.sleep(forTimeInterval: Double(intervalMS) / 1000.0)
                 }
+                if finish, let self, !self.stopped { self.client?.urlProtocolDidFinishLoading(self) }
             }
         case .redirect:
             let target = URL(string: "http://127.0.0.1:9/forbidden")!
@@ -71,8 +72,9 @@ private final class MockModelProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    private var stopped = false
-    override func stopLoading() { stopped = true }
+    private var didStop = false
+    private var stopped: Bool { Self.lock.withLock { didStop } }
+    override func stopLoading() { Self.lock.withLock { didStop = true } }
 }
 
 // 模拟 iPad 切后台/半开 TCP 导致 stopLoading() 后底层迟迟不回调 didFailWithError 的场景。
@@ -123,6 +125,21 @@ private struct GatewayTests {
         } catch {
             precondition(error.localizedDescription.contains(hint), "错误提示应包含 \(hint)")
             precondition(!error.localizedDescription.contains(secret) && !String(describing: error).contains(secret))
+        }
+    }
+
+    @MainActor
+    private static func expectTimeout(_ expected: String, _ operation: () async throws -> [String: Any]) async {
+        let before = MockModelProtocol.count
+        do {
+            _ = try await operation()
+            fatalError("未触发预期超时 \(expected)")
+        } catch ModelGatewayError.timeout(let phase) {
+            precondition(phase.bridgeResponse == ["modelError": "timeout", "phase": expected])
+            precondition(ModelGatewayError.timeout(phase).localizedDescription.contains("超时"))
+            precondition(MockModelProtocol.count == before + 1, "超时不能在传输层悄悄重发请求")
+        } catch {
+            fatalError("未收到正确的超时分型 \(expected)")
         }
     }
 
@@ -251,7 +268,7 @@ private struct GatewayTests {
         MockModelProtocol.prepare(.error(URLError(.cannotConnectToHost, userInfo: [NSLocalizedDescriptionKey: secret])))
         await rejected("无法连接") { try await gateway.request(payload) }
         MockModelProtocol.prepare(.error(URLError(.timedOut)))
-        await rejected("超时") { try await gateway.request(payload) }
+        await expectTimeout("transport") { try await gateway.request(payload) }
         MockModelProtocol.prepare(.data([Data([0xff])], length: nil))
         await rejected("有效") { try await gateway.request(payload) }
         MockModelProtocol.prepare(.data([Data()], length: 1025))
@@ -285,6 +302,7 @@ private struct GatewayTests {
         try await persistenceTests()
         try await catalogTests()
         try await unifiedProviderTests()
+        try await voiceInputBridgeTests()
     }
 
     @MainActor
@@ -461,12 +479,44 @@ private struct GatewayTests {
 
         // 4a. 仅有 SSE 注释心跳无真实输出 -> 触发首包停滞超时
         MockModelProtocol.prepare(.stream([Data(": keep-alive\r\n\r\n".utf8)], finish: false))
-        await rejected("超时") { try await fastGateway.request(streamPayload) }
+        await expectTimeout("first") { try await fastGateway.request(streamPayload) }
+        // 部分代理把 SSE 错标成 JSON。连续心跳也不能算作首个模型输出。
+        let heartbeats = Array(repeating: Data(": keep-alive\r\n\r\n".utf8), count: 30)
+        MockModelProtocol.prepare(.paced(heartbeats, intervalMS: 10, finish: false, mime: "application/json"))
+        await expectTimeout("first") { try await fastGateway.request(streamPayload) }
 
         // 4b. 输出过一段推理后中途停滞不结束 -> 触发流中途停滞超时
         let partialReasoning = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"先思考一步\"}}]}\r\n\r\n"
         MockModelProtocol.prepare(.stream([Data(partialReasoning.utf8)], finish: false))
-        await rejected("超时") { try await fastGateway.request(streamPayload) }
+        await expectTimeout("stall") { try await fastGateway.request(streamPayload, showThoughts: false) }
+        let objectArgs = #"{"html":"填空测试"}"#
+        let objectCall = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"write_document\",\"arguments\":\(objectArgs)}}]}}]}\r\n\r\n"
+        var objectStream = ModelEventStream(provider: .openai, credential: ModelCredentialCheck(key: secret),
+            display: ModelStreamDisplay(key: secret, showThoughts: false, showAnswer: false))
+        objectStream.consume(Data(objectCall.utf8))
+        precondition(objectStream.outputBytes == objectArgs.utf8.count)
+        let objectDelta = objectStream.display!.drain()
+        precondition(objectDelta.toolArgsBytes == objectArgs.utf8.count && objectDelta.text.isEmpty && objectDelta.writing)
+        MockModelProtocol.prepare(.stream([Data(objectCall.utf8)], finish: false))
+        await expectTimeout("stall") { try await fastGateway.request(streamPayload) }
+
+        // 同一 SSE 行跨越多个超时窗口，实际数据持续到达且最后完整结束。
+        // 原生只能在行结束后计入用量，不向编辑器下发任何半截工具参数。
+        let longArgs = #"{"html":""# + String(repeating: "填空", count: 2048) + #""}"#
+        let encoded = try JSONSerialization.data(withJSONObject: longArgs, options: .fragmentsAllowed)
+        let longCall = objectCall.replacingOccurrences(of: objectArgs, with: String(decoding: encoded, as: UTF8.self)) + "data: [DONE]\n\n"
+        let bytes = Data(longCall.utf8)
+        let chunks = stride(from: 0, to: bytes.count, by: 1019).map { bytes[$0..<min($0 + 1019, bytes.count)] }
+        let slowGateway = ModelGateway(testProtocol: MockModelProtocol.self, firstOutputTimeout: 0.16,
+                                       streamStallTimeout: 0.16, maxRequestDuration: 2)
+        _ = try slowGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
+        let before = MockModelProtocol.count
+        var progressValues: [Int] = []
+        MockModelProtocol.prepare(.paced(chunks, intervalMS: 35, finish: true))
+        let reply = try await slowGateway.request(streamPayload, showThoughts: false, showAnswer: false,
+                                                  progress: { n, _ in progressValues.append(n) })
+        precondition(reply["body"] as? String == longCall && MockModelProtocol.count == before + 1)
+        precondition(progressValues == [longArgs.utf8.count])
 
         // 4c. 慢速持续滴流不断刷新 stall 看门狗，仍受单次请求总时长上限（maxRequestDuration）硬收敛
         let totalCapGateway = ModelGateway(
@@ -479,8 +529,8 @@ private struct GatewayTests {
         )
         _ = try totalCapGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
         let tickChunk = Data("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\r\n\r\n".utf8)
-        MockModelProtocol.prepare(.trickle(tickChunk, intervalMS: 20, count: 40))
-        await rejected("超时") { try await totalCapGateway.request(streamPayload) }
+        MockModelProtocol.prepare(.paced(Array(repeating: tickChunk, count: 40), intervalMS: 20, finish: false))
+        await expectTimeout("duration") { try await totalCapGateway.request(streamPayload) }
 
         // 4d. 半开连接僵死：看门狗超时与显式 cancel(runID:) 均通过 cancelGraceTimeout 兜底在短时间内释放 continuation
         let stubbornGateway = ModelGateway(
@@ -546,7 +596,7 @@ private struct GatewayTests {
         _ = try stressGateway.configure(["provider": "openai", "baseURL": base, "model": "test-model", "key": secret])
         for idx in 0..<40 {
             let runID = "stress-\(idx)"
-            MockModelProtocol.prepare(.trickle(tickChunk, intervalMS: 2, count: 30))
+            MockModelProtocol.prepare(.paced(Array(repeating: tickChunk, count: 30), intervalMS: 2, finish: false))
             let reqTask = Task { try await stressGateway.request(["body": #"{"model":"test-model","stream":true}"#, "runID": runID]) }
             try await Task.sleep(for: .milliseconds(idx % 7))
             stressGateway.cancel(runID: runID)
@@ -557,7 +607,7 @@ private struct GatewayTests {
         }
         precondition(stressGateway.trackedRunGenerationCountForTest == 0, "高并发取消与 endRun 清理后 runGenerations 必须保持为空")
 
-        print("通过空 finish_reason 兼容、隐藏思考实时阶段计数、密钥拦截、总时长上限、半开连接兜底、重试退避取消与并发定时器压测全部看门狗测试。")
+        print("通过超时分型、长工具分片、对象参数、隐藏思考、空心跳、密钥拦截、总时长上限、半开连接、取消与并发定时器测试。")
     }
 
     @MainActor
@@ -1105,5 +1155,54 @@ private struct GatewayTests {
         conn.openUnifiedAISettings()
         precondition(provider.openedSettings == 1)
         print("通过统一模型桥接（主模型+独立视觉验收双网关快照、密钥隔离与方案切换）测试。")
+    }
+
+    @MainActor
+    private static func voiceInputBridgeTests() async throws {
+        final class MockVoiceProvider: InkAuthoringVoiceInputProvider {
+            var recording = false
+            var cancelled = 0
+            var localeSeen = ""
+            func startVoiceInput(
+                locale: String,
+                onUpdate: @escaping @MainActor @Sendable (InkAuthoringVoiceInputEvent) -> Void
+            ) async throws -> InkAuthoringVoiceInputEvent {
+                recording = true
+                localeSeen = locale
+                let partial = InkAuthoringVoiceInputEvent(recording: true, text: "帮我画一个椭圆", isFinal: false, level: 0.42, engine: "sensevoice")
+                onUpdate(partial)
+                return InkAuthoringVoiceInputEvent(recording: true, text: "", isFinal: false, level: 0.1, engine: "sensevoice")
+            }
+            func stopVoiceInput() async -> InkAuthoringVoiceInputEvent {
+                recording = false
+                return InkAuthoringVoiceInputEvent(recording: false, text: "帮我画一个椭圆交互演示", isFinal: true, level: 0, engine: "sensevoice")
+            }
+            func cancelVoiceInput() {
+                recording = false
+                cancelled += 1
+            }
+            func voiceInputStatus() async -> InkAuthoringVoiceInputEvent {
+                InkAuthoringVoiceInputEvent(recording: recording, text: "", isFinal: false, level: 0, engine: "sensevoice")
+            }
+        }
+
+        let mock = MockVoiceProvider()
+        AuthoringBridgeHub.fallbackVoiceInputProvider = mock
+        defer { AuthoringBridgeHub.fallbackVoiceInputProvider = nil }
+        guard let active = AuthoringBridgeHub.activeVoiceInputProvider else {
+            fatalError("未注册 fallbackVoiceInputProvider")
+        }
+        var pushed: [InkAuthoringVoiceInputEvent] = []
+        let started = try await active.startVoiceInput(locale: "zh-CN") { pushed.append($0) }
+        precondition(started.recording && started.engine == "sensevoice" && mock.localeSeen == "zh-CN")
+        precondition(pushed.count == 1 && pushed[0].text == "帮我画一个椭圆" && (pushed[0].dictionary["level"] as? Double) == 0.42)
+        let stopped = await active.stopVoiceInput()
+        precondition(!stopped.recording && stopped.isFinal && stopped.text == "帮我画一个椭圆交互演示")
+        precondition(stopped.dictionary["error"] == nil)
+        active.cancelVoiceInput()
+        precondition(mock.cancelled == 1)
+        let status = await active.voiceInputStatus()
+        precondition(!status.recording && status.engine == "sensevoice")
+        print("通过神经网络语音转文字桥接协议（start/partial/stop/cancel/status）测试。")
     }
 }

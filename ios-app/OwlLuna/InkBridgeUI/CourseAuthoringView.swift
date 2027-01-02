@@ -1,5 +1,6 @@
 import SwiftUI
 import CryptoKit
+import Speech
 import InkBridgeKit
 import InkBridgeAuthoring
 
@@ -283,6 +284,7 @@ final class CourseEditingSession: Identifiable {
         presenter: CourseAuthoringPresenter,
         mode: InkAuthoringPresentationMode
     ) -> (controller: InkAuthoringViewController, resuming: Bool) {
+        CourseAuthoringVoiceInputService.installIfNeeded()
         self.presenter = presenter
         if let existing = editor {
             return (existing, true)
@@ -519,7 +521,7 @@ final class CourseEditingSession: Identifiable {
 /// 将 `CoursewareStore` 适配为 `InkAuthoringLibraryProvider`，统一打通书架主入口、笔记内入口、暂存入口与分屏入口的
 /// 「1 HTML = 1 项目文件夹」动态加载、原位覆写更新、显式另存新副本与暂存晋升书架能力。
 @MainActor
-private final class CoursewareLibraryAuthoringAdapter: InkAuthoringLibraryProvider {
+final class CoursewareLibraryAuthoringAdapter: InkAuthoringLibraryProvider {
     let store: CoursewareStore
     weak var session: CourseEditingSession?
     let defaultSubjectID: UUID?
@@ -614,6 +616,40 @@ private final class CoursewareLibraryAuthoringAdapter: InkAuthoringLibraryProvid
 
     func loadPreviousShelfHTML(notebookID: UUID) async throws -> String? {
         try await store.previousAuthoredHTML(for: notebookID)
+    }
+
+    func importShelfPDF(title: String, data: Data, subjectID: UUID?) async throws -> UUID? {
+        guard !data.isEmpty else {
+            throw CoursewareAuthoringError("PDF 内容为空，无法放入书架。")
+        }
+        let cleanTitle = title
+            .replacingOccurrences(of: #"\.pdf$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = cleanTitle.isEmpty ? "新建文档" : String(cleanTitle.prefix(90))
+        let safeFileName = finalTitle
+            .replacingOccurrences(of: #"[/\\:*?"<>|\r\n]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("inkbridge-authoring-pdf-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent((safeFileName.isEmpty ? "文档" : safeFileName) + ".pdf")
+        try data.write(to: fileURL, options: .atomic)
+        let targetSubjectID = subjectID ?? defaultSubjectID
+        let outcome = try await store.importLocalFile(
+            at: fileURL,
+            title: finalTitle,
+            subjectId: targetSubjectID
+        )
+        switch outcome {
+        case .nativePDFNotebook(let notebookID, _):
+            return notebookID
+        case .standalonePDFPackage(let package):
+            try? FileManager.default.removeItem(at: package.bundleDirectoryURL)
+            return nil
+        case .htmlCourseware:
+            return nil
+        }
     }
 }
 
@@ -1187,10 +1223,252 @@ private struct CourseSplitEditorRepresentable: UIViewControllerRepresentable {
     }
 }
 
+/// 面向 Harness 对话输入框的原生神经网络语音转文字服务：
+/// 直接复用软件既有端侧识别链路（`RealtimeAudioEngine` + `SherpaSenseVoiceEngine.shared` SenseVoice-Small int8 + Silero VAD），
+/// 未下载本地模型时自动回退端侧 `SFSpeechRecognizer`，支持点击开始流式转写、再次点击定稿停止及随时取消。
+@MainActor
+final class CourseAuthoringVoiceInputService: InkAuthoringVoiceInputProvider {
+    static let shared = CourseAuthoringVoiceInputService()
+
+    static func installIfNeeded() {
+        InkAuthoringViewController.sharedVoiceInputProvider = shared
+    }
+
+    private let engine = RealtimeAudioEngine()
+    private var isRecording = false
+    private var activeEngineKind = "unavailable"
+    private var committedSegments: [String] = []
+    private var currentPartial = ""
+    private var latestLevel: Double = 0
+    private var lastLevelEmitTime: TimeInterval = 0
+    private var updateHandler: (@MainActor @Sendable (InkAuthoringVoiceInputEvent) -> Void)?
+    private var stopFlushContinuation: CheckedContinuation<Void, Never>?
+    private var sessionToken: UInt64 = 0
+
+    private init() {}
+
+    private var combinedTranscript: String {
+        let joined = committedSegments.joined()
+        if currentPartial.isEmpty { return joined }
+        if joined.isEmpty { return currentPartial }
+        let needsSpace = joined.last?.isASCII == true && currentPartial.first?.isASCII == true
+            && (joined.last?.isLetter == true || joined.last?.isNumber == true)
+            && (currentPartial.first?.isLetter == true || currentPartial.first?.isNumber == true)
+        return needsSpace ? "\(joined) \(currentPartial)" : "\(joined)\(currentPartial)"
+    }
+
+    private func resolveAvailableEngineKind() async -> String {
+        let localVoice = UnifiedAIServiceStore.shared.bindings.localVoice
+        if localVoice.preferLocalSenseVoiceASR, await SherpaSenseVoiceEngine.shared.isAvailable {
+            return "sensevoice"
+        }
+        if !localVoice.preferLocalSenseVoiceASR || localVoice.fallbackToSystemVoiceWhenModelMissing {
+            if SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))?.isAvailable == true
+                || SFSpeechRecognizer()?.isAvailable == true {
+                return "system"
+            }
+        }
+        return "unavailable"
+    }
+
+    func voiceInputStatus() async -> InkAuthoringVoiceInputEvent {
+        let kind = isRecording ? activeEngineKind : await resolveAvailableEngineKind()
+        return InkAuthoringVoiceInputEvent(
+            recording: isRecording,
+            text: combinedTranscript,
+            isFinal: !isRecording && !combinedTranscript.isEmpty,
+            level: isRecording ? latestLevel : 0,
+            engine: kind
+        )
+    }
+
+    func startVoiceInput(
+        locale: String,
+        onUpdate: @escaping @MainActor @Sendable (InkAuthoringVoiceInputEvent) -> Void
+    ) async throws -> InkAuthoringVoiceInputEvent {
+        cancelVoiceInput()
+
+        sessionToken &+= 1
+        let expectedToken = sessionToken
+        updateHandler = onUpdate
+        committedSegments.removeAll(keepingCapacity: true)
+        currentPartial = ""
+        latestLevel = 0
+        lastLevelEmitTime = 0
+
+        let trimmedLocale = locale.trimmingCharacters(in: .whitespacesAndNewlines)
+        engine.preferredSpeechLocale = trimmedLocale.isEmpty ? "zh-CN" : trimmedLocale
+        engine.extraContextualStrings = [
+            "HTML", "CSS", "JavaScript", "SVG", "Canvas", "KaTeX", "Markdown",
+            "课件", "交互", "公式", "函数", "几何", "画布", "代码"
+        ]
+        engine.onMicLevelChanged = { [weak self] level in
+            guard let self, self.sessionToken == expectedToken, self.isRecording else { return }
+            let clamped = min(1.0, max(0.0, level))
+            self.latestLevel = clamped
+            let now = CACurrentMediaTime()
+            guard now - self.lastLevelEmitTime >= 0.065 else { return }
+            self.lastLevelEmitTime = now
+            self.updateHandler?(InkAuthoringVoiceInputEvent(
+                recording: true,
+                text: self.combinedTranscript,
+                isFinal: false,
+                level: clamped,
+                engine: self.activeEngineKind
+            ))
+        }
+        engine.onFallbackTranscript = { [weak self] text, isFinal in
+            guard let self, self.sessionToken == expectedToken else { return }
+            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isFinal {
+                if !cleaned.isEmpty {
+                    self.committedSegments.append(cleaned)
+                }
+                self.currentPartial = ""
+                if let cont = self.stopFlushContinuation {
+                    self.stopFlushContinuation = nil
+                    cont.resume()
+                    return
+                }
+            } else {
+                self.currentPartial = cleaned
+            }
+            guard self.isRecording else { return }
+            self.updateHandler?(InkAuthoringVoiceInputEvent(
+                recording: true,
+                text: self.combinedTranscript,
+                isFinal: false,
+                level: self.latestLevel,
+                engine: self.activeEngineKind
+            ))
+        }
+        engine.onRecognitionError = { [weak self] message in
+            guard let self, self.sessionToken == expectedToken, self.isRecording else { return }
+            self.finishWithExternalStop(error: message)
+        }
+        engine.onAudioInterrupted = { [weak self] reason in
+            guard let self, self.sessionToken == expectedToken, self.isRecording else { return }
+            self.finishWithExternalStop(error: reason)
+        }
+        engine.onGiveWayToRecording = { [weak self] reason in
+            guard let self, self.sessionToken == expectedToken, self.isRecording else { return }
+            self.finishWithExternalStop(error: reason)
+        }
+
+        do {
+            try await engine.start(
+                inputSampleRate: 16_000,
+                outputSampleRate: 24_000,
+                enableBargeIn: false,
+                useFallbackSpeechRecognition: true
+            )
+        } catch {
+            clearEngineCallbacks()
+            updateHandler = nil
+            isRecording = false
+            activeEngineKind = "unavailable"
+            throw error
+        }
+
+        guard sessionToken == expectedToken else {
+            engine.stop()
+            clearEngineCallbacks()
+            return InkAuthoringVoiceInputEvent(recording: false, text: "", isFinal: false, level: 0, engine: "unavailable")
+        }
+
+        isRecording = true
+        activeEngineKind = engine.isUsingLocalSenseVoiceASR ? "sensevoice" : "system"
+        return InkAuthoringVoiceInputEvent(
+            recording: true,
+            text: "",
+            isFinal: false,
+            level: 0,
+            engine: activeEngineKind
+        )
+    }
+
+    func stopVoiceInput() async -> InkAuthoringVoiceInputEvent {
+        guard isRecording else {
+            return await voiceInputStatus()
+        }
+        let expectedToken = sessionToken
+        let kind = activeEngineKind
+        isRecording = false
+        engine.setMuted(true, flushPendingSpeech: true)
+
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard let self, self.sessionToken == expectedToken, let cont = self.stopFlushContinuation else { return }
+            self.stopFlushContinuation = nil
+            cont.resume()
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            guard self.sessionToken == expectedToken else {
+                cont.resume()
+                return
+            }
+            self.stopFlushContinuation = cont
+        }
+        timeoutTask.cancel()
+
+        let finalText = combinedTranscript
+        engine.stop()
+        clearEngineCallbacks()
+        committedSegments.removeAll(keepingCapacity: true)
+        currentPartial = ""
+        latestLevel = 0
+        updateHandler = nil
+        return InkAuthoringVoiceInputEvent(
+            recording: false,
+            text: finalText,
+            isFinal: true,
+            level: 0,
+            engine: kind
+        )
+    }
+
+    func cancelVoiceInput() {
+        sessionToken &+= 1
+        isRecording = false
+        if let cont = stopFlushContinuation {
+            stopFlushContinuation = nil
+            cont.resume()
+        }
+        engine.stop()
+        clearEngineCallbacks()
+        committedSegments.removeAll(keepingCapacity: true)
+        currentPartial = ""
+        latestLevel = 0
+        updateHandler = nil
+    }
+
+    private func finishWithExternalStop(error: String) {
+        let finalText = combinedTranscript
+        let kind = activeEngineKind
+        let handler = updateHandler
+        cancelVoiceInput()
+        handler?(InkAuthoringVoiceInputEvent(
+            recording: false,
+            text: finalText,
+            isFinal: !finalText.isEmpty,
+            level: 0,
+            engine: kind,
+            error: error
+        ))
+    }
+
+    private func clearEngineCallbacks() {
+        engine.onMicLevelChanged = nil
+        engine.onFallbackTranscript = nil
+        engine.onRecognitionError = nil
+        engine.onAudioInterrupted = nil
+        engine.onGiveWayToRecording = nil
+    }
+}
+
 /// 嵌入式分屏 AI 开发工坊 SwiftUI 宿主（内置 `.ignoresSafeArea(.keyboard)` 避免与 `LabHost.KeyboardOverlap` 双重扣减键盘高度）。
 struct CourseSplitEditorHost: View {
     @Environment(\.windowChromeMetrics) private var windowChromeMetrics
-    @State private var liveVoice = LiveVoiceSessionController()
 
     let session: CourseEditingSession
     let presenter: CourseAuthoringPresenter
@@ -1213,16 +1491,11 @@ struct CourseSplitEditorHost: View {
         // iPad 下同时忽略垂直容器安全区防止分屏底白。
         .ignoresSafeArea(.container, edges: Device.isPad ? .vertical : [])
         .ignoresSafeArea(.keyboard)
-        .overlay(alignment: .bottomTrailing) {
-            LiveVoiceFloatingPill(controller: liveVoice, compact: !isExpanded)
-                .padding(.trailing, 14)
-                .padding(.bottom, 84)
-        }
         .onAppear {
-            liveVoice.attachHarness(bridge: .shared)
+            CourseAuthoringVoiceInputService.installIfNeeded()
         }
         .onDisappear {
-            liveVoice.stop()
+            CourseAuthoringVoiceInputService.shared.cancelVoiceInput()
         }
     }
 }
@@ -1244,7 +1517,6 @@ private struct CourseEditorHost: UIViewControllerRepresentable {
 
 private struct CourseAuthoringCoverContent: View {
     @Environment(\.windowChromeMetrics) private var windowChromeMetrics
-    @State private var liveVoice = LiveVoiceSessionController()
     let session: CourseEditingSession
     let presenter: CourseAuthoringPresenter
 
@@ -1255,17 +1527,12 @@ private struct CourseAuthoringCoverContent: View {
             .statusBarHidden(Device.isPad)
             .persistentSystemOverlays(Device.isPad ? .hidden : .automatic)
             .ignoresSafeArea(.keyboard)
-            .overlay(alignment: .bottomTrailing) {
-                LiveVoiceFloatingPill(controller: liveVoice, compact: false)
-                    .padding(.trailing, 18)
-                    .padding(.bottom, 84)
-            }
             .interactiveDismissDisabled()
             .onAppear {
-                liveVoice.attachHarness(bridge: .shared)
+                CourseAuthoringVoiceInputService.installIfNeeded()
             }
             .onDisappear {
-                liveVoice.stop()
+                CourseAuthoringVoiceInputService.shared.cancelVoiceInput()
             }
     }
 }

@@ -64,6 +64,7 @@ struct ClassicPaperEditorView: View {
     @State private var showingPhotoPicker = false
     @State private var photoItem: PhotosPickerItem?
     @State private var exportJob: ExportJob?
+    @State private var showingFormatExportSheet = false
     @State private var errorMessage: String?
 
     // 投屏与系统屏幕镜像自动共享状态（与激光笔工具解耦：边投屏边书写，切笔不断开外接屏）
@@ -157,6 +158,36 @@ struct ClassicPaperEditorView: View {
                         .padding(.top, 14)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
+            }
+            .sheet(isPresented: $showingFormatExportSheet) {
+                DocumentExportSheet(
+                    documentTitle: document.title,
+                    availableFormats: [.pdf, .html],
+                    onOpenAdvancedPDF: {
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(220))
+                            exportJob = ExportJob(document: document, choosing: true, current: session.currentPage)
+                        }
+                    },
+                    performExport: { format, progress in
+                        let input = NotebookExporter.Input(document: document)
+                        switch format {
+                        case .pdf:
+                            var opts = NotebookExporter.Options()
+                            opts.evenHighlights = EvenHighlights.isOn
+                            let url = try await NotebookExporter.export(input, options: opts, progress: progress)
+                            return [url]
+                        case .html:
+                            let opts = NotebookHTMLExporter.Options(paper: true, evenHighlights: EvenHighlights.isOn)
+                            let url = try await NotebookHTMLExporter.export(input, options: opts, progress: progress)
+                            return [url]
+                        case .snapshotPNG:
+                            let urls = try await NotebookExporter.exportImages(input, progress: progress)
+                            return urls
+                        }
+                    }
+                )
+                .appModels()
             }
             .sheet(item: $exportJob) { job in
                 ExportSheet(job: job)
@@ -482,7 +513,9 @@ struct ClassicPaperEditorView: View {
             isPageDrawerOpen: showPageDrawer,
             onBackToLibrary: leaveEditor,
             onShare: {
-                exportJob = ExportJob(document: document, choosing: true, current: session.currentPage)
+                openStylePopoverTool = nil
+                showProjectionBubble = false
+                showingFormatExportSheet = true
             },
             onUndo: { document.undoManager.undo() },
             onRedo: { document.undoManager.redo() },
@@ -766,7 +799,9 @@ struct ClassicPaperEditorView: View {
                     }
                 },
                 onShare: {
-                    exportJob = ExportJob(document: document, choosing: true, current: session.currentPage)
+                    openStylePopoverTool = nil
+                    showProjectionBubble = false
+                    showingFormatExportSheet = true
                 },
                 onInsert: {
                     openStylePopoverTool = nil

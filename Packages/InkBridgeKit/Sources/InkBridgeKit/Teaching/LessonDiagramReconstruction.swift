@@ -2,6 +2,21 @@ import Foundation
 
 /// 备图阶段只构造题面给出的关系。几何图元和后续高亮引用同一组画板点。
 public enum LessonDiagramReconstruction {
+    /// 直传拍题只给模型明确提供的坐标排布点名，不解析题干，也不补点、补线或改坐标。
+    static func labelSuppliedPoints(_ draft: LessonStep, known: [String: LessonPoint]) -> LessonStep {
+        var diagram = Diagram(draft, knownPoints: known)
+        let names = Set(diagram.points.keys)
+        diagram.labels = names
+        diagram.step.ops.removeAll { item in
+            guard case .text(_, let label, _, _) = item.op else { return false }
+            return names.contains(LessonSafetyValidator.canonicalPointName(label))
+        }
+        diagram.indexEdges()
+        diagram.labelPoints()
+        if diagram.step.ops != draft.ops { diagram.step.assignedVertices = [] }
+        return diagram.step
+    }
+
     public static func rebuild(_ draft: LessonStep, statement: String) -> LessonStep {
         let source = statement.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = normalized(source.isEmpty ? draft.problemText ?? "" : source)
@@ -29,6 +44,7 @@ public enum LessonDiagramReconstruction {
             .precomposedStringWithCompatibilityMapping.filter { !$0.isWhitespace && $0 != "$" }
         for (pattern, replacement) in [
             (#"\\(?:triangle|Delta)"#, "△"), (#"\\angle"#, "∠"), (#"\\odot"#, "⊙"),
+            (#"\\parallel|//"#, "∥"), (#"\\perp"#, "⊥"),
             (#"\\(?:left|right|[,;!()\[\]])"#, ""), (#"\\(?:mathrm|text|mathbf)\{([A-Za-z0-9]+)\}"#, "$1"),
             (#"[／∕⁄]"#, "/"), (#"−"#, "-"), (#"\^\{2\}"#, "^2"),
             (#"([A-Z])_\{?([0-9]{1,2})\}?"#, "$1$2"),
@@ -347,7 +363,10 @@ public enum LessonDiagramReconstruction {
                 case .segment where names.count == 2:
                     let start = ref.utf16Range.start
                     let before = (text as NSString).substring(with: NSRange(location: max(0, start - 3), length: min(3, start)))
+                    let end = ref.utf16Range.end
+                    let after = (text as NSString).substring(with: NSRange(location: end, length: min(1, (text as NSString).length - end)))
                     if ["线段", "直线", "射线", "边"].contains(ref.prefix)
+                        || before.hasSuffix("∥") || before.hasSuffix("⊥") || after == "∥" || after == "⊥"
                         || match("(?<![不勿未])连[接结]$", in: before) != nil {
                         connect(names[0], names[1])
                     }
@@ -392,6 +411,7 @@ public enum LessonDiagramReconstruction {
             guard !positions.isEmpty else { return }
             let center = rings.first?.center ?? positions.reduce(.zero, +) * (1 / Double(positions.count))
             for name in labels.subtracting(taken).sorted() {
+                guard step.ops.count < LessonProtocolLimits.maxExternalOpsPerStep else { break }
                 guard let point = points[name], VertexLabelAllocator.isVertexName(name) else { continue }
                 let angle = atan2(point.y - center.y, point.x - center.x)
                 var best = -Double.infinity, offset = Point.zero
@@ -417,5 +437,70 @@ public enum LessonDiagramReconstruction {
                 add(.point(name: name, at: .named(name), color: .vertexInk, dx: offset.x, dy: offset.y))
             }
         }
+    }
+}
+
+extension LessonDiagramReconstruction {
+    /// 旧记录或重试后仍只有题干时，按已知角比与共线关系作图。坐标仅作示意，
+    /// 不从示意长度反推条件，也不覆盖模型及学生已经确认的布局。
+    static func parallelRayOutline(statement: String) -> LessonStep? {
+        let text = normalized(statement).replacingOccurrences(of: "∶", with: ":")
+        let label = "(\(name))"
+        guard let parallel = match("\(label)\(label)∥\(label)\(label)", in: text),
+              !text.contains("不平行"), !text.contains("垂直"), !text.contains("⊥") else { return nil }
+        let (left, right, lowerLeft, lowerRight) = (parallel[1], parallel[2], parallel[3], parallel[4])
+        // 从平行线各取一条射线。两个邻角必须共用同一条分割射线，外侧两边交于同一点。
+        let ratio = "∠\(label)\(label)\(label):∠\\3\\2"
+        let weight = #"=([0-9]+(?:\.[0-9]+)?):([0-9]+(?:\.[0-9]+)?)"#
+        guard let top = match(ratio + right + weight, in: text),
+              let bottom = match(ratio + lowerLeft + weight, in: text),
+              top[1] == bottom[1] else { return nil }
+        let (apex, upper, outer, lower, joint) = (top[1], top[2], top[3], bottom[2], bottom[3])
+        let names = [left,right,lowerLeft,lowerRight,apex,upper,outer,lower,joint]
+        guard Set(names).count == names.count,
+              text.contains("\(upper)在\(left)\(right)上"),
+              text.contains("\(lower)在\(lowerLeft)\(lowerRight)上"),
+              text.contains("\(joint)在射线\(outer)\(upper)的延长线"),
+              text.contains("\(left)\(right)上方"), text.contains("之间"),
+              let apexAngle = match("∠\(upper)\(apex)\(lower)=([α-ωa-z]|[0-9.]+°)", in: text)?[1] else { return nil }
+        let value = apexAngle.hasSuffix("°") ? String(apexAngle.dropLast())
+            : match(apexAngle + #"=([0-9.]+)°"#, in: text)?[1]
+        guard let value, let degrees = Double(value), (5...135).contains(degrees),
+              let a = Double(top[4]), let b = Double(top[5]), let c = Double(bottom[4]), let d = Double(bottom[5]),
+              [a,b,c,d].allSatisfy({ $0.isFinite && $0 > 0 }) else { return nil }
+
+        // 两个相对水平线的整角之和为 180° 加顶角，分割射线按各自给出的比例确定。
+        func direction(_ angle: Double) -> Point {
+            Point(x: cos(angle * .pi / 180), y: sin(angle * .pi / 180))
+        }
+        func cross(_ p: Point, _ q: Point) -> Double { p.x * q.y - p.y * q.x }
+        let upperAngle = 90 + degrees / 4
+        let lowerAngle = 180 + degrees - upperAngle
+        let topSplit = upperAngle * (b / (a+b)), bottomSplit = lowerAngle * (d / (c+d))
+        guard lowerAngle < 175, (4...80).contains(topSplit), (4...80).contains(bottomSplit) else { return nil }
+        let axis = direction(topSplit)
+        let bend = axis * -1
+        let foot = bend + direction(-bottomSplit) * 0.25
+        let first = direction(upperAngle), second = direction(180 - lowerAngle)
+        let t = cross(foot, second) / cross(first, second)
+        let tip = first * t, end = axis * 0.43
+        guard tip.isFinite, tip.y > 0, foot.y < bend.y, tip.x > foot.x else { return nil }
+        let xMin = min(bend.x, foot.x, tip.x) - 0.15, xMax = end.x + 0.12
+        let yMax = max(tip.y, end.y), scale = min(450 / (xMax - xMin), 420 / (yMax - foot.y))
+        let center = Point(x: (xMin + xMax) / 2, y: (yMax + foot.y) / 2)
+        let positions: [Point] = [.init(x: xMin, y: 0), .init(x: xMax, y: 0),
+            .init(x: xMin, y: foot.y), .init(x: xMax, y: foot.y), tip, .zero, end, foot, bend]
+        let anchors = zip(names, positions).map { name, point in
+            let delta = (point - center) * scale
+            return LessonAnchorSpec(name: name, point: Point(x: 275 + delta.x, y: 274 - delta.y))
+        }
+        for (i, anchor) in anchors.enumerated() {
+            guard anchors.dropFirst(i + 1).allSatisfy({ $0.point.distance(to: anchor.point) >= 21 }) else { return nil }
+        }
+        let pairs = [(left,right), (lowerLeft,lowerRight), (outer,joint), (upper,apex), (apex,lower), (lower,joint)]
+        let ops = pairs.map { a, b in
+            LessonStepOperation(op: .line(from: .named(a), to: .named(b), color: .defaultBlue, dashed: false))
+        }
+        return LessonStep(say: "", ops: ops, anchors: anchors, problemText: statement)
     }
 }

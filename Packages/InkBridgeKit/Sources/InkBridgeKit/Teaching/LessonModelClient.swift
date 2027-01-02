@@ -10,6 +10,7 @@ public enum LessonModelClientError: Error, Equatable, Sendable, LocalizedError {
     case emptyModelName
     case unsupportedProtocol(AIProtocolKind)
     case visionRequiredButUnsupported(model: String)
+    case originalPhotoUnavailable
     case httpError(statusCode: Int, redactedMessage: String)
     case transportFailure(String)
     case cancelled
@@ -29,7 +30,9 @@ public enum LessonModelClientError: Error, Equatable, Sendable, LocalizedError {
         case .unsupportedProtocol(let kind):
             return "协议「\(kind.displayName)」暂不支持实时讲题流式通道。"
         case .visionRequiredButUnsupported(let model):
-            return "当前讲题模型「\(model)」不支持识图，无法查看题图；请更换多模态模型或补充文字描述。"
+            return "当前讲题模型「\(model)」无法接收图片，请在 AI 设置中选择支持识图的讲题模型。"
+        case .originalPhotoUnavailable:
+            return "当前没有可发送的原题图片，请重新选择照片。"
         case .httpError(let status, let msg):
             return "讲题服务返回错误（HTTP \(status)）：\(msg)"
         case .transportFailure(let msg):
@@ -64,6 +67,10 @@ public struct LessonModelRequest: Sendable {
     public var contextPayload: LessonContextPayload
     public var attachments: [LessonImageAttachment]
     public var requiresVision: Bool
+    /// 拍题原图是输入的一部分，不能因模型能力、附件上限或纠错改为纯文本。
+    public var requiresOriginalPhoto: Bool
+    /// 备图响应不参与语音播放，允许只返回图元和题干。
+    var isPhotoPreparation = false
     public var conversationHistory: [(role: String, content: String)]
     public var toolCallHistory: [LessonToolCallExchange]
     public var repairMessage: String?
@@ -77,6 +84,7 @@ public struct LessonModelRequest: Sendable {
         contextPayload: LessonContextPayload,
         attachments: [LessonImageAttachment] = [],
         requiresVision: Bool = false,
+        requiresOriginalPhoto: Bool = false,
         conversationHistory: [(role: String, content: String)] = [],
         toolCallHistory: [LessonToolCallExchange] = [],
         repairMessage: String? = nil,
@@ -95,7 +103,8 @@ public struct LessonModelRequest: Sendable {
         )
         self.contextPayload = contextPayload
         self.attachments = attachments
-        self.requiresVision = requiresVision
+        self.requiresVision = requiresVision || requiresOriginalPhoto
+        self.requiresOriginalPhoto = requiresOriginalPhoto
         self.conversationHistory = conversationHistory
         self.toolCallHistory = toolCallHistory
         self.repairMessage = repairMessage
@@ -301,13 +310,24 @@ public struct LessonSSELineParser: Sendable {
 
     // MARK: OpenAI Chat Completions
 
+    /// 部分多模态兼容接口以文本块数组返回正式内容。禁止把思考或工具块混入画板协议。
+    private static func chatText(_ content: Any?) -> String {
+        if let text = content as? String { return text }
+        guard let parts = content as? [[String: Any]] else { return "" }
+        return parts.compactMap { part -> String? in
+            guard let type = part["type"] as? String, type == "text" || type == "output_text" else { return nil }
+            return part["text"] as? String
+        }.joined()
+    }
+
     private mutating func parseOpenAIChatJSON(_ json: [String: Any]) -> [LessonSSEChunkOutput] {
         guard let choices = json["choices"] as? [[String: Any]], let first = choices.first else { return [] }
         var out: [LessonSSEChunkOutput] = []
 
         if let delta = first["delta"] as? [String: Any] {
             // 显式忽略 reasoning_content / thinking，仅提取正式内容
-            if let content = delta["content"] as? String, !content.isEmpty {
+            let content = Self.chatText(delta["content"])
+            if !content.isEmpty {
                 out.append(.textDelta(content))
             }
             if let toolCalls = delta["tool_calls"] as? [[String: Any]] {
@@ -349,7 +369,8 @@ public struct LessonSSELineParser: Sendable {
         guard let choices = json["choices"] as? [[String: Any]],
               let message = choices.first?["message"] as? [String: Any] else { return [] }
         var out: [LessonSSEChunkOutput] = []
-        if let content = message["content"] as? String, !content.isEmpty {
+        let content = Self.chatText(message["content"])
+        if !content.isEmpty {
             out.append(.textDelta(content))
         }
         if let toolCalls = message["tool_calls"] as? [[String: Any]] {
@@ -589,13 +610,21 @@ public final class HTTPLessonModelTransport: LessonModelTransport, @unchecked Se
         let model = endpoint.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { throw LessonModelClientError.emptyModelName }
 
-        // 纯文本模型处理：若已有本机 OCR 或题面摘要，降级为纯文本讲解并显式声明；仅当既无视觉能力又完全无题面文字时才阻断报错
-        let hasTextMaterial = !request.contextPayload.material.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || !(request.contextPayload.sourceImage?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         var effectiveContext = request.contextPayload
         var allowedAttachments = Array(request.attachments.prefix(max(0, endpoint.capabilities.maxImageAttachments)))
 
-        if (request.requiresVision || !request.attachments.isEmpty) && !endpoint.capabilities.supportsVision {
+        if request.requiresOriginalPhoto {
+            guard endpoint.capabilities.supportsVision, endpoint.capabilities.maxImageAttachments > 0 else {
+                throw LessonModelClientError.visionRequiredButUnsupported(model: model)
+            }
+            // 拍题约定第一张为所选原图。不得用第二张批注或补充图替代缺失的原图。
+            guard let original = allowedAttachments.first, !original.data.isEmpty else {
+                throw LessonModelClientError.originalPhotoUnavailable
+            }
+        } else if (request.requiresVision || !request.attachments.isEmpty) && !endpoint.capabilities.supportsVision {
+            // 保留旧笔记已有文字材料时的纯文本兼容模式。
+            let hasTextMaterial = !request.contextPayload.material.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !(request.contextPayload.sourceImage?.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             if hasTextMaterial {
                 allowedAttachments = []
                 let textOnlyNote = "当前为纯文本模型，基于本机 OCR 题面讲解（未上传原图）。"
@@ -932,7 +961,8 @@ public final class HTTPLessonModelTransport: LessonModelTransport, @unchecked Se
                     let useTools = request.endpoint.resolvedOutputProtocol == .toolCall
                     let maxRounds = useTools && request.repairMessage == nil ? LessonProtocolLimits.maxStepsPerTurn : 1
                     var currentRequest = request
-                    var stepDecoder = LessonStreamDecoder(capabilities: request.endpoint.capabilities)
+                    var stepDecoder = LessonStreamDecoder(capabilities: request.endpoint.capabilities,
+                                                          isPhotoPreparation: request.isPhotoPreparation)
                     var acceptedSent = false
                     var lastStepWaitsForStudent = false
 
@@ -1350,7 +1380,7 @@ public final class LessonModelClient: Sendable {
                         }
                     }
 
-                    // 缺图与协议错误共用既有的一次纠错额度，不重复整轮讲稿或重发附件。
+                    // 缺图与协议错误共用既有的一次纠错额度，不重复整轮讲稿。
                     try Task.checkCancellation()
                     let missingDiagram = checkDiagram && (!initialSteps.isEmpty || pendingRepairRejection != nil)
                         && totalValidated < LessonProtocolLimits.maxStepsPerTurn
@@ -1375,8 +1405,14 @@ public final class LessonModelClient: Sendable {
                             failedStepExcerpt: rej.excerpt,
                             outputProtocol: request.endpoint.resolvedOutputProtocol
                         )
-                        repairReq.attachments = []
-                        repairReq.requiresVision = false
+                        if request.requiresOriginalPhoto {
+                            // 纠错是独立请求，模型仍然需要看到题图和学生指定的题号。
+                            repairReq.repairMessage = (repairReq.repairMessage ?? "") + "\n"
+                                + LessonPromptBuilder.renderUserMessage(for: request.contextPayload)
+                        } else {
+                            repairReq.attachments = []
+                            repairReq.requiresVision = false
+                        }
                         for try await repairEvent in transport.streamTurn(repairReq) {
                             if Task.isCancelled { throw LessonModelClientError.cancelled }
                             switch repairEvent {
@@ -1412,14 +1448,24 @@ public final class LessonModelClient: Sendable {
     }
 
     /// 只用于首次拍题。题面准备和解题同时开始，对外先交付题面，再按原顺序交付讲解。
-    public func runPhotoTurn(_ request: LessonModelRequest) -> AsyncThrowingStream<LessonPhotoTurnEvent, Error> {
-        runPhotoTurn(request, preparationTimeout: .seconds(12))
+    public func runPhotoTurn(
+        _ request: LessonModelRequest, source: LessonSource? = nil
+    ) -> AsyncThrowingStream<LessonPhotoTurnEvent, Error> {
+        // 视觉模型可能在输出完整图元前仍在思考。与讲题请求共用服务超时，避免提前掐断正常回包。
+        let seconds = source?.photoLayout == .vectorBoard ? request.endpoint.timeoutSeconds : 12
+        return runPhotoTurn(request, source: source, preparationTimeout: .seconds(seconds))
     }
 
     func runPhotoTurn(
-        _ request: LessonModelRequest, preparationTimeout: Duration
+        _ request: LessonModelRequest, source: LessonSource? = nil, preparationTimeout: Duration
     ) -> AsyncThrowingStream<LessonPhotoTurnEvent, Error> {
-        photoTurns.stream(request, transport: transport, timeout: preparationTimeout) { [self] in
+        var photo = request
+        if let source, source.kind == .photoAttachment, source.photoLayout == .vectorBoard {
+            photo.requiresVision = true
+            photo.requiresOriginalPhoto = true
+            photo.contextPayload = LessonPromptBuilder.originalPhotoContext(photo.contextPayload, source: source)
+        }
+        return photoTurns.stream(photo, source: source, transport: transport, timeout: preparationTimeout) { [self] in
             runTurn($0)
         }
     }

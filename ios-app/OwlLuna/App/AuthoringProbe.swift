@@ -407,9 +407,16 @@ private final class AuthoringProbe {
         report.passed.append(stage)
         stage = "本机模拟 · 存入临时书架并逐字比对"
         try await press(web, "#note-publish")
-        try await closeAndWait(web, "#note-copy")
-        guard let opened else { throw CoursewareAuthoringError("未保存临时课件") }
-        try ensure(try await store.authoringSource(for: opened.id).html == html)
+        try await press(web, "#note-copy")
+        try await wait {
+            if let failure = try? await web.evaluateJavaScript("document.querySelector('#form-error')?.textContent || ''") as? String,
+               !failure.isEmpty { throw CoursewareAuthoringError(failure) }
+            return (try? await web.evaluateJavaScript("!document.querySelector('#modal').open") as? Bool) == true
+                && !store.items.isEmpty
+        }
+        try await closeAndWait(web, "#note-back")
+        guard let saved = opened ?? store.items.first else { throw CoursewareAuthoringError("未保存临时课件") }
+        try ensure(try await store.authoringSource(for: saved.id).html == html)
         report.passed.append(stage)
 
         // The explicit stop button is independent from Back. A previously
@@ -898,12 +905,30 @@ private final class AuthoringProbe {
         } else {
             stage = "从书架创建课件"
             presenter.create(in: store, subject: nil, start: .new)
-            let blank = try await shell()
+            let blank = try await shell(checkToolbar: false)
+            if (try? await blank.evaluateJavaScript("!!document.querySelector('#app.chat-only')") as? Bool) == true {
+                try await press(blank, "#work-key")
+            }
+            try await wait {
+                (try? await blank.evaluateJavaScript("""
+                (()=>{const top=document.querySelector('.topbar'),btn=document.querySelector('#note-publish');
+                  return !!top && !!btn && top.scrollWidth<=innerWidth+2 && btn.getBoundingClientRect().right<=innerWidth+1 && btn.offsetWidth>0})()
+                """) as? Bool) == true
+            }
             try await typeHTML(blank, html)
             try await press(blank, "#note-publish")
             try await script(blank, "document.querySelector('#note-title').value='临时课件'")
-            try await closeAndWait(blank, "#note-copy")
-            guard let copy = opened, copy.title == "临时课件" else { throw CoursewareAuthoringError("未创建课件") }
+            try await press(blank, "#note-copy")
+            try await wait {
+                if let failure = try? await blank.evaluateJavaScript("document.querySelector('#form-error')?.textContent || ''") as? String,
+                   !failure.isEmpty { throw CoursewareAuthoringError(failure) }
+                return (try? await blank.evaluateJavaScript("!document.querySelector('#modal').open") as? Bool) == true
+                    && store.items.contains(where: { $0.title == "临时课件" })
+            }
+            try await closeAndWait(blank, "#note-back")
+            guard let copy = store.items.first(where: { $0.title == "临时课件" }) else {
+                throw CoursewareAuthoringError("未创建课件")
+            }
             item = copy
             opened = nil
         }
@@ -970,7 +995,9 @@ private final class AuthoringProbe {
         stage = "阻止改掉有笔迹的页标识"
         try await typeHTML(edit, html.replacingOccurrences(of: "data-slide=\"two\"", with: "data-slide=\"new\""))
         try await press(edit, "#note-publish")
-        try ensure(try await edit.evaluateJavaScript("!!document.querySelector('#note-copy')&&!document.querySelector('#note-apply')") as? Bool == true)
+        try await wait {
+            (try? await edit.evaluateJavaScript("!!document.querySelector('#modal')?.open && !!document.querySelector('#note-copy') && !!document.querySelector('#note-apply') && (document.querySelector('#modal-body')?.textContent || '').includes('已批注')") as? Bool) == true
+        }
         try await press(edit, "#close-modal")
         report.passed.append(stage)
 
@@ -988,7 +1015,18 @@ private final class AuthoringProbe {
         report.passed.append(stage)
         stage = "确认写回原笔记"
         try await press(resumed, "#note-publish")
-        try await closeAndWait(resumed, "#note-apply")
+        try await Task.sleep(for: .milliseconds(150))
+        if (try? await resumed.evaluateJavaScript("!!document.querySelector('#modal')?.open && !!document.querySelector('#note-apply')") as? Bool) == true {
+            try await press(resumed, "#note-apply")
+        }
+        try await wait {
+            if let failure = try? await resumed.evaluateJavaScript("document.querySelector('#form-error')?.textContent || ''") as? String,
+               !failure.isEmpty { throw CoursewareAuthoringError(failure) }
+            let modalClosed = (try? await resumed.evaluateJavaScript("!document.querySelector('#modal')?.open") as? Bool) == true
+            let synced = (try? await store.authoringSource(for: item.id).html) == updated
+            return modalClosed && synced
+        }
+        try await closeAndWait(resumed, "#note-back")
         stage = "恢复原笔记页码"
         do {
             try await wait { !workspace.isWebLoading && page.title == "课件改稿" && workspace.lastWebSceneKey == "slide:two" }
@@ -1015,18 +1053,34 @@ private final class AuthoringProbe {
         try ensure(store.items.count == countBeforeBG && bgHTML == bgUpdated)
         let savedAfterBG = store.loadSceneLayer(itemID: item.id, sceneKey: "slide:two")
         try ensure(try PKDrawing(data: savedAfterBG.drawingData).strokes.count == 1)
-        // 恢复回 updated 以继续原有后续断言
+        // 恢复回 storedHTML → updated，保持 previousAuthoredHTML == storedHTML 以供下一步「预览上一版」校验
+        _ = try await store.applyAuthoredHTML(storedHTML, to: item.id, expectedRevision: nil, editorSessionID: nil, allowBackgroundAnnotationChanges: true)
         _ = try await store.applyAuthoredHTML(updated, to: item.id, expectedRevision: nil, editorSessionID: nil, allowBackgroundAnnotationChanges: true)
         report.passed.append(stage)
         stage = "预览上一版并另存完整素材包"
+        try await wait { !workspace.isWebLoading }
         presenter.edit(workspace, in: store)
         let history = try await shell()
+        try await typeHTML(history, updated.replacingOccurrences(of: "data-slide=\"two\"", with: "data-slide=\"tmp\""))
         try await press(history, "#note-publish")
         try await press(history, "#note-previous")
+        try await Task.sleep(for: .milliseconds(180))
+        if (try? await history.evaluateJavaScript("!!document.querySelector('#modal')?.open && (document.querySelector('#modal-actions .primary')?.textContent || '').includes('切换预览')") as? Bool) == true {
+            try await press(history, "#modal-actions .primary")
+        }
         try await wait { (try? await history.evaluateJavaScript("!document.querySelector('#modal').open && !document.querySelector('#review').hidden") as? Bool) == true }
-        try await press(history, "#note-publish")
-        try await closeAndWait(history, "#note-copy")
-        guard let copy = opened, copy.id != item.id else { throw CoursewareAuthoringError("未创建副本") }
+        try await script(history, "window.labCommand?.('saveAsCopy')")
+        try await press(history, "#note-copy")
+        try await wait {
+            if let failure = try? await history.evaluateJavaScript("document.querySelector('#form-error')?.textContent || ''") as? String,
+               !failure.isEmpty { throw CoursewareAuthoringError(failure) }
+            return (try? await history.evaluateJavaScript("!document.querySelector('#modal').open") as? Bool) == true
+                && store.items.contains(where: { $0.id != item.id })
+        }
+        try await closeAndWait(history, "#note-back")
+        guard let copy = store.items.first(where: { $0.id != item.id }) else {
+            throw CoursewareAuthoringError("未创建副本")
+        }
         let other = try await store.authoringSource(for: copy.id)
         try ensure(other.html == storedHTML && !store.hasAnnotations(for: copy.id))
         try ensure(try Data(contentsOf: other.entryURL.deletingLastPathComponent().appendingPathComponent("图形.svg")) == picture)

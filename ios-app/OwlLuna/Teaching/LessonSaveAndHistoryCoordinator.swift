@@ -177,7 +177,7 @@ public enum LessonBoardPresentationMode: Sendable {
 // MARK: - 纯净外接显示器投屏中心（规范第 12.4 节）
 
 /// 全局外接学生屏讲题快照分发中心：
-/// 仅发布 `LessonPresentationSnapshot`（已公开图元、笔尖、高亮与可选已听字幕），
+/// 仅发布 `LessonPresentationSnapshot`（已公开图元、笔尖、高亮与可选已听字幕）及教师公开板书批注/原图视角，
 /// 严格隔离教师输入框、聊天记录、私密取材预览、下一步计划与未揭晓答案。
 @MainActor
 @Observable
@@ -192,6 +192,17 @@ public final class LessonExternalProjectionHub {
     public private(set) var authorizedBackdropRect: LessonRect?
     /// 仅接收已公开的题干裁片，始终与本窗口当前的题图配对。
     public private(set) var questionTextImage: UIImage?
+    /// 外接屏同步画布主题与布局模式（与讲题板一致）。
+    public private(set) var canvasTheme: LessonCanvasTheme = .warmIvory
+    public private(set) var boardLayoutMode: AITeachingBoardLayoutMode = .auto
+    /// 教师在讲题白板上的实时手写批注（board550 坐标系，实时同步至观众屏）。
+    public private(set) var teacherAnnotationDrawing: PKDrawing = PKDrawing()
+    /// 切换「原题」视图与双指缩放/平移视口（仅在教师主动查看已核准原题时同步至外接屏）。
+    public private(set) var showingOriginalSourceOnly: Bool = false
+    public private(set) var originalQuestionImage: UIImage?
+    public private(set) var originalQuestionNormalizedViewport: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    /// 动态二维几何当前确认态静态快照（供外接观众屏同步实时几何变换）。
+    public private(set) var geometrySnapshotImage: UIImage?
     public private(set) var updatedAt: Date = .distantPast
 
     private init() {}
@@ -205,6 +216,11 @@ public final class LessonExternalProjectionHub {
             questionTextImage = nil
             authorizedBackdropPNGData = nil
             authorizedBackdropRect = nil
+            teacherAnnotationDrawing = PKDrawing()
+            showingOriginalSourceOnly = false
+            originalQuestionImage = nil
+            originalQuestionNormalizedViewport = CGRect(x: 0, y: 0, width: 1, height: 1)
+            geometrySnapshotImage = nil
         }
         self.activeWindowID = windowID
         self.activeSnapshot = snapshot
@@ -220,6 +236,7 @@ public final class LessonExternalProjectionHub {
         guard activeWindowID == nil || activeWindowID == windowID else { return }
         self.authorizedBackdropPNGData = pngData
         self.authorizedBackdropRect = boardRect
+        self.updatedAt = Date()
     }
 
     public func updateQuestionTextImage(windowID: String, image: UIImage?) {
@@ -228,22 +245,65 @@ public final class LessonExternalProjectionHub {
         updatedAt = Date()
     }
 
+    public func updateDisplayStyle(
+        windowID: String,
+        canvasTheme: LessonCanvasTheme,
+        boardLayoutMode: AITeachingBoardLayoutMode
+    ) {
+        guard activeWindowID == nil || activeWindowID == windowID else { return }
+        guard self.canvasTheme != canvasTheme || self.boardLayoutMode != boardLayoutMode else { return }
+        self.canvasTheme = canvasTheme
+        self.boardLayoutMode = boardLayoutMode
+        self.updatedAt = Date()
+    }
+
+    public func updateTeacherAnnotation(windowID: String, drawing: PKDrawing) {
+        guard activeWindowID == nil || activeWindowID == windowID else { return }
+        self.teacherAnnotationDrawing = drawing
+        self.updatedAt = Date()
+    }
+
+    public func updateOriginalSourceMode(
+        windowID: String,
+        showingOriginalOnly: Bool,
+        originalImage: UIImage?,
+        normalizedViewport: CGRect
+    ) {
+        guard activeWindowID == nil || activeWindowID == windowID else { return }
+        self.showingOriginalSourceOnly = showingOriginalOnly
+        self.originalQuestionImage = originalImage
+        self.originalQuestionNormalizedViewport = normalizedViewport
+        self.updatedAt = Date()
+    }
+
+    public func updateGeometrySnapshot(windowID: String, image: UIImage?) {
+        guard activeWindowID == nil || activeWindowID == windowID else { return }
+        self.geometrySnapshotImage = image
+        self.updatedAt = Date()
+    }
+
     public func clear(windowID: String) {
         guard activeWindowID == windowID else { return }
-        activeSnapshot = nil
-        activeWindowID = nil
-        authorizedBackdropPNGData = nil
-        authorizedBackdropRect = nil
-        questionTextImage = nil
-        updatedAt = Date()
+        resetState()
     }
 
     public func clearAll() {
+        resetState()
+    }
+
+    private func resetState() {
         activeSnapshot = nil
         activeWindowID = nil
         authorizedBackdropPNGData = nil
         authorizedBackdropRect = nil
         questionTextImage = nil
+        canvasTheme = .warmIvory
+        boardLayoutMode = .auto
+        teacherAnnotationDrawing = PKDrawing()
+        showingOriginalSourceOnly = false
+        originalQuestionImage = nil
+        originalQuestionNormalizedViewport = CGRect(x: 0, y: 0, width: 1, height: 1)
+        geometrySnapshotImage = nil
         updatedAt = Date()
     }
 }

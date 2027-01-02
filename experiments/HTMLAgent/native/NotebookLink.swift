@@ -795,6 +795,37 @@ final class NotebookLink {
         parked=state
     }
 
+    func savePDFToShelf(title: String, data: Data, subjectID rawSubjectID: String? = nil) async throws -> [String: Any] {
+        guard !finished else { throw LabError("课件编辑已关闭。") }
+        guard PDFEngine.isPDFData(data), data.count <= PDFEngine.maxPDFBytes else {
+            throw LabError("PDF 数据无效或超过 20 MiB 上限。")
+        }
+        let cleanTitle = title
+            .replacingOccurrences(of: #"\.pdf$"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = cleanTitle.isEmpty ? "新建文档" : String(cleanTitle.prefix(90))
+        let subjectUUID = rawSubjectID.flatMap { UUID(uuidString: $0) }
+        if let provider = libraryProvider,
+           let notebookID = try await provider.importShelfPDF(title: finalTitle, data: data, subjectID: subjectUUID) {
+            return [
+                "saved": true,
+                "mode": "shelf",
+                "notebookID": notebookID.uuidString.lowercased(),
+                "title": finalTitle
+            ]
+        }
+        NotificationCenter.default.post(
+            name: InkAuthoringPDFBridge.importToShelfNotification,
+            object: nil,
+            userInfo: ["title": finalTitle, "data": data]
+        )
+        return [
+            "saved": false,
+            "mode": "exportFallback",
+            "title": finalTitle
+        ]
+    }
+
     func resume() { parked=nil }
 
     func interrupted() {

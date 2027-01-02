@@ -1,7 +1,44 @@
 import XCTest
 import UIKit
 import PencilKit
+import SwiftUI
 @testable import OwlLuna
+
+@MainActor
+private final class ShelfGridFrames {
+    struct Sample: Equatable, Sendable {
+        let rect: CGRect
+        let revision: Int
+        let hasCover: Bool
+    }
+    var samples: [UUID: Sample] = [:]
+}
+
+/// 保持同一个滚动视图和窗口，模拟工坊退出时父级尚有动画的书架。
+private struct OverwriteShelfView: View {
+    let store: CoursewareStore
+    let frames: ShelfGridFrames
+    let selected: UUID
+
+    var body: some View {
+        let revision = store.authoringUpdateRevision
+        ScrollView {
+            IBLibraryDocumentGrid(documents: store.unifiedDocuments(), revision: revision) { doc in
+                let hasCover = doc.thumbnailData != nil
+                IBLibraryGridLabel(title: doc.title, subject: nil, date: "周二", isSelected: doc.id == selected) {
+                    IBLibraryHTMLThumbnail(doc: doc)
+                } badges: {
+                    EmptyView()
+                }
+                .onGeometryChange(for: ShelfGridFrames.Sample.self) { proxy in
+                    ShelfGridFrames.Sample(rect: proxy.frame(in: .global), revision: revision, hasCover: hasCover)
+                } action: { frames.samples[doc.id] = $0 }
+            }
+            .animation(.linear(duration: 1), value: revision)
+        }
+        .frame(width: 464, height: 800)
+    }
+}
 
 /// 原生 PDF / 纸张书架封面预览回归测试：
 /// 覆盖第 1 页 720px 高清渲染、非白图校验、竖版/横版纵横比与排版裁切策略、旧版 360px 缓存自动无感升级以及手写更新后的缓存刷新。
@@ -16,6 +53,116 @@ final class PDFCoverPreviewTests: XCTestCase {
     override func tearDown() {
         PageThumbnailer.clearCoverMemoryCache()
         super.tearDown()
+    }
+
+    func testLibraryGridKeepsOversizedThumbnailAndLongTitleInOneColumn() throws {
+        // 197 pt 是横屏五列时的卡宽，同时覆盖窄分屏和宽列。
+        for width: CGFloat in [168, 197, 224] {
+            let label = IBLibraryGridLabel(
+                title: String(repeating: "第十章_圆锥曲线_交互式教学课件", count: 3),
+                subject: CoursewareSubject(name: String(repeating: "数学", count: 20)),
+                date: "00:32",
+                isSelected: true
+            ) {
+                Color.red.frame(width: 960, height: 720)
+            } badges: {
+                EmptyView()
+            }
+            let renderer = ImageRenderer(content: label)
+            renderer.proposedSize = ProposedViewSize(width: width, height: nil)
+            renderer.scale = 1
+            let image = try XCTUnwrap(renderer.cgImage)
+            let coverHeight = width * 4 / 3
+            XCTAssertEqual(CGFloat(image.width), width, accuracy: 1)
+            XCTAssertEqual(CGFloat(image.height) - coverHeight, 44, accuracy: 4)
+            let cover = sampleRGBA(in: image, normalizedX: 0.5, normalizedY: (coverHeight - 8) / CGFloat(image.height))
+            let gap = sampleRGBA(in: image, normalizedX: 0.5, normalizedY: (coverHeight + 8) / CGFloat(image.height))
+            XCTAssertGreaterThan(cover.r, 0.85)
+            XCTAssertLessThan(gap.a, 0.1, "缩略图不能越过封面边界压住文件名")
+        }
+    }
+
+    func testHarnessOverwriteReordersShelfAndReplacesCoverInSameWindow() async throws {
+        let store = CoursewareStore(rootURL: makeTempRoot().url)
+        func add(_ title: String) async throws -> UUID {
+            let result = try await store.importData(Data("<html><body>旧题</body></html>".utf8), filename: "\(title).html")
+            guard case .htmlCourseware(let item) = result else { throw CocoaError(.fileReadCorruptFile) }
+            return item.id
+        }
+        let source = try await add("第十章_圆锥曲线_交互式教学课件_文件名超长回归")
+        let weekly = try await add("二次函数")
+        let today = try await add("三角函数")
+
+        // 将源文件放到「本周」第二格，真正覆盖后同一 UUID 应迁移到「今天」第一格。
+        store.flushCatalogNow()
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var catalog = try decoder.decode(CoursewareCatalogSnapshot.self, from: Data(contentsOf: store.catalogFileURL))
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: Date())
+        for index in catalog.items.indices {
+            let id = catalog.items[index].id
+            let days = id == today ? 0 : (id == weekly ? -1 : -2)
+            catalog.items[index].modifiedAt = try XCTUnwrap(calendar.date(byAdding: .day, value: days, to: todayStart))
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(catalog).write(to: store.catalogFileURL, options: .atomic)
+        XCTAssertTrue(store.retryLoadCatalog())
+        func cover(_ color: UIColor) -> UIImage {
+            let size = CGSize(width: 60, height: 80)
+            return UIGraphicsImageRenderer(size: size).image { context in
+                color.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+            }
+        }
+        store.updateThumbnail(cover(.red), for: source)
+        let opened = try await store.authoringSource(for: source)
+        let frames = ShelfGridFrames()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: OverwriteShelfView(store: store, frames: frames, selected: source))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        func measured(hasCover: Bool) async throws -> (source: CGRect, today: CGRect, weekly: CGRect) {
+            let deadline = Date().addingTimeInterval(5)
+            repeat {
+                host.view.layoutIfNeeded()
+                let samples = frames.samples
+                if let edited = samples[source], let top = samples[today], let lower = samples[weekly],
+                   edited.hasCover == hasCover, samples.values.allSatisfy({ $0.revision == store.authoringUpdateRevision }) {
+                    for item in samples.values {
+                        XCTAssertEqual(item.rect.width, 197, accuracy: 1)
+                        XCTAssertEqual(item.rect.height, 307, accuracy: 4)
+                    }
+                    XCTAssertFalse(edited.rect.intersects(top.rect))
+                    XCTAssertFalse(edited.rect.intersects(lower.rect))
+                    return (edited.rect, top.rect, lower.rect)
+                }
+                try await Task.sleep(for: .milliseconds(20))
+            } while Date() < deadline
+            XCTFail("书架未完成覆盖后的重排和封面刷新")
+            throw CocoaError(.coderValueNotFound)
+        }
+        let before = try await measured(hasCover: true)
+        XCTAssertGreaterThan(before.source.minX, before.weekly.maxX)
+        XCTAssertGreaterThan(before.source.minY, before.today.maxY)
+        let replaced = try await store.applyAuthoredHTML("<html><body>更新后的题目</body></html>", to: source,
+                                                         expectedRevision: opened.revision)
+        XCTAssertEqual(replaced.id, source)
+        XCTAssertNil(replaced.thumbnailData)
+        let placeholder = try await measured(hasCover: false)
+        XCTAssertEqual(placeholder.source.minX, before.today.minX, accuracy: 1)
+        XCTAssertEqual(placeholder.source.minY, before.today.minY, accuracy: 1)
+        XCTAssertGreaterThan(placeholder.today.minX, placeholder.source.maxX)
+        XCTAssertGreaterThan(placeholder.weekly.minY, placeholder.source.maxY)
+        store.updateThumbnail(cover(.blue), for: source)
+        let refreshed = try await measured(hasCover: true)
+        XCTAssertEqual(refreshed.source, placeholder.source)
+        XCTAssertEqual(refreshed.today, placeholder.today)
+        XCTAssertEqual(refreshed.weekly, placeholder.weekly)
     }
 
     func testPDFPage1HighResolutionCoverRenderNonBlankAndAspectRatio() async throws {
